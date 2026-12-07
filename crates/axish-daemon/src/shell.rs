@@ -1,0 +1,535 @@
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axish_builtins::{try_run_builtin, BuiltinOutcome};
+use axish_pypool::{parse_python_fastpath, PythonPool};
+use axish_win32::lock::describe_file_locks;
+use axish_win32::runner::run_command;
+use deno_task_shell::parser::{
+    self, BooleanListOperator, Command, CommandInner, IoFile, PipeSequenceOperator, Pipeline,
+    PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
+    SequentialList, SimpleCommand, Word, WordPart,
+};
+
+#[derive(Debug, Clone)]
+pub struct ShellExecOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub route: String,
+    pub fallback_used: bool,
+}
+
+struct ShellEnv {
+    cwd: PathBuf,
+    vars: BTreeMap<String, String>,
+    timeout: Duration,
+    pypool: Option<PythonPool>,
+    routes: Vec<String>,
+    fallback_used: bool,
+    timed_out: bool,
+}
+
+pub fn eval_posix_command(
+    command: &str,
+    cwd: &Path,
+    vars: BTreeMap<String, String>,
+    timeout: Duration,
+    pypool: Option<&PythonPool>,
+) -> ShellExecOutput {
+    let list = match parser::parse(command) {
+        Ok(ast) => ast,
+        Err(err) => {
+            return ShellExecOutput {
+                exit_code: 2,
+                stdout: Vec::new(),
+                stderr: format!("[AXI: parse_error] {err}\n").into_bytes(),
+                timed_out: false,
+                route: "parse-error".to_string(),
+                fallback_used: false,
+            };
+        }
+    };
+
+    let mut ctx = ShellEnv {
+        cwd: cwd.to_path_buf(),
+        vars,
+        timeout,
+        pypool: pypool.cloned(),
+        routes: Vec::new(),
+        fallback_used: false,
+        timed_out: false,
+    };
+
+    let (code, stdout, stderr) = eval_list(&list, &mut ctx, None);
+    let route = summarize_route(&ctx.routes);
+    ShellExecOutput {
+        exit_code: code,
+        stdout,
+        stderr,
+        timed_out: ctx.timed_out,
+        route,
+        fallback_used: ctx.fallback_used,
+    }
+}
+
+fn summarize_route(routes: &[String]) -> String {
+    if routes.is_empty() {
+        return "builtin".to_string();
+    }
+    if routes.len() == 1 {
+        return routes[0].clone();
+    }
+    if routes.iter().all(|r| r != "external" && r != "fallback") {
+        return "pipeline-inproc".to_string();
+    }
+    routes.join("+")
+}
+
+fn eval_list(
+    list: &SequentialList,
+    ctx: &mut ShellEnv,
+    stdin: Option<&[u8]>,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let mut last_code = 0;
+    let mut out_all = Vec::new();
+    let mut err_all = Vec::new();
+
+    for item in &list.items {
+        let (code, out, err) = eval_sequence(&item.sequence, ctx, stdin);
+        last_code = code;
+        out_all.extend_from_slice(&out);
+        err_all.extend_from_slice(&err);
+        if ctx.timed_out {
+            break;
+        }
+    }
+
+    (last_code, out_all, err_all)
+}
+
+fn eval_sequence(
+    seq: &Sequence,
+    ctx: &mut ShellEnv,
+    stdin: Option<&[u8]>,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    match seq {
+        Sequence::ShellVar(var) => {
+            let val = expand_word_single(&var.value, ctx);
+            ctx.vars.insert(var.name.clone(), val);
+            (0, Vec::new(), Vec::new())
+        }
+        Sequence::Pipeline(p) => eval_pipeline(p, ctx, stdin),
+        Sequence::BooleanList(b) => {
+            let (code, mut out, mut err) = eval_sequence(&b.current, ctx, stdin);
+            if ctx.timed_out {
+                return (code, out, err);
+            }
+            let should_run_next = match b.op {
+                BooleanListOperator::And => code == 0,
+                BooleanListOperator::Or => code != 0,
+            };
+            if should_run_next {
+                let (next_code, next_out, next_err) = eval_sequence(&b.next, ctx, stdin);
+                out.extend_from_slice(&next_out);
+                err.extend_from_slice(&next_err);
+                (next_code, out, err)
+            } else {
+                (code, out, err)
+            }
+        }
+    }
+}
+
+fn eval_pipeline(
+    pipeline: &Pipeline,
+    ctx: &mut ShellEnv,
+    stdin: Option<&[u8]>,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let stages = flatten_pipeline(&pipeline.inner);
+    let mut cur_stdin: Vec<u8> = stdin.unwrap_or(&[]).to_vec();
+    let mut all_stderr = Vec::new();
+    let mut last_code = 0;
+
+    for (idx, (cmd, pipe_op)) in stages.iter().enumerate() {
+        let is_last = idx + 1 == stages.len();
+        let stage_in = if idx == 0 && stdin.is_none() {
+            None
+        } else {
+            Some(cur_stdin.as_slice())
+        };
+        let (code, out, err) = eval_command(cmd, ctx, stage_in);
+        last_code = code;
+
+        if !is_last {
+            match pipe_op {
+                Some(PipeSequenceOperator::StdoutStderr) => {
+                    cur_stdin = out;
+                    cur_stdin.extend_from_slice(&err);
+                }
+                _ => {
+                    cur_stdin = out;
+                    all_stderr.extend_from_slice(&err);
+                }
+            }
+        } else {
+            cur_stdin = out;
+            all_stderr.extend_from_slice(&err);
+        }
+
+        if ctx.timed_out {
+            break;
+        }
+    }
+
+    if pipeline.negated {
+        last_code = if last_code == 0 { 1 } else { 0 };
+    }
+    (last_code, cur_stdin, all_stderr)
+}
+
+fn flatten_pipeline<'a>(inner: &'a PipelineInner) -> Vec<(&'a Command, Option<PipeSequenceOperator>)> {
+    let mut stages = Vec::new();
+    let mut cursor = inner;
+    loop {
+        match cursor {
+            PipelineInner::Command(cmd) => {
+                stages.push((cmd, None));
+                break;
+            }
+            PipelineInner::PipeSequence(seq) => {
+                stages.push((&seq.current, Some(seq.op)));
+                cursor = &seq.next;
+            }
+        }
+    }
+    stages
+}
+
+fn eval_command(
+    cmd: &Command,
+    ctx: &mut ShellEnv,
+    stdin: Option<&[u8]>,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let mut effective_stdin = stdin.map(|s| s.to_vec());
+    if let Some(ref redir) = cmd.redirect {
+        if let RedirectOp::Input(RedirectOpInput::Redirect) = redir.op {
+            if let IoFile::Word(ref w) = redir.io_file {
+                let raw_path = expand_word_single(w, ctx);
+                let path = resolve_shell_path(&ctx.cwd, &raw_path);
+                match fs::read(&path) {
+                    Ok(bytes) => effective_stdin = Some(bytes),
+                    Err(e) => {
+                        return (
+                            1,
+                            Vec::new(),
+                            format!("axish: {}: {e}\n", path.display()).into_bytes(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let (code, mut stdout, mut stderr) = match &cmd.inner {
+        CommandInner::Simple(simple) => eval_simple_command(simple, ctx, effective_stdin.as_deref()),
+        CommandInner::Subshell(list) => {
+            let mut sub_ctx = ShellEnv {
+                cwd: ctx.cwd.clone(),
+                vars: ctx.vars.clone(),
+                timeout: ctx.timeout,
+                pypool: ctx.pypool.clone(),
+                routes: Vec::new(),
+                fallback_used: false,
+                timed_out: false,
+            };
+            let res = eval_list(list, &mut sub_ctx, effective_stdin.as_deref());
+            ctx.routes.extend(sub_ctx.routes);
+            ctx.fallback_used |= sub_ctx.fallback_used;
+            ctx.timed_out |= sub_ctx.timed_out;
+            res
+        }
+    };
+
+    if let Some(ref redir) = cmd.redirect {
+        if let RedirectOp::Output(ref out_op) = redir.op {
+            let append = matches!(out_op, RedirectOpOutput::Append);
+            match (&redir.maybe_fd, &redir.io_file) {
+                (Some(RedirectFd::Fd(2)), IoFile::Fd(1)) => {
+                    stdout.extend_from_slice(&stderr);
+                    stderr.clear();
+                }
+                (Some(RedirectFd::Fd(1)) | None, IoFile::Fd(2)) => {
+                    stderr.extend_from_slice(&stdout);
+                    stdout.clear();
+                }
+                (fd, IoFile::Word(ref w)) => {
+                    let raw_path = expand_word_single(w, ctx);
+                    let path = resolve_shell_path(&ctx.cwd, &raw_path);
+                    let data = match fd {
+                        Some(RedirectFd::Fd(2)) => std::mem::take(&mut stderr),
+                        Some(RedirectFd::StdoutStderr) => {
+                            let mut both = std::mem::take(&mut stdout);
+                            both.extend_from_slice(&std::mem::take(&mut stderr));
+                            both
+                        }
+                        _ => std::mem::take(&mut stdout),
+                    };
+                    if let Err(e) = write_redirect_file(&path, &data, append) {
+                        let hint = if e.raw_os_error() == Some(32) {
+                            describe_file_locks(&path)
+                                .map(|l| format!(" [locked by: {l}]"))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        stderr.extend_from_slice(
+                            format!("axish: {}: {e}{hint}\n", path.display()).as_bytes(),
+                        );
+                        return (1, stdout, stderr);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (code, stdout, stderr)
+}
+
+fn write_redirect_file(path: &Path, data: &[u8], append: bool) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(data)
+}
+
+fn eval_simple_command(
+    simple: &SimpleCommand,
+    ctx: &mut ShellEnv,
+    stdin: Option<&[u8]>,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let mut merged_env = ctx.vars.clone();
+    for ev in &simple.env_vars {
+        let val = expand_word_single(&ev.value, ctx);
+        merged_env.insert(ev.name.clone(), val);
+    }
+
+    if simple.args.is_empty() {
+        ctx.vars = merged_env;
+        return (0, Vec::new(), Vec::new());
+    }
+
+    let mut words = Vec::new();
+    for w in &simple.args {
+        words.extend(expand_word(w, ctx));
+    }
+    if words.is_empty() {
+        return (0, Vec::new(), Vec::new());
+    }
+
+    let cmd = &words[0];
+    let args = &words[1..];
+    let lower = cmd.to_ascii_lowercase();
+    let stem = Path::new(&lower)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+
+    // Shell state builtins
+    match stem {
+        "cd" => {
+            ctx.routes.push("builtin".to_string());
+            let target = args
+                .first()
+                .map(|s| resolve_shell_path(&ctx.cwd, s))
+                .or_else(|| ctx.vars.get("USERPROFILE").map(PathBuf::from))
+                .or_else(|| ctx.vars.get("HOME").map(PathBuf::from));
+            let Some(dir) = target else {
+                return (1, Vec::new(), b"cd: missing target directory\n".to_vec());
+            };
+            match fs::canonicalize(&dir) {
+                Ok(canon) if canon.is_dir() => {
+                    ctx.cwd = canon;
+                    (0, Vec::new(), Vec::new())
+                }
+                Ok(_) => (
+                    1,
+                    Vec::new(),
+                    format!("cd: {}: Not a directory\n", dir.display()).into_bytes(),
+                ),
+                Err(e) => (
+                    1,
+                    Vec::new(),
+                    format!("cd: {}: {e}\n", dir.display()).into_bytes(),
+                ),
+            }
+        }
+        "export" => {
+            ctx.routes.push("builtin".to_string());
+            for a in args {
+                if let Some((k, v)) = a.split_once('=') {
+                    ctx.vars.insert(k.to_string(), v.to_string());
+                }
+            }
+            (0, Vec::new(), Vec::new())
+        }
+        "unset" => {
+            ctx.routes.push("builtin".to_string());
+            for a in args {
+                ctx.vars.remove(a);
+            }
+            (0, Vec::new(), Vec::new())
+        }
+        "exit" => {
+            ctx.routes.push("builtin".to_string());
+            let code = args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            (code, Vec::new(), Vec::new())
+        }
+        "python" | "python3" | "py" => {
+            if let Some(ref pool) = ctx.pypool {
+                if let Some(job_spec) = parse_python_fastpath(args) {
+                    if let Some(res) = pool.try_execute(&job_spec, &ctx.cwd, &merged_env, stdin, ctx.timeout) {
+                        ctx.routes.push("python-warm".to_string());
+                        if res.timed_out {
+                            ctx.timed_out = true;
+                        }
+                        return (
+                            res.exit_code,
+                            res.stdout.into_bytes(),
+                            res.stderr.into_bytes(),
+                        );
+                    }
+                }
+            }
+            ctx.fallback_used = true;
+            run_external_with_job(cmd, args, &merged_env, stdin, ctx)
+        }
+        _ => match try_run_builtin(cmd, args, &ctx.cwd, &merged_env, stdin.unwrap_or(&[])) {
+            BuiltinOutcome::Handled {
+                exit_code,
+                stdout,
+                stderr,
+                route,
+            } => {
+                ctx.routes.push(route.to_string());
+                (exit_code, stdout, stderr)
+            }
+            BuiltinOutcome::Fallback => {
+                if stem == "rg" {
+                    ctx.fallback_used = true;
+                }
+                run_external_with_job(cmd, args, &merged_env, stdin, ctx)
+            }
+        },
+    }
+}
+
+fn run_external_with_job(
+    cmd: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    stdin: Option<&[u8]>,
+    ctx: &mut ShellEnv,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let program = normalize_program_path(cmd);
+    match run_command(&program, args, Some(&ctx.cwd), Some(env), stdin, ctx.timeout) {
+        Ok(res) => {
+            ctx.routes.push(if ctx.fallback_used {
+                "fallback".to_string()
+            } else {
+                "external".to_string()
+            });
+            if res.timed_out {
+                ctx.timed_out = true;
+            }
+            (res.exit_code, res.stdout, res.stderr)
+        }
+        Err(e) => {
+            ctx.routes.push("spawn-error".to_string());
+            (
+                127,
+                Vec::new(),
+                format!("[AXI: spawn_error] {program}: {e}\n").into_bytes(),
+            )
+        }
+    }
+}
+
+fn normalize_program_path(cmd: &str) -> String {
+    if cmd.contains('/') {
+        cmd.replace('/', "\\")
+    } else {
+        cmd.to_string()
+    }
+}
+
+fn resolve_shell_path(cwd: &Path, raw: &str) -> PathBuf {
+    let win = raw.replace('/', "\\");
+    let p = Path::new(&win);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+fn expand_word_single(word: &Word, ctx: &mut ShellEnv) -> String {
+    expand_word(word, ctx).join(" ")
+}
+
+fn expand_word(word: &Word, ctx: &mut ShellEnv) -> Vec<String> {
+    expand_word_parts(word.parts(), ctx)
+}
+
+fn expand_word_parts(parts: &[WordPart], ctx: &mut ShellEnv) -> Vec<String> {
+    let mut results = vec![String::new()];
+    for part in parts {
+        let pieces: Vec<String> = match part {
+            WordPart::Text(t) => vec![t.clone()],
+            WordPart::Variable(name) => {
+                vec![ctx.vars.get(name).cloned().unwrap_or_default()]
+            }
+            WordPart::Tilde => {
+                let home = ctx
+                    .vars
+                    .get("USERPROFILE")
+                    .or_else(|| ctx.vars.get("HOME"))
+                    .cloned()
+                    .unwrap_or_else(|| "~".to_string());
+                vec![home]
+            }
+            WordPart::Quoted(inner) => {
+                vec![expand_word_parts(inner, ctx).join("")]
+            }
+            WordPart::Command(list) => {
+                let (_, out, _) = eval_list(list, ctx, None);
+                let text = String::from_utf8_lossy(&out)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
+                vec![text]
+            }
+            WordPart::Brace(alts) => alts.iter().flat_map(|w| expand_word(w, ctx)).collect(),
+        };
+
+        let mut next = Vec::with_capacity(results.len() * pieces.len().max(1));
+        for prefix in &results {
+            for piece in &pieces {
+                let mut combined = prefix.clone();
+                combined.push_str(piece);
+                next.push(combined);
+            }
+        }
+        results = next;
+    }
+    results
+}

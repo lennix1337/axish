@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/axish-core",
+    "crates/axish-win32",
+    "crates/axish-builtins",
+    "crates/axish-pypool",
+    "crates/axish-daemon",
+    "crates/axish-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

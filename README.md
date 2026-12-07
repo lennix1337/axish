@@ -1,0 +1,187 @@
+# axish
+
+A native, agent-oriented Windows shell and MCP server written in Rust, built around **AXI (Agent eXperience Interface)** principles.
+
+`axish` eliminates the main bottlenecks of running AI coding agents (Claude Code, Codex CLI, Antigravity, Gemini CLI, OpenCode) on Windows: PowerShell `.NET` cold starts, MSYS2/Git Bash `fork()` overhead, repeated CPython startup latency, orphaned child processes on timeout, and noisy ANSI output that wastes context tokens.
+
+---
+
+## Why `axish`
+
+| Problem on Windows | How `axish` solves it |
+| :--- | :--- |
+| Slow shell cold starts (`pwsh` ~300 ms) | Single static ~3 MB Rust binary + resident daemon (`axishd`) over Win32 Named Pipes |
+| Repeated `CreateProcess` for `rg` & coreutils | In-process Ripgrep engine (`ignore` + `grep-*`) and in-memory coreutils (`cat`, `head`, `tail`, `ls`, `fd`, `wc`, etc.) |
+| Slow `python -c` / helper scripts | Warm one-shot Python worker pool isolated by `(python_exe, VIRTUAL_ENV, PYTHONPATH)` |
+| Zombie dev servers after timeouts | Native Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) terminate entire process trees |
+| Context blowups from huge logs | AXI output layer strips ANSI/progress bars, truncates deterministically, and spills full logs to disk |
+| Cryptic file lock errors | Win32 Restart Manager (`RmGetList`) identifies the exact PID/process holding an exclusive lock |
+
+---
+
+## Benchmarks
+
+Measured via `axish bench` (Windows 11, `--release` build, 20 iterations per case after 1 warm-up):
+
+| Case | Runs | P50 (ms) | P95 (ms) | Route |
+| :--- | ---: | ---: | ---: | :--- |
+| `axish -c echo` (cold daemon auto-start) | 1 | 28.33 | 28.33 | auto-start |
+| `pwsh -NoProfile -Command echo` | 20 | 303.77 | 334.98 | external |
+| `axish -c echo` (warm) | 20 | 11.87 | 18.84 | daemon IPC |
+| `axishd` IPC `echo` (MCP-like) | 20 | **0.11** | **1.60** | `builtin` |
+| `pwsh -NoProfile -Command "rg -n ..."` | 20 | 298.10 | 384.67 | external |
+| `axish -c "rg -n ..."` (warm) | 20 | 17.20 | 24.37 | daemon IPC |
+| `axishd` IPC `rg` (MCP-like) | 20 | **6.17** | **9.01** | `rg-inproc` |
+| `pwsh -NoProfile -Command "python -c ..."` | 20 | 305.76 | 328.33 | external |
+| `axish -c "python -c ..."` (warm) | 20 | 32.01 | 37.37 | daemon IPC |
+| `axishd` IPC `python -c` (MCP-like) | 20 | **11.49** | 98.01* | `python-warm` |
+
+*\*Under zero-delay burst stress (~11 ms between calls), 4 of 20 calls outpaced CPython worker replenishment (default pool size: 5) and fell back cleanly to a cold process. Under normal agent turn cadence, all calls hit the warm pool.*
+
+---
+
+## Architecture
+
+```text
+[ Agent: Claude Code / Codex / Antigravity / OpenCode ]
+            │
+            ├── MCP stdio (axish --mcp, <1 ms handshake, zero spawn per call)
+            └── CLI / -c / -Command / optional shims
+            ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │                     axishd (Shared Daemon)                   │
+    │  1. POSIX-lite evaluator (deno_task_shell)                   │
+    │  2. Fast-path router (optimistic with transparent fallback): │
+    │     ├─ rg             -> In-process Ripgrep crates           │
+    │     ├─ coreutils      -> In-memory fs/text builtins          │
+    │     ├─ python / py    -> Warm one-shot worker pool (os.dup)  │
+    │     ├─ pwsh cmdlets   -> Fast translation or real pwsh       │
+    │     └─ external bins  -> CreateProcess + Win32 Job Object    │
+    │  3. AXI Output Layer (ANSI strip, \r collapse, spill logs)   │
+    └──────────────────────────────────────────────────────────────┘
+```
+
+### Workspace Layout
+
+- `crates/axish-core` — AXI formatting, ANSI/carriage-return sanitization, deterministic truncation, spill log reader, IPC framing, and telemetry (`stats`).
+- `crates/axish-win32` — Win32 Job Objects, Named Pipe client/server with `ERROR_PIPE_BUSY` retry, non-blocking pipe drain runner, shim anti-loop resolver, and `RmGetList` lock diagnostics.
+- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), in-memory coreutils (`cat`, `head`, `tail`, `wc`, `ls`, `fd`, `pwd`, `which`, `stat`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `echo`, `true`, `false`, `env`), and simple PowerShell cmdlet translation.
+- `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` with dedicated duplicated FD for JSON protocol so subprocesses/C extensions writing to FD 1 never corrupt output).
+- `crates/axish-daemon` — Concurrent Named Pipe server (`spare_pipe` pre-creation) and `deno_task_shell` POSIX-lite command evaluator.
+- `crates/axish-cli` — Single-binary entrypoint (`-c`, `-Command`, `--mcp`, `log`, `stats`, `bench`, `install`, `daemon stop`, `shim install`).
+
+---
+
+## Installation
+
+### Requirements
+
+- Windows 10/11 (x64)
+- Rust toolchain (stable MSVC)
+
+### Build and Install
+
+```powershell
+git clone https://github.com/lennix1337/axish.git
+cd axish
+cargo build --release
+.\target\release\axish.exe install
+```
+
+`axish install` copies the release binary to `%LOCALAPPDATA%\axish\bin\axish.exe` using a Windows-safe rename-on-lock swap (`.old`) so you can upgrade even while MCP clients are running, without locking `target\release\axish.exe`.
+
+---
+
+## Agent Integration (Recommended: MCP Mode)
+
+Using MCP mode avoids modifying your global `PATH` and eliminates per-call process spawn overhead.
+
+### Claude Code (`~/.claude.json`)
+
+```json
+{
+  "mcpServers": {
+    "axish": {
+      "type": "stdio",
+      "command": "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+### Codex CLI (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.axish]
+command = "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe"
+args = ["--mcp"]
+```
+
+### Antigravity / Gemini CLI (`~/.gemini/settings.json`)
+
+```json
+{
+  "mcpServers": {
+    "axish": {
+      "command": "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+### Prompt Snippet for Global `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`
+
+```markdown
+## Shell & Search (`axish` MCP)
+- Prefer the `axish` MCP tools (`search` for `rg` searches, `exec` for shell/Python commands) over the default shell.
+- Long outputs are truncated automatically with a `run_id`; use `read_log` (`run_id`, `start_line`, `end_line`) instead of re-running commands.
+```
+
+---
+
+## CLI Usage
+
+```powershell
+# POSIX-lite execution through the resident daemon
+axish -c "rg -n 'pattern' src && python -c 'print(1 + 1)'"
+
+# Inspect truncated spill logs
+axish log <run_id> --lines 61..180
+
+# View execution routes and token/byte savings
+axish stats
+
+# Run built-in latency benchmark
+axish bench
+
+# Stop resident daemon cleanly
+axish daemon stop
+
+# Optional: install rg.exe / python.exe shims into %LOCALAPPDATA%\axish\shims
+# (Use only inside isolated agent environments; avoid prepending to global Windows PATH)
+axish shim install
+```
+
+---
+
+## Configuration (Environment Variables)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `AXISH_PYPOOL_SIZE` | `5` | Number of warm one-shot Python workers kept ready per environment key |
+| `AXISH_IDLE_SECS` | `1800` | Resident daemon inactivity timeout in seconds before auto-exit |
+| `AXISH_TIMEOUT_MS` | `120000` | Default per-command execution timeout in milliseconds |
+
+---
+
+## Optional Windows Tip
+
+Windows Defender real-time scanning frequently intercepts newly written temporary `.py` scripts during `CreateProcess`. Adding folder exclusions for your workspace directory and `%LOCALAPPDATA%\axish\logs` further reduces execution jitter during heavy agent sessions.
+
+---
+
+## License
+
+MIT

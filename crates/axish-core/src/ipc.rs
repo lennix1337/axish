@@ -1,0 +1,95 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+
+pub fn pipe_name() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string());
+    let sanitized: String = user
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!(r"\\.\pipe\axishd-{sanitized}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DaemonRequest {
+    Ping,
+    Shutdown,
+    Stats,
+    ExecShell {
+        command: String,
+        cwd: String,
+        env: BTreeMap<String, String>,
+        timeout_ms: u64,
+        raw_output: bool,
+    },
+    ExecRg {
+        args: Vec<String>,
+        cwd: String,
+        raw_output: bool,
+    },
+    ExecPython {
+        args: Vec<String>,
+        cwd: String,
+        env: BTreeMap<String, String>,
+        stdin_data: Option<Vec<u8>>,
+        timeout_ms: u64,
+        raw_output: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonResponse {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub route: String,
+    pub duration_ms: u64,
+    pub bytes_saved: u64,
+    pub fallback_to_external: bool,
+}
+
+impl DaemonResponse {
+    pub fn ok_msg(route: &str, stdout: String) -> Self {
+        Self {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+            timed_out: false,
+            route: route.to_string(),
+            duration_ms: 0,
+            bytes_saved: 0,
+            fallback_to_external: false,
+        }
+    }
+}
+
+pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Result<()> {
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
+    writer.write_all(&len.to_le_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()
+}
+
+pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Result<T> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > 64 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {len} exceeds 64 MiB limit"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    serde_json::from_slice(&buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}

@@ -1,0 +1,10 @@
+/target/
+*.log
+*.exe
+*.pdb
+*.bak
+*.old
+*.old.*
+logs/
+.DS_Store
+Thumbs.db

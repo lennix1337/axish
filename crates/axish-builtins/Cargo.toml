@@ -1,0 +1,13 @@
+[package]
+name = "axish-builtins"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axish-win32 = { path = "../axish-win32" }
+grep-matcher = "0.1"
+grep-printer = "0.3"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+termcolor = "1"

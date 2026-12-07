@@ -1,0 +1,13 @@
+[package]
+name = "axish-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axish-builtins = { path = "../axish-builtins" }
+axish-core = { path = "../axish-core" }
+axish-pypool = { path = "../axish-pypool" }
+axish-win32 = { path = "../axish-win32" }
+deno_task_shell = { version = "0.33", default-features = false }
+serde_json = "1"
+windows-sys = { version = "0.59", features = ["Win32_System_Threading"] }
