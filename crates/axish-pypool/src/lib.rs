@@ -290,6 +290,9 @@ impl PythonPool {
                 need
             }
         };
+        if missing > 0 {
+            *self.inner.last_used.lock().unwrap() = Instant::now();
+        }
 
         for _ in 0..missing {
             let pool = self.clone();
@@ -585,7 +588,7 @@ mod tests {
     #[test]
     fn elastic_pool_scales_down_to_zero_after_idle_timeout() {
         let pool =
-            PythonPool::with_config(1, false, Duration::from_millis(120)).expect("pool init");
+            PythonPool::with_config(1, false, Duration::from_millis(600)).expect("pool init");
         let env: BTreeMap<String, String> = std::env::vars().collect();
         let key = EnvKey::resolve(&env).expect("python resolved");
         pool.ensure_replenished(key.clone());
@@ -596,7 +599,7 @@ mod tests {
         }
         assert_eq!(pool.warm_count(&key), 1);
 
-        let shrink_deadline = Instant::now() + Duration::from_secs(2);
+        let shrink_deadline = Instant::now() + Duration::from_secs(3);
         while pool.total_warm_count() > 0 && Instant::now() < shrink_deadline {
             thread::sleep(Duration::from_millis(20));
         }
