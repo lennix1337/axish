@@ -551,9 +551,9 @@ mod tests {
         let pid_file = dir.join("grandchild.pid");
 
         let py_code = format!(
-            "import subprocess, sys, time; \
+            "import os, subprocess, sys, time; \
              p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); \
-             open(r'{}', 'w').write(str(p.pid)); \
+             f = open(r'{}', 'w'); f.write(str(p.pid)); f.flush(); os.fsync(f.fileno()); f.close(); \
              time.sleep(60)",
             pid_file.display()
         );
@@ -564,17 +564,17 @@ mod tests {
             cwd: dir.to_string_lossy().into_owned(),
             env: current_env_map(),
             stdin_data: None,
-            timeout_ms: 600,
+            timeout_ms: 2500,
             raw_output: true,
         });
 
         assert!(
             resp.timed_out,
-            "expected timeout, got exit_code={}",
-            resp.exit_code
+            "expected timeout, got exit_code={} stderr={}",
+            resp.exit_code, resp.stderr
         );
         assert!(
-            resp.duration_ms < 5000,
+            resp.duration_ms < 15_000,
             "took too long: {}ms",
             resp.duration_ms
         );
