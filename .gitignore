@@ -6,5 +6,7 @@
 *.old
 *.old.*
 logs/
+npm/vendor/
+*.tgz
 .DS_Store
 Thumbs.db

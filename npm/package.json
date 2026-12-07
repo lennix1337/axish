@@ -1,0 +1,43 @@
+{
+  "name": "axish",
+  "version": "0.1.0",
+  "description": "Fast Windows-native Rust shell, resident daemon, and AXI MCP server for AI coding agents",
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "axish": "bin/axish.js"
+  },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "shell",
+    "mcp",
+    "axi",
+    "windows",
+    "ripgrep",
+    "ai-agents"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lennix1337/axish.git"
+  },
+  "homepage": "https://github.com/lennix1337/axish#readme",
+  "bugs": {
+    "url": "https://github.com/lennix1337/axish/issues"
+  }
+}
