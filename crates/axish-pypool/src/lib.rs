@@ -1,19 +1,16 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_core::axi::default_data_dir;
 use axish_win32::job::JobGuard;
-use axish_win32::runner::resolve_real_binary;
+use axish_win32::runner::{resolve_real_binary, spawn_piped_in_job, ProcessHandle};
 use serde::{Deserialize, Serialize};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WORKER_PY: &str = include_str!("../worker.py");
 const DEFAULT_POOL_SIZE: usize = 5;
 const DEFAULT_IDLE_SECS: u64 = 300;
@@ -77,10 +74,10 @@ impl EnvKey {
 }
 
 struct WarmWorker {
-    child: Child,
+    process: ProcessHandle,
     job: Arc<JobGuard>,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdin: File,
+    stdout: BufReader<File>,
     /// Uppercased key -> (original key, value) representing the worker's startup environment.
     base_env: BTreeMap<String, (String, String)>,
 }
@@ -88,7 +85,7 @@ struct WarmWorker {
 impl Drop for WarmWorker {
     fn drop(&mut self) {
         let _ = self.job.terminate_tree(0);
-        let _ = self.child.wait();
+        let _ = self.process.wait_ms(200);
     }
 }
 
@@ -215,7 +212,8 @@ impl PythonPool {
         // Elastic reaper: scales pool down to 0 after idle_timeout with zero I/O when empty
         {
             let weak = Arc::downgrade(&pool.inner);
-            let check_every = (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(30));
+            let check_every =
+                (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(30));
             thread::spawn(move || loop {
                 thread::sleep(check_every);
                 let Some(inner) = weak.upgrade() else {
@@ -453,47 +451,45 @@ fn capture_worker_base_env(key: &EnvKey) -> BTreeMap<String, (String, String)> {
 }
 
 fn spawn_warm_worker(key: &EnvKey, worker_script: &Path) -> std::io::Result<WarmWorker> {
-    let job = JobGuard::new()?;
     let base_env = capture_worker_base_env(key);
-    let mut cmd = Command::new(&key.python_exe);
-    cmd.arg("-u")
-        .arg(worker_script)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONDONTWRITEBYTECODE", "1");
-
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert("PYTHONUTF8".to_string(), "1".to_string());
+    env_overrides.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
+    env_overrides.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     if !key.virtual_env.is_empty() {
-        cmd.env("VIRTUAL_ENV", &key.virtual_env);
+        env_overrides.insert("VIRTUAL_ENV".to_string(), key.virtual_env.clone());
     }
     if !key.python_path.is_empty() {
-        cmd.env("PYTHONPATH", &key.python_path);
+        env_overrides.insert("PYTHONPATH".to_string(), key.python_path.clone());
     }
 
-    let mut child = cmd.spawn()?;
-    job.assign(&child)?;
+    let args = vec![
+        "-u".to_string(),
+        worker_script.to_string_lossy().into_owned(),
+    ];
+    let mut spawned = spawn_piped_in_job(
+        &key.python_exe.to_string_lossy(),
+        &args,
+        None,
+        Some(&env_overrides),
+        true,
+        false,
+    )?;
 
-    let stdin = child.stdin.take().expect("stdin piped");
-    let stdout_raw = child.stdout.take().expect("stdout piped");
-    let mut stdout = BufReader::new(stdout_raw);
+    let stdin = spawned.stdin.take().expect("stdin piped");
+    let mut stdout = BufReader::new(spawned.stdout);
 
     let mut ready_line = String::new();
     stdout.read_line(&mut ready_line)?;
     let ready: WorkerReady = serde_json::from_str(ready_line.trim())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if !ready.ready {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "worker did not report ready",
-        ));
+        return Err(std::io::Error::other("worker did not report ready"));
     }
 
     Ok(WarmWorker {
-        child,
-        job: Arc::new(job),
+        process: spawned.process,
+        job: spawned.job,
         stdin,
         stdout,
         base_env,
@@ -579,7 +575,11 @@ mod tests {
             .expect("executed in warm worker");
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
         assert!(res.stdout.contains("delta_ok"), "stdout: {:?}", res.stdout);
-        assert!(res.stdout.contains("subproc_fd1"), "stdout: {:?}", res.stdout);
+        assert!(
+            res.stdout.contains("subproc_fd1"),
+            "stdout: {:?}",
+            res.stdout
+        );
     }
 
     #[test]
@@ -600,6 +600,10 @@ mod tests {
         while pool.total_warm_count() > 0 && Instant::now() < shrink_deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(pool.total_warm_count(), 0, "pool did not shrink to 0 after idle");
+        assert_eq!(
+            pool.total_warm_count(),
+            0,
+            "pool did not shrink to 0 after idle"
+        );
     }
 }

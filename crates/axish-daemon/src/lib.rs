@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
-    cleanup_spill_logs, format_axi_output, format_rg_axi_output, AxiPolicy,
-    DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
+    cleanup_spill_logs, format_axi_output, format_rg_axi_output, AxiPolicy, DEFAULT_SPILL_MAX_AGE,
+    DEFAULT_SPILL_MAX_BYTES,
 };
 use axish_core::ipc::{
     pipe_name, read_frame, write_frame, DaemonRequest, DaemonResponse, IpcEnvelope, BUILD_ID,
@@ -318,7 +318,7 @@ impl DaemonCore {
         {
             let mut stats = self.stats.lock().unwrap();
             stats.record(route, raw_total, emit_total, any_trunc);
-            if stats.total_calls % 10 == 0 {
+            if stats.total_calls.is_multiple_of(10) {
                 let _ = stats.save(&self.stats_path);
             }
         }
@@ -371,7 +371,8 @@ pub fn run_daemon_server_with_build_id(
     {
         let core = core.clone();
         let pipe_wake = pipe.to_string();
-        let check_every = (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(15));
+        let check_every =
+            (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(15));
         thread::spawn(move || loop {
             thread::sleep(check_every);
             if core.shutdown.load(Ordering::SeqCst) {
@@ -512,7 +513,8 @@ mod tests {
         let srv_handle = thread::spawn(move || {
             let _ = run_daemon_server_on(&pipe_srv, Duration::from_secs(30), Some(tx));
         });
-        rx.recv_timeout(Duration::from_secs(5)).expect("server ready");
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("server ready");
 
         let mut clients = Vec::new();
         for i in 0..8 {
@@ -566,8 +568,16 @@ mod tests {
             raw_output: true,
         });
 
-        assert!(resp.timed_out, "expected timeout, got exit_code={}", resp.exit_code);
-        assert!(resp.duration_ms < 5000, "took too long: {}ms", resp.duration_ms);
+        assert!(
+            resp.timed_out,
+            "expected timeout, got exit_code={}",
+            resp.exit_code
+        );
+        assert!(
+            resp.duration_ms < 5000,
+            "took too long: {}ms",
+            resp.duration_ms
+        );
 
         let gc_pid: u32 = std::fs::read_to_string(&pid_file)
             .expect("grandchild pid file written")
@@ -590,7 +600,10 @@ mod tests {
         )
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(check.exit_code, 0, "grandchild python PID {gc_pid} survived timeout!");
+        assert_eq!(
+            check.exit_code, 0,
+            "grandchild python PID {gc_pid} survived timeout!"
+        );
     }
 
     #[test]
@@ -606,7 +619,8 @@ mod tests {
                 Some(tx),
             );
         });
-        rx.recv_timeout(Duration::from_secs(5)).expect("server ready");
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("server ready");
 
         let mut conn = connect_pipe_client(&test_pipe, 1000).unwrap();
         let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping).unwrap();
@@ -631,7 +645,8 @@ mod tests {
                 Some(tx),
             );
         });
-        rx.recv_timeout(Duration::from_secs(5)).expect("server ready");
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("server ready");
         srv_handle.join().expect("daemon exited cleanly on idle");
     }
 }

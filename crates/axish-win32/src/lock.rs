@@ -31,7 +31,15 @@ pub fn find_file_lockers(path: &Path) -> Vec<FileLocker> {
 
         let wide_path = to_wide_null(path.as_os_str());
         let file_ptrs = [wide_path.as_ptr()];
-        let reg_status = RmRegisterResources(session, 1, file_ptrs.as_ptr(), 0, ptr::null(), 0, ptr::null());
+        let reg_status = RmRegisterResources(
+            session,
+            1,
+            file_ptrs.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+        );
         if reg_status != 0 {
             RmEndSession(session);
             return Vec::new();

@@ -6,8 +6,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    INVALID_HANDLE_VALUE,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -18,7 +17,10 @@ use windows_sys::Win32::System::Pipes::{
 };
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 pub fn create_pipe_server(name: &str, first_instance: bool) -> io::Result<File> {
@@ -70,7 +72,8 @@ pub fn disconnect_client(pipe: &File) {
 /// `ERROR_FILE_NOT_FOUND` right away if no daemon pipe exists yet.
 pub fn try_connect_pipe_once(name: &str, busy_wait_ms: u32) -> io::Result<File> {
     let wide = to_wide_null(name);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(busy_wait_ms as u64);
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(busy_wait_ms as u64);
     unsafe {
         loop {
             let handle = CreateFileW(
@@ -140,11 +143,5 @@ pub fn connect_pipe_client(name: &str, timeout_ms: u32) -> io::Result<File> {
             }
             return Err(err);
         }
-    }
-}
-
-pub fn close_raw_handle(handle: windows_sys::Win32::Foundation::HANDLE) {
-    unsafe {
-        CloseHandle(handle);
     }
 }

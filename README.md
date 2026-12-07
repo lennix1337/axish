@@ -21,22 +21,22 @@ A native, agent-oriented Windows shell and MCP server written in Rust, built aro
 
 ## Benchmarks
 
-Measured via `axish bench` (Windows 11, `--release` build, 20 iterations per case after 1 warm-up):
+Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20 iterations per case after 1 warm-up):
 
 | Case | Runs | P50 (ms) | P95 (ms) | Route |
 | :--- | ---: | ---: | ---: | :--- |
-| `axish -c echo` (cold daemon auto-start) | 1 | 28.33 | 28.33 | auto-start |
-| `pwsh -NoProfile -Command echo` | 20 | 303.77 | 334.98 | external |
-| `axish -c echo` (warm) | 20 | 11.87 | 18.84 | daemon IPC |
-| `axishd` IPC `echo` (MCP-like) | 20 | **0.11** | **1.60** | `builtin` |
-| `pwsh -NoProfile -Command "rg -n ..."` | 20 | 298.10 | 384.67 | external |
-| `axish -c "rg -n ..."` (warm) | 20 | 17.20 | 24.37 | daemon IPC |
-| `axishd` IPC `rg` (MCP-like) | 20 | **6.17** | **9.01** | `rg-inproc` |
-| `pwsh -NoProfile -Command "python -c ..."` | 20 | 305.76 | 328.33 | external |
-| `axish -c "python -c ..."` (warm) | 20 | 32.01 | 37.37 | daemon IPC |
-| `axishd` IPC `python -c` (MCP-like) | 20 | **11.49** | 98.01* | `python-warm` |
+| `axish -c echo` (cold daemon auto-start) | 1 | 19.77 | 19.77 | auto-start |
+| `pwsh -NoProfile -Command echo` | 20 | 181.72 | 211.65 | external |
+| `axish -c echo` (warm) | 20 | 6.77 | 7.50 | daemon IPC |
+| `axishd` IPC `echo` (MCP-like) | 20 | **0.08** | **0.72** | `builtin` |
+| `pwsh -NoProfile -Command "rg -n ..."` | 20 | 162.87 | 206.72 | external |
+| `axish -c "rg -n ..."` (warm) | 20 | 12.46 | 18.15 | daemon IPC |
+| `axishd` IPC `rg` (MCP-like) | 20 | **6.00** | **8.11** | `rg-inproc` |
+| `pwsh -NoProfile -Command "python -c ..."` | 20 | 195.28 | 228.12 | external |
+| `axish -c "python -c ..."` (warm) | 20 | 13.63 | 19.03 | daemon IPC |
+| `axishd` IPC `python -c` (MCP-like) | 20 | **5.34** | 42.28* | `python-warm` |
 
-*\*Under zero-delay burst stress (~11 ms between calls), 4 of 20 calls outpaced CPython worker replenishment (default pool size: 5) and fell back cleanly to a cold process. Under normal agent turn cadence, all calls hit the warm pool.*
+*\*Under zero-delay burst stress (~5 ms between calls), 4 of 20 calls outpaced CPython worker replenishment (default pool size: 5) and fell back cleanly to a cold process. Under normal agent turn cadence, all calls hit the warm pool.*
 
 ---
 
@@ -74,12 +74,20 @@ Measured via `axish bench` (Windows 11, `--release` build, 20 iterations per cas
 
 ## Installation
 
-### Requirements
+### Download Prebuilt Release
+
+Download `axish-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/lennix1337/axish/releases/latest):
+
+```powershell
+Invoke-WebRequest -Uri "https://github.com/lennix1337/axish/releases/latest/download/axish-x86_64-pc-windows-msvc.zip" -OutFile axish.zip
+Expand-Archive axish.zip -DestinationPath .\axish-dist -Force
+.\axish-dist\axish.exe install
+```
+
+### Build from Source
 
 - Windows 10/11 (x64)
 - Rust toolchain (stable MSVC)
-
-### Build and Install
 
 ```powershell
 git clone https://github.com/lennix1337/axish.git
@@ -170,7 +178,9 @@ axish shim install
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `AXISH_PYPOOL_SIZE` | `5` | Number of warm one-shot Python workers kept ready per environment key |
+| `AXISH_PYPOOL_SIZE` | `5` | Maximum warm one-shot Python workers kept ready per environment key |
+| `AXISH_PYPOOL_PREWARM` | `0` | Set to `1` to pre-warm 1 Python worker at daemon startup instead of lazy start |
+| `AXISH_PYPOOL_IDLE_SECS` | `300` | Seconds of Python inactivity before elastic pool scales back down to 0 workers |
 | `AXISH_IDLE_SECS` | `1800` | Resident daemon inactivity timeout in seconds before auto-exit |
 | `AXISH_TIMEOUT_MS` | `120000` | Default per-command execution timeout in milliseconds |
 

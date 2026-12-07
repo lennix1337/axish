@@ -1,38 +1,43 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, Read, Write};
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, SetHandleInformation, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 use crate::job::JobGuard;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// Spawns a detached background process with `bInheritHandles = FALSE` so it never holds the
 /// caller's stdout/stderr pipes open, attempting `CREATE_BREAKAWAY_FROM_JOB` when permitted.
 pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> io::Result<()> {
-    let mut cmdline = format!("\"{}\"", exe.display());
+    let mut cmdline = quote_win32_arg(&exe.to_string_lossy());
     for a in args {
         cmdline.push(' ');
-        if a.contains(' ') || a.contains('"') {
-            cmdline.push('"');
-            cmdline.push_str(&a.replace('"', "\\\""));
-            cmdline.push('"');
-        } else {
-            cmdline.push_str(a);
-        }
+        cmdline.push_str(&quote_win32_arg(a));
     }
 
     let mut wide_cmd: Vec<u16> = OsStr::new(&cmdline)
@@ -56,7 +61,7 @@ pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> io::Result<()> {
             wide_cmd.as_mut_ptr(),
             ptr::null(),
             ptr::null(),
-            0, // bInheritHandles = FALSE: never inherit caller's pipe handles
+            0,
             base_flags | CREATE_BREAKAWAY_FROM_JOB,
             ptr::null(),
             ptr::null(),
@@ -99,18 +104,67 @@ pub struct ExecResult {
     pub duration_ms: u128,
 }
 
+pub struct ProcessHandle {
+    raw: HANDLE,
+}
+
+unsafe impl Send for ProcessHandle {}
+unsafe impl Sync for ProcessHandle {}
+
+impl ProcessHandle {
+    pub fn wait_ms(&self, timeout_ms: u32) -> bool {
+        unsafe { WaitForSingleObject(self.raw, timeout_ms) == WAIT_OBJECT_0 }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        let mut code: u32 = 1;
+        unsafe {
+            GetExitCodeProcess(self.raw, &mut code);
+        }
+        code as i32
+    }
+}
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.raw);
+        }
+    }
+}
+
+pub struct SpawnedProcess {
+    pub process: ProcessHandle,
+    pub job: Arc<JobGuard>,
+    pub stdin: Option<File>,
+    pub stdout: File,
+    pub stderr: Option<File>,
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
 /// Resolves an executable on PATH while skipping any directory containing our own shim binary.
 pub fn resolve_real_binary(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH");
     resolve_real_binary_with_path(name, path_var.as_deref())
 }
 
-pub fn resolve_real_binary_with_path(
-    name: &str,
-    path_var: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    let self_exe = env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
-    let self_dir = self_exe.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+pub fn resolve_real_binary_with_path(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let self_exe = env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let self_dir = self_exe
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let self_len = self_exe
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok())
@@ -120,7 +174,7 @@ pub fn resolve_real_binary_with_path(
     if candidate_path.components().count() > 1 {
         if let Ok(canon) = std::fs::canonicalize(candidate_path) {
             if !is_self_binary(&canon, self_exe.as_ref(), self_len) {
-                return Some(canon);
+                return Some(strip_verbatim_prefix(canon));
             }
         }
         return None;
@@ -167,7 +221,7 @@ pub fn resolve_real_binary_with_path(
                     if is_self_binary(&canon, self_exe.as_ref(), self_len) {
                         continue;
                     }
-                    return Some(canon);
+                    return Some(strip_verbatim_prefix(canon));
                 }
                 return Some(full);
             }
@@ -195,6 +249,361 @@ fn is_self_binary(candidate: &Path, self_exe: Option<&PathBuf>, self_len: Option
     false
 }
 
+/// Quotes a single argument according to Windows `CommandLineToArgvW` rules.
+fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .bytes()
+            .any(|b| matches!(b, b' ' | b'\t' | b'"' | b'\n' | b'\r'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.extend(std::iter::repeat_n('\\', backslashes));
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Quotes an argument passed to `cmd.exe /D /S /C "..."` for `.cmd`/`.bat` execution.
+fn quote_cmd_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg.bytes().any(|b| {
+            matches!(
+                b,
+                b' ' | b'\t' | b'"' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' | b'^'
+            )
+        });
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        if ch == '"' {
+            out.push_str("\\\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_batch_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+fn build_unicode_env_block(env_overrides: Option<&BTreeMap<String, String>>) -> Vec<u16> {
+    let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in env::vars() {
+        merged.insert(k.to_ascii_uppercase(), (k, v));
+    }
+    let defaults = [
+        ("NO_COLOR", "1"),
+        ("FORCE_COLOR", "0"),
+        ("CLICOLOR", "0"),
+        ("TERM", "dumb"),
+        ("PYTHONUTF8", "1"),
+        ("PYTHONIOENCODING", "utf-8"),
+    ];
+    for (k, v) in defaults {
+        merged.insert(k.to_string(), (k.to_string(), v.to_string()));
+    }
+    if let Some(overrides) = env_overrides {
+        for (k, v) in overrides {
+            merged.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
+        }
+    }
+
+    let mut block = Vec::new();
+    for (_, (k, v)) in merged {
+        block.extend(OsStr::new(&k).encode_wide());
+        block.push(b'=' as u16);
+        block.extend(OsStr::new(&v).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn create_inheritable_pipe() -> io::Result<(HANDLE, HANDLE)> {
+    let mut read_h: HANDLE = ptr::null_mut();
+    let mut write_h: HANDLE = ptr::null_mut();
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    if CreatePipe(&mut read_h, &mut write_h, &sa, 0) == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((read_h, write_h))
+}
+
+unsafe fn open_inheritable_nul(write_access: bool) -> io::Result<HANDLE> {
+    let nul = to_wide_null(OsStr::new("NUL"));
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let access = if write_access {
+        GENERIC_WRITE
+    } else {
+        GENERIC_READ
+    };
+    let h = CreateFileW(
+        nul.as_ptr(),
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        ptr::null_mut(),
+    );
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(h)
+}
+
+/// Spawns a child process suspended with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing
+/// cross-thread pipe handle leaks), assigns it to a fresh `JobGuard`, and resumes execution.
+pub fn spawn_piped_in_job(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: Option<&BTreeMap<String, String>>,
+    pipe_stdin: bool,
+    pipe_stderr: bool,
+) -> io::Result<SpawnedProcess> {
+    let job = Arc::new(JobGuard::new()?);
+    let resolved = resolve_real_binary(program);
+    let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
+
+    let (app_path, cmdline) = if is_batch_file(&target_path) {
+        let cmd_exe = resolve_real_binary("cmd")
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let mut inner = quote_cmd_arg(&target_path.to_string_lossy());
+        for a in args {
+            inner.push(' ');
+            inner.push_str(&quote_cmd_arg(a));
+        }
+        let full = format!(
+            "{} /D /S /C \"{inner}\"",
+            quote_win32_arg(&cmd_exe.to_string_lossy())
+        );
+        (Some(cmd_exe), full)
+    } else {
+        let mut full = quote_win32_arg(&target_path.to_string_lossy());
+        for a in args {
+            full.push(' ');
+            full.push_str(&quote_win32_arg(a));
+        }
+        (resolved, full)
+    };
+
+    let env_block = build_unicode_env_block(env_overrides);
+    let mut wide_cmd: Vec<u16> = OsStr::new(&cmdline)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_app = app_path.as_ref().map(|p| to_wide_null(p.as_os_str()));
+    let wide_cwd = cwd.map(|d| to_wide_null(d.as_os_str()));
+
+    unsafe {
+        let (out_read, out_write) = create_inheritable_pipe()?;
+        let (err_read_opt, err_write) = if pipe_stderr {
+            match create_inheritable_pipe() {
+                Ok((r, w)) => (Some(r), w),
+                Err(e) => {
+                    CloseHandle(out_read);
+                    CloseHandle(out_write);
+                    return Err(e);
+                }
+            }
+        } else {
+            match open_inheritable_nul(true) {
+                Ok(h) => (None, h),
+                Err(e) => {
+                    CloseHandle(out_read);
+                    CloseHandle(out_write);
+                    return Err(e);
+                }
+            }
+        };
+        let (in_read, in_write_opt) = if pipe_stdin {
+            match create_inheritable_pipe() {
+                Ok((r, w)) => (r, Some(w)),
+                Err(e) => {
+                    CloseHandle(out_read);
+                    CloseHandle(out_write);
+                    if let Some(er) = err_read_opt {
+                        CloseHandle(er);
+                    }
+                    CloseHandle(err_write);
+                    return Err(e);
+                }
+            }
+        } else {
+            match open_inheritable_nul(false) {
+                Ok(h) => (h, None),
+                Err(e) => {
+                    CloseHandle(out_read);
+                    CloseHandle(out_write);
+                    if let Some(er) = err_read_opt {
+                        CloseHandle(er);
+                    }
+                    CloseHandle(err_write);
+                    return Err(e);
+                }
+            }
+        };
+
+        SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+        if let Some(er) = err_read_opt {
+            SetHandleInformation(er, HANDLE_FLAG_INHERIT, 0);
+        }
+        if let Some(in_w) = in_write_opt {
+            SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+        }
+
+        // Restrict inherited handles exclusively to the child's 3 stdio handles
+        let mut attr_size: usize = 0;
+        InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
+        let mut attr_buf = vec![0u8; attr_size];
+        let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
+            let err = io::Error::last_os_error();
+            CloseHandle(in_read);
+            CloseHandle(out_write);
+            CloseHandle(err_write);
+            CloseHandle(out_read);
+            if let Some(er) = err_read_opt {
+                CloseHandle(er);
+            }
+            if let Some(in_w) = in_write_opt {
+                CloseHandle(in_w);
+            }
+            return Err(err);
+        }
+
+        let inherit_handles = [in_read, out_write, err_write];
+        if UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            inherit_handles.as_ptr() as *const _,
+            std::mem::size_of_val(&inherit_handles),
+            ptr::null_mut(),
+            ptr::null(),
+        ) == 0
+        {
+            let err = io::Error::last_os_error();
+            DeleteProcThreadAttributeList(attr_list);
+            CloseHandle(in_read);
+            CloseHandle(out_write);
+            CloseHandle(err_write);
+            CloseHandle(out_read);
+            if let Some(er) = err_read_opt {
+                CloseHandle(er);
+            }
+            if let Some(in_w) = in_write_opt {
+                CloseHandle(in_w);
+            }
+            return Err(err);
+        }
+
+        let mut si_ex: STARTUPINFOEXW = std::mem::zeroed();
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si_ex.StartupInfo.hStdInput = in_read;
+        si_ex.StartupInfo.hStdOutput = out_write;
+        si_ex.StartupInfo.hStdError = err_write;
+        si_ex.lpAttributeList = attr_list;
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            wide_app.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            wide_cmd.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr() as *const _,
+            wide_cwd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            &si_ex.StartupInfo,
+            &mut pi,
+        );
+
+        DeleteProcThreadAttributeList(attr_list);
+        CloseHandle(in_read);
+        CloseHandle(out_write);
+        CloseHandle(err_write);
+
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            CloseHandle(out_read);
+            if let Some(er) = err_read_opt {
+                CloseHandle(er);
+            }
+            if let Some(in_w) = in_write_opt {
+                CloseHandle(in_w);
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = job.assign_raw_handle(pi.hProcess) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CloseHandle(out_read);
+            if let Some(er) = err_read_opt {
+                CloseHandle(er);
+            }
+            if let Some(in_w) = in_write_opt {
+                CloseHandle(in_w);
+            }
+            return Err(err);
+        }
+
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+
+        Ok(SpawnedProcess {
+            process: ProcessHandle { raw: pi.hProcess },
+            job,
+            stdin: in_write_opt.map(|h| File::from_raw_handle(h as _)),
+            stdout: File::from_raw_handle(out_read as _),
+            stderr: err_read_opt.map(|h| File::from_raw_handle(h as _)),
+        })
+    }
+}
+
 pub fn run_command(
     program: &str,
     args: &[String],
@@ -204,89 +613,57 @@ pub fn run_command(
     timeout: Duration,
 ) -> io::Result<ExecResult> {
     let start = Instant::now();
-    let job = JobGuard::new()?;
+    let mut spawned = spawn_piped_in_job(
+        program,
+        args,
+        cwd,
+        env_overrides,
+        stdin_data.is_some(),
+        true,
+    )?;
 
-    let resolved = resolve_real_binary(program)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| program.to_string());
+    let in_handle = spawned.stdin.take().map(|mut in_file| {
+        let owned = stdin_data.unwrap_or(&[]).to_vec();
+        thread::spawn(move || {
+            let _ = in_file.write_all(&owned);
+            let _ = in_file.flush();
+        })
+    });
 
-    let mut cmd = Command::new(&resolved);
-    cmd.args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("NO_COLOR", "1")
-        .env("FORCE_COLOR", "0")
-        .env("CLICOLOR", "0")
-        .env("TERM", "dumb")
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8");
-
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-
-    if let Some(envs) = env_overrides {
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-    }
-
-    let mut child = cmd.spawn()?;
-    let _ = job.assign(&child);
-
-    let in_handle = if let Some(bytes) = stdin_data {
-        let mut in_pipe = child.stdin.take().expect("stdin piped");
-        let owned = bytes.to_vec();
-        Some(thread::spawn(move || {
-            let _ = in_pipe.write_all(&owned);
-            let _ = in_pipe.flush();
-        }))
-    } else {
-        None
-    };
-
-    let mut out_pipe = child.stdout.take().expect("stdout piped");
-    let mut err_pipe = child.stderr.take().expect("stderr piped");
-
+    let mut out_file = spawned.stdout;
     let out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
+        let _ = out_file.read_to_end(&mut buf);
         buf
     });
 
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
+    let err_handle = spawned.stderr.take().map(|mut err_file| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_file.read_to_end(&mut buf);
+            buf
+        })
     });
 
+    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
     let mut timed_out = false;
-    let exit_code = loop {
-        if let Some(status) = child.try_wait()? {
-            break status.code().unwrap_or(1);
-        }
-        if start.elapsed() >= timeout {
-            timed_out = true;
-            let _ = job.terminate_tree(124);
-            drop(job);
-            let _ = child.wait();
-            break 124;
-        }
-        thread::sleep(Duration::from_millis(2));
+    let exit_code = if spawned.process.wait_ms(wait_ms) {
+        spawned.process.exit_code()
+    } else {
+        timed_out = true;
+        let _ = spawned.job.terminate_tree(124);
+        let _ = spawned.process.wait_ms(1000);
+        124
     };
+
+    drop(spawned.process);
+    drop(spawned.job);
 
     if let Some(h) = in_handle {
         let _ = h.join();
     }
     let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
     Ok(ExecResult {
         exit_code,
@@ -304,12 +681,16 @@ mod tests {
     #[test]
     fn resolves_real_system_binary() {
         let cmd_path = resolve_real_binary("cmd").expect("cmd.exe found");
-        assert!(cmd_path.to_string_lossy().to_ascii_lowercase().ends_with("cmd.exe"));
+        assert!(cmd_path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("cmd.exe"));
     }
 
     #[test]
     fn skips_shim_copy_even_when_first_on_path() {
-        let shim_dir = std::env::temp_dir().join(format!("axish-shim-guard-{}", std::process::id()));
+        let shim_dir =
+            std::env::temp_dir().join(format!("axish-shim-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&shim_dir);
         std::fs::create_dir_all(&shim_dir).unwrap();
 
@@ -323,12 +704,54 @@ mod tests {
         }
         let joined = env::join_paths(paths).unwrap();
 
-        let resolved = resolve_real_binary_with_path("cmd", Some(&joined)).expect("real cmd.exe resolved");
+        let resolved =
+            resolve_real_binary_with_path("cmd", Some(&joined)).expect("real cmd.exe resolved");
         let _ = std::fs::remove_dir_all(&shim_dir);
         assert_ne!(
             resolved.parent().map(|p| p.to_path_buf()),
-            Some(std::fs::canonicalize(&shim_dir).unwrap_or(shim_dir))
+            Some(strip_verbatim_prefix(
+                std::fs::canonicalize(&shim_dir).unwrap_or(shim_dir)
+            ))
         );
-        assert!(resolved.to_string_lossy().to_ascii_lowercase().ends_with("cmd.exe"));
+        assert!(resolved
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("cmd.exe"));
+    }
+
+    #[test]
+    fn runs_cmd_script_with_spaces_quotes_ampersand_percent_and_utf8_paths() {
+        let base = std::env::temp_dir().join(format!("axish-cmdtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("ação & espaço");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_npm.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\necho A1=%1\r\necho A2=%2\r\necho A3=%3\r\n",
+        )
+        .unwrap();
+
+        let args = vec![
+            "a & b".to_string(),
+            "100% ok".to_string(),
+            "say \"hi\"".to_string(),
+        ];
+        let res = run_command(
+            &script.to_string_lossy(),
+            &args,
+            Some(&dir),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("cmd script ran");
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(res.exit_code, 0);
+        let out = String::from_utf8_lossy(&res.stdout).replace("\r\n", "\n");
+        assert!(out.contains("A1=\"a & b\""), "out: {out}");
+        assert!(out.contains("A2=\"100% ok\""), "out: {out}");
+        assert!(out.contains("A3=\"say \\\"hi\\\"\""), "out: {out}");
     }
 }

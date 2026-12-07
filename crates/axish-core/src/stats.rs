@@ -75,6 +75,7 @@ impl TelemetryStats {
     }
 
     pub fn bytes_saved(&self) -> u64 {
-        self.bytes_raw_total.saturating_sub(self.bytes_emitted_total)
+        self.bytes_raw_total
+            .saturating_sub(self.bytes_emitted_total)
     }
 }

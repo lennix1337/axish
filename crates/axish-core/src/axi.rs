@@ -75,14 +75,38 @@ pub fn clean_output(raw: &[u8]) -> String {
     lines_out.join("\n")
 }
 
+fn decode_utf8_or_win1252(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}',
+        '\u{017D}', '\u{FFFD}', '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            0x00..=0x7F | 0xA0..=0xFF => out.push(b as char),
+            0x80..=0x9F => out.push(CP1252_80_9F[(b - 0x80) as usize]),
+        }
+    }
+    out
+}
+
 fn collapse_cr_and_strip(line: &[u8]) -> String {
     if !line.contains(&b'\r') {
-        let stripped = strip_ansi_escapes::strip(line);
+        // Decode legacy CP1252 before ANSI stripping so `vte` does not replace 0x80..0xFF with U+FFFD
+        let decoded = decode_utf8_or_win1252(line);
+        let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
         return String::from_utf8_lossy(&stripped).into_owned();
     }
     let mut chosen = String::new();
     for seg in line.split(|&b| b == b'\r') {
-        let stripped = strip_ansi_escapes::strip(seg);
+        let decoded = decode_utf8_or_win1252(seg);
+        let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
         let text = String::from_utf8_lossy(&stripped);
         if !text.is_empty() {
             chosen = text.into_owned();
@@ -381,6 +405,15 @@ mod tests {
     }
 
     #[test]
+    fn clean_output_decodes_windows_1252_accented_bytes_without_replacement_char() {
+        // "Configuração: ação & café €" in CP1252 with ANSI color codes
+        let raw = b"\x1b[33mConfigura\xe7\xe3o: a\xe7\xe3o & caf\xe9 \x80\x1b[0m\r\n";
+        let cleaned = clean_output(raw);
+        assert_eq!(cleaned, "Configuração: ação & café €\n");
+        assert!(!cleaned.contains('\u{FFFD}'));
+    }
+
+    #[test]
     fn format_truncates_and_reads_back_exact_range() {
         let dir = std::env::temp_dir().join(format!("axish-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -427,7 +460,9 @@ mod tests {
         let mut raw = String::new();
         for f in 1..=3 {
             for line in 1..=8 {
-                raw.push_str(&format!("src\\mod_{f}.rs:{line}:let x_{line} = target();\n"));
+                raw.push_str(&format!(
+                    "src\\mod_{f}.rs:{line}:let x_{line} = target();\n"
+                ));
             }
         }
         let res = format_rg_axi_output(raw.as_bytes(), &policy).unwrap();

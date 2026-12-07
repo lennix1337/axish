@@ -113,14 +113,11 @@ fn cmd_which(args: &[String]) -> BuiltinOutcome {
     handled(code, out, err)
 }
 
-fn read_inputs(
-    files: &[String],
-    cwd: &Path,
-    stdin: &[u8],
-    cmd: &str,
-) -> Result<Vec<(String, Vec<u8>)>, (Vec<(String, Vec<u8>)>, String)> {
+type NamedInputs = Vec<(String, Vec<u8>)>;
+
+fn read_inputs(files: &[String], cwd: &Path, stdin: &[u8], cmd: &str) -> (NamedInputs, String) {
     if files.is_empty() || (files.len() == 1 && files[0] == "-") {
-        return Ok(vec![("-".to_string(), stdin.to_vec())]);
+        return (vec![("-".to_string(), stdin.to_vec())], String::new());
     }
     let mut items = Vec::new();
     let mut errs = String::new();
@@ -135,11 +132,7 @@ fn read_inputs(
             Err(e) => errs.push_str(&err_with_lock_hint(cmd, &p, &e)),
         }
     }
-    if errs.is_empty() {
-        Ok(items)
-    } else {
-        Err((items, errs))
-    }
+    (items, errs)
 }
 
 fn cmd_cat(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
@@ -153,10 +146,7 @@ fn cmd_cat(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
         }
     }
 
-    let (items, errs) = match read_inputs(&files, cwd, stdin, "cat") {
-        Ok(v) => (v, String::new()),
-        Err((v, e)) => (v, e),
-    };
+    let (items, errs) = read_inputs(&files, cwd, stdin, "cat");
 
     let mut out = Vec::new();
     let mut line_no = 1usize;
@@ -202,10 +192,7 @@ fn cmd_head(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     let Some((n, files)) = parse_count_flag(args, 10) else {
         return BuiltinOutcome::Fallback;
     };
-    let (items, errs) = match read_inputs(&files, cwd, stdin, "head") {
-        Ok(v) => (v, String::new()),
-        Err((v, e)) => (v, e),
-    };
+    let (items, errs) = read_inputs(&files, cwd, stdin, "head");
     let multi = items.len() > 1;
     let mut out = Vec::new();
     for (idx, (name, bytes)) in items.iter().enumerate() {
@@ -226,10 +213,7 @@ fn cmd_tail(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     let Some((n, files)) = parse_count_flag(args, 10) else {
         return BuiltinOutcome::Fallback;
     };
-    let (items, errs) = match read_inputs(&files, cwd, stdin, "tail") {
-        Ok(v) => (v, String::new()),
-        Err((v, e)) => (v, e),
-    };
+    let (items, errs) = read_inputs(&files, cwd, stdin, "tail");
     let multi = items.len() > 1;
     let mut out = Vec::new();
     for (idx, (name, bytes)) in items.iter().enumerate() {
@@ -273,11 +257,13 @@ fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
         show_c = true;
     }
 
-    let (items, errs) = match read_inputs(&files, cwd, stdin, "wc") {
-        Ok(v) => (v, String::new()),
-        Err((v, e)) => (v, e),
-    };
+    let (items, errs) = read_inputs(&files, cwd, stdin, "wc");
 
+    let flags = WcFlags {
+        lines: show_l,
+        words: show_w,
+        bytes: show_c,
+    };
     let mut out = Vec::new();
     let (mut tot_l, mut tot_w, mut tot_c) = (0usize, 0usize, 0usize);
     for (name, bytes) in &items {
@@ -287,33 +273,45 @@ fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
         tot_l += l;
         tot_w += w;
         tot_c += c;
-        format_wc_line(&mut out, show_l, show_w, show_c, l, w, c, if name == "-" && items.len() == 1 { None } else { Some(name.as_str()) });
+        format_wc_line(
+            &mut out,
+            flags,
+            (l, w, c),
+            if name == "-" && items.len() == 1 {
+                None
+            } else {
+                Some(name.as_str())
+            },
+        );
     }
     if items.len() > 1 {
-        format_wc_line(&mut out, show_l, show_w, show_c, tot_l, tot_w, tot_c, Some("total"));
+        format_wc_line(&mut out, flags, (tot_l, tot_w, tot_c), Some("total"));
     }
     handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
 }
 
+#[derive(Clone, Copy)]
+struct WcFlags {
+    lines: bool,
+    words: bool,
+    bytes: bool,
+}
+
 fn format_wc_line(
     out: &mut Vec<u8>,
-    show_l: bool,
-    show_w: bool,
-    show_c: bool,
-    l: usize,
-    w: usize,
-    c: usize,
+    flags: WcFlags,
+    counts: (usize, usize, usize),
     name: Option<&str>,
 ) {
     let mut parts = Vec::new();
-    if show_l {
-        parts.push(l.to_string());
+    if flags.lines {
+        parts.push(counts.0.to_string());
     }
-    if show_w {
-        parts.push(w.to_string());
+    if flags.words {
+        parts.push(counts.1.to_string());
     }
-    if show_c {
-        parts.push(c.to_string());
+    if flags.bytes {
+        parts.push(counts.2.to_string());
     }
     let _ = write!(out, "{}", parts.join(" "));
     if let Some(n) = name {
@@ -376,7 +374,12 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
                     if long {
                         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                         let kind = if is_dir { "DIR " } else { "FILE" };
-                        let _ = writeln!(out, "{kind}  {:>10}  {name}{}", size, if is_dir { "/" } else { "" });
+                        let _ = writeln!(
+                            out,
+                            "{kind}  {:>10}  {name}{}",
+                            size,
+                            if is_dir { "/" } else { "" }
+                        );
                     } else {
                         let _ = writeln!(out, "{name}{}", if is_dir { "/" } else { "" });
                     }
@@ -580,7 +583,12 @@ fn cmd_touch(args: &[String], cwd: &Path) -> BuiltinOutcome {
             if let Ok(file) = fs::OpenOptions::new().write(true).open(&p) {
                 let _ = file.set_modified(std::time::SystemTime::now());
             }
-        } else if let Err(e) = fs::OpenOptions::new().create(true).write(true).open(&p) {
+        } else if let Err(e) = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&p)
+        {
             code = 1;
             err.extend_from_slice(format!("touch: {f}: {e}\n").as_bytes());
         }
@@ -623,10 +631,7 @@ fn cmd_rm(args: &[String], cwd: &Path) -> BuiltinOutcome {
             if recursive {
                 fs::remove_dir_all(&p)
             } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "is a directory",
-                ))
+                Err(std::io::Error::other("is a directory"))
             }
         } else {
             fs::remove_file(&p)
@@ -686,8 +691,11 @@ fn cmd_cp(args: &[String], cwd: &Path) -> BuiltinOutcome {
             return handled(
                 1,
                 Vec::new(),
-                format!("cp: -r not specified; omitting directory '{}'\n", src.display())
-                    .into_bytes(),
+                format!(
+                    "cp: -r not specified; omitting directory '{}'\n",
+                    src.display()
+                )
+                .into_bytes(),
             );
         }
     } else {
@@ -695,7 +703,11 @@ fn cmd_cp(args: &[String], cwd: &Path) -> BuiltinOutcome {
     };
     match res {
         Ok(()) => handled(0, Vec::new(), Vec::new()),
-        Err(e) => handled(1, Vec::new(), err_with_lock_hint("cp", &src, &e).into_bytes()),
+        Err(e) => handled(
+            1,
+            Vec::new(),
+            err_with_lock_hint("cp", &src, &e).into_bytes(),
+        ),
     }
 }
 
@@ -722,7 +734,11 @@ fn cmd_mv(args: &[String], cwd: &Path) -> BuiltinOutcome {
     }
     match fs::rename(&src, &dst) {
         Ok(()) => handled(0, Vec::new(), Vec::new()),
-        Err(e) => handled(1, Vec::new(), err_with_lock_hint("mv", &src, &e).into_bytes()),
+        Err(e) => handled(
+            1,
+            Vec::new(),
+            err_with_lock_hint("mv", &src, &e).into_bytes(),
+        ),
     }
 }
 
@@ -740,6 +756,7 @@ mod tests {
 
         let _held = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .share_mode(0)

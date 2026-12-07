@@ -5,9 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_core::ipc::{pipe_name, DaemonRequest, BUILD_ID};
-use axish_daemon::{
-    current_cwd_string, current_env_map, send_rpc_on_conn, shutdown_pipe_daemon,
-};
+use axish_daemon::{current_cwd_string, current_env_map, send_rpc_on_conn, shutdown_pipe_daemon};
 use axish_win32::pipe::{connect_pipe_client, try_connect_pipe_once};
 
 struct BenchRow {
@@ -156,7 +154,8 @@ pub fn run_bench(args: &[String]) -> ExitCode {
                 timeout_ms: 10_000,
                 raw_output: false,
             };
-            let resp = send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
+            let resp =
+                send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
         measure("pwsh -Command rg -n", runs, || {
@@ -171,7 +170,8 @@ pub fn run_bench(args: &[String]) -> ExitCode {
                 cwd: cwd.clone(),
                 raw_output: false,
             };
-            let resp = send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
+            let resp =
+                send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
         measure("pwsh -Command python -c", runs, || {
@@ -189,7 +189,8 @@ pub fn run_bench(args: &[String]) -> ExitCode {
                 timeout_ms: 10_000,
                 raw_output: false,
             };
-            let resp = send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
+            let resp =
+                send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
     ];
@@ -205,8 +206,8 @@ pub fn run_bench(args: &[String]) -> ExitCode {
     }
 
     println!(
-        "{:<34} {:>4} {:>10} {:>10}  {}",
-        "Case", "Runs", "P50_ms", "P95_ms", "Routes"
+        "{:<34} {:>4} {:>10} {:>10}  Routes",
+        "Case", "Runs", "P50_ms", "P95_ms"
     );
     println!("{}", "-".repeat(78));
     for r in rows {

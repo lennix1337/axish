@@ -101,7 +101,9 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
                             "--context" => {
                                 let n = match v.parse::<usize>() {
                                     Ok(n) => n,
-                                    Err(_) => return Some(Err(format!("invalid --context value: {v}"))),
+                                    Err(_) => {
+                                        return Some(Err(format!("invalid --context value: {v}")))
+                                    }
                                 };
                                 opts.before_context = n;
                                 opts.after_context = n;
@@ -109,19 +111,29 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
                             "--after-context" => {
                                 opts.after_context = match v.parse() {
                                     Ok(n) => n,
-                                    Err(_) => return Some(Err(format!("invalid --after-context value: {v}"))),
+                                    Err(_) => {
+                                        return Some(Err(format!(
+                                            "invalid --after-context value: {v}"
+                                        )))
+                                    }
                                 };
                             }
                             "--before-context" => {
                                 opts.before_context = match v.parse() {
                                     Ok(n) => n,
-                                    Err(_) => return Some(Err(format!("invalid --before-context value: {v}"))),
+                                    Err(_) => {
+                                        return Some(Err(format!(
+                                            "invalid --before-context value: {v}"
+                                        )))
+                                    }
                                 };
                             }
                             "--max-count" => {
                                 opts.max_count = match v.parse() {
                                     Ok(n) => Some(n),
-                                    Err(_) => return Some(Err(format!("invalid --max-count value: {v}"))),
+                                    Err(_) => {
+                                        return Some(Err(format!("invalid --max-count value: {v}")))
+                                    }
                                 };
                             }
                             "--glob" => opts.globs.push(v),
@@ -259,7 +271,13 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
     let resolved_paths: Vec<PathBuf> = opts
         .paths
         .iter()
-        .map(|p| if p.is_absolute() { p.clone() } else { cwd.join(p) })
+        .map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                cwd.join(p)
+            }
+        })
         .collect();
 
     for p in &resolved_paths {

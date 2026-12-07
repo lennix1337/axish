@@ -47,14 +47,21 @@ impl JobGuard {
     }
 
     pub fn assign(&self, child: &Child) -> io::Result<()> {
-        unsafe {
-            let proc_handle: HANDLE = child.as_raw_handle();
-            let ok = AssignProcessToJobObject(self.handle, proc_handle);
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+        unsafe { self.assign_raw_handle(child.as_raw_handle() as HANDLE) }
+    }
+
+    /// Assigns an existing process handle (e.g. from `CreateProcessW(..., CREATE_SUSPENDED)`)
+    /// to this Job Object.
+    ///
+    /// # Safety
+    /// `proc_handle` must be a valid Windows process handle with `PROCESS_SET_QUOTA` and
+    /// `PROCESS_TERMINATE` rights.
+    pub unsafe fn assign_raw_handle(&self, proc_handle: HANDLE) -> io::Result<()> {
+        let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 
     pub fn terminate_tree(&self, exit_code: u32) -> io::Result<()> {

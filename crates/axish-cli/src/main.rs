@@ -78,12 +78,20 @@ fn main() -> ExitCode {
 
     if shell_inv.is_powershell {
         if let Some(translated) = translate_trivial_pwsh(&shell_inv.command) {
-            return execute_via_daemon_or_local(&translated, shell_inv.raw_output, shell_inv.no_daemon);
+            return execute_via_daemon_or_local(
+                &translated,
+                shell_inv.raw_output,
+                shell_inv.no_daemon,
+            );
         }
         return execute_pwsh_fallback(&shell_inv.command, shell_inv.raw_output);
     }
 
-    execute_via_daemon_or_local(&shell_inv.command, shell_inv.raw_output, shell_inv.no_daemon)
+    execute_via_daemon_or_local(
+        &shell_inv.command,
+        shell_inv.raw_output,
+        shell_inv.no_daemon,
+    )
 }
 
 fn print_usage() {
@@ -170,7 +178,13 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
         Duration::from_millis(timeout_ms),
         None,
     );
-    emit_raw_buffers(out.exit_code, &out.stdout, &out.stderr, out.timed_out, raw_output)
+    emit_raw_buffers(
+        out.exit_code,
+        &out.stdout,
+        &out.stderr,
+        out.timed_out,
+        raw_output,
+    )
 }
 
 fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
@@ -474,8 +488,13 @@ fn move_locked_binary_aside(dst_exe: &Path, bin_dir: &Path) -> Result<(), String
         return Ok(());
     }
     let fallback_old = bin_dir.join(format!("axish.exe.old.{}", std::process::id()));
-    fs::rename(dst_exe, &fallback_old)
-        .map_err(|e| format!("rename locked {} to {}: {e}", dst_exe.display(), fallback_old.display()))
+    fs::rename(dst_exe, &fallback_old).map_err(|e| {
+        format!(
+            "rename locked {} to {}: {e}",
+            dst_exe.display(),
+            fallback_old.display()
+        )
+    })
 }
 
 pub(crate) fn install_binary_to(
@@ -483,8 +502,7 @@ pub(crate) fn install_binary_to(
     bin_dir: &Path,
     validate_args: &[&str],
 ) -> Result<String, String> {
-    fs::create_dir_all(bin_dir)
-        .map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
+    fs::create_dir_all(bin_dir).map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
 
     cleanup_stale_old_binaries(bin_dir);
 
@@ -500,8 +518,7 @@ pub(crate) fn install_binary_to(
         if dst_exe.exists() {
             move_locked_binary_aside(&dst_exe, bin_dir)?;
         }
-        fs::copy(src_exe, &dst_exe)
-            .map_err(|e| format!("copy to {}: {e}", dst_exe.display()))?;
+        fs::copy(src_exe, &dst_exe).map_err(|e| format!("copy to {}: {e}", dst_exe.display()))?;
     }
 
     let out = std::process::Command::new(&dst_exe)
@@ -554,7 +571,10 @@ fn handle_shim_cmd(args: &[String]) -> ExitCode {
     }
 
     println!("Shims installed in {}", dir.display());
-    println!("Prepend to PATH: $env:PATH = \"{};$env:PATH\"", dir.display());
+    println!(
+        "Prepend to PATH: $env:PATH = \"{};$env:PATH\"",
+        dir.display()
+    );
     ExitCode::SUCCESS
 }
 

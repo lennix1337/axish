@@ -192,7 +192,7 @@ fn eval_pipeline(
     (last_code, cur_stdin, all_stderr)
 }
 
-fn flatten_pipeline<'a>(inner: &'a PipelineInner) -> Vec<(&'a Command, Option<PipeSequenceOperator>)> {
+fn flatten_pipeline(inner: &PipelineInner) -> Vec<(&Command, Option<PipeSequenceOperator>)> {
     let mut stages = Vec::new();
     let mut cursor = inner;
     loop {
@@ -236,7 +236,9 @@ fn eval_command(
     }
 
     let (code, mut stdout, mut stderr) = match &cmd.inner {
-        CommandInner::Simple(simple) => eval_simple_command(simple, ctx, effective_stdin.as_deref()),
+        CommandInner::Simple(simple) => {
+            eval_simple_command(simple, ctx, effective_stdin.as_deref())
+        }
         CommandInner::Subshell(list) => {
             let mut sub_ctx = ShellEnv {
                 cwd: ctx.cwd.clone(),
@@ -392,13 +394,18 @@ fn eval_simple_command(
         }
         "exit" => {
             ctx.routes.push("builtin".to_string());
-            let code = args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let code = args
+                .first()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
             (code, Vec::new(), Vec::new())
         }
         "python" | "python3" | "py" => {
             if let Some(ref pool) = ctx.pypool {
                 if let Some(job_spec) = parse_python_fastpath(args) {
-                    if let Some(res) = pool.try_execute(&job_spec, &ctx.cwd, &merged_env, stdin, ctx.timeout) {
+                    if let Some(res) =
+                        pool.try_execute(&job_spec, &ctx.cwd, &merged_env, stdin, ctx.timeout)
+                    {
                         ctx.routes.push("python-warm".to_string());
                         if res.timed_out {
                             ctx.timed_out = true;
@@ -442,7 +449,14 @@ fn run_external_with_job(
     ctx: &mut ShellEnv,
 ) -> (i32, Vec<u8>, Vec<u8>) {
     let program = normalize_program_path(cmd);
-    match run_command(&program, args, Some(&ctx.cwd), Some(env), stdin, ctx.timeout) {
+    match run_command(
+        &program,
+        args,
+        Some(&ctx.cwd),
+        Some(env),
+        stdin,
+        ctx.timeout,
+    ) {
         Ok(res) => {
             ctx.routes.push(if ctx.fallback_used {
                 "fallback".to_string()

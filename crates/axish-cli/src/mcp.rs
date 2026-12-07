@@ -158,7 +158,10 @@ pub fn run_mcp_loop<R: BufRead, W: Write>(
             }),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let result = dispatch_tool(client, &policy, name, &args);
                 json!({ "jsonrpc": "2.0", "id": req_id, "result": result })
             }
@@ -352,7 +355,8 @@ mod tests {
         let srv = thread::spawn(move || {
             let _ = run_daemon_server_on(&srv_pipe, Duration::from_secs(30), Some(tx));
         });
-        rx.recv_timeout(Duration::from_secs(5)).expect("daemon ready");
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("daemon ready");
 
         let input = concat!(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"command\":\"echo shared_pipe_ok\"}}}\n",

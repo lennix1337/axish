@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package zip and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\axish.exe dist\axish.exe
+          Compress-Archive -Path dist\axish.exe -DestinationPath axish-x86_64-pc-windows-msvc.zip -Force
+          $zipHash = (Get-FileHash axish-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash dist\axish.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$zipHash  axish-x86_64-pc-windows-msvc.zip"
+            "$exeHash  axish.exe"
+          ) | Set-Content -Path SHA256SUMS.txt -Encoding ASCII
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            axish-x86_64-pc-windows-msvc.zip
+            SHA256SUMS.txt
+          generate_release_notes: true
