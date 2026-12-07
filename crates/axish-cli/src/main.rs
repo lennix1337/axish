@@ -10,10 +10,11 @@ use std::time::Duration;
 use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{default_data_dir, format_axi_output, read_log_range, AxiPolicy};
-use axish_core::ipc::{pipe_name, read_frame, write_frame, DaemonRequest, DaemonResponse};
+use axish_core::ipc::{pipe_name, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_core::stats::TelemetryStats;
 use axish_daemon::{
-    current_cwd_string, current_env_map, run_daemon_server, send_or_autostart, shell,
+    current_cwd_string, current_env_map, run_daemon_server, send_or_autostart, send_rpc_on_conn,
+    shell, shutdown_pipe_daemon,
 };
 use axish_win32::pipe::try_connect_pipe_once;
 use axish_win32::runner::run_command;
@@ -374,18 +375,10 @@ fn handle_stats_cmd() -> ExitCode {
 
 fn stop_daemon_if_running() -> Result<bool, String> {
     let pipe = pipe_name();
-    let Ok(mut conn) = try_connect_pipe_once(&pipe, 50) else {
+    if try_connect_pipe_once(&pipe, 50).is_err() {
         return Ok(false);
-    };
-    write_frame(&mut conn, &DaemonRequest::Shutdown).map_err(|e| e.to_string())?;
-    let _: DaemonResponse = read_frame(&mut conn).map_err(|e| e.to_string())?;
-    drop(conn);
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while try_connect_pipe_once(&pipe, 5).is_ok() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
     }
-    // Brief grace window for the OS to release the executable file handle on exit
+    shutdown_pipe_daemon(&pipe);
     std::thread::sleep(Duration::from_millis(40));
     Ok(true)
 }
@@ -394,11 +387,9 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("status") => match try_connect_pipe_once(&pipe_name(), 50) {
             Ok(mut conn) => {
-                if write_frame(&mut conn, &DaemonRequest::Ping).is_ok() {
-                    if let Ok(resp) = read_frame::<_, DaemonResponse>(&mut conn) {
-                        println!("axishd running ({})", resp.stdout);
-                        return ExitCode::SUCCESS;
-                    }
+                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping) {
+                    println!("axishd running ({}, build {})", resp.stdout, resp.build_id);
+                    return ExitCode::SUCCESS;
                 }
                 eprintln!("axishd unavailable");
                 ExitCode::from(1)

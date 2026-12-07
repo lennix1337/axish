@@ -28,10 +28,17 @@ def main() -> None:
     if cwd:
         os.chdir(cwd)
 
-    env = job.get("env")
-    if env:
+    # Apply incremental env delta against worker's baseline environment
+    for key in job.get("env_unset") or ():
+        os.environ.pop(key, None)
+    env_set = job.get("env_set")
+    if env_set:
+        os.environ.update(env_set)
+    # Fallback compatibility if full env was ever provided
+    full_env = job.get("env")
+    if full_env:
         os.environ.clear()
-        os.environ.update(env)
+        os.environ.update(full_env)
 
     # Ensure AXI UTF-8 defaults
     os.environ.setdefault("PYTHONUTF8", "1")

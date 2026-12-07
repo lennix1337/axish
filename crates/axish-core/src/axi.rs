@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_GC_SECS: AtomicU64 = AtomicU64::new(0);
+
+pub const DEFAULT_SPILL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const DEFAULT_SPILL_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct AxiPolicy {
@@ -49,7 +54,6 @@ pub fn clean_output(raw: &[u8]) -> String {
     let mut i = 0;
     let mut current_line = Vec::new();
 
-    // Normaliza \r\n -> \n preservando \r isolado para colapso de linha por segmento.
     while i < raw.len() {
         if raw[i] == b'\r' && i + 1 < raw.len() && raw[i + 1] == b'\n' {
             lines_out.push(collapse_cr_and_strip(&current_line));
@@ -76,7 +80,6 @@ fn collapse_cr_and_strip(line: &[u8]) -> String {
         let stripped = strip_ansi_escapes::strip(line);
         return String::from_utf8_lossy(&stripped).into_owned();
     }
-    // Em barras de progresso, o segmento final após o último '\r' com texto útil vence.
     let mut chosen = String::new();
     for seg in line.split(|&b| b == b'\r') {
         let stripped = strip_ansi_escapes::strip(seg);
@@ -86,6 +89,89 @@ fn collapse_cr_and_strip(line: &[u8]) -> String {
         }
     }
     chosen
+}
+
+fn write_spill_log(log_dir: &Path, cleaned: &str) -> io::Result<(String, PathBuf)> {
+    fs::create_dir_all(log_dir)?;
+    let run_id = next_run_id();
+    let log_path = log_dir.join(format!("{run_id}.log"));
+    fs::write(&log_path, cleaned.as_bytes())?;
+    maybe_gc_spill_logs(log_dir);
+    Ok((run_id, log_path))
+}
+
+/// Runs spill log GC at most once every 60 seconds when spills occur.
+pub fn maybe_gc_spill_logs(log_dir: &Path) {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let prev = LAST_GC_SECS.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(prev) < 60 {
+        return;
+    }
+    if LAST_GC_SECS
+        .compare_exchange(prev, now_secs, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+    {
+        let _ = cleanup_spill_logs(log_dir, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES);
+    }
+}
+
+/// Removes `.log` files older than `max_age` and trims oldest remaining logs down to `max_total_bytes`.
+pub fn cleanup_spill_logs(
+    log_dir: &Path,
+    max_age: Duration,
+    max_total_bytes: u64,
+) -> io::Result<usize> {
+    let Ok(entries) = fs::read_dir(log_dir) else {
+        return Ok(0);
+    };
+    let now = SystemTime::now();
+    let mut kept: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut removed = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let expired = now
+            .duration_since(modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if expired {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        } else {
+            kept.push((path, meta.len(), modified));
+        }
+    }
+
+    let mut total_bytes: u64 = kept.iter().map(|(_, len, _)| *len).sum();
+    if total_bytes > max_total_bytes {
+        // Oldest first
+        kept.sort_by_key(|(_, _, modified)| *modified);
+        for (path, len, _) in kept {
+            if total_bytes <= max_total_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+                removed += 1;
+            }
+        }
+    }
+
+    Ok(removed)
 }
 
 /// Aplica truncamento determinístico e grava spill log quando exceder o orçamento.
@@ -105,10 +191,7 @@ pub fn format_axi_output(raw: &[u8], policy: &AxiPolicy) -> io::Result<AxiFormat
         });
     }
 
-    fs::create_dir_all(&policy.log_dir)?;
-    let run_id = next_run_id();
-    let log_path = policy.log_dir.join(format!("{run_id}.log"));
-    fs::write(&log_path, cleaned.as_bytes())?;
+    let (run_id, _) = write_spill_log(&policy.log_dir, &cleaned)?;
 
     let mut out = String::new();
     if lines.len() > policy.head_lines + policy.tail_lines {
@@ -127,7 +210,6 @@ pub fn format_axi_output(raw: &[u8], policy: &AxiPolicy) -> io::Result<AxiFormat
             out.push('\n');
         }
     } else {
-        // Caso poucas linhas muito longas (ex: JSON minificado)
         let mut byte_end = policy.max_bytes.min(cleaned.len());
         while byte_end > 0 && !cleaned.is_char_boundary(byte_end) {
             byte_end -= 1;
@@ -136,6 +218,99 @@ pub fn format_axi_output(raw: &[u8], policy: &AxiPolicy) -> io::Result<AxiFormat
         out.push_str(&format!(
             "\n[AXI: truncated long output ({raw_bytes} bytes total) -> inspect: axish log {run_id} --lines 1..{}]\n",
             lines.len().max(1)
+        ));
+    }
+
+    let emitted_bytes = out.len();
+    Ok(AxiFormatted {
+        text: out,
+        truncated: true,
+        run_id: Some(run_id),
+        raw_bytes,
+        emitted_bytes,
+    })
+}
+
+/// Compacta saídas grandes de `rg` agrupando por arquivo (contagem + amostra inicial)
+/// enquanto preserva a saída completa no spill log.
+pub fn format_rg_axi_output(raw: &[u8], policy: &AxiPolicy) -> io::Result<AxiFormatted> {
+    let cleaned = clean_output(raw);
+    let raw_bytes = cleaned.len();
+    let lines: Vec<&str> = cleaned.lines().filter(|l| !l.is_empty()).collect();
+
+    let needs_truncation = lines.len() > policy.max_lines || raw_bytes > policy.max_bytes;
+    if !needs_truncation {
+        return Ok(AxiFormatted {
+            emitted_bytes: cleaned.len(),
+            text: cleaned,
+            truncated: false,
+            run_id: None,
+            raw_bytes,
+        });
+    }
+
+    let (run_id, _) = write_spill_log(&policy.log_dir, &cleaned)?;
+
+    // Parse lines grouped by file path (skipping Windows drive letter colon like `C:\`)
+    let mut grouped: BTreeMap<&str, (usize, Vec<&str>)> = BTreeMap::new();
+    for line in &lines {
+        if *line == "--" {
+            continue;
+        }
+        let search_from = if line.len() > 2 && line.as_bytes()[1] == b':' {
+            2
+        } else {
+            0
+        };
+        let (file, rest) = if let Some(rel_idx) = line[search_from..].find(':') {
+            let split_at = search_from + rel_idx;
+            (&line[..split_at], Some(&line[split_at + 1..]))
+        } else {
+            (*line, None)
+        };
+        let entry = grouped.entry(file).or_insert_with(|| (0, Vec::new()));
+        entry.0 += 1;
+        if entry.1.len() < 2 {
+            if let Some(sample) = rest {
+                entry.1.push(sample);
+            }
+        }
+    }
+
+    let total_lines = lines.len();
+    let total_files = grouped.len();
+    let mut out = format!(
+        "[AXI: rg matched {total_lines} lines across {total_files} files ({raw_bytes} bytes) -> full output: axish log {run_id} --lines 1..{total_lines}]\n"
+    );
+
+    let mut emitted_lines = 1usize;
+    let mut shown_files = 0usize;
+    for (file, (count, samples)) in &grouped {
+        let header_line = format!("{file} ({count} matches):\n");
+        let extra_lines = 1 + samples.len();
+        if emitted_lines + extra_lines + 2 > policy.max_lines
+            || out.len() + header_line.len() + 256 > policy.max_bytes
+        {
+            break;
+        }
+        out.push_str(&header_line);
+        emitted_lines += 1;
+        for sample in samples {
+            let truncated_sample: String = sample.chars().take(160).collect();
+            let sample_line = format!("  {truncated_sample}\n");
+            if out.len() + sample_line.len() + 128 > policy.max_bytes {
+                break;
+            }
+            out.push_str(&sample_line);
+            emitted_lines += 1;
+        }
+        shown_files += 1;
+    }
+
+    if shown_files < total_files {
+        let omitted_files = total_files - shown_files;
+        out.push_str(&format!(
+            "[AXI: {omitted_files} more files omitted -> inspect: axish log {run_id} --lines 1..{total_lines}]\n"
         ));
     }
 
@@ -235,5 +410,60 @@ mod tests {
         let dir = std::env::temp_dir();
         let err = read_log_range(&dir, "../secret", 1, 10).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn rg_compaction_groups_by_file_with_counts_and_samples() {
+        let dir = std::env::temp_dir().join(format!("axish-rggroup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let policy = AxiPolicy {
+            max_lines: 12,
+            head_lines: 4,
+            tail_lines: 4,
+            max_bytes: 2048,
+            log_dir: dir.clone(),
+        };
+
+        let mut raw = String::new();
+        for f in 1..=3 {
+            for line in 1..=8 {
+                raw.push_str(&format!("src\\mod_{f}.rs:{line}:let x_{line} = target();\n"));
+            }
+        }
+        let res = format_rg_axi_output(raw.as_bytes(), &policy).unwrap();
+        assert!(res.truncated);
+        let run_id = res.run_id.expect("spill log created");
+        assert!(res.text.contains("24 lines across 3 files"));
+        assert!(res.text.contains("src\\mod_1.rs (8 matches):"));
+        assert!(res.text.contains("1:let x_1 = target();"));
+
+        let full = read_log_range(&dir, &run_id, 1, 24).unwrap();
+        assert_eq!(full.lines().count(), 24);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_spill_logs_evicts_by_size_and_age() {
+        let dir = std::env::temp_dir().join(format!("axish-gctest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let f1 = dir.join("a.log");
+        let f2 = dir.join("b.log");
+        let f3 = dir.join("c.log");
+        fs::write(&f1, vec![b'x'; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&f2, vec![b'y'; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&f3, vec![b'z'; 100]).unwrap();
+
+        // Cap at 210 bytes -> oldest (a.log) must be evicted
+        let removed = cleanup_spill_logs(&dir, Duration::from_secs(3600), 210).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!f1.exists());
+        assert!(f2.exists());
+        assert!(f3.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

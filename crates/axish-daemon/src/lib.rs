@@ -2,6 +2,7 @@ pub mod shell;
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,17 +11,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
-use axish_core::axi::{format_axi_output, AxiPolicy};
-use axish_core::ipc::{pipe_name, read_frame, write_frame, DaemonRequest, DaemonResponse};
+use axish_core::axi::{
+    cleanup_spill_logs, format_axi_output, format_rg_axi_output, AxiPolicy,
+    DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
+};
+use axish_core::ipc::{
+    pipe_name, read_frame, write_frame, DaemonRequest, DaemonResponse, IpcEnvelope, BUILD_ID,
+};
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::pipe::{
-    connect_pipe_client, create_pipe_server, disconnect_client, try_connect_pipe_once,
-    wait_for_client,
+    connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
 };
 use axish_win32::runner::{run_command, spawn_detached_no_inherit};
 
 pub struct DaemonCore {
+    build_id: String,
     pypool: Option<PythonPool>,
     policy: AxiPolicy,
     stats_path: PathBuf,
@@ -32,18 +38,35 @@ pub struct DaemonCore {
 
 impl DaemonCore {
     pub fn new() -> Self {
+        Self::with_build_id(BUILD_ID.to_string())
+    }
+
+    pub fn with_build_id(build_id: String) -> Self {
         let stats_path = TelemetryStats::default_path();
         let stats = TelemetryStats::load(&stats_path);
+        let policy = AxiPolicy::default();
         let pypool = PythonPool::with_default_size().ok();
+
+        // One-time async spill log GC on daemon startup
+        let log_dir = policy.log_dir.clone();
+        thread::spawn(move || {
+            let _ = cleanup_spill_logs(&log_dir, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES);
+        });
+
         Self {
+            build_id,
             pypool,
-            policy: AxiPolicy::default(),
+            policy,
             stats_path,
             stats: Mutex::new(stats),
             last_activity: Mutex::new(Instant::now()),
             active_requests: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         }
+    }
+
+    pub fn build_id(&self) -> &str {
+        &self.build_id
     }
 
     pub fn policy(&self) -> &AxiPolicy {
@@ -53,6 +76,18 @@ impl DaemonCore {
     pub fn save_stats(&self) {
         let guard = self.stats.lock().unwrap();
         let _ = guard.save(&self.stats_path);
+    }
+
+    pub fn handle_envelope(&self, env: IpcEnvelope) -> DaemonResponse {
+        if !env.build_id.is_empty()
+            && env.build_id != self.build_id
+            && !matches!(env.request, DaemonRequest::Shutdown)
+        {
+            return DaemonResponse::version_mismatch(&self.build_id);
+        }
+        let mut resp = self.handle(env.request);
+        resp.build_id = self.build_id.clone();
+        resp
     }
 
     pub fn handle(&self, req: DaemonRequest) -> DaemonResponse {
@@ -155,6 +190,7 @@ impl DaemonCore {
                                 duration_ms: start.elapsed().as_millis() as u64,
                                 bytes_saved: 0,
                                 fallback_to_external: true,
+                                build_id: self.build_id.clone(),
                             },
                         }
                     }
@@ -220,6 +256,7 @@ impl DaemonCore {
                         duration_ms: start.elapsed().as_millis() as u64,
                         bytes_saved: 0,
                         fallback_to_external: true,
+                        build_id: self.build_id.clone(),
                     },
                 }
             }
@@ -243,7 +280,12 @@ impl DaemonCore {
             let len = s.len();
             (s, len, len, false)
         } else {
-            match format_axi_output(raw_out, &self.policy) {
+            let fmt_res = if route == "rg-inproc" {
+                format_rg_axi_output(raw_out, &self.policy)
+            } else {
+                format_axi_output(raw_out, &self.policy)
+            };
+            match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
                 Err(_) => {
                     let s = String::from_utf8_lossy(raw_out).into_owned();
@@ -290,6 +332,7 @@ impl DaemonCore {
             duration_ms,
             bytes_saved,
             fallback_to_external,
+            build_id: self.build_id.clone(),
         }
     }
 }
@@ -301,7 +344,7 @@ impl Default for DaemonCore {
 }
 
 pub fn run_daemon_server(idle_timeout: Duration) -> io::Result<()> {
-    run_daemon_server_on(&pipe_name(), idle_timeout, None)
+    run_daemon_server_with_build_id(&pipe_name(), idle_timeout, BUILD_ID.to_string(), None)
 }
 
 pub fn run_daemon_server_on(
@@ -309,20 +352,28 @@ pub fn run_daemon_server_on(
     idle_timeout: Duration,
     ready_tx: Option<std::sync::mpsc::Sender<()>>,
 ) -> io::Result<()> {
-    // Claim first instance atomically and pre-create spare BEFORE heavy init so clients connect immediately.
+    run_daemon_server_with_build_id(pipe, idle_timeout, BUILD_ID.to_string(), ready_tx)
+}
+
+pub fn run_daemon_server_with_build_id(
+    pipe: &str,
+    idle_timeout: Duration,
+    build_id: String,
+    ready_tx: Option<std::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
     let first_pipe = create_pipe_server(pipe, true)?;
     let mut spare_pipe = create_pipe_server(pipe, false)?;
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
-    let core = Arc::new(DaemonCore::new());
+    let core = Arc::new(DaemonCore::with_build_id(build_id));
 
-    // Idle watchdog thread
     {
         let core = core.clone();
         let pipe_wake = pipe.to_string();
+        let check_every = (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(15));
         thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(15));
+            thread::sleep(check_every);
             if core.shutdown.load(Ordering::SeqCst) {
                 break;
             }
@@ -348,7 +399,6 @@ pub fn run_daemon_server_on(
         }
 
         if core.shutdown.load(Ordering::SeqCst) {
-            disconnect_client(&current_pipe);
             break;
         }
 
@@ -360,9 +410,9 @@ pub fn run_daemon_server_on(
         let pipe_wake = pipe.to_string();
         thread::spawn(move || {
             let mut reader = connected;
-            while let Ok(req) = read_frame::<_, DaemonRequest>(&mut reader) {
-                let is_shutdown = matches!(req, DaemonRequest::Shutdown);
-                let resp = core_ref.handle(req);
+            while let Ok(env) = read_frame::<_, IpcEnvelope>(&mut reader) {
+                let is_shutdown = matches!(env.request, DaemonRequest::Shutdown);
+                let resp = core_ref.handle_envelope(env);
                 if write_frame(&mut reader, &resp).is_err() {
                     break;
                 }
@@ -371,7 +421,6 @@ pub fn run_daemon_server_on(
                     break;
                 }
             }
-            // Drop handle cleanly without DisconnectNamedPipe so buffered bytes remain readable by client.
         });
 
         if core.shutdown.load(Ordering::SeqCst) {
@@ -383,18 +432,54 @@ pub fn run_daemon_server_on(
     Ok(())
 }
 
+pub fn send_rpc_on_conn(
+    conn: &mut File,
+    build_id: &str,
+    req: &DaemonRequest,
+) -> io::Result<DaemonResponse> {
+    let env = IpcEnvelope {
+        build_id: build_id.to_string(),
+        request: req.clone(),
+    };
+    write_frame(conn, &env)?;
+    read_frame(conn)
+}
+
+pub fn shutdown_pipe_daemon(pipe: &str) {
+    if let Ok(mut conn) = try_connect_pipe_once(pipe, 50) {
+        if send_rpc_on_conn(&mut conn, "", &DaemonRequest::Shutdown).is_err() {
+            // Compatibility fallback for pre-envelope daemons
+            if let Ok(mut legacy) = try_connect_pipe_once(pipe, 50) {
+                let _ = write_frame(&mut legacy, &DaemonRequest::Shutdown);
+                let _: io::Result<DaemonResponse> = read_frame(&mut legacy);
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while try_connect_pipe_once(pipe, 5).is_ok() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 pub fn send_or_autostart(req: &DaemonRequest) -> io::Result<DaemonResponse> {
     let pipe = pipe_name();
     match try_connect_pipe_once(&pipe, 50) {
-        Ok(mut conn) => {
-            write_frame(&mut conn, req)?;
-            read_frame(&mut conn)
-        }
+        Ok(mut conn) => match send_rpc_on_conn(&mut conn, BUILD_ID, req) {
+            Ok(resp) if resp.route != "version-mismatch" && resp.build_id == BUILD_ID => Ok(resp),
+            Ok(_) | Err(_) if !matches!(req, DaemonRequest::Shutdown) => {
+                drop(conn);
+                shutdown_pipe_daemon(&pipe);
+                spawn_daemon_detached()?;
+                let mut new_conn = connect_pipe_client(&pipe, 1500)?;
+                send_rpc_on_conn(&mut new_conn, BUILD_ID, req)
+            }
+            Err(e) => Err(e),
+            Ok(resp) => Ok(resp),
+        },
         Err(_) => {
             spawn_daemon_detached()?;
             let mut conn = connect_pipe_client(&pipe, 1500)?;
-            write_frame(&mut conn, req)?;
-            read_frame(&mut conn)
+            send_rpc_on_conn(&mut conn, BUILD_ID, req)
         }
     }
 }
@@ -441,8 +526,7 @@ mod tests {
                     timeout_ms: 5000,
                     raw_output: true,
                 };
-                write_frame(&mut conn, &req).unwrap();
-                let resp: DaemonResponse = read_frame(&mut conn).unwrap();
+                let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &req).unwrap();
                 assert_eq!(resp.exit_code, 0);
                 assert_eq!(resp.stdout.trim(), format!("worker-{i}"));
             }));
@@ -453,8 +537,7 @@ mod tests {
         }
 
         let mut shutdown_conn = connect_pipe_client(&test_pipe, 1000).unwrap();
-        write_frame(&mut shutdown_conn, &DaemonRequest::Shutdown).unwrap();
-        let _: DaemonResponse = read_frame(&mut shutdown_conn).unwrap();
+        let _ = send_rpc_on_conn(&mut shutdown_conn, BUILD_ID, &DaemonRequest::Shutdown).unwrap();
         let _ = srv_handle.join();
     }
 
@@ -474,7 +557,6 @@ mod tests {
         );
 
         let core = DaemonCore::new();
-        // Wait briefly for warm pool or run directly via fallback (both use JobGuard!)
         let resp = core.handle(DaemonRequest::ExecPython {
             args: vec!["-u".into(), "-c".into(), py_code],
             cwd: dir.to_string_lossy().into_owned(),
@@ -509,5 +591,47 @@ mod tests {
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(check.exit_code, 0, "grandchild python PID {gc_pid} survived timeout!");
+    }
+
+    #[test]
+    fn version_mismatch_triggers_handshake_rejection_and_shutdown() {
+        let test_pipe = format!(r"\\.\pipe\axishd-vertest-{}", std::process::id());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pipe_srv = test_pipe.clone();
+        let srv_handle = thread::spawn(move || {
+            let _ = run_daemon_server_with_build_id(
+                &pipe_srv,
+                Duration::from_secs(30),
+                "0.0.0-stale".to_string(),
+                Some(tx),
+            );
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("server ready");
+
+        let mut conn = connect_pipe_client(&test_pipe, 1000).unwrap();
+        let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping).unwrap();
+        assert_eq!(resp.route, "version-mismatch");
+        assert_eq!(resp.build_id, "0.0.0-stale");
+
+        drop(conn);
+        shutdown_pipe_daemon(&test_pipe);
+        srv_handle.join().expect("stale daemon exited");
+    }
+
+    #[test]
+    fn daemon_shuts_down_after_idle_timeout() {
+        let test_pipe = format!(r"\\.\pipe\axishd-idletest-{}", std::process::id());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pipe_srv = test_pipe.clone();
+        let srv_handle = thread::spawn(move || {
+            let _ = run_daemon_server_with_build_id(
+                &pipe_srv,
+                Duration::from_millis(120),
+                BUILD_ID.to_string(),
+                Some(tx),
+            );
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("server ready");
+        srv_handle.join().expect("daemon exited cleanly on idle");
     }
 }

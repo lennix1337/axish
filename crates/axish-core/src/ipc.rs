@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
+pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
+
 pub fn pipe_name() -> String {
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -11,6 +13,13 @@ pub fn pipe_name() -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     format!(r"\\.\pipe\axishd-{sanitized}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcEnvelope {
+    #[serde(default)]
+    pub build_id: String,
+    pub request: DaemonRequest,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +60,8 @@ pub struct DaemonResponse {
     pub duration_ms: u64,
     pub bytes_saved: u64,
     pub fallback_to_external: bool,
+    #[serde(default)]
+    pub build_id: String,
 }
 
 impl DaemonResponse {
@@ -64,6 +75,21 @@ impl DaemonResponse {
             duration_ms: 0,
             bytes_saved: 0,
             fallback_to_external: false,
+            build_id: BUILD_ID.to_string(),
+        }
+    }
+
+    pub fn version_mismatch(server_build_id: &str) -> Self {
+        Self {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            route: "version-mismatch".to_string(),
+            duration_ms: 0,
+            bytes_saved: 0,
+            fallback_to_external: false,
+            build_id: server_build_id.to_string(),
         }
     }
 }
@@ -92,4 +118,16 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::
     reader.read_exact(&mut buf)?;
     serde_json::from_slice(&buf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_name_isolates_current_user() {
+        let p = pipe_name();
+        assert!(p.starts_with(r"\\.\pipe\axishd-"));
+        assert!(p.len() > r"\\.\pipe\axishd-".len());
+    }
 }

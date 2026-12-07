@@ -4,8 +4,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use axish_core::ipc::{pipe_name, read_frame, write_frame, DaemonRequest, DaemonResponse};
-use axish_daemon::{current_cwd_string, current_env_map, send_or_autostart};
+use axish_core::ipc::{pipe_name, DaemonRequest, BUILD_ID};
+use axish_daemon::{
+    current_cwd_string, current_env_map, send_rpc_on_conn, shutdown_pipe_daemon,
+};
 use axish_win32::pipe::{connect_pipe_client, try_connect_pipe_once};
 
 struct BenchRow {
@@ -91,11 +93,7 @@ pub fn run_bench(args: &[String]) -> ExitCode {
     // 1. Stop daemon cleanly and wait until pipe disappears for accurate cold auto-start timing
     let pipe = pipe_name();
     if try_connect_pipe_once(&pipe, 10).is_ok() {
-        let _ = send_or_autostart(&DaemonRequest::Shutdown);
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while try_connect_pipe_once(&pipe, 5).is_ok() && Instant::now() < wait_deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
+        shutdown_pipe_daemon(&pipe);
     }
 
     let t_cold = Instant::now();
@@ -104,9 +102,6 @@ pub fn run_bench(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-
-    // Wait briefly so the background Python pool finishes warming its 5 workers
-    thread::sleep(Duration::from_millis(350));
 
     let cwd = current_cwd_string();
     let env_map = current_env_map();
@@ -122,6 +117,21 @@ pub fn run_bench(args: &[String]) -> ExitCode {
     let rg_axish_cmd = format!("rg -n 'AxiPolicy' {search_target}");
     let py_code = "import json, re, pathlib; print(1+1)";
     let py_cmd = format!("python -c '{py_code}'");
+
+    // Trigger lazy Python pool warmup once and give background workers ~200ms to become ready
+    let _ = send_rpc_on_conn(
+        &mut ipc_conn,
+        BUILD_ID,
+        &DaemonRequest::ExecPython {
+            args: vec!["-c".into(), py_code.into()],
+            cwd: cwd.clone(),
+            env: env_map.clone(),
+            stdin_data: None,
+            timeout_ms: 10_000,
+            raw_output: false,
+        },
+    );
+    thread::sleep(Duration::from_millis(200));
 
     let mut rows = vec![BenchRow {
         case: "axish -c echo (COLD auto-start)".to_string(),
@@ -146,8 +156,7 @@ pub fn run_bench(args: &[String]) -> ExitCode {
                 timeout_ms: 10_000,
                 raw_output: false,
             };
-            write_frame(&mut ipc_conn, &req).map_err(|e| e.to_string())?;
-            let resp: DaemonResponse = read_frame(&mut ipc_conn).map_err(|e| e.to_string())?;
+            let resp = send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
         measure("pwsh -Command rg -n", runs, || {
@@ -162,8 +171,7 @@ pub fn run_bench(args: &[String]) -> ExitCode {
                 cwd: cwd.clone(),
                 raw_output: false,
             };
-            write_frame(&mut ipc_conn, &req).map_err(|e| e.to_string())?;
-            let resp: DaemonResponse = read_frame(&mut ipc_conn).map_err(|e| e.to_string())?;
+            let resp = send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
         measure("pwsh -Command python -c", runs, || {
@@ -181,8 +189,7 @@ pub fn run_bench(args: &[String]) -> ExitCode {
                 timeout_ms: 10_000,
                 raw_output: false,
             };
-            write_frame(&mut ipc_conn, &req).map_err(|e| e.to_string())?;
-            let resp: DaemonResponse = read_frame(&mut ipc_conn).map_err(|e| e.to_string())?;
+            let resp = send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
     ];

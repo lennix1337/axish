@@ -2,8 +2,8 @@ use std::fs::File;
 use std::io::{self, BufRead, Write};
 
 use axish_core::axi::{read_log_range, AxiPolicy};
-use axish_core::ipc::{pipe_name, read_frame, write_frame, DaemonRequest, DaemonResponse};
-use axish_daemon::{current_cwd_string, current_env_map, send_or_autostart};
+use axish_core::ipc::{pipe_name, DaemonRequest, DaemonResponse, BUILD_ID};
+use axish_daemon::{current_cwd_string, current_env_map, send_or_autostart, send_rpc_on_conn};
 use axish_win32::pipe::connect_pipe_client;
 use serde_json::{json, Value};
 
@@ -32,8 +32,8 @@ impl PipeRpcClient {
 
     pub fn send(&mut self, req: &DaemonRequest) -> io::Result<DaemonResponse> {
         if let Some(ref mut file) = self.conn {
-            if write_frame(file, req).is_ok() {
-                if let Ok(resp) = read_frame::<_, DaemonResponse>(file) {
+            if let Ok(resp) = send_rpc_on_conn(file, BUILD_ID, req) {
+                if resp.route != "version-mismatch" && resp.build_id == BUILD_ID {
                     return Ok(resp);
                 }
             }
@@ -41,7 +41,6 @@ impl PipeRpcClient {
         }
 
         if self.allow_autostart {
-            // Reconnect cleanly, auto-starting shared axishd if absent, and retain handle for reuse
             let resp = send_or_autostart(req)?;
             if let Ok(file) = connect_pipe_client(&self.pipe, 200) {
                 self.conn = Some(file);
@@ -50,8 +49,7 @@ impl PipeRpcClient {
         }
 
         let mut file = connect_pipe_client(&self.pipe, 1000)?;
-        write_frame(&mut file, req)?;
-        let resp = read_frame(&mut file)?;
+        let resp = send_rpc_on_conn(&mut file, BUILD_ID, req)?;
         self.conn = Some(file);
         Ok(resp)
     }
