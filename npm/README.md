@@ -1,5 +1,10 @@
 # axish
 
+[![CI](https://github.com/lennix1337/axish/actions/workflows/ci.yml/badge.svg)](https://github.com/lennix1337/axish/actions/workflows/ci.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/lennix1337/axish)](https://github.com/lennix1337/axish/releases/latest)
+[![npm version](https://img.shields.io/npm/v/%40lennix1337%2Faxish)](https://www.npmjs.com/package/@lennix1337/axish)
+[![npm downloads](https://img.shields.io/npm/dt/%40lennix1337%2Faxish)](https://www.npmjs.com/package/@lennix1337/axish)
+
 A native, agent-oriented Windows shell and MCP server written in Rust, built around **AXI (Agent eXperience Interface)** principles.
 
 `axish` eliminates the main bottlenecks of running AI coding agents (Claude Code, Codex CLI, Antigravity, Gemini CLI, OpenCode) on Windows: PowerShell `.NET` cold starts, MSYS2/Git Bash `fork()` overhead, repeated CPython startup latency, orphaned child processes on timeout, and noisy ANSI output that wastes context tokens.
@@ -73,6 +78,19 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
 ---
 
 ## Installation
+
+### Install via npm (Windows x64)
+
+```powershell
+npm install -g @lennix1337/axish
+axish --version
+```
+
+Or run directly without installing:
+
+```powershell
+npx @lennix1337/axish --version
+```
 
 ### Download Prebuilt Release
 

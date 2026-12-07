@@ -38,16 +38,46 @@ async function downloadToFile(url, dest) {
   fs.writeFileSync(dest, buf);
 }
 
-async function main() {
+function resolveBinaryLocation(releaseTag) {
+  const vendorExe = path.join(__dirname, "..", "vendor", ASSET_EXE);
+  if (fs.existsSync(vendorExe)) {
+    return vendorExe;
+  }
+  const cacheBase =
+    process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  const cacheExe = path.join(cacheBase, "axish", "npm-bin", releaseTag, ASSET_EXE);
+  if (fs.existsSync(cacheExe)) {
+    return cacheExe;
+  }
+  // Prefer vendor dir when writable, else user cache dir
+  try {
+    const vendorDir = path.dirname(vendorExe);
+    fs.mkdirSync(vendorDir, { recursive: true });
+    fs.accessSync(vendorDir, fs.constants.W_OK);
+    return vendorExe;
+  } catch {
+    fs.mkdirSync(path.dirname(cacheExe), { recursive: true });
+    return cacheExe;
+  }
+}
+
+async function ensureBinary() {
   if (process.platform !== "win32" || process.arch !== "x64") {
-    throw new Error(`axish supports Windows x64 only (got ${process.platform}/${process.arch})`);
+    throw new Error(
+      `axish supports Windows x64 only (got ${process.platform}/${process.arch})`
+    );
   }
 
-  const vendorDir = path.join(__dirname, "..", "vendor");
-  const targetExe = path.join(vendorDir, ASSET_EXE);
-  fs.mkdirSync(vendorDir, { recursive: true });
+  const releaseVersion = pkg.axishRelease || pkg.version;
+  const targetExe = resolveBinaryLocation(releaseVersion);
+  if (fs.existsSync(targetExe)) {
+    return targetExe;
+  }
 
-  const baseUrl = `https://github.com/${REPO}/releases/download/v${pkg.version}`;
+  const targetDir = path.dirname(targetExe);
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  const baseUrl = `https://github.com/${REPO}/releases/download/v${releaseVersion}`;
   const sumsUrl = `${baseUrl}/SHA256SUMS.txt`;
   const zipUrl = `${baseUrl}/${ASSET_ZIP}`;
 
@@ -69,18 +99,22 @@ async function main() {
     await downloadToFile(zipUrl, zipPath);
     const actualZip = sha256File(zipPath);
     if (actualZip !== expectedZip) {
-      throw new Error(`zip checksum mismatch: expected ${expectedZip}, got ${actualZip}`);
+      throw new Error(
+        `zip checksum mismatch: expected ${expectedZip}, got ${actualZip}`
+      );
     }
 
     try {
-      execFileSync("tar", ["-xf", zipPath, "-C", vendorDir], { stdio: "ignore" });
+      execFileSync("tar", ["-xf", zipPath, "-C", targetDir], {
+        stdio: "ignore",
+      });
     } catch {
       execFileSync(
         "pwsh",
         [
           "-NoProfile",
           "-Command",
-          `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${vendorDir.replace(/'/g, "''")}' -Force`,
+          `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${targetDir.replace(/'/g, "''")}' -Force`,
         ],
         { stdio: "ignore" }
       );
@@ -89,14 +123,21 @@ async function main() {
     const actualExe = sha256File(targetExe);
     if (actualExe !== expectedExe) {
       fs.rmSync(targetExe, { force: true });
-      throw new Error(`exe checksum mismatch: expected ${expectedExe}, got ${actualExe}`);
+      throw new Error(
+        `exe checksum mismatch: expected ${expectedExe}, got ${actualExe}`
+      );
     }
+    return targetExe;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-main().catch((err) => {
-  console.error(`[axish] postinstall failed: ${err.message}`);
-  process.exit(1);
-});
+if (require.main === module) {
+  ensureBinary().catch((err) => {
+    console.error(`[axish] postinstall failed: ${err.message}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { ensureBinary };
