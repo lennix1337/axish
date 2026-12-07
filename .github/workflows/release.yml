@@ -40,3 +40,34 @@ jobs:
             axish-x86_64-pc-windows-msvc.zip
             SHA256SUMS.txt
           generate_release_notes: true
+
+  publish-npm:
+    needs: release-windows
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Sync npm package version from git tag
+        env:
+          TAG_VERSION: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.env.TAG_VERSION.replace(/^v/, "");
+            const p = "npm/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = ver;
+            pkg.axishRelease = ver;
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          '
+
+      - name: Publish @lennix1337/axish to npm via OIDC Trusted Publishing
+        working-directory: npm
+        run: npm publish --access public --provenance
