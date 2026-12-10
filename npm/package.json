@@ -1,7 +1,7 @@
 {
   "name": "@lennix1337/axish",
-  "version": "0.1.2",
-  "axishRelease": "0.1.2",
+  "version": "0.2.0",
+  "axishRelease": "0.2.0",
   "description": "Fast Windows-native Rust shell, resident daemon, and AXI MCP server for AI coding agents",
   "license": "MIT",
   "os": [
