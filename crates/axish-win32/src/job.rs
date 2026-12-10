@@ -115,15 +115,21 @@ mod tests {
             .unwrap();
         job.assign(&child).unwrap();
 
+        // Set-Content creates the file before flushing its bytes, so poll until the PID parses.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !child_pid_file.exists() && Instant::now() < deadline {
+        let grandchild_pid: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&child_pid_file) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for grandchild pid in {}",
+                child_pid_file.display()
+            );
             thread::sleep(Duration::from_millis(50));
-        }
-        let grandchild_pid: u32 = std::fs::read_to_string(&child_pid_file)
-            .expect("grandchild pid written")
-            .trim()
-            .parse()
-            .expect("valid pid");
+        };
 
         // Dropping the JobGuard must kill both parent and grandchild
         drop(job);
