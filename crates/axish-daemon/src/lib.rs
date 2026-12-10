@@ -1,6 +1,7 @@
+pub mod jobs;
 pub mod shell;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::File;
 use std::io;
@@ -24,6 +25,8 @@ use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
 };
 use axish_win32::runner::{run_command, spawn_detached_no_inherit};
+use jobs::JobRegistry;
+use shell::CancelFlag;
 
 pub struct DaemonCore {
     build_id: String,
@@ -34,7 +37,17 @@ pub struct DaemonCore {
     last_activity: Mutex<Instant>,
     active_requests: AtomicUsize,
     shutdown: AtomicBool,
+    /// Cancel flags by request key. `Cancel` may arrive before its `ExecShell` (they travel on
+    /// different connections), so it inserts a raised flag that the command then picks up.
+    inflight: Mutex<HashMap<String, (CancelFlag, Instant)>>,
+    jobs: JobRegistry,
 }
+
+/// How long a `Cancel` for a not-yet-started command stays armed.
+const PRE_CANCEL_TTL: Duration = Duration::from_secs(60);
+
+/// Default wait after starting a background job when no `wait_for` pattern is given.
+pub const DEFAULT_JOB_WAIT_MS: u64 = 2_000;
 
 impl DaemonCore {
     pub fn new() -> Self {
@@ -62,6 +75,8 @@ impl DaemonCore {
             last_activity: Mutex::new(Instant::now()),
             active_requests: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            inflight: Mutex::new(HashMap::new()),
+            jobs: JobRegistry::new(),
         }
     }
 
@@ -119,16 +134,37 @@ impl DaemonCore {
                 env,
                 timeout_ms,
                 raw_output,
+                request_key,
+                owner_pid,
             } => {
+                // `cmd &` asks for a background process: start a job instead of blocking.
+                if let Some(bg) = shell::strip_single_async(&command) {
+                    return self.start_job(&bg, &cwd, env, None, DEFAULT_JOB_WAIT_MS, owner_pid);
+                }
                 let cwd_path = PathBuf::from(&cwd);
+                let cancel: CancelFlag = match request_key {
+                    Some(ref key) => self
+                        .inflight
+                        .lock()
+                        .unwrap()
+                        .entry(key.clone())
+                        .or_insert_with(|| (Arc::new(AtomicBool::new(false)), Instant::now()))
+                        .0
+                        .clone(),
+                    None => Arc::new(AtomicBool::new(false)),
+                };
                 let out = shell::eval_posix_command(
                     &command,
                     &cwd_path,
                     env,
                     Duration::from_millis(timeout_ms.max(1)),
                     self.pypool.as_ref(),
+                    Some(cancel),
                 );
-                self.finalize_response(
+                if let Some(ref key) = request_key {
+                    self.inflight.lock().unwrap().remove(key);
+                }
+                let mut resp = self.finalize_response(
                     out.exit_code,
                     &out.stdout,
                     &out.stderr,
@@ -137,8 +173,37 @@ impl DaemonCore {
                     out.fallback_used,
                     raw_output,
                     start.elapsed().as_millis() as u64,
-                )
+                );
+                resp.cancelled = out.cancelled;
+                resp
             }
+            DaemonRequest::Cancel { request_key } => {
+                let mut inflight = self.inflight.lock().unwrap();
+                // Drop raised flags whose command never arrived (or finished long ago).
+                inflight.retain(|_, (flag, at)| {
+                    !flag.load(Ordering::SeqCst) || at.elapsed() < PRE_CANCEL_TTL
+                });
+                let (flag, _) = inflight
+                    .entry(request_key)
+                    .or_insert_with(|| (Arc::new(AtomicBool::new(false)), Instant::now()));
+                flag.store(true, Ordering::SeqCst);
+                DaemonResponse::ok_msg("cancel", "cancelled".to_string())
+            }
+            DaemonRequest::JobStart {
+                command,
+                cwd,
+                env,
+                wait_for,
+                wait_ms,
+                owner_pid,
+            } => self.start_job(&command, &cwd, env, wait_for.as_deref(), wait_ms, owner_pid),
+            DaemonRequest::JobOutput {
+                id,
+                since_line,
+                tail,
+            } => job_response(self.jobs.output(&id, since_line, tail)),
+            DaemonRequest::JobKill { id } => job_response(self.jobs.kill(&id)),
+            DaemonRequest::JobList => DaemonResponse::ok_msg("job", self.jobs.list()),
             DaemonRequest::ExecRg {
                 args,
                 cwd,
@@ -186,6 +251,7 @@ impl DaemonCore {
                                 stdout: String::new(),
                                 stderr: format!("[AXI: rg_fallback_error] {e}\n"),
                                 timed_out: false,
+                                cancelled: false,
                                 route: "fallback".to_string(),
                                 duration_ms: start.elapsed().as_millis() as u64,
                                 bytes_saved: 0,
@@ -214,6 +280,7 @@ impl DaemonCore {
                             &env,
                             stdin_data.as_deref(),
                             timeout,
+                            None,
                         ) {
                             return self.finalize_response(
                                 res.exit_code,
@@ -252,6 +319,7 @@ impl DaemonCore {
                         stdout: String::new(),
                         stderr: format!("[AXI: python_fallback_error] {e}\n"),
                         timed_out: false,
+                        cancelled: false,
                         route: "fallback".to_string(),
                         duration_ms: start.elapsed().as_millis() as u64,
                         bytes_saved: 0,
@@ -261,6 +329,25 @@ impl DaemonCore {
                 }
             }
         }
+    }
+
+    fn start_job(
+        &self,
+        command: &str,
+        cwd: &str,
+        env: BTreeMap<String, String>,
+        wait_for: Option<&str>,
+        wait_ms: u64,
+        owner_pid: Option<u32>,
+    ) -> DaemonResponse {
+        let plan = shell::plan_background(command, Path::new(cwd), env);
+        job_response(self.jobs.start(
+            command,
+            &plan,
+            wait_for,
+            Duration::from_millis(wait_ms),
+            owner_pid,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -328,12 +415,20 @@ impl DaemonCore {
             stdout,
             stderr,
             timed_out,
+            cancelled: false,
             route: route.to_string(),
             duration_ms,
             bytes_saved,
             fallback_to_external,
             build_id: self.build_id.clone(),
         }
+    }
+}
+
+fn job_response(res: Result<String, String>) -> DaemonResponse {
+    match res {
+        Ok(text) => DaemonResponse::ok_msg("job", text),
+        Err(e) => DaemonResponse::error_msg("job", format!("[AXI: job_error] {e}\n")),
     }
 }
 
@@ -379,6 +474,7 @@ pub fn run_daemon_server_with_build_id(
                 break;
             }
             let idle = core.last_activity.lock().unwrap().elapsed();
+            // Background jobs run under their own supervisors, so they do not keep the daemon up.
             if idle >= idle_timeout && core.active_requests.load(Ordering::SeqCst) == 0 {
                 core.save_stats();
                 core.shutdown.store(true, Ordering::SeqCst);
@@ -527,6 +623,8 @@ mod tests {
                     env: current_env_map(),
                     timeout_ms: 5000,
                     raw_output: true,
+                    request_key: None,
+                    owner_pid: None,
                 };
                 let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &req).unwrap();
                 assert_eq!(resp.exit_code, 0);
@@ -604,6 +702,31 @@ mod tests {
             check.exit_code, 0,
             "grandchild python PID {gc_pid} survived timeout!"
         );
+    }
+
+    #[test]
+    fn cancel_that_arrives_before_exec_still_stops_the_command() {
+        let core = DaemonCore::new();
+        core.handle(DaemonRequest::Cancel {
+            request_key: "early".into(),
+        });
+        let t0 = Instant::now();
+        let resp = core.handle(DaemonRequest::ExecShell {
+            command: "ping -n 30 127.0.0.1".into(),
+            cwd: current_cwd_string(),
+            env: current_env_map(),
+            timeout_ms: 60_000,
+            raw_output: true,
+            request_key: Some("early".into()),
+            owner_pid: None,
+        });
+        assert!(
+            resp.cancelled,
+            "exit={} stderr={}",
+            resp.exit_code, resp.stderr
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert!(core.inflight.lock().unwrap().is_empty());
     }
 
     #[test]

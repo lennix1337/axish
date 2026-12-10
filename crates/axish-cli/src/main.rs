@@ -62,6 +62,17 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Some("--job-host") => {
+            // Supervisor of one background job, spawned detached by the daemon.
+            let (Some(dir), Some(id)) = (args.get(2), args.get(3)) else {
+                return ExitCode::from(2);
+            };
+            return match axish_daemon::jobs::run_job_host(Path::new(dir), id) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(1),
+            };
+        }
+        Some("job") => return handle_job_cmd(&args[2..]),
         Some("log") => return handle_log_cmd(&args[2..]),
         Some("stats") => return handle_stats_cmd(),
         Some("bench") => return bench::run_bench(&args[2..]),
@@ -98,7 +109,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "[AXI: usage] axish -c \"<command>\" | axish -Command \"<pwsh>\" | axish --mcp | axish install [--hooks] [--shims] [--all] | axish bench | axish log <run_id> --lines 1..200 | axish stats | axish daemon status|stop"
+        "[AXI: usage] axish -c \"<command>\" | axish -Command \"<pwsh>\" | axish --mcp | axish install [--hooks] [--shims] [--all] | axish bench | axish log <run_id> --lines 1..200 | axish job list|output|kill | axish stats | axish daemon status|stop"
     );
 }
 
@@ -166,6 +177,9 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             env: env_map.clone(),
             timeout_ms,
             raw_output,
+            request_key: None,
+            // CLI jobs (`axish -c "cmd &"`) behave like `nohup`: no owning session.
+            owner_pid: None,
         };
         if let Ok(resp) = send_or_autostart(&req) {
             return emit_daemon_response(resp);
@@ -178,6 +192,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
         Path::new(&cwd),
         env_map,
         Duration::from_millis(timeout_ms),
+        None,
         None,
     );
     emit_raw_buffers(
@@ -369,6 +384,29 @@ fn handle_log_cmd(args: &[String]) -> ExitCode {
     }
 }
 
+fn handle_job_cmd(args: &[String]) -> ExitCode {
+    let req = match (args.first().map(String::as_str), args.get(1)) {
+        (Some("list") | None, _) => DaemonRequest::JobList,
+        (Some("output"), Some(id)) => DaemonRequest::JobOutput {
+            id: id.clone(),
+            since_line: None,
+            tail: args.get(2).and_then(|n| n.parse().ok()),
+        },
+        (Some("kill"), Some(id)) => DaemonRequest::JobKill { id: id.clone() },
+        _ => {
+            eprintln!("[AXI: usage] axish job list | axish job output <id> [tail] | axish job kill <id|all>");
+            return ExitCode::from(2);
+        }
+    };
+    match send_or_autostart(&req) {
+        Ok(resp) => emit_daemon_response(resp),
+        Err(e) => {
+            eprintln!("[AXI: job_error] {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn handle_stats_cmd() -> ExitCode {
     let stats: TelemetryStats = match send_or_autostart(&DaemonRequest::Stats) {
         Ok(resp) => serde_json::from_str(&resp.stdout).unwrap_or_default(),
@@ -428,6 +466,12 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
         Some("stop") => match stop_daemon_if_running() {
             Ok(true) => {
                 println!("axishd stopped");
+                let live = axish_daemon::jobs::JobRegistry::new().live_count();
+                if live > 0 {
+                    println!(
+                        "{live} background job(s) still running (they outlive the daemon): axish job list | axish job kill all"
+                    );
+                }
                 ExitCode::SUCCESS
             }
             Ok(false) => {

@@ -21,6 +21,10 @@ A native, agent-oriented Windows shell and MCP server written in Rust, built aro
 | Zombie dev servers after timeouts | Native Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) terminate entire process trees |
 | Context blowups from huge logs | AXI output layer strips ANSI/progress bars, truncates deterministically, and spills full logs to disk |
 | Cryptic file lock errors | Win32 Restart Manager (`RmGetList`) identifies the exact PID/process holding an exclusive lock |
+| Parallel tool calls run one after another | MCP server dispatches each `tools/call` on its own thread; independent calls run in parallel |
+| Esc in the agent leaves the command running | `notifications/cancelled` kills the whole process tree within ~20 ms |
+| Dev servers block the shell until timeout | Background jobs: `exec` with `background=true` (or `cmd &`), `wait_for` a ready regex, then `job output` / `job kill` |
+| Failure buried in a truncated build log | Truncation lifts error-like lines (`error`, `panic`, `Traceback`, ...) from the omitted middle; `read_log` greps the full log with `pattern` |
 
 ---
 
@@ -161,12 +165,35 @@ args = ["--mcp"]
 }
 ```
 
+### MCP Tools
+
+| Tool | Purpose |
+| :--- | :--- |
+| `exec` | Run a command. One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. `background=true` starts a job; `wait_for` (regex) and `wait_ms` control how long the call waits for readiness; `persist=true` keeps the job after the agent session ends. |
+| `search` | In-process ripgrep with `cwd`, `path`, `glob`, `type`, `fixed_strings`, `ignore_case`, `context`, `max_count`, `files_only`. |
+| `read_log` | Read a truncated output by `run_id`: a line range, or every line that matches `pattern`. |
+| `job` | `list`, `output` (`since_line` for new lines, or `tail`), `kill` (whole process tree). |
+
+The server negotiates MCP protocol `2025-06-18`, `2025-03-26` or `2024-11-05`, and sends usage `instructions` in `initialize`, so agents learn about `read_log` and background jobs without extra prompt text.
+
+Each background job runs under its own detached supervisor (`axish --job-host`), so a daemon restart or an `axish` upgrade does not stop it. The supervisor owns the job's Job Object: the whole process tree stops when:
+
+- the agent session that started it ends (the `axish --mcp` process exits), unless `persist=true`;
+- you call `job kill`;
+- the main process exits;
+- the supervisor dies (the job then shows as `lost`).
+
+Job state and logs go to `%LOCALAPPDATA%xish\jobs` (max 64 MiB of log per job; finished jobs are removed after 24 h or beyond the newest 32). The job's environment travels only in the supervisor's process environment block; it is never written to disk. Jobs started from the CLI (`axish -c "cmd &"`) have no owning session and run until killed, like `nohup`. `axish daemon stop` reports jobs that are still running.
+
+From a terminal: `axish job list`, `axish job output <id> [tail]`, `axish job kill <id|all>`.
+
 ### Prompt Snippet for Global `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`
 
 ```markdown
 ## Shell & Search (`axish` MCP)
 - Prefer the `axish` MCP tools (`search` for `rg` searches, `exec` for shell/Python commands) over the default shell.
-- Long outputs are truncated automatically with a `run_id`; use `read_log` (`run_id`, `start_line`, `end_line`) instead of re-running commands.
+- Long outputs are truncated automatically with a `run_id`; use `read_log` (`run_id`, `start_line`, `end_line`, or `pattern`) instead of re-running commands.
+- For dev servers and watchers, use `exec` with `background=true` and `wait_for`; then use `job` to read output or kill the job.
 ```
 
 ---
@@ -185,6 +212,10 @@ axish stats
 
 # Run built-in latency benchmark
 axish bench
+
+# List, read, or stop background jobs (they survive daemon restarts)
+axish job list
+axish job kill all
 
 # Stop resident daemon cleanly
 axish daemon stop
@@ -224,7 +255,7 @@ The evaluator handles the Git Bash habits that agents write: `$?`, `2>/dev/null`
 | `AXISH_PYPOOL_PREWARM` | `0` | Set to `1` to pre-warm 1 Python worker at daemon startup instead of lazy start |
 | `AXISH_PYPOOL_IDLE_SECS` | `300` | Seconds of Python inactivity before elastic pool scales back down to 0 workers |
 | `AXISH_IDLE_SECS` | `1800` | Resident daemon inactivity timeout in seconds before auto-exit |
-| `AXISH_TIMEOUT_MS` | `120000` | Default per-command execution timeout in milliseconds |
+| `AXISH_TIMEOUT_MS` | `120000` | Default time budget in milliseconds for one command line (CLI and MCP `exec`) |
 
 ---
 

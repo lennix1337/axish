@@ -55,6 +55,7 @@ dependencies = [
  "axish-win32",
  "deno_task_shell",
  "glob",
+ "serde",
  "serde_json",
  "windows-sys",
 ]

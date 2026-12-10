@@ -8,7 +8,7 @@
 - `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain process runner, shim resolver, and Restart Manager (`RmGetList`).
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), in-memory coreutils, and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
-- `crates/axish-daemon` — Concurrent Named Pipe daemon and `deno_task_shell` evaluator.
+- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (one deadline per command line, cancel flag), and file-backed background jobs with per-job supervisors (`jobs.rs`).
 - `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `log`, `stats`, `bench`, `install`, `daemon stop`, `shim install`).
 
 ## Non-Negotiable Invariants
@@ -17,6 +17,7 @@
    - `crates/axish-cli/src/mcp.rs` must emit ONLY valid JSON-RPC frames to `stdout`. Any logs or diagnostics belong on `stderr` or in files.
    - `initialize` and `tools/list` must respond in `<50 ms` without waiting for daemon startup or Python warm-up.
    - `tools/call` must route through the shared `axishd` daemon over Named Pipe rather than spawning private per-session Python pools.
+   - Each `tools/call` runs on its own thread. A `notifications/cancelled` request sends `Cancel` to the daemon and gets no response. A `Cancel` that arrives before its `ExecShell` stays armed for 60 s.
 
 2. **Named Pipe concurrency and fast auto-start**
    - The daemon must create and listen on the Named Pipe before background warm-up tasks run.
@@ -41,6 +42,12 @@
 
 7. **Safe Windows binary upgrades**
    - `axish install` targets `%LOCALAPPDATA%\axish\bin\axish.exe` (never point MCP configs at `target\release\axish.exe`). Preserve rename-to-`.old` swap behavior so upgrades work even while MCP servers are active.
+
+8. **Background jobs survive the daemon and never leak processes**
+   - Each job runs under a detached supervisor (`axish --job-host <dir> <id>`) that owns the job's Job Object. `job kill`, main-process exit, owner-session exit (MCP jobs without `persist`), and supervisor death terminate the whole tree.
+   - Never write a job's environment to disk. Pass it through the supervisor's environment block (`spawn_detached_with_env`).
+   - Job state lives in files (`<id>.json`, `.log`, `.lock`, `.kill`), never only in daemon memory. A held `<id>.lock` is the only liveness signal.
+   - Job tests run the real binary (`crates/axish-cli/tests/jobs_e2e.rs`) with isolated `USERNAME` and `LOCALAPPDATA`.
 
 ## Verification Checklist
 

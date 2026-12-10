@@ -7,6 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,11 +22,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
+    InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
@@ -34,6 +36,25 @@ use crate::job::JobGuard;
 /// Spawns a detached background process with `bInheritHandles = FALSE` so it never holds the
 /// caller's stdout/stderr pipes open, attempting `CREATE_BREAKAWAY_FROM_JOB` when permitted.
 pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> io::Result<()> {
+    spawn_detached_with_env(exe, args, None)
+}
+
+/// Like [`spawn_detached_no_inherit`], but gives the child `env_overrides` merged over the
+/// caller's environment through the process environment block (nothing is written to disk).
+pub fn spawn_detached_with_env(
+    exe: &Path,
+    args: &[&str],
+    env_overrides: Option<&BTreeMap<String, String>>,
+) -> io::Result<()> {
+    let env_block = env_overrides.map(|e| build_unicode_env_block(Some(e)));
+    let env_ptr = env_block
+        .as_ref()
+        .map_or(ptr::null(), |b| b.as_ptr() as *const std::ffi::c_void);
+    let env_flag = if env_block.is_some() {
+        CREATE_UNICODE_ENVIRONMENT
+    } else {
+        0
+    };
     let mut cmdline = quote_win32_arg(&exe.to_string_lossy());
     for a in args {
         cmdline.push(' ');
@@ -55,7 +76,7 @@ pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> io::Result<()> {
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
 
-        let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | env_flag;
         let ok = CreateProcessW(
             wide_exe.as_ptr(),
             wide_cmd.as_mut_ptr(),
@@ -63,7 +84,7 @@ pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> io::Result<()> {
             ptr::null(),
             0,
             base_flags | CREATE_BREAKAWAY_FROM_JOB,
-            ptr::null(),
+            env_ptr,
             ptr::null(),
             &si,
             &mut pi,
@@ -77,7 +98,7 @@ pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> io::Result<()> {
                 ptr::null(),
                 0,
                 base_flags,
-                ptr::null(),
+                env_ptr,
                 ptr::null(),
                 &si,
                 &mut pi,
@@ -101,7 +122,52 @@ pub struct ExecResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    /// True when the caller's cancel flag stopped the process tree before it exited.
+    pub cancelled: bool,
     pub duration_ms: u128,
+}
+
+/// Exit code reported for a process tree killed by cancellation (128 + SIGINT, as in POSIX shells).
+pub const CANCELLED_EXIT_CODE: i32 = 130;
+/// Poll interval for the cancel flag while waiting on a child process.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// Outcome of waiting on a child until it exits, its deadline passes, or `cancel` is raised.
+pub enum WaitOutcome {
+    Exited(i32),
+    TimedOut,
+    Cancelled,
+}
+
+/// Waits for `process` until `timeout` elapses or `cancel` becomes true. On timeout or cancel
+/// the whole Job Object tree is terminated before returning.
+pub fn wait_or_kill(
+    process: &ProcessHandle,
+    job: &JobGuard,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> WaitOutcome {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = job.terminate_tree(124);
+            let _ = process.wait_ms(1000);
+            return WaitOutcome::TimedOut;
+        }
+        let mut slice = deadline - now;
+        if cancel.is_some() {
+            slice = slice.min(CANCEL_POLL);
+        }
+        if process.wait_ms(slice.as_millis().clamp(1, u32::MAX as u128) as u32) {
+            return WaitOutcome::Exited(process.exit_code());
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            let _ = job.terminate_tree(CANCELLED_EXIT_CODE as u32);
+            let _ = process.wait_ms(1000);
+            return WaitOutcome::Cancelled;
+        }
+    }
 }
 
 pub struct ProcessHandle {
@@ -112,8 +178,18 @@ unsafe impl Send for ProcessHandle {}
 unsafe impl Sync for ProcessHandle {}
 
 impl ProcessHandle {
+    /// Opens an existing process only to wait on it. `None` when it no longer exists.
+    pub fn open_for_wait(pid: u32) -> Option<Self> {
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        (!raw.is_null()).then_some(Self { raw })
+    }
+
     pub fn wait_ms(&self, timeout_ms: u32) -> bool {
         unsafe { WaitForSingleObject(self.raw, timeout_ms) == WAIT_OBJECT_0 }
+    }
+
+    pub fn pid(&self) -> u32 {
+        unsafe { GetProcessId(self.raw) }
     }
 
     pub fn exit_code(&self) -> i32 {
@@ -603,6 +679,19 @@ pub fn run_command(
     stdin_data: Option<&[u8]>,
     timeout: Duration,
 ) -> io::Result<ExecResult> {
+    run_command_with_cancel(program, args, cwd, env_overrides, stdin_data, timeout, None)
+}
+
+/// Like [`run_command`], but kills the process tree as soon as `cancel` becomes true.
+pub fn run_command_with_cancel(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: Option<&BTreeMap<String, String>>,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<ExecResult> {
     let start = Instant::now();
     let mut spawned = spawn_piped_in_job(
         program,
@@ -636,16 +725,12 @@ pub fn run_command(
         })
     });
 
-    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-    let mut timed_out = false;
-    let exit_code = if spawned.process.wait_ms(wait_ms) {
-        spawned.process.exit_code()
-    } else {
-        timed_out = true;
-        let _ = spawned.job.terminate_tree(124);
-        let _ = spawned.process.wait_ms(1000);
-        124
-    };
+    let (exit_code, timed_out, cancelled) =
+        match wait_or_kill(&spawned.process, &spawned.job, timeout, cancel) {
+            WaitOutcome::Exited(code) => (code, false, false),
+            WaitOutcome::TimedOut => (124, true, false),
+            WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+        };
 
     drop(spawned.process);
     drop(spawned.job);
@@ -661,6 +746,7 @@ pub fn run_command(
         stdout,
         stderr,
         timed_out,
+        cancelled,
         duration_ms: start.elapsed().as_millis(),
     })
 }
@@ -668,6 +754,32 @@ pub fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_flag_kills_running_process_tree_promptly() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let raiser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let res = run_command_with_cancel(
+            "ping",
+            &["-n".into(), "30".into(), "127.0.0.1".into()],
+            None,
+            None,
+            None,
+            Duration::from_secs(60),
+            Some(&cancel),
+        )
+        .expect("ping ran");
+        raiser.join().unwrap();
+        assert!(res.cancelled);
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, CANCELLED_EXIT_CODE);
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
 
     #[test]
     fn resolves_real_system_binary() {
