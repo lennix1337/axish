@@ -61,6 +61,7 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
     │     ├─ coreutils      -> In-memory fs/text builtins          │
     │     ├─ python / py    -> Warm one-shot worker pool (os.dup)  │
     │     ├─ pwsh cmdlets   -> Fast translation or real pwsh       │
+    │     ├─ non-POSIX text -> Whole command delegated to pwsh     │
     │     └─ external bins  -> CreateProcess + Win32 Job Object    │
     │  3. AXI Output Layer (ANSI strip, \r collapse, spill logs)   │
     └──────────────────────────────────────────────────────────────┘
@@ -144,7 +145,7 @@ command = "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe"
 args = ["--mcp"]
 ```
 
-### Antigravity / Gemini CLI (`~/.gemini/settings.json`)
+### Gemini CLI (`~/.gemini/settings.json`) / Antigravity CLI (`~/.gemini/config/mcp_config.json`)
 
 ```json
 {

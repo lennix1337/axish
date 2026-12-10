@@ -141,17 +141,6 @@ pub struct SpawnedProcess {
     pub stderr: Option<File>,
 }
 
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-
 /// Resolves an executable on PATH while skipping any directory containing our own shim binary.
 pub fn resolve_real_binary(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH");
@@ -174,7 +163,7 @@ pub fn resolve_real_binary_with_path(name: &str, path_var: Option<&OsStr>) -> Op
     if candidate_path.components().count() > 1 {
         if let Ok(canon) = std::fs::canonicalize(candidate_path) {
             if !is_self_binary(&canon, self_exe.as_ref(), self_len) {
-                return Some(strip_verbatim_prefix(canon));
+                return Some(candidate_path.to_path_buf());
             }
         }
         return None;
@@ -217,11 +206,13 @@ pub fn resolve_real_binary_with_path(name: &str, path_var: Option<&OsStr>) -> Op
             };
             let full = dir.join(&file_name);
             if full.is_file() {
+                // Canonicalize only to detect our own binary. Return the PATH entry itself:
+                // multi-call binaries behind symlinks (rustup's cargo.exe -> rustup.exe)
+                // dispatch on argv[0] and must not see the link target's name.
                 if let Ok(canon) = std::fs::canonicalize(&full) {
                     if is_self_binary(&canon, self_exe.as_ref(), self_len) {
                         continue;
                     }
-                    return Some(strip_verbatim_prefix(canon));
                 }
                 return Some(full);
             }
@@ -707,16 +698,32 @@ mod tests {
         let resolved =
             resolve_real_binary_with_path("cmd", Some(&joined)).expect("real cmd.exe resolved");
         let _ = std::fs::remove_dir_all(&shim_dir);
-        assert_ne!(
-            resolved.parent().map(|p| p.to_path_buf()),
-            Some(strip_verbatim_prefix(
-                std::fs::canonicalize(&shim_dir).unwrap_or(shim_dir)
-            ))
-        );
+        assert_ne!(resolved.parent(), Some(shim_dir.as_path()));
         assert!(resolved
             .to_string_lossy()
             .to_ascii_lowercase()
             .ends_with("cmd.exe"));
+    }
+
+    #[test]
+    fn keeps_symlink_name_for_argv0_dispatching_binaries() {
+        // rustup installs cargo.exe as a symlink to rustup.exe; following the link would run rustup.
+        let dir = std::env::temp_dir().join(format!("axish-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = resolve_real_binary("cmd").expect("cmd.exe found");
+        let link = dir.join("axishlinktool.exe");
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: symlink creation needs Developer Mode or admin");
+            return;
+        }
+        let resolved = resolve_real_binary_with_path("axishlinktool", Some(dir.as_os_str()))
+            .expect("symlink resolved");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(resolved
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&link.to_string_lossy()));
     }
 
     #[test]
