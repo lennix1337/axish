@@ -459,6 +459,10 @@ fn handle_install_cmd(args: &[String]) -> ExitCode {
                 with_hooks = true;
                 with_shims = true;
             }
+            "-h" | "--help" => {
+                println!("axish install [target_dir] [--hooks] [--shims] [--all]");
+                return ExitCode::SUCCESS;
+            }
             s if s.starts_with('-') => {
                 eprintln!("[AXI: usage] axish install [target_dir] [--hooks] [--shims] [--all]");
                 return ExitCode::from(2);

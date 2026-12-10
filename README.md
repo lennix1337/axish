@@ -195,7 +195,24 @@ axish install --shims   # or: axish shim install
 
 # Optional: install Claude Code PreToolUse hook (routes Bash tool calls through axish -c)
 axish install --hooks
+
+# Remove the hook again (keeps every other hook and setting)
+axish hook uninstall
 ```
+
+### Claude Code hook: what it routes
+
+The hook rewrites a `Bash` tool call to `axish -c` only when axish runs it like Git Bash and gains time:
+
+- Every segment (`&&`, `||`, `|`, `;`) starts with `rg`, `cat`, `head`, `tail`, `ls`, `wc`, `fd`, `echo`, `python`, `python3` or `py`.
+- No construct that only Git Bash runs correctly: `cd`, `VAR=x cmd`, loops, heredocs, `[[ ]]`, `$((..))`, `$$`, `$!`, `$#`, `$@`, `$*`, `/tmp/`, `/dev/` other than `/dev/null`, unquoted `**`, `--opt=/c/x`.
+- Not a background command (`run_in_background`).
+
+Everything else runs in Git Bash unchanged. The `cd` rule also keeps the Bash tool's working directory between calls.
+
+The evaluator handles the Git Bash habits that agents write: `$?`, `2>/dev/null` (also in the pwsh fallback), MSYS drive paths (`/c/Users` → `C:/Users`), and unquoted globs (`*.md`, `src/?.rs`, `[ab].txt`, with bash order and no-match behavior). `cd` and `pwd` print plain paths, without the `\\?\` prefix.
+
+`install --hooks` and `hook uninstall` keep the key order of `~/.claude/settings.json` and write it atomically.
 
 ---
 
