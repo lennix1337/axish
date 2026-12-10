@@ -1055,9 +1055,13 @@ mod tests {
         let out = run(&format!("cd {msys} && pwd"), Path::new("."));
         let pwd = String::from_utf8_lossy(&out.stdout).trim().to_string();
         assert!(!pwd.starts_with(r"\\?\"), "verbatim prefix in pwd: {pwd}");
+        // `cd` canonicalizes, so compare with the canonical temp dir: CI runners give TEMP as an
+        // 8.3 short path (RUNNER~1) and TEMP can also be a junction.
+        let expected = strip_verbatim(fs::canonicalize(&tmp).unwrap());
         assert_eq!(
             pwd.trim_end_matches('\\').to_ascii_lowercase(),
-            tmp.to_string_lossy()
+            expected
+                .to_string_lossy()
                 .trim_end_matches('\\')
                 .to_ascii_lowercase()
         );
