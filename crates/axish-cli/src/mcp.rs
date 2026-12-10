@@ -715,7 +715,7 @@ mod tests {
         let input = call(
             1,
             "exec",
-            json!({"command": "cmd /c \"echo boom & exit 3\""}),
+            json!({"command": "python -c \"import sys; print('boom'); sys.exit(3)\""}),
         ) + &call(
             2,
             "exec",

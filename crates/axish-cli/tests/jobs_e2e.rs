@@ -217,7 +217,7 @@ fn job_that_exits_reports_exit_code_and_trailing_ampersand_starts_job() {
     let mut mcp = sb.mcp();
     let (done, _) = mcp.call(
         "exec",
-        json!({"command": "cmd /c \"echo bye & exit 7\"", "background": true, "wait_ms": 10000}),
+        json!({"command": "python -c \"import sys; print('bye'); sys.exit(7)\"", "background": true, "wait_ms": 10000}),
     );
     assert!(done.contains("· exited 7 ·"), "{done}");
     assert!(done.contains("bye"), "{done}");

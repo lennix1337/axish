@@ -41,6 +41,8 @@ struct ShellEnv {
     fallback_used: bool,
     timed_out: bool,
     cancelled: bool,
+    /// Exit code of the last finished command, read by `$?`.
+    last_exit: i32,
 }
 
 impl ShellEnv {
@@ -113,6 +115,7 @@ pub fn eval_posix_command(
         fallback_used: false,
         timed_out: false,
         cancelled: false,
+        last_exit: 0,
     };
 
     let (code, stdout, stderr) = eval_list(&list, &mut ctx, None);
@@ -153,6 +156,8 @@ fn run_pwsh_fallback(
     };
 
     // Redirected pwsh writes in the OEM code page by default; force UTF-8 for the AXI layer.
+    // Agents write bash redirections (`2>/dev/null`) out of habit; pwsh spells the sink `$null`.
+    let command = command.replace("/dev/null", "$null");
     let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}");
     let args: Vec<String> = [
         "-NoLogo",
@@ -355,6 +360,7 @@ fn eval_pipeline(
     if pipeline.negated {
         last_code = if last_code == 0 { 1 } else { 0 };
     }
+    ctx.last_exit = last_code;
     (last_code, cur_stdin, all_stderr)
 }
 
@@ -416,6 +422,7 @@ fn eval_command(
                 fallback_used: false,
                 timed_out: false,
                 cancelled: false,
+                last_exit: ctx.last_exit,
             };
             let res = eval_list(list, &mut sub_ctx, effective_stdin.as_deref());
             ctx.routes.extend(sub_ctx.routes);
@@ -469,6 +476,7 @@ fn eval_command(
         }
     }
 
+    ctx.last_exit = code;
     (code, stdout, stderr)
 }
 
@@ -505,7 +513,15 @@ fn eval_simple_command(
 
     let mut words = Vec::new();
     for w in &simple.args {
-        words.extend(expand_word(w, ctx));
+        let globbing = has_unquoted_glob(w.parts());
+        for word in expand_word(w, ctx) {
+            let word = msys_to_windows(&word);
+            if globbing {
+                words.extend(expand_glob(&ctx.cwd, &word));
+            } else {
+                words.push(word);
+            }
+        }
     }
     if words.is_empty() {
         return (0, Vec::new(), Vec::new());
@@ -533,7 +549,7 @@ fn eval_simple_command(
             };
             match fs::canonicalize(&dir) {
                 Ok(canon) if canon.is_dir() => {
-                    ctx.cwd = canon;
+                    ctx.cwd = strip_verbatim(canon);
                     (0, Vec::new(), Vec::new())
                 }
                 Ok(_) => (
@@ -669,8 +685,78 @@ fn normalize_program_path(cmd: &str) -> String {
     }
 }
 
+/// Converts Git Bash (MSYS) paths to Windows paths, as Git Bash does for the arguments of
+/// Windows programs: `/dev/null` becomes `NUL` and `/c/Users` becomes `C:/Users`.
+fn msys_to_windows(word: &str) -> String {
+    if word == "/dev/null" {
+        return "NUL".to_string();
+    }
+    let b = word.as_bytes();
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
+    {
+        let drive = (b[1] as char).to_ascii_uppercase();
+        return format!("{drive}:{}", if b.len() == 2 { "/" } else { &word[2..] });
+    }
+    word.to_string()
+}
+
+/// Bash expands only glob characters outside quotes: `ls *.md` globs, `rg 'a.*b'` does not.
+fn has_unquoted_glob(parts: &[WordPart]) -> bool {
+    parts
+        .iter()
+        .any(|p| matches!(p, WordPart::Text(t) if t.contains(['*', '?', '['])))
+}
+
+/// Expands a glob like bash: sorted matches, paths relative to `cwd` when the pattern is,
+/// hidden files only when the pattern names the dot, and the literal word when nothing matches.
+fn expand_glob(cwd: &Path, pattern: &str) -> Vec<String> {
+    let absolute = Path::new(pattern).is_absolute();
+    let full = if absolute {
+        pattern.to_string()
+    } else {
+        format!(
+            "{}/{}",
+            glob::Pattern::escape(&cwd.to_string_lossy()),
+            pattern.trim_start_matches("./")
+        )
+    };
+    let options = glob::MatchOptions {
+        case_sensitive: false,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    };
+    let Ok(paths) = glob::glob_with(&full, options) else {
+        return vec![pattern.to_string()];
+    };
+    let prefix = if pattern.starts_with("./") { "./" } else { "" };
+    let mut matches: Vec<String> = paths
+        .filter_map(Result::ok)
+        .map(|p| {
+            let shown = if absolute {
+                p
+            } else {
+                p.strip_prefix(cwd).map(Path::to_path_buf).unwrap_or(p)
+            };
+            format!("{prefix}{}", shown.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+    if matches.is_empty() {
+        return vec![pattern.to_string()];
+    }
+    matches.sort();
+    matches
+}
+
+/// `fs::canonicalize` returns verbatim paths (`\\?\C:\x`); keep the plain form for `pwd`.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 fn resolve_shell_path(cwd: &Path, raw: &str) -> PathBuf {
-    let win = raw.replace('/', "\\");
+    let win = msys_to_windows(raw).replace('/', "\\");
     let p = Path::new(&win);
     if p.is_absolute() {
         p.to_path_buf()
@@ -692,6 +778,7 @@ fn expand_word_parts(parts: &[WordPart], ctx: &mut ShellEnv) -> Vec<String> {
     for part in parts {
         let pieces: Vec<String> = match part {
             WordPart::Text(t) => vec![t.clone()],
+            WordPart::Variable(name) if name == "?" => vec![ctx.last_exit.to_string()],
             WordPart::Variable(name) => {
                 vec![ctx.vars.get(name).cloned().unwrap_or_default()]
             }
@@ -832,6 +919,7 @@ fn plan_direct(
         fallback_used: false,
         timed_out: false,
         cancelled: false,
+        last_exit: 0,
     };
     let (last, prefix) = steps.split_last()?;
     for step in prefix {
@@ -895,5 +983,83 @@ fn single_simple_command(p: &Pipeline) -> Option<&SimpleCommand> {
     match &cmd.inner {
         CommandInner::Simple(simple) => Some(simple),
         CommandInner::Subshell(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(command: &str, cwd: &Path) -> ShellExecOutput {
+        let vars: BTreeMap<String, String> = std::env::vars().collect();
+        eval_posix_command(command, cwd, vars, Duration::from_secs(30), None, None)
+    }
+
+    #[test]
+    fn msys_paths_become_windows_paths() {
+        assert_eq!(msys_to_windows("/dev/null"), "NUL");
+        assert_eq!(msys_to_windows("/c/Users/me"), "C:/Users/me");
+        assert_eq!(msys_to_windows("/d"), "D:/");
+        assert_eq!(msys_to_windows("C:/x"), "C:/x");
+        assert_eq!(msys_to_windows("/usr/bin"), "/usr/bin");
+        assert_eq!(msys_to_windows("src/a/b"), "src/a/b");
+    }
+
+    #[test]
+    fn unquoted_globs_expand_like_bash() {
+        let dir = std::env::temp_dir().join(format!("axish-glob-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for f in ["b.md", "a.md", "c.txt", ".hidden.md", "sub/d.md"] {
+            fs::write(dir.join(f), "x").unwrap();
+        }
+        let stdout = |cmd: &str| {
+            String::from_utf8_lossy(&run(cmd, &dir).stdout)
+                .trim()
+                .to_string()
+        };
+        assert_eq!(stdout("echo *.md"), "a.md b.md");
+        assert_eq!(stdout("echo ./?.txt"), "./c.txt");
+        assert_eq!(stdout("echo sub/*.md"), "sub/d.md");
+        assert_eq!(stdout("echo '*.md' \"*.md\""), "*.md *.md");
+        assert_eq!(stdout("echo *.none"), "*.none");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_status_is_readable_with_dollar_question() {
+        let tmp = std::env::temp_dir();
+        let out = run("ls axish-missing-file 2>NUL; echo \"st=$?\"", &tmp);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "st=1");
+        let out = run("echo ok >NUL && echo \"st=$?\"", &tmp);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "st=0");
+    }
+
+    #[test]
+    fn dev_null_and_drive_paths_work_like_git_bash() {
+        let tmp = std::env::temp_dir();
+        let out = run(
+            "echo hidden > /dev/null && ls axish-missing 2>/dev/null; echo done",
+            &tmp,
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let tmp_str = tmp.to_string_lossy().replace('\\', "/");
+        let (drive, rest) = tmp_str.split_once(':').unwrap();
+        let msys = format!("/{}{rest}", drive.to_ascii_lowercase());
+        let out = run(&format!("cd {msys} && pwd"), Path::new("."));
+        let pwd = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(!pwd.starts_with(r"\\?\"), "verbatim prefix in pwd: {pwd}");
+        assert_eq!(
+            pwd.trim_end_matches('\\').to_ascii_lowercase(),
+            tmp.to_string_lossy()
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        );
     }
 }
