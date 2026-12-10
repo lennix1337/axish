@@ -583,6 +583,28 @@ mod tests {
         assert_eq!(unset, vec!["REMOVE_ME".to_string()]);
     }
 
+    /// Waits for the pool to warm one worker. On failure, spawns one directly so the panic shows
+    /// why: the pool drops spawn errors on purpose.
+    fn wait_warm(pool: &PythonPool, key: &EnvKey) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.warm_count(key) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if pool.warm_count(key) == 0 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (k, script) = (key.clone(), pool.inner.worker_script.clone());
+            thread::spawn(move || {
+                let _ = tx.send(spawn_warm_worker(&k, &script).map(|_| ()));
+            });
+            let why = match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Ok(())) => "direct spawn worked".to_string(),
+                Ok(Err(e)) => format!("direct spawn failed: {e}"),
+                Err(_) => "direct spawn hung waiting for the ready line".to_string(),
+            };
+            panic!("worker did not warm up in time ({key:?}): {why}");
+        }
+    }
+
     #[test]
     fn warm_worker_captures_fd1_subprocess_output_and_applies_env_delta() {
         let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool init");
@@ -593,11 +615,7 @@ mod tests {
         let key = EnvKey::resolve(&env).expect("python resolved");
         pool.ensure_replenished(key.clone());
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while pool.warm_count(&key) == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(pool.warm_count(&key) > 0, "worker did not warm up in time");
+        wait_warm(&pool, &key);
 
         let job = PythonJob::Code {
             code: "import os, subprocess; print(os.environ.get('AXISH_DELTA_TEST'), flush=True); subprocess.run(['cmd', '/c', 'echo subproc_fd1'], check=True)".into(),
@@ -630,10 +648,7 @@ mod tests {
         let key = EnvKey::resolve(&env).expect("python resolved");
         pool.ensure_replenished(key.clone());
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while pool.warm_count(&key) == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
+        wait_warm(&pool, &key);
         assert_eq!(pool.warm_count(&key), 1);
 
         let shrink_deadline = Instant::now() + Duration::from_secs(3);
