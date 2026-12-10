@@ -38,3 +38,21 @@ pub fn try_run_builtin(
         _ => BuiltinOutcome::Fallback,
     }
 }
+
+/// Regex line filter shared by `read_log` and background-job readiness checks.
+pub struct LineMatcher(grep_regex::RegexMatcher);
+
+impl LineMatcher {
+    pub fn new(pattern: &str, ignore_case: bool) -> Result<Self, String> {
+        grep_regex::RegexMatcherBuilder::new()
+            .case_insensitive(ignore_case)
+            .build(pattern)
+            .map(Self)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn is_match(&self, line: &str) -> bool {
+        use grep_matcher::Matcher;
+        self.0.is_match(line.as_bytes()).unwrap_or(false)
+    }
+}

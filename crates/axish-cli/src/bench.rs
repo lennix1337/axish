@@ -153,6 +153,8 @@ pub fn run_bench(args: &[String]) -> ExitCode {
                 env: env_map.clone(),
                 timeout_ms: 10_000,
                 raw_output: false,
+                request_key: None,
+                owner_pid: None,
             };
             let resp =
                 send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;

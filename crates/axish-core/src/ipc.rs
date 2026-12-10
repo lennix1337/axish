@@ -34,7 +34,40 @@ pub enum DaemonRequest {
         env: BTreeMap<String, String>,
         timeout_ms: u64,
         raw_output: bool,
+        /// Client-chosen key that a later `Cancel` uses to stop this command.
+        #[serde(default)]
+        request_key: Option<String>,
+        /// Owner of a job started by a trailing `&` (see `JobStart::owner_pid`).
+        #[serde(default)]
+        owner_pid: Option<u32>,
     },
+    /// Stops the in-flight `ExecShell` registered under `request_key` and kills its process trees.
+    Cancel {
+        request_key: String,
+    },
+    /// Starts a background job and waits up to `wait_ms` for `wait_for` (regex) or job exit.
+    JobStart {
+        command: String,
+        cwd: String,
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        wait_for: Option<String>,
+        wait_ms: u64,
+        /// The job ends when this process exits (an `axish --mcp` session); `None` keeps it.
+        #[serde(default)]
+        owner_pid: Option<u32>,
+    },
+    JobOutput {
+        id: String,
+        #[serde(default)]
+        since_line: Option<usize>,
+        #[serde(default)]
+        tail: Option<usize>,
+    },
+    JobKill {
+        id: String,
+    },
+    JobList,
     ExecRg {
         args: Vec<String>,
         cwd: String,
@@ -56,6 +89,8 @@ pub struct DaemonResponse {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub route: String,
     pub duration_ms: u64,
     pub bytes_saved: u64,
@@ -65,12 +100,21 @@ pub struct DaemonResponse {
 }
 
 impl DaemonResponse {
+    pub fn error_msg(route: &str, stderr: String) -> Self {
+        Self {
+            exit_code: 1,
+            stderr,
+            ..Self::ok_msg(route, String::new())
+        }
+    }
+
     pub fn ok_msg(route: &str, stdout: String) -> Self {
         Self {
             exit_code: 0,
             stdout,
             stderr: String::new(),
             timed_out: false,
+            cancelled: false,
             route: route.to_string(),
             duration_ms: 0,
             bytes_saved: 0,
@@ -85,6 +129,7 @@ impl DaemonResponse {
             stdout: String::new(),
             stderr: String::new(),
             timed_out: false,
+            cancelled: false,
             route: "version-mismatch".to_string(),
             duration_ms: 0,
             bytes_saved: 0,

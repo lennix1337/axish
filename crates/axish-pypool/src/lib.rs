@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -121,6 +122,7 @@ pub struct PyExecResult {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub duration_ms: u128,
 }
 
@@ -320,6 +322,7 @@ impl PythonPool {
         env: &BTreeMap<String, String>,
         stdin_data: Option<&[u8]>,
         timeout: Duration,
+        cancel: Option<&AtomicBool>,
     ) -> Option<PyExecResult> {
         *self.inner.last_used.lock().unwrap() = Instant::now();
         let key = EnvKey::resolve(env)?;
@@ -369,7 +372,32 @@ impl PythonPool {
             let _ = tx.send((res, line));
         });
 
-        let result = match rx.recv_timeout(timeout) {
+        // Wait in short slices so a cancel request kills the worker tree promptly.
+        let deadline = start + timeout;
+        let received = loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            }
+            let slice = (deadline - now).min(Duration::from_millis(20));
+            match rx.recv_timeout(slice) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        let _ = job_guard.terminate_tree(130);
+                        return Some(PyExecResult {
+                            exit_code: 130,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            timed_out: false,
+                            cancelled: true,
+                            duration_ms: start.elapsed().as_millis(),
+                        });
+                    }
+                }
+                other => break other,
+            }
+        };
+        let result = match received {
             Ok((Ok(n), line)) if n > 0 => {
                 let parsed: WorkerResponse = serde_json::from_str(line.trim()).ok()?;
                 Some(PyExecResult {
@@ -377,6 +405,7 @@ impl PythonPool {
                     stdout: parsed.stdout,
                     stderr: parsed.stderr,
                     timed_out: false,
+                    cancelled: false,
                     duration_ms: start.elapsed().as_millis(),
                 })
             }
@@ -387,6 +416,7 @@ impl PythonPool {
                     stdout: String::new(),
                     stderr: String::new(),
                     timed_out: true,
+                    cancelled: false,
                     duration_ms: start.elapsed().as_millis(),
                 })
             }
@@ -574,7 +604,14 @@ mod tests {
             argv: vec!["-c".into()],
         };
         let res = pool
-            .try_execute(&job, Path::new("."), &env, None, Duration::from_secs(5))
+            .try_execute(
+                &job,
+                Path::new("."),
+                &env,
+                None,
+                Duration::from_secs(5),
+                None,
+            )
             .expect("executed in warm worker");
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
         assert!(res.stdout.contains("delta_ok"), "stdout: {:?}", res.stdout);

@@ -1,24 +1,45 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::thread;
 
+use axish_builtins::LineMatcher;
 use axish_core::axi::{read_log_range, AxiPolicy};
 use axish_core::ipc::{pipe_name, DaemonRequest, DaemonResponse, BUILD_ID};
-use axish_daemon::{current_cwd_string, current_env_map, send_or_autostart, send_rpc_on_conn};
+use axish_daemon::{
+    current_cwd_string, current_env_map, send_or_autostart, send_rpc_on_conn, DEFAULT_JOB_WAIT_MS,
+};
 use axish_win32::pipe::connect_pipe_client;
 use serde_json::{json, Value};
 
+/// MCP protocol revisions this server speaks, newest first.
+const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Default wait after a background start when `wait_for` is given.
+const DEFAULT_READY_WAIT_MS: u64 = 30_000;
+/// Most matching lines `read_log` returns for a `pattern` query.
+const MAX_PATTERN_MATCHES: usize = 200;
+
+const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell for agents. \
+Use `exec` for commands (POSIX-lite or PowerShell) and `search` for code search. \
+Independent calls run in parallel. Long output is truncated with a run_id: read more with \
+`read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
+For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex), \
+then `job` to read output or kill it.";
+
 pub fn run_mcp_server() -> io::Result<()> {
     let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    let mut client = PipeRpcClient::new(pipe_name(), true);
-    run_mcp_loop(stdin.lock(), &mut out, &mut client)
+    let client = PipeRpcClient::new(pipe_name(), true);
+    run_mcp_loop(stdin.lock(), io::stdout(), &client)
 }
 
+/// Daemon client shared by concurrent tool calls: each call borrows an idle pipe connection
+/// (or opens one) and returns it afterwards.
 pub struct PipeRpcClient {
     pipe: String,
     allow_autostart: bool,
-    conn: Option<File>,
+    idle: Mutex<Vec<File>>,
 }
 
 impl PipeRpcClient {
@@ -26,284 +47,527 @@ impl PipeRpcClient {
         Self {
             pipe,
             allow_autostart,
-            conn: None,
+            idle: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn send(&mut self, req: &DaemonRequest) -> io::Result<DaemonResponse> {
-        if let Some(ref mut file) = self.conn {
-            if let Ok(resp) = send_rpc_on_conn(file, BUILD_ID, req) {
+    pub fn send(&self, req: &DaemonRequest) -> io::Result<DaemonResponse> {
+        loop {
+            let Some(mut conn) = self.idle.lock().unwrap().pop() else {
+                break;
+            };
+            if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, req) {
                 if resp.route != "version-mismatch" && resp.build_id == BUILD_ID {
+                    self.idle.lock().unwrap().push(conn);
                     return Ok(resp);
                 }
             }
-            self.conn = None;
+            // Broken or stale-daemon connection: drop it and try the next one.
         }
 
         if self.allow_autostart {
             let resp = send_or_autostart(req)?;
-            if let Ok(file) = connect_pipe_client(&self.pipe, 200) {
-                self.conn = Some(file);
+            if let Ok(conn) = connect_pipe_client(&self.pipe, 200) {
+                self.idle.lock().unwrap().push(conn);
             }
             return Ok(resp);
         }
 
-        let mut file = connect_pipe_client(&self.pipe, 1000)?;
-        let resp = send_rpc_on_conn(&mut file, BUILD_ID, req)?;
-        self.conn = Some(file);
+        let mut conn = connect_pipe_client(&self.pipe, 1000)?;
+        let resp = send_rpc_on_conn(&mut conn, BUILD_ID, req)?;
+        self.idle.lock().unwrap().push(conn);
         Ok(resp)
     }
 }
 
-pub fn run_mcp_loop<R: BufRead, W: Write>(
+/// A `tools/call` still running, keyed by its JSON-RPC id.
+struct Inflight {
+    request_key: String,
+    cancelled: bool,
+}
+
+/// Reads JSON-RPC lines and answers them. `tools/call` requests run on their own threads, so
+/// parallel calls from the client run in parallel and `notifications/cancelled` can stop one.
+/// Returns after stdin closes and every in-flight call has answered.
+pub fn run_mcp_loop<R: BufRead, W: Write + Send>(
     reader: R,
-    out: &mut W,
-    client: &mut PipeRpcClient,
+    out: W,
+    client: &PipeRpcClient,
 ) -> io::Result<()> {
     let policy = AxiPolicy::default();
+    let out = Mutex::new(out);
+    let inflight: Mutex<HashMap<String, Inflight>> = Mutex::new(HashMap::new());
+    let seq = AtomicU64::new(1);
 
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                });
-                writeln!(out, "{err}")?;
-                out.flush()?;
+    thread::scope(|scope| -> io::Result<()> {
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-        };
 
-        let id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-
-        if id.is_none() || method.starts_with("notifications/") {
-            continue;
-        }
-        let req_id = id.unwrap();
-
-        let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "axish", "version": env!("CARGO_PKG_VERSION") }
+            let msg: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_message(
+                        &out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                        }),
+                    )?;
+                    continue;
                 }
-            }),
-            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "tools": [
-                        {
-                            "name": "exec",
-                            "description": "Fast Windows shell. Accepts POSIX-lite (&&, ||, |, redirects, $VAR) or PowerShell (cmdlets/loops run via real pwsh). In-process rg/coreutils, warm Python pool, Job Object kill-tree. Auto-truncates to axish log.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "command": { "type": "string" },
-                                    "cwd": { "type": "string" },
-                                    "timeout_ms": { "type": "integer" },
-                                    "raw": { "type": "boolean" }
-                                },
-                                "required": ["command"]
-                            }
-                        },
-                        {
-                            "name": "search",
-                            "description": "Fast in-process Ripgrep search (.gitignore + UTF-8) with AXI truncation to axish log.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "pattern": { "type": "string" },
-                                    "path": { "type": "string" },
-                                    "glob": { "type": "string" },
-                                    "type": { "type": "string" },
-                                    "ignore_case": { "type": "boolean" },
-                                    "context": { "type": "integer" },
-                                    "max_count": { "type": "integer" },
-                                    "files_only": { "type": "boolean" }
-                                },
-                                "required": ["pattern"]
-                            }
-                        },
-                        {
-                            "name": "read_log",
-                            "description": "Read truncated output slice from axish log by run_id.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "run_id": { "type": "string" },
-                                    "start_line": { "type": "integer" },
-                                    "end_line": { "type": "integer" }
-                                },
-                                "required": ["run_id"]
-                            }
-                        }
-                    ]
+            };
+
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            if method == "notifications/cancelled" {
+                if let Some(target) = params.get("requestId") {
+                    cancel_call(client, &inflight, &target.to_string());
                 }
-            }),
-            "tools/call" => {
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let result = dispatch_tool(client, &policy, name, &args);
-                json!({ "jsonrpc": "2.0", "id": req_id, "result": result })
+                continue;
             }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
+            let Some(req_id) = msg.get("id").cloned() else {
+                continue;
+            };
+            if method.starts_with("notifications/") {
+                continue;
+            }
+
+            if method == "tools/call" {
+                let id_key = req_id.to_string();
+                let request_key = format!(
+                    "mcp-{}-{}",
+                    std::process::id(),
+                    seq.fetch_add(1, Ordering::Relaxed)
+                );
+                inflight.lock().unwrap().insert(
+                    id_key.clone(),
+                    Inflight {
+                        request_key: request_key.clone(),
+                        cancelled: false,
+                    },
+                );
+                let (out, inflight, policy) = (&out, &inflight, &policy);
+                scope.spawn(move || {
+                    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let result = dispatch_tool(client, policy, name, &args, &request_key);
+                    let cancelled = inflight
+                        .lock()
+                        .unwrap()
+                        .remove(&id_key)
+                        .is_some_and(|c| c.cancelled);
+                    // A cancelled request gets no response (MCP cancellation rules).
+                    if !cancelled {
+                        let _ = write_message(
+                            out,
+                            &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+                        );
+                    }
+                });
+                continue;
+            }
+
+            let response = match method {
+                "initialize" => {
+                    let requested = params
+                        .get("protocolVersion")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let version = SUPPORTED_PROTOCOLS
+                        .iter()
+                        .find(|v| **v == requested)
+                        .unwrap_or(&SUPPORTED_PROTOCOLS[0]);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": version,
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "axish", "version": env!("CARGO_PKG_VERSION") },
+                            "instructions": SERVER_INSTRUCTIONS
+                        }
+                    })
+                }
+                "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+                "tools/list" => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "tools": tool_definitions() }
+                }),
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                }),
+            };
+            write_message(&out, &response)?;
+        }
+        Ok(())
+    })
+}
+
+fn write_message<W: Write>(out: &Mutex<W>, msg: &Value) -> io::Result<()> {
+    let mut w = out.lock().unwrap();
+    writeln!(w, "{msg}")?;
+    w.flush()
+}
+
+fn cancel_call(client: &PipeRpcClient, inflight: &Mutex<HashMap<String, Inflight>>, id: &str) {
+    let key = {
+        let mut map = inflight.lock().unwrap();
+        let Some(call) = map.get_mut(id) else {
+            return;
         };
+        call.cancelled = true;
+        call.request_key.clone()
+    };
+    let _ = client.send(&DaemonRequest::Cancel { request_key: key });
+}
 
-        writeln!(out, "{response}")?;
-        out.flush()?;
-    }
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "exec",
+            "title": "Run shell command",
+            "description": "Run a command on Windows. Accepts POSIX-lite (&&, ||, |, redirects, $VAR, cd, export) or PowerShell (cmdlets, loops run via real pwsh). In-process rg and coreutils, warm Python pool, whole process tree killed on timeout or cancel. Output is ANSI-stripped and truncated with a run_id for read_log. Non-zero exit codes are reported as [AXI: exit N]. Set background=true for dev servers and watchers (or end the command with &).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Command line to run." },
+                    "cwd": { "type": "string", "description": "Working directory. Default: the MCP server's directory." },
+                    "timeout_ms": { "type": "integer", "description": "Total time budget for the whole command line. Default: AXISH_TIMEOUT_MS or 120000." },
+                    "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
+                    "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
+                    "wait_for": { "type": "string", "description": "With background: regex that marks the job as ready (e.g. \"Local:|listening on\"). Returns as soon as a line matches." },
+                    "wait_ms": { "type": "integer", "description": "With background: how long to wait for wait_for or early exit. Default: 30000 with wait_for, else 2000." },
+                    "persist": { "type": "boolean", "description": "With background: keep the job running after this agent session ends. Default: the job stops with the session." }
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "search",
+            "title": "Search code (ripgrep)",
+            "description": "In-process ripgrep: respects .gitignore, prints path:line:text. Large results are grouped by file with a run_id for read_log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Regex (or literal text with fixed_strings)." },
+                    "path": { "type": "string", "description": "File or directory to search. Default: cwd." },
+                    "cwd": { "type": "string", "description": "Base directory for relative paths. Default: the MCP server's directory." },
+                    "glob": { "type": "string", "description": "Include glob, e.g. \"*.rs\" or \"!target/**\"." },
+                    "type": { "type": "string", "description": "ripgrep file type, e.g. rust, ts, py." },
+                    "fixed_strings": { "type": "boolean", "description": "Treat pattern as literal text." },
+                    "ignore_case": { "type": "boolean" },
+                    "context": { "type": "integer", "description": "Lines of context around each match." },
+                    "max_count": { "type": "integer", "description": "Max matches per file." },
+                    "files_only": { "type": "boolean", "description": "Print only matching file paths." }
+                },
+                "required": ["pattern"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "read_log",
+            "title": "Read truncated output",
+            "description": "Read the full output of a truncated command by run_id: a line range, or every line matching `pattern` (regex) with its line number.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "start_line": { "type": "integer", "description": "First line (1-based). Default 1." },
+                    "end_line": { "type": "integer", "description": "Last line. Default start_line + 199." },
+                    "pattern": { "type": "string", "description": "Regex: return only matching lines (max 200)." },
+                    "ignore_case": { "type": "boolean" }
+                },
+                "required": ["run_id"]
+            },
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "job",
+            "title": "Manage background jobs",
+            "description": "Background jobs started by exec background=true. action=list shows all jobs; action=output returns new lines after since_line (or the last `tail` lines); action=kill stops the job and its whole process tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "output", "kill"] },
+                    "id": { "type": "string", "description": "Job id, e.g. j1." },
+                    "since_line": { "type": "integer", "description": "For output: return lines after this line number." },
+                    "tail": { "type": "integer", "description": "For output: number of last lines. Default 40." }
+                },
+                "required": ["action"]
+            }
+        }
+    ])
+}
 
-    Ok(())
+/// Jobs end with this MCP session (this process) unless the caller asks to `persist`.
+fn session_owner(args: &Value) -> Option<u32> {
+    (!bool_arg(args, "persist")).then(std::process::id)
+}
+
+fn default_timeout_ms() -> u64 {
+    std::env::var("AXISH_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120_000)
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+fn bool_arg(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn u64_arg(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(Value::as_u64)
 }
 
 fn dispatch_tool(
-    client: &mut PipeRpcClient,
+    client: &PipeRpcClient,
     policy: &AxiPolicy,
     name: &str,
     args: &Value,
+    request_key: &str,
 ) -> Value {
     match name {
-        "exec" => {
-            let Some(command) = args.get("command").and_then(Value::as_str) else {
-                return tool_error("missing required argument: command");
-            };
-            let cwd = args
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(current_cwd_string);
-            let timeout_ms = args
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(120_000);
-            let raw_output = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
-
-            let resp = match client.send(&DaemonRequest::ExecShell {
-                command: command.to_string(),
-                cwd,
-                env: current_env_map(),
-                timeout_ms,
-                raw_output,
-            }) {
-                Ok(r) => r,
-                Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
-            };
-
-            let mut text = String::new();
-            if !resp.stdout.is_empty() {
-                text.push_str(&resp.stdout);
-            }
-            if !resp.stderr.is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&resp.stderr);
-            }
-            if resp.timed_out {
-                text.push_str(&format!("\n[AXI: timeout after {}ms]", resp.duration_ms));
-            }
-            if text.is_empty() {
-                text = format!("exit_code={} route={}", resp.exit_code, resp.route);
-            }
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "isError": resp.exit_code != 0
-            })
-        }
-        "search" => {
-            let mut rg_args = vec!["-n".to_string()];
-            if args.get("ignore_case").and_then(Value::as_bool) == Some(true) {
-                rg_args.push("-i".to_string());
-            }
-            if args.get("files_only").and_then(Value::as_bool) == Some(true) {
-                rg_args.push("-l".to_string());
-            }
-            if let Some(c) = args.get("context").and_then(Value::as_u64) {
-                rg_args.push("-C".to_string());
-                rg_args.push(c.to_string());
-            }
-            if let Some(m) = args.get("max_count").and_then(Value::as_u64) {
-                rg_args.push("-m".to_string());
-                rg_args.push(m.to_string());
-            }
-            if let Some(g) = args.get("glob").and_then(Value::as_str) {
-                rg_args.push("-g".to_string());
-                rg_args.push(g.to_string());
-            }
-            if let Some(t) = args.get("type").and_then(Value::as_str) {
-                rg_args.push("-t".to_string());
-                rg_args.push(t.to_string());
-            }
-            let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
-                return tool_error("missing required argument: pattern");
-            };
-            rg_args.push(pattern.to_string());
-            if let Some(path) = args.get("path").and_then(Value::as_str) {
-                rg_args.push(path.to_string());
-            }
-
-            let resp = match client.send(&DaemonRequest::ExecRg {
-                args: rg_args,
-                cwd: current_cwd_string(),
-                raw_output: false,
-            }) {
-                Ok(r) => r,
-                Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
-            };
-            let text = if resp.stdout.is_empty() && resp.exit_code == 1 {
-                "(no matches)".to_string()
-            } else if resp.stderr.is_empty() {
-                resp.stdout
-            } else {
-                format!("{}{}", resp.stdout, resp.stderr)
-            };
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "isError": resp.exit_code > 1
-            })
-        }
-        "read_log" => {
-            let Some(run_id) = args.get("run_id").and_then(Value::as_str) else {
-                return tool_error("missing required argument: run_id");
-            };
-            let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1) as usize;
-            let end = args
-                .get("end_line")
-                .and_then(Value::as_u64)
-                .unwrap_or((start + 199) as u64) as usize;
-
-            match read_log_range(&policy.log_dir, run_id, start, end) {
-                Ok(text) => json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": false
-                }),
-                Err(e) => tool_error(&format!("read_log failed: {e}")),
-            }
-        }
+        "exec" => exec_tool(client, args, request_key),
+        "search" => search_tool(client, args),
+        "read_log" => read_log_tool(policy, args),
+        "job" => job_tool(client, args),
         _ => tool_error(&format!("unknown tool: {name}")),
+    }
+}
+
+fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
+    let Some(command) = str_arg(args, "command") else {
+        return tool_error("missing required argument: command");
+    };
+    let cwd = str_arg(args, "cwd")
+        .map(str::to_string)
+        .unwrap_or_else(current_cwd_string);
+
+    if bool_arg(args, "background") {
+        let wait_for = str_arg(args, "wait_for").map(str::to_string);
+        let default_wait = if wait_for.is_some() {
+            DEFAULT_READY_WAIT_MS
+        } else {
+            DEFAULT_JOB_WAIT_MS
+        };
+        let req = DaemonRequest::JobStart {
+            command: command.to_string(),
+            cwd,
+            env: current_env_map(),
+            wait_for,
+            wait_ms: u64_arg(args, "wait_ms").unwrap_or(default_wait),
+            owner_pid: session_owner(args),
+        };
+        return daemon_text_result(client.send(&req));
+    }
+
+    let resp = match client.send(&DaemonRequest::ExecShell {
+        command: command.to_string(),
+        cwd,
+        env: current_env_map(),
+        timeout_ms: u64_arg(args, "timeout_ms").unwrap_or_else(default_timeout_ms),
+        raw_output: bool_arg(args, "raw"),
+        request_key: Some(request_key.to_string()),
+        owner_pid: session_owner(args),
+    }) {
+        Ok(r) => r,
+        Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
+    };
+
+    let text = render_exec_text(&resp);
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": resp.exit_code != 0
+    })
+}
+
+/// Joins stdout and stderr and appends the status an agent needs: exit code, timeout, cancel.
+fn render_exec_text(resp: &DaemonResponse) -> String {
+    let mut text = resp.stdout.clone();
+    if !resp.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&resp.stderr);
+    }
+    let mut note = |s: String| {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&s);
+    };
+    if resp.timed_out {
+        note(format!(
+            "[AXI: timeout after {}ms — process tree killed. For servers/watchers use background=true]",
+            resp.duration_ms
+        ));
+    } else if resp.cancelled {
+        note("[AXI: cancelled — process tree killed]".to_string());
+    } else if resp.exit_code != 0 && resp.route != "job" {
+        note(format!("[AXI: exit {}]", resp.exit_code));
+    }
+    if text.is_empty() {
+        text = "[AXI: no output]".to_string();
+    }
+    text
+}
+
+fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let Some(pattern) = str_arg(args, "pattern") else {
+        return tool_error("missing required argument: pattern");
+    };
+    let mut rg_args = vec!["-n".to_string()];
+    for (key, flag) in [
+        ("ignore_case", "-i"),
+        ("files_only", "-l"),
+        ("fixed_strings", "-F"),
+    ] {
+        if bool_arg(args, key) {
+            rg_args.push(flag.to_string());
+        }
+    }
+    for (key, flag) in [("context", "-C"), ("max_count", "-m")] {
+        if let Some(n) = u64_arg(args, key) {
+            rg_args.push(flag.to_string());
+            rg_args.push(n.to_string());
+        }
+    }
+    for (key, flag) in [("glob", "-g"), ("type", "-t")] {
+        if let Some(v) = str_arg(args, key) {
+            rg_args.push(flag.to_string());
+            rg_args.push(v.to_string());
+        }
+    }
+    // `-e` keeps patterns that start with '-' from being read as flags.
+    rg_args.push("-e".to_string());
+    rg_args.push(pattern.to_string());
+    if let Some(path) = str_arg(args, "path") {
+        rg_args.push("--".to_string());
+        rg_args.push(path.to_string());
+    }
+
+    let resp = match client.send(&DaemonRequest::ExecRg {
+        args: rg_args,
+        cwd: str_arg(args, "cwd")
+            .map(str::to_string)
+            .unwrap_or_else(current_cwd_string),
+        raw_output: false,
+    }) {
+        Ok(r) => r,
+        Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
+    };
+    let text = if resp.stdout.is_empty() && resp.exit_code == 1 {
+        "(no matches)".to_string()
+    } else if resp.stderr.is_empty() {
+        resp.stdout
+    } else {
+        format!("{}{}", resp.stdout, resp.stderr)
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": resp.exit_code > 1
+    })
+}
+
+fn read_log_tool(policy: &AxiPolicy, args: &Value) -> Value {
+    let Some(run_id) = str_arg(args, "run_id") else {
+        return tool_error("missing required argument: run_id");
+    };
+    let start = u64_arg(args, "start_line").unwrap_or(1) as usize;
+
+    if let Some(pattern) = str_arg(args, "pattern") {
+        let matcher = match LineMatcher::new(pattern, bool_arg(args, "ignore_case")) {
+            Ok(m) => m,
+            Err(e) => return tool_error(&format!("invalid pattern: {e}")),
+        };
+        let end = u64_arg(args, "end_line").map_or(usize::MAX, |e| e as usize);
+        let numbered = match read_log_range(&policy.log_dir, run_id, start, end) {
+            Ok(t) => t,
+            Err(e) => return tool_error(&format!("read_log failed: {e}")),
+        };
+        let mut out = String::new();
+        let mut hits = 0usize;
+        for line in numbered.lines() {
+            let content = line.split_once(": ").map_or(line, |(_, c)| c);
+            if matcher.is_match(content) {
+                hits += 1;
+                if hits <= MAX_PATTERN_MATCHES {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        if hits == 0 {
+            out = "(no matches)".to_string();
+        } else if hits > MAX_PATTERN_MATCHES {
+            out.push_str(&format!(
+                "[AXI: {hits} matches, first {MAX_PATTERN_MATCHES} shown; narrow the pattern or use start_line]\n"
+            ));
+        }
+        return json!({ "content": [{ "type": "text", "text": out }], "isError": false });
+    }
+
+    let end = u64_arg(args, "end_line").unwrap_or((start + 199) as u64) as usize;
+    match read_log_range(&policy.log_dir, run_id, start, end) {
+        Ok(text) => json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": false
+        }),
+        Err(e) => tool_error(&format!("read_log failed: {e}")),
+    }
+}
+
+fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let id = || str_arg(args, "id").map(str::to_string);
+    let req = match str_arg(args, "action") {
+        Some("list") => DaemonRequest::JobList,
+        Some("output") => {
+            let Some(id) = id() else {
+                return tool_error("job output needs an id");
+            };
+            DaemonRequest::JobOutput {
+                id,
+                since_line: u64_arg(args, "since_line").map(|n| n as usize),
+                tail: u64_arg(args, "tail").map(|n| n as usize),
+            }
+        }
+        Some("kill") => {
+            let Some(id) = id() else {
+                return tool_error("job kill needs an id");
+            };
+            DaemonRequest::JobKill { id }
+        }
+        _ => return tool_error("action must be one of: list, output, kill"),
+    };
+    daemon_text_result(client.send(&req))
+}
+
+fn daemon_text_result(resp: io::Result<DaemonResponse>) -> Value {
+    match resp {
+        Ok(r) => {
+            let text = if r.exit_code == 0 { r.stdout } else { r.stderr };
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": r.exit_code != 0
+            })
+        }
+        Err(e) => tool_error(&format!("axishd IPC error: {e}")),
     }
 }
 
@@ -318,22 +582,70 @@ fn tool_error(msg: &str) -> Value {
 mod tests {
     use super::*;
     use axish_daemon::run_daemon_server_on;
-    use std::io::Cursor;
-    use std::thread;
+    use std::io::{Cursor, Read};
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
+
+    fn start_test_daemon(tag: &str) -> (String, JoinHandle<()>) {
+        let pipe = format!(r"\\.\pipe\axishd-mcp-{tag}-{}", std::process::id());
+        let (tx, rx) = mpsc::channel();
+        let srv_pipe = pipe.clone();
+        let srv = thread::spawn(move || {
+            let _ = run_daemon_server_on(&srv_pipe, Duration::from_secs(30), Some(tx));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("daemon ready");
+        (pipe, srv)
+    }
+
+    fn stop_test_daemon(client: &PipeRpcClient, srv: JoinHandle<()>) {
+        let _ = client.send(&DaemonRequest::Shutdown);
+        let _ = srv.join();
+    }
+
+    fn call(id: u64, tool: &str, args: Value) -> String {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": args }
+        })
+        .to_string()
+            + "\n"
+    }
+
+    /// Runs the MCP loop over `input` and returns responses keyed by id.
+    fn run_lines(input: &str, client: &PipeRpcClient) -> HashMap<u64, Value> {
+        let mut out = Vec::new();
+        run_mcp_loop(Cursor::new(input.to_string()), &mut out, client).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).expect("stdout carries only JSON-RPC");
+                (v["id"].as_u64().unwrap(), v)
+            })
+            .collect()
+    }
+
+    fn text(v: &Value) -> String {
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
 
     #[test]
     fn mcp_handshake_and_tools_list_are_fast_and_pure_json() {
         let input = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n",
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
         );
         let mut out = Vec::new();
         // Unused pipe name proves initialize and tools/list never touch the Named Pipe
-        let mut client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
         let t0 = Instant::now();
-        run_mcp_loop(Cursor::new(input), &mut out, &mut client).unwrap();
+        run_mcp_loop(Cursor::new(input), &mut out, &client).unwrap();
         let elapsed_ms = t0.elapsed().as_millis();
         assert!(elapsed_ms < 50, "handshake took {elapsed_ms}ms");
 
@@ -343,38 +655,219 @@ mod tests {
         let v1: Value = serde_json::from_str(lines[0]).unwrap();
         let v2: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(v1["id"], 1);
+        assert_eq!(v1["result"]["protocolVersion"], "2025-03-26");
+        assert!(v1["result"]["instructions"].is_string());
         assert_eq!(v2["id"], 2);
-        assert_eq!(v2["result"]["tools"].as_array().unwrap().len(), 3);
+        let names: Vec<&str> = v2["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["exec", "search", "read_log", "job"]);
+    }
+
+    #[test]
+    fn initialize_falls_back_to_newest_protocol_for_unknown_version() {
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}\n";
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+        let res = run_lines(input, &client);
+        assert_eq!(res[&1]["result"]["protocolVersion"], SUPPORTED_PROTOCOLS[0]);
     }
 
     #[test]
     fn mcp_tools_call_routes_through_shared_daemon_pipe() {
-        let test_pipe = format!(r"\\.\pipe\axishd-mcp-test-{}", std::process::id());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let srv_pipe = test_pipe.clone();
-        let srv = thread::spawn(move || {
-            let _ = run_daemon_server_on(&srv_pipe, Duration::from_secs(30), Some(tx));
-        });
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("daemon ready");
+        let (pipe, srv) = start_test_daemon("route");
+        let client = PipeRpcClient::new(pipe, false);
+        let input = call(1, "exec", json!({"command": "echo shared_pipe_ok"}))
+            + &call(2, "exec", json!({"command": "echo reuse_pipe_ok"}));
+        let res = run_lines(&input, &client);
+        assert_eq!(text(&res[&1]), "shared_pipe_ok\n");
+        assert_eq!(text(&res[&2]), "reuse_pipe_ok\n");
+        stop_test_daemon(&client, srv);
+    }
 
-        let input = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"command\":\"echo shared_pipe_ok\"}}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"command\":\"echo reuse_pipe_ok\"}}}\n"
+    #[test]
+    fn parallel_tool_calls_run_concurrently_and_fast_calls_do_not_wait() {
+        let (pipe, srv) = start_test_daemon("parallel");
+        let client = PipeRpcClient::new(pipe, false);
+        // Two 2-second commands plus a fast echo: serial dispatch would take >= 4s.
+        let slow = json!({"command": "ping -n 3 127.0.0.1"});
+        let input = call(1, "exec", slow.clone())
+            + &call(2, "exec", slow)
+            + &call(3, "exec", json!({"command": "echo fast"}));
+        let t0 = Instant::now();
+        let res = run_lines(&input, &client);
+        let elapsed = t0.elapsed();
+        assert_eq!(res.len(), 3);
+        assert_eq!(text(&res[&3]), "fast\n");
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "calls were serialized: {elapsed:?}"
         );
+        stop_test_daemon(&client, srv);
+    }
+
+    #[test]
+    fn exec_reports_exit_code_and_whole_line_timeout() {
+        let (pipe, srv) = start_test_daemon("exit");
+        let client = PipeRpcClient::new(pipe, false);
+        let input = call(
+            1,
+            "exec",
+            json!({"command": "cmd /c \"echo boom & exit 3\""}),
+        ) + &call(
+            2,
+            "exec",
+            json!({
+                "command": "ping -n 3 127.0.0.1 && ping -n 3 127.0.0.1 && ping -n 3 127.0.0.1",
+                "timeout_ms": 2500
+            }),
+        );
+        let t0 = Instant::now();
+        let res = run_lines(&input, &client);
+        assert!(text(&res[&1]).contains("boom"));
+        assert!(
+            text(&res[&1]).ends_with("[AXI: exit 3]"),
+            "{}",
+            text(&res[&1])
+        );
+        assert_eq!(res[&1]["result"]["isError"], true);
+        assert!(
+            text(&res[&2]).contains("[AXI: timeout"),
+            "{}",
+            text(&res[&2])
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "timeout applied per command instead of per line: {:?}",
+            t0.elapsed()
+        );
+        stop_test_daemon(&client, srv);
+    }
+
+    /// Reader that yields `head`, then blocks until `release` fires before yielding `tail`, so a
+    /// cancel notification arrives while the call is running.
+    struct GatedReader {
+        parts: Vec<(Vec<u8>, Option<Duration>)>,
+        cur: Cursor<Vec<u8>>,
+    }
+
+    impl Read for GatedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                let n = self.cur.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                if self.parts.is_empty() {
+                    return Ok(0);
+                }
+                let (bytes, delay) = self.parts.remove(0);
+                if let Some(d) = delay {
+                    thread::sleep(d);
+                }
+                self.cur = Cursor::new(bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_notification_kills_running_command_and_suppresses_response() {
+        let (pipe, srv) = start_test_daemon("cancel");
+        let client = PipeRpcClient::new(pipe, false);
+        let start = call(1, "exec", json!({"command": "ping -n 30 127.0.0.1"}));
+        let cancel = json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": 1, "reason": "user pressed Esc" }
+        })
+        .to_string()
+            + "\n";
+        let reader = io::BufReader::new(GatedReader {
+            parts: vec![
+                (start.into_bytes(), None),
+                (cancel.into_bytes(), Some(Duration::from_millis(500))),
+                (
+                    call(2, "exec", json!({"command": "echo after"})).into_bytes(),
+                    None,
+                ),
+            ],
+            cur: Cursor::new(Vec::new()),
+        });
         let mut out = Vec::new();
-        let mut client = PipeRpcClient::new(test_pipe.clone(), false);
-        run_mcp_loop(Cursor::new(input), &mut out, &mut client).unwrap();
+        let t0 = Instant::now();
+        run_mcp_loop(reader, &mut out, &client).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "cancel did not stop the command: {:?}",
+            t0.elapsed()
+        );
+        let out = String::from_utf8(out).unwrap();
+        let ids: Vec<u64> = out
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["id"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ids, [2], "cancelled call must not answer: {out}");
+        stop_test_daemon(&client, srv);
+    }
 
-        let text = String::from_utf8(out).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        let r1: Value = serde_json::from_str(lines[0]).unwrap();
-        let r2: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(r1["result"]["content"][0]["text"], "shared_pipe_ok\n");
-        assert_eq!(r2["result"]["content"][0]["text"], "reuse_pipe_ok\n");
+    #[test]
+    fn search_supports_cwd_path_literal_and_dash_patterns() {
+        let (pipe, srv) = start_test_daemon("search");
+        let client = PipeRpcClient::new(pipe, false);
+        let crate_dir = env!("CARGO_MANIFEST_DIR");
+        let input = call(
+            1,
+            "search",
+            json!({"pattern": "Mutex<HashMap<String, Inflight>>", "fixed_strings": true,
+                   "cwd": crate_dir, "path": "src"}),
+        ) + &call(
+            2,
+            "search",
+            json!({"pattern": "--no-daemon", "fixed_strings": true, "cwd": crate_dir,
+                   "path": "src/main.rs"}),
+        );
+        let res = run_lines(&input, &client);
+        assert!(text(&res[&1]).contains("mcp.rs:"), "{}", text(&res[&1]));
+        assert!(
+            text(&res[&2]).contains("\"--no-daemon\""),
+            "{}",
+            text(&res[&2])
+        );
+        assert_eq!(res[&2]["result"]["isError"], false);
+        stop_test_daemon(&client, srv);
+    }
 
-        let _ = client.send(&DaemonRequest::Shutdown);
-        let _ = srv.join();
+    #[test]
+    fn read_log_pattern_greps_full_spill_log() {
+        let (pipe, srv) = start_test_daemon("grep");
+        let client = PipeRpcClient::new(pipe, false);
+        let py =
+            "for i in range(1, 501): print('FAILED case %d' % i if i in (7, 250) else 'ok %d' % i)";
+        let res = run_lines(
+            &call(1, "exec", json!({"command": format!("python -c \"{py}\"")})),
+            &client,
+        );
+        let body = text(&res[&1]);
+        let run_id = body
+            .split("axish log ")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .expect("truncated output carries a run_id")
+            .to_string();
+        let res = run_lines(
+            &call(
+                2,
+                "read_log",
+                json!({"run_id": run_id, "pattern": "^FAILED"}),
+            ),
+            &client,
+        );
+        assert_eq!(text(&res[&2]), "7: FAILED case 7\n250: FAILED case 250\n");
+        stop_test_daemon(&client, srv);
     }
 }

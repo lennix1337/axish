@@ -54,6 +54,7 @@ dependencies = [
  "axish-pypool",
  "axish-win32",
  "deno_task_shell",
+ "serde",
  "serde_json",
  "windows-sys",
 ]

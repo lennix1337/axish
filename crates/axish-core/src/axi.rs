@@ -225,10 +225,15 @@ pub fn format_axi_output(raw: &[u8], policy: &AxiPolicy) -> io::Result<AxiFormat
 
         out.push_str(&head.join("\n"));
         out.push_str(&format!(
-            "\n\n[AXI: truncated {omitted} lines ({raw_bytes} bytes total) -> full output: axish log {run_id} --lines {}..{}]\n\n",
+            "\n\n[AXI: truncated {omitted} lines ({raw_bytes} bytes total) -> full output: axish log {run_id} --lines {}..{}]\n",
             policy.head_lines + 1,
             lines.len() - policy.tail_lines
         ));
+        out.push_str(&salient_excerpt(
+            &lines[policy.head_lines..lines.len() - policy.tail_lines],
+            policy.head_lines + 1,
+        ));
+        out.push('\n');
         out.push_str(&tail.join("\n"));
         if cleaned.ends_with('\n') {
             out.push('\n');
@@ -253,6 +258,56 @@ pub fn format_axi_output(raw: &[u8], policy: &AxiPolicy) -> io::Result<AxiFormat
         raw_bytes,
         emitted_bytes,
     })
+}
+
+/// Most error-like lines lifted from the omitted middle of a truncated output.
+const MAX_SALIENT_LINES: usize = 20;
+const MAX_SALIENT_CHARS: usize = 200;
+
+/// True for lines that look like a failure report (compiler errors, panics, stack traces).
+fn is_salient_line(line: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "error",
+        "fail",
+        "panic",
+        "exception",
+        "traceback",
+        "fatal",
+        "assert",
+    ];
+    // Summary lines such as "0 failed" or "0 errors" report success, not a failure.
+    const BENIGN: &[&str] = &["0 failed", "0 errors", "0 error", "no errors", "0 failures"];
+    let lower = line.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m)) && !BENIGN.iter().any(|b| lower.contains(b))
+}
+
+/// Lists error-like lines from the omitted middle (numbered as in the spill log) so a failure
+/// buried in a long build or test log stays visible without a `read_log` round trip.
+fn salient_excerpt(omitted: &[&str], first_line_no: usize) -> String {
+    let hits: Vec<(usize, &str)> = omitted
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_salient_line(l))
+        .map(|(i, l)| (first_line_no + i, *l))
+        .collect();
+    if hits.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "[AXI: {} error-like lines in the truncated part:]\n",
+        hits.len()
+    );
+    for (no, line) in hits.iter().take(MAX_SALIENT_LINES) {
+        let clipped: String = line.chars().take(MAX_SALIENT_CHARS).collect();
+        out.push_str(&format!("{no}: {clipped}\n"));
+    }
+    if hits.len() > MAX_SALIENT_LINES {
+        out.push_str(&format!(
+            "[AXI: +{} more -> read_log with a pattern]\n",
+            hits.len() - MAX_SALIENT_LINES
+        ));
+    }
+    out
 }
 
 /// Compacta saídas grandes de `rg` agrupando por arquivo (contagem + amostra inicial)
@@ -435,6 +490,38 @@ mod tests {
 
         let slice = read_log_range(&dir, &run_id, 4, 6).unwrap();
         assert_eq!(slice, "4: line 4\n5: line 5\n6: line 6\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncation_lifts_error_lines_from_omitted_middle() {
+        let dir = std::env::temp_dir().join(format!("axish-salient-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 3,
+            tail_lines: 3,
+            max_bytes: 1 << 20,
+            log_dir: dir.clone(),
+        };
+        let mut raw = String::new();
+        for i in 1..=40 {
+            match i {
+                12 => raw.push_str("error[E0308]: mismatched types\n"),
+                20 => raw.push_str("test result: ok. 3 passed; 0 failed\n"),
+                25 => raw.push_str("thread 'main' panicked at src/lib.rs:9\n"),
+                _ => raw.push_str(&format!("compiling crate {i}\n")),
+            }
+        }
+        let res = format_axi_output(raw.as_bytes(), &policy).unwrap();
+        assert!(
+            res.text.contains(
+                "[AXI: 2 error-like lines in the truncated part:]\n12: error[E0308]: mismatched types\n25: thread 'main' panicked"
+            ),
+            "{}",
+            res.text
+        );
+        assert!(!res.text.contains("0 failed"));
         let _ = fs::remove_dir_all(&dir);
     }
 

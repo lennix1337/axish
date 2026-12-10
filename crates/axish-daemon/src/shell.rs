@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
-use axish_win32::runner::{resolve_real_binary, run_command};
+use axish_win32::runner::{resolve_real_binary, run_command_with_cancel, CANCELLED_EXIT_CODE};
 use deno_task_shell::parser::{
     self, BooleanListOperator, Command, CommandInner, IoFile, PipeSequenceOperator, Pipeline,
     PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
@@ -20,18 +22,58 @@ pub struct ShellExecOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub route: String,
     pub fallback_used: bool,
 }
 
+/// Shared flag a caller raises to stop a running command line and kill its process trees.
+pub type CancelFlag = Arc<AtomicBool>;
+
 struct ShellEnv {
     cwd: PathBuf,
     vars: BTreeMap<String, String>,
-    timeout: Duration,
+    /// One deadline for the whole command line: `a && b && c` shares a single timeout budget.
+    deadline: Instant,
+    cancel: Option<CancelFlag>,
     pypool: Option<PythonPool>,
     routes: Vec<String>,
     fallback_used: bool,
     timed_out: bool,
+    cancelled: bool,
+}
+
+impl ShellEnv {
+    fn stopped(&self) -> bool {
+        self.timed_out || self.cancelled
+    }
+
+    fn cancel_flag(&self) -> Option<&AtomicBool> {
+        self.cancel.as_deref()
+    }
+
+    /// Time left for the next command, or `None` (and the matching stop flag set) when the
+    /// deadline has passed or the caller cancelled.
+    fn budget(&mut self) -> Option<Duration> {
+        if self.cancel_flag().is_some_and(|c| c.load(Ordering::SeqCst)) {
+            self.cancelled = true;
+            return None;
+        }
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.timed_out = true;
+            return None;
+        }
+        Some(left)
+    }
+
+    fn stop_code(&self) -> i32 {
+        if self.cancelled {
+            CANCELLED_EXIT_CODE
+        } else {
+            124
+        }
+    }
 }
 
 pub fn eval_posix_command(
@@ -40,27 +82,37 @@ pub fn eval_posix_command(
     vars: BTreeMap<String, String>,
     timeout: Duration,
     pypool: Option<&PythonPool>,
+    cancel: Option<CancelFlag>,
 ) -> ShellExecOutput {
     let list = match parser::parse(command) {
         Ok(ast) => ast,
         Err(err) => {
             // Not POSIX-lite (PowerShell syntax, loops, script blocks): delegate to real pwsh.
             let parse_error = format!("[AXI: parse_error] {err}\n");
-            return run_pwsh_fallback(command, cwd, &vars, timeout, Some(parse_error));
+            return run_pwsh_fallback(
+                command,
+                cwd,
+                &vars,
+                timeout,
+                cancel.as_deref(),
+                Some(parse_error),
+            );
         }
     };
     if invokes_unresolved_cmdlet(&list) {
-        return run_pwsh_fallback(command, cwd, &vars, timeout, None);
+        return run_pwsh_fallback(command, cwd, &vars, timeout, cancel.as_deref(), None);
     }
 
     let mut ctx = ShellEnv {
         cwd: cwd.to_path_buf(),
         vars,
-        timeout,
+        deadline: Instant::now() + timeout,
+        cancel,
         pypool: pypool.cloned(),
         routes: Vec::new(),
         fallback_used: false,
         timed_out: false,
+        cancelled: false,
     };
 
     let (code, stdout, stderr) = eval_list(&list, &mut ctx, None);
@@ -70,6 +122,7 @@ pub fn eval_posix_command(
         stdout,
         stderr,
         timed_out: ctx.timed_out,
+        cancelled: ctx.cancelled,
         route,
         fallback_used: ctx.fallback_used,
     }
@@ -80,6 +133,7 @@ fn run_pwsh_fallback(
     cwd: &Path,
     vars: &BTreeMap<String, String>,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
     parse_error: Option<String>,
 ) -> ShellExecOutput {
     let not_run = |stderr: String| ShellExecOutput {
@@ -87,6 +141,7 @@ fn run_pwsh_fallback(
         stdout: Vec::new(),
         stderr: stderr.into_bytes(),
         timed_out: false,
+        cancelled: false,
         route: "parse-error".to_string(),
         fallback_used: false,
     };
@@ -109,7 +164,7 @@ fn run_pwsh_fallback(
     .into_iter()
     .map(str::to_string)
     .collect();
-    match run_command(program, &args, Some(cwd), Some(vars), None, timeout) {
+    match run_command_with_cancel(program, &args, Some(cwd), Some(vars), None, timeout, cancel) {
         Ok(res) => {
             let mut stderr = res.stderr;
             if res.exit_code != 0 {
@@ -123,6 +178,7 @@ fn run_pwsh_fallback(
                 stdout: res.stdout,
                 stderr,
                 timed_out: res.timed_out,
+                cancelled: res.cancelled,
                 route: "fallback".to_string(),
                 fallback_used: true,
             }
@@ -214,7 +270,7 @@ fn eval_list(
         last_code = code;
         out_all.extend_from_slice(&out);
         err_all.extend_from_slice(&err);
-        if ctx.timed_out {
+        if ctx.stopped() {
             break;
         }
     }
@@ -236,7 +292,7 @@ fn eval_sequence(
         Sequence::Pipeline(p) => eval_pipeline(p, ctx, stdin),
         Sequence::BooleanList(b) => {
             let (code, mut out, mut err) = eval_sequence(&b.current, ctx, stdin);
-            if ctx.timed_out {
+            if ctx.stopped() {
                 return (code, out, err);
             }
             let should_run_next = match b.op {
@@ -291,7 +347,7 @@ fn eval_pipeline(
             all_stderr.extend_from_slice(&err);
         }
 
-        if ctx.timed_out {
+        if ctx.stopped() {
             break;
         }
     }
@@ -353,16 +409,19 @@ fn eval_command(
             let mut sub_ctx = ShellEnv {
                 cwd: ctx.cwd.clone(),
                 vars: ctx.vars.clone(),
-                timeout: ctx.timeout,
+                deadline: ctx.deadline,
+                cancel: ctx.cancel.clone(),
                 pypool: ctx.pypool.clone(),
                 routes: Vec::new(),
                 fallback_used: false,
                 timed_out: false,
+                cancelled: false,
             };
             let res = eval_list(list, &mut sub_ctx, effective_stdin.as_deref());
             ctx.routes.extend(sub_ctx.routes);
             ctx.fallback_used |= sub_ctx.fallback_used;
             ctx.timed_out |= sub_ctx.timed_out;
+            ctx.cancelled |= sub_ctx.cancelled;
             res
         }
     };
@@ -430,6 +489,9 @@ fn eval_simple_command(
     ctx: &mut ShellEnv,
     stdin: Option<&[u8]>,
 ) -> (i32, Vec<u8>, Vec<u8>) {
+    if ctx.budget().is_none() {
+        return (ctx.stop_code(), Vec::new(), Vec::new());
+    }
     let mut merged_env = ctx.vars.clone();
     for ev in &simple.env_vars {
         let val = expand_word_single(&ev.value, ctx);
@@ -511,15 +573,22 @@ fn eval_simple_command(
             (code, Vec::new(), Vec::new())
         }
         "python" | "python3" | "py" => {
-            if let Some(ref pool) = ctx.pypool {
+            if let Some(pool) = ctx.pypool.clone() {
                 if let Some(job_spec) = parse_python_fastpath(args) {
-                    if let Some(res) =
-                        pool.try_execute(&job_spec, &ctx.cwd, &merged_env, stdin, ctx.timeout)
-                    {
+                    let Some(budget) = ctx.budget() else {
+                        return (ctx.stop_code(), Vec::new(), Vec::new());
+                    };
+                    if let Some(res) = pool.try_execute(
+                        &job_spec,
+                        &ctx.cwd,
+                        &merged_env,
+                        stdin,
+                        budget,
+                        ctx.cancel_flag(),
+                    ) {
                         ctx.routes.push("python-warm".to_string());
-                        if res.timed_out {
-                            ctx.timed_out = true;
-                        }
+                        ctx.timed_out |= res.timed_out;
+                        ctx.cancelled |= res.cancelled;
                         return (
                             res.exit_code,
                             res.stdout.into_bytes(),
@@ -559,13 +628,17 @@ fn run_external_with_job(
     ctx: &mut ShellEnv,
 ) -> (i32, Vec<u8>, Vec<u8>) {
     let program = normalize_program_path(cmd);
-    match run_command(
+    let Some(budget) = ctx.budget() else {
+        return (ctx.stop_code(), Vec::new(), Vec::new());
+    };
+    match run_command_with_cancel(
         &program,
         args,
         Some(&ctx.cwd),
         Some(env),
         stdin,
-        ctx.timeout,
+        budget,
+        ctx.cancel_flag(),
     ) {
         Ok(res) => {
             ctx.routes.push(if ctx.fallback_used {
@@ -573,9 +646,8 @@ fn run_external_with_job(
             } else {
                 "external".to_string()
             });
-            if res.timed_out {
-                ctx.timed_out = true;
-            }
+            ctx.timed_out |= res.timed_out;
+            ctx.cancelled |= res.cancelled;
             (res.exit_code, res.stdout, res.stderr)
         }
         Err(e) => {
@@ -656,4 +728,172 @@ fn expand_word_parts(parts: &[WordPart], ctx: &mut ShellEnv) -> Vec<String> {
         results = next;
     }
     results
+}
+
+/// How a background job is launched: one external program with its own cwd and environment.
+#[derive(Debug, Clone)]
+pub struct BackgroundPlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, String>,
+    /// `true` when the command was not POSIX-lite enough to spawn directly and runs via pwsh.
+    pub via_pwsh: bool,
+}
+
+/// Returns the command without its trailing `&` when the whole line is one async item
+/// (`npm run dev &`), the shape agents use to ask for a background process.
+pub fn strip_single_async(command: &str) -> Option<String> {
+    let list = parser::parse(command).ok()?;
+    let [item] = list.items.as_slice() else {
+        return None;
+    };
+    if !item.is_async {
+        return None;
+    }
+    let trimmed = command.trim_end();
+    let stripped = trimmed.strip_suffix('&')?;
+    if stripped.ends_with('&') {
+        return None;
+    }
+    Some(stripped.trim_end().to_string())
+}
+
+/// Plans a background launch. `cd dir && export K=V && K2=V2 program args` spawns `program`
+/// directly (so its output streams and its tree is killable); any other shape runs via pwsh.
+pub fn plan_background(
+    command: &str,
+    cwd: &Path,
+    vars: BTreeMap<String, String>,
+) -> BackgroundPlan {
+    if let Some(plan) = plan_direct(command, cwd, vars.clone()) {
+        return plan;
+    }
+    let program = ["pwsh", "powershell"]
+        .into_iter()
+        .find(|p| resolve_real_binary(p).is_some())
+        .unwrap_or("pwsh");
+    BackgroundPlan {
+        program: program.to_string(),
+        args: [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}"),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        cwd: cwd.to_path_buf(),
+        env: vars,
+        via_pwsh: true,
+    }
+}
+
+fn plan_direct(
+    command: &str,
+    cwd: &Path,
+    vars: BTreeMap<String, String>,
+) -> Option<BackgroundPlan> {
+    let list = parser::parse(command).ok()?;
+    let [item] = list.items.as_slice() else {
+        return None;
+    };
+    if item.is_async || invokes_unresolved_cmdlet(&list) {
+        return None;
+    }
+
+    fn leaves<'a>(seq: &'a Sequence, out: &mut Vec<&'a Sequence>) -> bool {
+        match seq {
+            Sequence::BooleanList(b) => {
+                matches!(b.op, BooleanListOperator::And)
+                    && leaves(&b.current, out)
+                    && leaves(&b.next, out)
+            }
+            other => {
+                out.push(other);
+                true
+            }
+        }
+    }
+    let mut steps = Vec::new();
+    if !leaves(&item.sequence, &mut steps) {
+        return None;
+    }
+
+    let mut ctx = ShellEnv {
+        cwd: cwd.to_path_buf(),
+        vars,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: None,
+        pypool: None,
+        routes: Vec::new(),
+        fallback_used: false,
+        timed_out: false,
+        cancelled: false,
+    };
+    let (last, prefix) = steps.split_last()?;
+    for step in prefix {
+        match step {
+            Sequence::ShellVar(_) => {
+                eval_sequence(step, &mut ctx, None);
+            }
+            Sequence::Pipeline(p) => {
+                let simple = single_simple_command(p)?;
+                let name = simple
+                    .args
+                    .first()
+                    .map(|w| expand_word_single(w, &mut ctx))?;
+                if !matches!(name.as_str(), "cd" | "export" | "unset") {
+                    return None;
+                }
+                let (code, _, _) = eval_simple_command(simple, &mut ctx, None);
+                if code != 0 {
+                    return None;
+                }
+            }
+            Sequence::BooleanList(_) => return None,
+        }
+    }
+
+    let Sequence::Pipeline(p) = last else {
+        return None;
+    };
+    let simple = single_simple_command(p)?;
+    let mut env = ctx.vars.clone();
+    for ev in &simple.env_vars {
+        let val = expand_word_single(&ev.value, &mut ctx);
+        env.insert(ev.name.clone(), val);
+    }
+    let mut words = Vec::new();
+    for w in &simple.args {
+        words.extend(expand_word(w, &mut ctx));
+    }
+    let (program, args) = words.split_first()?;
+    let program = normalize_program_path(program);
+    resolve_real_binary(&program)?;
+    Some(BackgroundPlan {
+        program,
+        args: args.to_vec(),
+        cwd: ctx.cwd,
+        env,
+        via_pwsh: false,
+    })
+}
+
+fn single_simple_command(p: &Pipeline) -> Option<&SimpleCommand> {
+    if p.negated {
+        return None;
+    }
+    let PipelineInner::Command(cmd) = &p.inner else {
+        return None;
+    };
+    if cmd.redirect.is_some() {
+        return None;
+    }
+    match &cmd.inner {
+        CommandInner::Simple(simple) => Some(simple),
+        CommandInner::Subshell(_) => None,
+    }
 }
