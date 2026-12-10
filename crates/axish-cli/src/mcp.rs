@@ -110,7 +110,7 @@ pub fn run_mcp_loop<R: BufRead, W: Write>(
                     "tools": [
                         {
                             "name": "exec",
-                            "description": "Fast Windows shell: in-process rg/coreutils, warm Python pool, Job Object kill-tree. Auto-truncates to axish log.",
+                            "description": "Fast Windows shell. Accepts POSIX-lite (&&, ||, |, redirects, $VAR) or PowerShell (cmdlets/loops run via real pwsh). In-process rg/coreutils, warm Python pool, Job Object kill-tree. Auto-truncates to axish log.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {

@@ -7,7 +7,7 @@ use std::time::Duration;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
-use axish_win32::runner::run_command;
+use axish_win32::runner::{resolve_real_binary, run_command};
 use deno_task_shell::parser::{
     self, BooleanListOperator, Command, CommandInner, IoFile, PipeSequenceOperator, Pipeline,
     PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
@@ -44,16 +44,14 @@ pub fn eval_posix_command(
     let list = match parser::parse(command) {
         Ok(ast) => ast,
         Err(err) => {
-            return ShellExecOutput {
-                exit_code: 2,
-                stdout: Vec::new(),
-                stderr: format!("[AXI: parse_error] {err}\n").into_bytes(),
-                timed_out: false,
-                route: "parse-error".to_string(),
-                fallback_used: false,
-            };
+            // Not POSIX-lite (PowerShell syntax, loops, script blocks): delegate to real pwsh.
+            let parse_error = format!("[AXI: parse_error] {err}\n");
+            return run_pwsh_fallback(command, cwd, &vars, timeout, Some(parse_error));
         }
     };
+    if invokes_unresolved_cmdlet(&list) {
+        return run_pwsh_fallback(command, cwd, &vars, timeout, None);
+    }
 
     let mut ctx = ShellEnv {
         cwd: cwd.to_path_buf(),
@@ -75,6 +73,118 @@ pub fn eval_posix_command(
         route,
         fallback_used: ctx.fallback_used,
     }
+}
+
+fn run_pwsh_fallback(
+    command: &str,
+    cwd: &Path,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+    parse_error: Option<String>,
+) -> ShellExecOutput {
+    let not_run = |stderr: String| ShellExecOutput {
+        exit_code: 2,
+        stdout: Vec::new(),
+        stderr: stderr.into_bytes(),
+        timed_out: false,
+        route: "parse-error".to_string(),
+        fallback_used: false,
+    };
+    let Some(program) = ["pwsh", "powershell"]
+        .into_iter()
+        .find(|p| resolve_real_binary(p).is_some())
+    else {
+        return not_run(parse_error.unwrap_or_else(|| "[AXI: pwsh not found]\n".into()));
+    };
+
+    // Redirected pwsh writes in the OEM code page by default; force UTF-8 for the AXI layer.
+    let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}");
+    let args: Vec<String> = [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &script,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    match run_command(program, &args, Some(cwd), Some(vars), None, timeout) {
+        Ok(res) => {
+            let mut stderr = res.stderr;
+            if res.exit_code != 0 {
+                if let Some(e) = parse_error {
+                    stderr.extend_from_slice(b"[AXI: not POSIX-lite, ran via pwsh] ");
+                    stderr.extend_from_slice(e.as_bytes());
+                }
+            }
+            ShellExecOutput {
+                exit_code: res.exit_code,
+                stdout: res.stdout,
+                stderr,
+                timed_out: res.timed_out,
+                route: "fallback".to_string(),
+                fallback_used: true,
+            }
+        }
+        Err(e) => not_run(format!("[AXI: spawn_error] {program}: {e}\n")),
+    }
+}
+
+/// True when a command word is PowerShell-only (`Verb-Noun` cmdlet, `foreach`, `$x = ...`,
+/// `[Type]::Member`) and not an axish builtin or PATH executable, so POSIX-lite cannot run it.
+fn invokes_unresolved_cmdlet(list: &SequentialList) -> bool {
+    fn in_list(list: &SequentialList) -> bool {
+        list.items.iter().any(|i| in_seq(&i.sequence))
+    }
+    fn in_seq(seq: &Sequence) -> bool {
+        match seq {
+            Sequence::ShellVar(_) => false,
+            Sequence::Pipeline(p) => in_pipeline(&p.inner),
+            Sequence::BooleanList(b) => in_seq(&b.current) || in_seq(&b.next),
+        }
+    }
+    fn in_pipeline(inner: &PipelineInner) -> bool {
+        match inner {
+            PipelineInner::Command(c) => in_cmd(c),
+            PipelineInner::PipeSequence(s) => in_cmd(&s.current) || in_pipeline(&s.next),
+        }
+    }
+    fn in_cmd(cmd: &Command) -> bool {
+        match &cmd.inner {
+            CommandInner::Subshell(list) => in_list(list),
+            CommandInner::Simple(simple) => {
+                let second_is_assign = simple.args.get(1).is_some_and(
+                    |w| matches!(w.parts().as_slice(), [WordPart::Text(t)] if t == "="),
+                );
+                match simple.args.first().map(|w| w.parts().as_slice()) {
+                    // `$x = ...` is a PowerShell assignment, not a command.
+                    Some([WordPart::Variable(_), ..]) => second_is_assign,
+                    Some([WordPart::Text(name)]) => {
+                        is_pwsh_word(name) && resolve_real_binary(name).is_none()
+                    }
+                    Some([WordPart::Text(name), ..]) => name.starts_with('['),
+                    _ => false,
+                }
+            }
+        }
+    }
+    in_list(list)
+}
+
+fn is_pwsh_word(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "foreach", "function", "param", "try", "switch", "trap", "filter",
+    ];
+    if name.starts_with('[') || KEYWORDS.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+        return true;
+    }
+    name.split_once('-').is_some_and(|(verb, noun)| {
+        !verb.is_empty()
+            && !noun.is_empty()
+            && verb.chars().all(|c| c.is_ascii_alphabetic())
+            && noun.chars().all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 fn summarize_route(routes: &[String]) -> String {

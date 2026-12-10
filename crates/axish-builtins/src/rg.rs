@@ -389,7 +389,15 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
         let matcher = matcher.clone();
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\x00'))
-            .line_number(show_line_number || opts.before_context > 0 || opts.after_context > 0)
+            // The UTF8 sink used by -c/-l/-q errors out unless line numbers are enabled.
+            .line_number(
+                show_line_number
+                    || opts.before_context > 0
+                    || opts.after_context > 0
+                    || opts.count
+                    || opts.files_with_matches
+                    || opts.quiet,
+            )
             .before_context(opts.before_context)
             .after_context(opts.after_context)
             .max_matches(opts.max_count)
@@ -648,5 +656,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(our_nm_code, real_nm.exit_code);
         assert_eq!(our_nm_out, real_nm.stdout);
+    }
+
+    #[test]
+    fn count_files_and_quiet_modes_work_without_line_numbers() {
+        let dir = std::env::temp_dir().join(format!("axish-rg-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hit\nmiss\nhit\n").unwrap();
+
+        let run = |flag: &str| match run_rg(&[flag.into(), "hit".into(), "a.txt".into()], &dir) {
+            BuiltinOutcome::Handled {
+                exit_code, stdout, ..
+            } => (exit_code, String::from_utf8(stdout).unwrap()),
+            BuiltinOutcome::Fallback => panic!("expected in-process rg for {flag}"),
+        };
+        let results = [run("-c"), run("-l"), run("-q")];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            results,
+            [
+                (0, "2\n".to_string()),
+                (0, "a.txt\n".to_string()),
+                (0, String::new())
+            ]
+        );
     }
 }
