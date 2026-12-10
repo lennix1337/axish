@@ -1,4 +1,5 @@
 mod bench;
+mod hook;
 mod mcp;
 
 use std::env;
@@ -66,6 +67,7 @@ fn main() -> ExitCode {
         Some("bench") => return bench::run_bench(&args[2..]),
         Some("install") => return handle_install_cmd(&args[2..]),
         Some("shim") => return handle_shim_cmd(&args[2..]),
+        Some("hook") => return hook::handle_hook_cmd(&args[2..]),
         Some("daemon") => return handle_daemon_cmd(&args[2..]),
         _ => {}
     }
@@ -96,7 +98,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "[AXI: usage] axish -c \"<command>\" | axish -Command \"<pwsh>\" | axish --mcp | axish install | axish bench | axish log <run_id> --lines 1..200 | axish stats | axish daemon status|stop"
+        "[AXI: usage] axish -c \"<command>\" | axish -Command \"<pwsh>\" | axish --mcp | axish install [--hooks] [--shims] [--all] | axish bench | axish log <run_id> --lines 1..200 | axish stats | axish daemon status|stop"
     );
 }
 
@@ -445,10 +447,31 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
 }
 
 fn handle_install_cmd(args: &[String]) -> ExitCode {
-    let bin_dir = args
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_data_dir().join("bin"));
+    let mut with_hooks = false;
+    let mut with_shims = false;
+    let mut custom_dir: Option<PathBuf> = None;
+
+    for a in args {
+        match a.as_str() {
+            "--hooks" => with_hooks = true,
+            "--shims" => with_shims = true,
+            "--all" => {
+                with_hooks = true;
+                with_shims = true;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("[AXI: usage] axish install [target_dir] [--hooks] [--shims] [--all]");
+                return ExitCode::from(2);
+            }
+            s if custom_dir.is_none() => custom_dir = Some(PathBuf::from(s)),
+            _ => {
+                eprintln!("[AXI: usage] axish install [target_dir] [--hooks] [--shims] [--all]");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let bin_dir = custom_dir.unwrap_or_else(|| default_data_dir().join("bin"));
 
     let Ok(src_exe) = env::current_exe() else {
         eprintln!("[AXI: install_error] cannot resolve current_exe");
@@ -459,16 +482,49 @@ fn handle_install_cmd(args: &[String]) -> ExitCode {
         eprintln!("[AXI: install_warn] stop daemon: {e}");
     }
 
-    match install_binary_to(&src_exe, &bin_dir, &["--version"]) {
-        Ok(msg) => {
-            println!("{msg}");
-            ExitCode::SUCCESS
-        }
+    let msg = match install_binary_to(&src_exe, &bin_dir, &["--version"]) {
+        Ok(m) => m,
         Err(e) => {
             eprintln!("[AXI: install_error] {e}");
-            ExitCode::from(1)
+            return ExitCode::from(1);
+        }
+    };
+    println!("{msg}");
+
+    let dst_exe = bin_dir.join("axish.exe");
+
+    if with_hooks {
+        let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) else {
+            eprintln!(
+                "[AXI: install_error] USERPROFILE not set; cannot locate ~/.claude/settings.json"
+            );
+            return ExitCode::from(1);
+        };
+        let settings_path = home.join(".claude").join("settings.json");
+        match hook::install_claude_hook(&dst_exe, &settings_path) {
+            Ok(m) => println!("{m}"),
+            Err(e) => {
+                eprintln!("[AXI: install_error] {e}");
+                return ExitCode::from(1);
+            }
         }
     }
+
+    if with_shims {
+        let shim_dir = default_data_dir().join("shims");
+        if let Err(e) = install_shims_to(&dst_exe, &shim_dir) {
+            eprintln!("[AXI: shim_error] {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if !with_hooks && !with_shims {
+        println!(
+            "Optional interception: 'axish install --hooks' (Claude Code PreToolUse) | 'axish install --shims' (rg/python PATH shims) | '--all'"
+        );
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn cleanup_stale_old_binaries(bin_dir: &Path) {
@@ -547,26 +603,29 @@ fn handle_shim_cmd(args: &[String]) -> ExitCode {
         .get(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| default_data_dir().join("shims"));
-    if let Err(e) = fs::create_dir_all(&dir) {
-        eprintln!("[AXI: shim_error] create {}: {e}", dir.display());
-        return ExitCode::from(1);
-    }
-
     let Ok(exe) = env::current_exe() else {
         eprintln!("[AXI: shim_error] cannot resolve current_exe");
         return ExitCode::from(1);
     };
 
+    match install_shims_to(&exe, &dir) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[AXI: shim_error] {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn install_shims_to(exe: &Path, dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let _ = fs::write(dir.join(".axish-shim-dir"), b"axish-shims\n");
 
     for name in ["rg.exe", "python.exe", "python3.exe"] {
         let dst = dir.join(name);
         let _ = fs::remove_file(&dst);
-        if fs::hard_link(&exe, &dst).is_err() {
-            if let Err(e) = fs::copy(&exe, &dst) {
-                eprintln!("[AXI: shim_error] {}: {e}", dst.display());
-                return ExitCode::from(1);
-            }
+        if fs::hard_link(exe, &dst).is_err() {
+            fs::copy(exe, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         }
     }
 
@@ -575,7 +634,7 @@ fn handle_shim_cmd(args: &[String]) -> ExitCode {
         "Prepend to PATH: $env:PATH = \"{};$env:PATH\"",
         dir.display()
     );
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 #[cfg(test)]

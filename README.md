@@ -112,7 +112,10 @@ Expand-Archive axish.zip -DestinationPath .\axish-dist -Force
 git clone https://github.com/lennix1337/axish.git
 cd axish
 cargo build --release
-.\target\release\axish.exe install
+.\target\release\axish.exe install          # binary only
+.\target\release\axish.exe install --hooks  # + Claude Code PreToolUse Bash interception
+.\target\release\axish.exe install --shims  # + rg.exe / python.exe PATH shims
+.\target\release\axish.exe install --all    # binary + hooks + shims
 ```
 
 `axish install` copies the release binary to `%LOCALAPPDATA%\axish\bin\axish.exe` using a Windows-safe rename-on-lock swap (`.old`) so you can upgrade even while MCP clients are running, without locking `target\release\axish.exe`.
@@ -188,7 +191,10 @@ axish daemon stop
 
 # Optional: install rg.exe / python.exe shims into %LOCALAPPDATA%\axish\shims
 # (Use only inside isolated agent environments; avoid prepending to global Windows PATH)
-axish shim install
+axish install --shims   # or: axish shim install
+
+# Optional: install Claude Code PreToolUse hook (routes Bash tool calls through axish -c)
+axish install --hooks
 ```
 
 ---
