@@ -13,10 +13,13 @@
 //! - `<id>.lock`: held exclusively by a live supervisor; an openable lock means it is gone.
 //! - `<id>.kill`: kill request the supervisor polls for.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +44,8 @@ const KILL_POLL_MS: u32 = 50;
 /// Most lines one `output` call returns.
 pub const MAX_OUTPUT_LINES: usize = 200;
 pub const DEFAULT_TAIL_LINES: usize = 40;
+/// Streaming read chunk size when scanning `<id>.log` for newline byte offsets.
+const INDEX_CHUNK_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,10 +162,151 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// Incremental byte-offset index for a single job's `<id>.log`.
+#[derive(Debug)]
+struct LogIndex {
+    /// Start byte offset of each line. Always starts with `0`; each `\n` at byte `pos` appends
+    /// `pos + 1`. Completed line count is `line_offsets.len() - 1`.
+    line_offsets: Vec<u64>,
+    /// Byte offset immediately after the final `\n` observed.
+    committed_offset: u64,
+    /// Total file length covered by the most recent scan.
+    scanned_len: u64,
+    /// Whether the bytes in `committed_offset..scanned_len` produce a non-empty cleaned line.
+    trailing_non_empty: bool,
+}
+
+impl Default for LogIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LogIndex {
+    fn new() -> Self {
+        Self {
+            line_offsets: vec![0],
+            committed_offset: 0,
+            scanned_len: 0,
+            trailing_non_empty: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.line_offsets.clear();
+        self.line_offsets.push(0);
+        self.committed_offset = 0;
+        self.scanned_len = 0;
+        self.trailing_non_empty = false;
+    }
+
+    fn completed_lines(&self) -> usize {
+        self.line_offsets.len() - 1
+    }
+
+    fn total_lines(&self) -> usize {
+        self.completed_lines() + usize::from(self.trailing_non_empty)
+    }
+
+    fn byte_span(&self, start: usize, end: usize) -> Option<(u64, u64)> {
+        if start >= end || end > self.total_lines() {
+            return None;
+        }
+        let start_byte = self.line_offsets[start];
+        let end_byte = if end <= self.completed_lines() {
+            self.line_offsets[end]
+        } else {
+            self.scanned_len
+        };
+        Some((start_byte, end_byte))
+    }
+
+    /// Advances the index on demand to match `<id>.log` on disk.
+    /// Returns the number of bytes read from disk.
+    fn advance(&mut self, path: &Path) -> u64 {
+        let meta_len = match fs::metadata(path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.reset();
+                return 0;
+            }
+            Err(_) => return 0,
+        };
+        if meta_len == self.scanned_len {
+            return 0;
+        }
+        if meta_len < self.scanned_len {
+            self.reset();
+            if meta_len == 0 {
+                return 0;
+            }
+        }
+        let Ok(mut f) = File::open(path) else {
+            return 0;
+        };
+        if f.seek(SeekFrom::Start(self.committed_offset)).is_err() {
+            return 0;
+        }
+
+        let mut buf = [0u8; INDEX_CHUNK_SIZE];
+        let mut pos = self.committed_offset;
+        let mut bytes_read: u64 = 0;
+        let mut tail_buf: Vec<u8> = Vec::new();
+
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes_read += n as u64;
+                    let chunk = &buf[..n];
+                    let mut last_nl_end = None;
+                    for (i, &b) in chunk.iter().enumerate() {
+                        if b == b'\n' {
+                            let next = pos + i as u64 + 1;
+                            self.line_offsets.push(next);
+                            self.committed_offset = next;
+                            last_nl_end = Some(i + 1);
+                        }
+                    }
+                    if let Some(after_nl) = last_nl_end {
+                        tail_buf.clear();
+                        tail_buf.extend_from_slice(&chunk[after_nl..]);
+                    } else {
+                        tail_buf.extend_from_slice(chunk);
+                    }
+                    pos += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+
+        self.scanned_len = pos;
+        self.trailing_non_empty = !tail_buf.is_empty() && !clean_output(&tail_buf).is_empty();
+        bytes_read
+    }
+}
+
+fn read_byte_range(path: &Path, start: u64, end: u64) -> io::Result<Vec<u8>> {
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let len = (end - start) as usize;
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity(len);
+    f.take(end - start).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 pub struct JobRegistry {
     dir: PathBuf,
     /// Serializes id allocation within this daemon; `create_new` guards across processes.
     alloc: Mutex<()>,
+    /// Per-job incremental byte-offset line index for `<id>.log`.
+    log_index: Mutex<HashMap<String, LogIndex>>,
+    #[cfg(test)]
+    bytes_read: AtomicU64,
 }
 
 impl JobRegistry {
@@ -172,7 +318,23 @@ impl JobRegistry {
         Self {
             dir,
             alloc: Mutex::new(()),
+            log_index: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            bytes_read: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn record_bytes_read(&self, n: u64) {
+        self.bytes_read.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn record_bytes_read(&self, _n: u64) {}
+
+    #[cfg(test)]
+    fn take_bytes_read(&self) -> u64 {
+        self.bytes_read.swap(0, Ordering::Relaxed)
     }
 
     fn ids(&self) -> Vec<String> {
@@ -218,6 +380,7 @@ impl JobRegistry {
         for ext in ["log", "kill", "lock", "spec.json", "json.tmp", "json"] {
             let _ = fs::remove_file(file(&self.dir, id, ext));
         }
+        self.log_index.lock().unwrap().remove(id);
     }
 
     /// Claims the next free id by creating its record with `create_new`.
@@ -303,14 +466,18 @@ impl JobRegistry {
 
         let deadline = Instant::now() + wait;
         let mut ready_note = String::new();
+        let mut checked_lines: usize = 0;
+        let mut last_scanned_len: u64 = 0;
         loop {
             let rec = read_record(&self.dir, &id);
             let status = rec
                 .as_ref()
                 .map_or(JobStatus::Lost, |r| effective_status(&self.dir, r));
             if let Some(m) = &matcher {
-                if let Some(hit) = self.lines(&id).iter().find(|l| m.is_match(l)) {
-                    ready_note = format!("[AXI: ready — matched: {}]\n", truncate(hit, 160));
+                if let Some(hit) =
+                    self.find_match_since(&id, m, &mut checked_lines, &mut last_scanned_len)
+                {
+                    ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
                     break;
                 }
             }
@@ -341,9 +508,58 @@ impl JobRegistry {
         Ok(text)
     }
 
+    #[cfg(test)]
     fn lines(&self, id: &str) -> Vec<String> {
         let raw = fs::read(file(&self.dir, id, "log")).unwrap_or_default();
         clean_output(&raw).lines().map(str::to_string).collect()
+    }
+
+    fn line_count(&self, id: &str) -> usize {
+        let log_path = file(&self.dir, id, "log");
+        let mut map = self.log_index.lock().unwrap();
+        let idx = map.entry(id.to_string()).or_default();
+        let read = idx.advance(&log_path);
+        let total = idx.total_lines();
+        drop(map);
+        self.record_bytes_read(read);
+        total
+    }
+
+    fn find_match_since(
+        &self,
+        id: &str,
+        matcher: &LineMatcher,
+        checked_lines: &mut usize,
+        last_scanned_len: &mut u64,
+    ) -> Option<String> {
+        let log_path = file(&self.dir, id, "log");
+        let (span, index_read) = {
+            let mut map = self.log_index.lock().unwrap();
+            let idx = map.entry(id.to_string()).or_default();
+            let read = idx.advance(&log_path);
+            let completed = idx.completed_lines();
+            let total = idx.total_lines();
+            let scanned_len = idx.scanned_len;
+            if *checked_lines > completed {
+                *checked_lines = completed;
+            }
+            let span = if scanned_len == *last_scanned_len && *checked_lines == completed {
+                None
+            } else {
+                idx.byte_span(*checked_lines, total)
+            };
+            *checked_lines = completed;
+            *last_scanned_len = scanned_len;
+            (span, read)
+        };
+        self.record_bytes_read(index_read);
+        let (start_byte, end_byte) = span?;
+        let raw = read_byte_range(&log_path, start_byte, end_byte).unwrap_or_default();
+        self.record_bytes_read(raw.len() as u64);
+        clean_output(&raw)
+            .lines()
+            .find(|l| matcher.is_match(l))
+            .map(str::to_string)
     }
 
     fn record(&self, id: &str) -> Result<JobRecord, String> {
@@ -411,7 +627,7 @@ impl JobRegistry {
         let mut out = String::new();
         for id in self.ids() {
             if let Some(rec) = read_record(&self.dir, &id) {
-                out.push_str(&self.header(&rec, self.lines(&id).len()));
+                out.push_str(&self.header(&rec, self.line_count(&id)));
                 out.push_str(&format!(" cwd={}\n", rec.cwd));
             }
         }
@@ -450,21 +666,38 @@ impl JobRegistry {
     /// Renders the header plus either lines after `since_line` (capped) or the last `tail` lines.
     fn render(&self, id: &str, since_line: Option<usize>, tail: usize) -> Result<String, String> {
         let rec = self.record(id)?;
-        let lines = self.lines(id);
-        let total = lines.len();
-        let (start, end) = match since_line {
-            Some(n) => {
-                let s = n.min(total);
-                (s, (s + MAX_OUTPUT_LINES).min(total))
-            }
-            None => (total.saturating_sub(tail.min(MAX_OUTPUT_LINES)), total),
+        let log_path = file(&self.dir, id, "log");
+        let (total, start, end, span, index_read) = {
+            let mut map = self.log_index.lock().unwrap();
+            let idx = map.entry(id.to_string()).or_default();
+            let read = idx.advance(&log_path);
+            let total = idx.total_lines();
+            let (start, end) = match since_line {
+                Some(n) => {
+                    let s = n.min(total);
+                    (s, (s + MAX_OUTPUT_LINES).min(total))
+                }
+                None => (total.saturating_sub(tail.min(MAX_OUTPUT_LINES)), total),
+            };
+            let span = idx.byte_span(start, end);
+            (total, start, end, span, read)
         };
+        self.record_bytes_read(index_read);
+        let raw = match span {
+            Some((start_byte, end_byte)) => {
+                let bytes = read_byte_range(&log_path, start_byte, end_byte).unwrap_or_default();
+                self.record_bytes_read(bytes.len() as u64);
+                bytes
+            }
+            None => Vec::new(),
+        };
+        let cleaned = clean_output(&raw);
         let mut out = self.header(&rec, total);
         out.push('\n');
         if start > 0 && since_line.is_none() {
             out.push_str(&format!("[AXI: showing lines {}..{total}]\n", start + 1));
         }
-        for line in &lines[start..end] {
+        for line in cleaned.lines() {
             out.push_str(line);
             out.push('\n');
         }
@@ -624,6 +857,350 @@ mod tests {
                 entry.path().display()
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_job_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "axish-jobidx-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_job(dir: &Path, id: &str, content: &[u8]) {
+        let rec = JobRecord {
+            id: id.to_string(),
+            command: "echo test".to_string(),
+            cwd: dir.display().to_string(),
+            pid: 1234,
+            started_ms: now_ms(),
+            status: JobStatus::Exited,
+            exit_code: Some(0),
+            ended_ms: Some(now_ms()),
+            owner_pid: None,
+            reason: None,
+        };
+        write_record(dir, &rec).unwrap();
+        fs::write(file(dir, id, "log"), content).unwrap();
+    }
+
+    fn render_body_lines(rendered: &str) -> Vec<&str> {
+        rendered
+            .lines()
+            .skip(1) // header
+            .filter(|l| !l.starts_with("[AXI: showing lines ") && !l.starts_with("[AXI: "))
+            .collect()
+    }
+
+    #[test]
+    fn log_index_matches_clean_output_across_edge_cases() {
+        let dir = temp_job_dir("parity");
+        let reg = JobRegistry::with_dir(dir.clone());
+
+        let cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("single_lf", b"hello\n"),
+            ("single_crlf", b"hello\r\n"),
+            ("unterminated", b"hello without newline"),
+            ("multi_mixed", b"one\ntwo\r\nthree\nfour"),
+            ("blank_lines", b"\n\r\n\n"),
+            (
+                "cr_overwrite",
+                b"step 1\rstep 2\rstep 3\nprog 10%\rprog 90%\r\npartial 1\rpartial 2",
+            ),
+            ("trailing_bare_cr", b"line1\n\r\r\r"),
+            ("only_bare_cr", b"\r\r"),
+            (
+                "ansi_sequences",
+                b"\x1b[32mgreen\x1b[0m\n\x1b[31m\n\x1b[1mbold tail\x1b[0m",
+            ),
+            ("ansi_only_tail", b"visible\n\x1b[32m\x1b[0m"),
+            ("ansi_only_file", b"\x1b[32m\x1b[0m"),
+            ("cp1252_bytes", b"caf\xe9\r\n\x80100\n\x93quoted\x94"),
+        ];
+
+        for (i, (name, raw)) in cases.iter().enumerate() {
+            let id = format!("j{}", i + 1);
+            seed_job(&dir, &id, raw);
+            let expected: Vec<String> = clean_output(raw).lines().map(str::to_string).collect();
+
+            assert_eq!(
+                reg.line_count(&id),
+                expected.len(),
+                "line_count mismatch for case {name}"
+            );
+            assert_eq!(
+                reg.lines(&id),
+                expected,
+                "baseline mismatch for case {name}"
+            );
+
+            let full_rendered = reg.render(&id, Some(0), MAX_OUTPUT_LINES).unwrap();
+            let actual_lines: Vec<String> = render_body_lines(&full_rendered)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                actual_lines, expected,
+                "render(since_line=0) mismatch for {name}"
+            );
+
+            let tail_rendered = reg.render(&id, None, 2).unwrap();
+            let expected_tail = &expected[expected.len().saturating_sub(2)..];
+            let actual_tail: Vec<String> = render_body_lines(&tail_rendered)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                actual_tail, expected_tail,
+                "render(tail=2) mismatch for {name}"
+            );
+        }
+
+        // Verify truncation resets LogIndex safely.
+        let id = "j99";
+        seed_job(&dir, id, b"a\nb\nc\nd\n");
+        assert_eq!(reg.line_count(id), 4);
+        fs::write(file(&dir, id, "log"), b"short\n").unwrap();
+        assert_eq!(reg.line_count(id), 1);
+        let rendered = reg.render(id, Some(0), 10).unwrap();
+        assert_eq!(render_body_lines(&rendered), vec!["short"]);
+
+        // Verify remove_files evicts cached LogIndex entry.
+        assert!(reg.log_index.lock().unwrap().contains_key(id));
+        reg.remove_files(id);
+        assert!(!reg.log_index.lock().unwrap().contains_key(id));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_polling_reads_only_new_bytes_and_matches_split_writes() {
+        let dir = temp_job_dir("waitfor");
+        let reg = JobRegistry::with_dir(dir.clone());
+        let id = "j1";
+        seed_job(&dir, id, b"");
+        let log_path = file(&dir, id, "log");
+
+        let matcher = LineMatcher::new("listening on :8080", false).unwrap();
+        let mut checked_lines = 0usize;
+        let mut last_scanned_len = 0u64;
+
+        // Tick 1: append 1000 non-matching lines (~60 KiB).
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            for i in 0..1000 {
+                writeln!(
+                    f,
+                    "boot line {i:04}: initializing subsystem component alpha"
+                )
+                .unwrap();
+            }
+        }
+        reg.take_bytes_read();
+        assert!(reg
+            .find_match_since(id, &matcher, &mut checked_lines, &mut last_scanned_len)
+            .is_none());
+        assert_eq!(checked_lines, 1000);
+        let first_read = reg.take_bytes_read();
+        assert!(first_read > 0);
+
+        // Tick 2: no new bytes -> zero reads.
+        assert!(reg
+            .find_match_since(id, &matcher, &mut checked_lines, &mut last_scanned_len)
+            .is_none());
+        assert_eq!(reg.take_bytes_read(), 0);
+
+        // Tick 3: append 5 more lines -> reads only the new ~300 bytes, not the earlier 60 KiB.
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            for i in 1000..1005 {
+                writeln!(f, "boot line {i:04}: still starting up").unwrap();
+            }
+        }
+        assert!(reg
+            .find_match_since(id, &matcher, &mut checked_lines, &mut last_scanned_len)
+            .is_none());
+        assert_eq!(checked_lines, 1005);
+        let inc_read = reg.take_bytes_read();
+        assert!(
+            inc_read < 2048,
+            "expected incremental read < 2 KiB, got {inc_read} bytes"
+        );
+
+        // Tick 4: partial write containing first half of readiness pattern (no newline).
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(b"\x1b[32mserver listening ").unwrap();
+        }
+        assert!(reg
+            .find_match_since(id, &matcher, &mut checked_lines, &mut last_scanned_len)
+            .is_none());
+        // Partial line is not committed yet, so checked_lines stays at 1005.
+        assert_eq!(checked_lines, 1005);
+        let partial_read = reg.take_bytes_read();
+        assert!(partial_read < 256, "partial read too large: {partial_read}");
+
+        // Tick 5: no new bytes while partial line sits unchanged -> zero reads.
+        assert!(reg
+            .find_match_since(id, &matcher, &mut checked_lines, &mut last_scanned_len)
+            .is_none());
+        assert_eq!(reg.take_bytes_read(), 0);
+
+        // Tick 6: second half of readiness pattern arrives and completes the line.
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(b"on :8080\x1b[0m\n").unwrap();
+        }
+        let hit = reg
+            .find_match_since(id, &matcher, &mut checked_lines, &mut last_scanned_len)
+            .expect("should match pattern split across partial writes");
+        assert_eq!(hit, "server listening on :8080");
+        assert_eq!(checked_lines, 1006);
+        let final_read = reg.take_bytes_read();
+        assert!(
+            final_read < 256,
+            "final match read too large (re-scanned earlier lines?): {final_read}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_and_render_on_multi_megabyte_log_avoid_full_file_reads() {
+        let dir = temp_job_dir("multimb");
+        let reg = JobRegistry::with_dir(dir.clone());
+        let id = "j1";
+
+        // Build a ~4 MiB log (60,000 lines * ~70 bytes).
+        let total_lines = 60_000usize;
+        let mut raw = Vec::with_capacity(total_lines * 72);
+        for i in 0..total_lines {
+            writeln!(
+                raw,
+                "line-{i:06}: payload 0123456789abcdef0123456789abcdef0123456789"
+            )
+            .unwrap();
+        }
+        let file_len = raw.len() as u64;
+        assert!(file_len > 3 * 1024 * 1024);
+        seed_job(&dir, id, &raw);
+
+        // Cold list builds index via a single streaming scan.
+        reg.take_bytes_read();
+        let list_out = reg.list();
+        assert!(list_out.contains("60000 lines"), "{list_out}");
+        assert_eq!(reg.take_bytes_read(), file_len);
+
+        // Warm list performs zero reads.
+        let list_out_warm = reg.list();
+        assert!(list_out_warm.contains("60000 lines"), "{list_out_warm}");
+        assert_eq!(
+            reg.take_bytes_read(),
+            0,
+            "cached list must perform zero file reads"
+        );
+
+        // Render tail=40 reads only the last 40 lines (~3 KiB), far below file_len.
+        let tail_out = reg.render(id, None, DEFAULT_TAIL_LINES).unwrap();
+        let tail_read = reg.take_bytes_read();
+        assert!(
+            tail_read < 16 * 1024,
+            "render(tail=40) read {tail_read} bytes (expected < 16 KiB)"
+        );
+        let tail_lines = render_body_lines(&tail_out);
+        assert_eq!(tail_lines.len(), DEFAULT_TAIL_LINES);
+        assert!(tail_lines[0].starts_with("line-059960:"));
+        assert!(tail_lines[39].starts_with("line-059999:"));
+
+        // Render since_line=12345 reads only 200 lines (~14 KiB), far below file_len.
+        let slice_out = reg.render(id, Some(12_345), DEFAULT_TAIL_LINES).unwrap();
+        let slice_read = reg.take_bytes_read();
+        assert!(
+            slice_read < 64 * 1024,
+            "render(since_line=12345) read {slice_read} bytes (expected < 64 KiB)"
+        );
+        let slice_lines = render_body_lines(&slice_out);
+        assert_eq!(slice_lines.len(), MAX_OUTPUT_LINES);
+        assert!(slice_lines[0].starts_with("line-012345:"));
+        assert!(slice_lines[199].starts_with("line-012544:"));
+        assert!(slice_out.contains("since_line=12545"), "{slice_out}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with cargo test -p axish-daemon --release -- --ignored --nocapture"]
+    fn bench_16mib_log_baseline_vs_indexed() {
+        let dir = temp_job_dir("bench16m");
+        let reg = JobRegistry::with_dir(dir.clone());
+        let id = "j1";
+
+        let line =
+            b"\x1b[36m[info]\x1b[0m 2026-01-01T00:00:00Z worker=01 processed batch=42 status=ok\n";
+        let target_bytes = 16 * 1024 * 1024;
+        let line_count = target_bytes / line.len();
+        let mut raw = Vec::with_capacity(line_count * line.len());
+        for _ in 0..line_count {
+            raw.extend_from_slice(line);
+        }
+        seed_job(&dir, id, &raw);
+
+        // Baseline: full-file lines()
+        let t0 = Instant::now();
+        let base_lines = reg.lines(id);
+        let base_single = t0.elapsed();
+        assert_eq!(base_lines.len(), line_count);
+
+        // Indexed cold build + warm list
+        let t1 = Instant::now();
+        let _ = reg.list();
+        let indexed_cold_list = t1.elapsed();
+
+        let t2 = Instant::now();
+        let _ = reg.list();
+        let indexed_warm_list = t2.elapsed();
+
+        // Indexed render (tail=40)
+        let t3 = Instant::now();
+        let _ = reg.render(id, None, DEFAULT_TAIL_LINES).unwrap();
+        let indexed_render = t3.elapsed();
+
+        // 20-tick wait_for polling (baseline vs indexed)
+        let matcher = LineMatcher::new("NEVER_MATCHES_THIS_SENTINEL", false).unwrap();
+        let t4 = Instant::now();
+        for _ in 0..20 {
+            let _ = reg.lines(id).iter().find(|l| matcher.is_match(l));
+        }
+        let base_poll_20 = t4.elapsed();
+
+        let mut checked_lines = 0usize;
+        let mut last_scanned_len = 0u64;
+        let log_path = file(&dir, id, "log");
+        let t5 = Instant::now();
+        for i in 0..20 {
+            if i > 0 {
+                let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+                writeln!(f, "tick {i} heartbeat").unwrap();
+            }
+            let _ = reg.find_match_since(id, &matcher, &mut checked_lines, &mut last_scanned_len);
+        }
+        let indexed_poll_20 = t5.elapsed();
+
+        eprintln!(
+            "16 MiB benchmark ({line_count} lines):\n  \
+             baseline lines():      {base_single:?}\n  \
+             indexed cold list():   {indexed_cold_list:?}\n  \
+             indexed warm list():   {indexed_warm_list:?}\n  \
+             indexed render(40):    {indexed_render:?}\n  \
+             baseline 20-tick poll: {base_poll_20:?}\n  \
+             indexed  20-tick poll: {indexed_poll_20:?}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
