@@ -353,6 +353,47 @@ fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
             since_line,
             tail,
         },
+        JobCmd::Input {
+            id,
+            text,
+            eof,
+            wait_for,
+            wait_ms,
+        } => {
+            let input = match text {
+                Some(t) => Some(t),
+                None => {
+                    use std::io::{IsTerminal, Read};
+                    if !std::io::stdin().is_terminal() {
+                        let mut buf = String::new();
+                        if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                            eprintln!("[AXI: job_error] read stdin: {e}");
+                            return ExitCode::from(1);
+                        }
+                        if buf.is_empty() {
+                            None
+                        } else {
+                            Some(buf)
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if input.as_deref().unwrap_or("").is_empty() && !eof {
+                eprintln!(
+                    "[AXI: usage] missing [text] or --eof for 'job input' (or pipe input via stdin)"
+                );
+                return ExitCode::from(2);
+            }
+            DaemonRequest::JobInput {
+                id,
+                input,
+                eof,
+                wait_for,
+                wait_ms,
+            }
+        }
         JobCmd::Kill { id } => DaemonRequest::JobKill { id },
     };
     match send_or_autostart(&req) {

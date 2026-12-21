@@ -27,6 +27,7 @@ use axish_win32::pipe::{
 };
 use axish_win32::runner::{run_command, spawn_detached_no_inherit};
 use jobs::JobRegistry;
+pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
 use shell::CancelFlag;
 
 pub struct DaemonCore {
@@ -143,6 +144,7 @@ impl DaemonCore {
                         None,
                         DEFAULT_JOB_WAIT_MS,
                         owner_pid,
+                        false,
                         caller,
                     );
                 }
@@ -201,6 +203,7 @@ impl DaemonCore {
                 wait_for,
                 wait_ms,
                 owner_pid,
+                interactive,
             } => self.start_job(
                 &command,
                 &cwd,
@@ -208,6 +211,7 @@ impl DaemonCore {
                 wait_for.as_deref(),
                 wait_ms,
                 owner_pid,
+                interactive,
                 caller,
             ),
             DaemonRequest::JobOutput {
@@ -215,6 +219,20 @@ impl DaemonCore {
                 since_line,
                 tail,
             } => job_response(self.jobs.output(&id, since_line, tail, caller)),
+            DaemonRequest::JobInput {
+                id,
+                input,
+                eof,
+                wait_for,
+                wait_ms,
+            } => job_response(self.jobs.input(
+                &id,
+                input.as_deref(),
+                eof,
+                wait_for.as_deref(),
+                Duration::from_millis(wait_ms.unwrap_or(DEFAULT_JOB_INPUT_WAIT_MS)),
+                caller,
+            )),
             DaemonRequest::JobKill { id } => job_response(self.jobs.kill(&id, caller)),
             DaemonRequest::JobList => DaemonResponse::ok_msg("job", self.jobs.list()),
             DaemonRequest::ExecRg {
@@ -351,6 +369,7 @@ impl DaemonCore {
         wait_for: Option<&str>,
         wait_ms: u64,
         owner_pid: Option<u32>,
+        interactive: bool,
         caller: CallerInterface,
     ) -> DaemonResponse {
         let plan = shell::plan_background(command, Path::new(cwd), env);
@@ -360,6 +379,7 @@ impl DaemonCore {
             wait_for,
             Duration::from_millis(wait_ms),
             owner_pid,
+            interactive,
             caller,
         ))
     }
