@@ -70,12 +70,8 @@ fn run_exe(exe: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_bench(args: &[String]) -> ExitCode {
-    let runs = args
-        .first()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(20)
-        .max(1);
+pub fn run_bench(runs: usize) -> ExitCode {
+    let runs = runs.max(1);
 
     let Ok(self_exe) = env::current_exe() else {
         eprintln!("[AXI: bench_error] cannot resolve current_exe");

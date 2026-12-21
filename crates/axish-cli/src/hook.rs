@@ -5,10 +5,12 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 
-pub fn handle_hook_cmd(args: &[String]) -> ExitCode {
-    match args.first().map(String::as_str) {
-        Some("claude") => {}
-        Some("uninstall") => {
+use crate::cli::HookCmd;
+
+pub fn handle_hook_cmd(cmd: HookCmd) -> ExitCode {
+    match cmd {
+        HookCmd::Claude => {}
+        HookCmd::Uninstall => {
             let Some(home) = std::env::var_os("USERPROFILE") else {
                 eprintln!("[AXI: hook_error] USERPROFILE not set");
                 return ExitCode::from(1);
@@ -24,10 +26,6 @@ pub fn handle_hook_cmd(args: &[String]) -> ExitCode {
                     ExitCode::from(1)
                 }
             };
-        }
-        _ => {
-            eprintln!("[AXI: usage] axish hook claude | axish hook uninstall");
-            return ExitCode::from(2);
         }
     }
 

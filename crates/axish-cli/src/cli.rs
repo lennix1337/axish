@@ -1,0 +1,1371 @@
+use std::fmt;
+use std::path::PathBuf;
+
+/// Declarative metadata for a CLI flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlagSpec {
+    pub short: Option<&'static str>,
+    pub long: &'static str,
+    pub value: Option<&'static str>,
+    pub description: &'static str,
+}
+
+/// Declarative metadata for a positional argument or sub-action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArgSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Declarative metadata for a public `axish` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub usage: &'static str,
+    pub args: &'static [ArgSpec],
+    pub flags: &'static [FlagSpec],
+}
+
+const HELP_FLAG: FlagSpec = FlagSpec {
+    short: Some("-h"),
+    long: "--help",
+    value: None,
+    description: "Print help information",
+};
+
+/// Top-level shell execution flags.
+pub const SHELL_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        short: Some("-c"),
+        long: "/c",
+        value: Some("<command>"),
+        description: "Execute POSIX-lite shell command (remaining args pass through)",
+    },
+    FlagSpec {
+        short: None,
+        long: "-Command",
+        value: Some("<pwsh>"),
+        description: "Execute PowerShell command (remaining args pass through)",
+    },
+    FlagSpec {
+        short: None,
+        long: "--raw",
+        value: None,
+        description: "Disable AXI output formatting and truncation",
+    },
+    FlagSpec {
+        short: None,
+        long: "--no-daemon",
+        value: None,
+        description: "Run shell command directly in-process without axishd",
+    },
+    FlagSpec {
+        short: None,
+        long: "-NoProfile",
+        value: None,
+        description: "PowerShell compatibility flag (accepted before -c / -Command)",
+    },
+    FlagSpec {
+        short: None,
+        long: "-NonInteractive",
+        value: None,
+        description: "PowerShell compatibility flag (accepted before -c / -Command)",
+    },
+    FlagSpec {
+        short: None,
+        long: "-NoLogo",
+        value: None,
+        description: "PowerShell compatibility flag (accepted before -c / -Command)",
+    },
+    FlagSpec {
+        short: None,
+        long: "-ExecutionPolicy",
+        value: Some("<policy>"),
+        description: "PowerShell compatibility flag (accepted before -c / -Command)",
+    },
+];
+
+/// Top-level control flags.
+pub const CONTROL_FLAGS: &[FlagSpec] = &[
+    HELP_FLAG,
+    FlagSpec {
+        short: Some("-V"),
+        long: "--version",
+        value: None,
+        description: "Print version information",
+    },
+    FlagSpec {
+        short: None,
+        long: "--mcp",
+        value: None,
+        description: "Run MCP JSON-RPC server over stdio",
+    },
+];
+
+/// Registry of all public subcommands.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "job",
+        summary: "Manage background jobs",
+        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] | kill <id|all>]",
+        args: &[
+            ArgSpec {
+                name: "list",
+                description: "List background jobs (default when omitted)",
+            },
+            ArgSpec {
+                name: "output <id> [tail]",
+                description: "Read output for job <id>, optionally from line <n> or limited to the last [tail] lines",
+            },
+            ArgSpec {
+                name: "kill <id|all>",
+                description: "Terminate a background job or all running jobs",
+            },
+        ],
+        flags: &[HELP_FLAG],
+    },
+    CommandSpec {
+        name: "log",
+        summary: "Read truncated spill logs by run ID",
+        usage: "axish log <run_id> [--lines <start>..<end>] [--pattern <regex>] [-i|--ignore-case]",
+        args: &[ArgSpec {
+            name: "<run_id>",
+            description: "Spill log identifier emitted in truncated AXI output",
+        }],
+        flags: &[
+            FlagSpec {
+                short: None,
+                long: "--lines",
+                value: Some("<start>..<end>"),
+                description: "1-based inclusive line range to display (default: 1..200)",
+            },
+            FlagSpec {
+                short: None,
+                long: "--pattern",
+                value: Some("<regex>"),
+                description: "Show only lines matching the regex",
+            },
+            FlagSpec {
+                short: Some("-i"),
+                long: "--ignore-case",
+                value: None,
+                description: "Match --pattern case-insensitively",
+            },
+            HELP_FLAG,
+        ],
+    },
+    CommandSpec {
+        name: "stats",
+        summary: "Show execution routes and token/byte savings",
+        usage: "axish stats",
+        args: &[],
+        flags: &[HELP_FLAG],
+    },
+    CommandSpec {
+        name: "bench",
+        summary: "Run built-in latency benchmark suite",
+        usage: "axish bench [iterations]",
+        args: &[ArgSpec {
+            name: "[iterations]",
+            description: "Number of measured runs per case (positive integer, default: 20)",
+        }],
+        flags: &[HELP_FLAG],
+    },
+    CommandSpec {
+        name: "install",
+        summary: "Install axish binary and optional integrations",
+        usage: "axish install [target_dir] [--hooks] [--shims] [--all]",
+        args: &[ArgSpec {
+            name: "[target_dir]",
+            description: "Destination directory (default: %LOCALAPPDATA%\\axish\\bin)",
+        }],
+        flags: &[
+            FlagSpec {
+                short: None,
+                long: "--hooks",
+                value: None,
+                description: "Install Claude Code PreToolUse Bash hook",
+            },
+            FlagSpec {
+                short: None,
+                long: "--shims",
+                value: None,
+                description: "Install rg/python PATH shims",
+            },
+            FlagSpec {
+                short: None,
+                long: "--all",
+                value: None,
+                description: "Install binary, Claude Code hook, and PATH shims",
+            },
+            HELP_FLAG,
+        ],
+    },
+    CommandSpec {
+        name: "shim",
+        summary: "Install PATH shims for rg and python",
+        usage: "axish shim install [target_dir]",
+        args: &[ArgSpec {
+            name: "install [target_dir]",
+            description: "Install rg/python shims (default: %LOCALAPPDATA%\\axish\\shims)",
+        }],
+        flags: &[HELP_FLAG],
+    },
+    CommandSpec {
+        name: "hook",
+        summary: "Run or uninstall the Claude Code PreToolUse hook",
+        usage: "axish hook <claude | uninstall>",
+        args: &[
+            ArgSpec {
+                name: "claude",
+                description: "Read PreToolUse JSON on stdin and emit rewritten payload",
+            },
+            ArgSpec {
+                name: "uninstall",
+                description: "Remove axish hook entries from ~/.claude/settings.json",
+            },
+        ],
+        flags: &[HELP_FLAG],
+    },
+    CommandSpec {
+        name: "daemon",
+        summary: "Control the resident axishd daemon",
+        usage: "axish daemon <status | start | stop>",
+        args: &[
+            ArgSpec {
+                name: "status",
+                description: "Check whether axishd is running",
+            },
+            ArgSpec {
+                name: "start",
+                description: "Start axishd if not already running",
+            },
+            ArgSpec {
+                name: "stop",
+                description: "Stop the running axishd instance",
+            },
+        ],
+        flags: &[HELP_FLAG],
+    },
+];
+
+/// Look up a public subcommand specification by name.
+pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|cmd| cmd.name == name)
+}
+
+fn format_flag_label(flag: &FlagSpec) -> String {
+    let mut label = String::new();
+    if let Some(short) = flag.short {
+        label.push_str(short);
+        label.push_str(", ");
+    }
+    label.push_str(flag.long);
+    if let Some(val) = flag.value {
+        label.push(' ');
+        label.push_str(val);
+    }
+    label
+}
+
+/// Render top-level multi-line help text from the command registry.
+pub fn render_top_level_help() -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "axish {} — Native agent-oriented Windows shell and MCP server\n\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str("Usage:\n");
+    out.push_str("  axish [options] -c <command>\n");
+    out.push_str("  axish [options] -Command <pwsh>\n");
+    out.push_str("  axish <subcommand> [args]\n");
+    out.push_str("  axish help [subcommand]\n\n");
+
+    out.push_str("Shell Options:\n");
+    for flag in SHELL_FLAGS {
+        let label = format_flag_label(flag);
+        out.push_str(&format!("  {label:<28} {}\n", flag.description));
+    }
+
+    out.push_str("\nControl Options:\n");
+    for flag in CONTROL_FLAGS {
+        let label = format_flag_label(flag);
+        out.push_str(&format!("  {label:<28} {}\n", flag.description));
+    }
+
+    out.push_str("\nSubcommands:\n");
+    for cmd in COMMANDS {
+        out.push_str(&format!("  {:<28} {}\n", cmd.name, cmd.summary));
+    }
+    out.push_str(&format!(
+        "  {:<28} {}\n",
+        "help [subcommand]", "Print help for axish or a specific subcommand"
+    ));
+
+    out.push_str("\nRun 'axish help <subcommand>' or 'axish <subcommand> --help' for details.\n");
+    out
+}
+
+/// Render multi-line help text for a single registered subcommand.
+pub fn render_subcommand_help(spec: &CommandSpec) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("axish {} — {}\n\n", spec.name, spec.summary));
+    out.push_str(&format!("Usage:\n  {}\n", spec.usage));
+
+    if !spec.args.is_empty() {
+        out.push_str("\nArguments:\n");
+        for arg in spec.args {
+            out.push_str(&format!("  {:<24} {}\n", arg.name, arg.description));
+        }
+    }
+
+    if !spec.flags.is_empty() {
+        out.push_str("\nOptions:\n");
+        for flag in spec.flags {
+            let label = format_flag_label(flag);
+            out.push_str(&format!("  {label:<24} {}\n", flag.description));
+        }
+    }
+
+    out
+}
+
+/// Usage error formatted with the `[AXI: usage]` prefix for stderr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliError {
+    pub message: String,
+}
+
+impl CliError {
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            message: format!("[AXI: usage] {}", msg.into()),
+        }
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellInvocation {
+    pub command: String,
+    pub is_powershell: bool,
+    pub raw_output: bool,
+    pub no_daemon: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobCmd {
+    List,
+    Output {
+        id: String,
+        since_line: Option<usize>,
+        tail: Option<usize>,
+    },
+    Kill {
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogCmd {
+    pub run_id: String,
+    pub start: usize,
+    pub end: Option<usize>,
+    pub pattern: Option<String>,
+    pub ignore_case: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallCmd {
+    pub target_dir: Option<PathBuf>,
+    pub with_hooks: bool,
+    pub with_shims: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShimCmd {
+    Install { target_dir: Option<PathBuf> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookCmd {
+    Claude,
+    Uninstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonCmd {
+    Status,
+    Start,
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    Help(String),
+    Version,
+    DaemonServe,
+    McpServe,
+    JobHost { dir: PathBuf, id: String },
+    Shell(ShellInvocation),
+    Job(JobCmd),
+    Log(LogCmd),
+    Stats,
+    Bench { runs: usize },
+    Install(InstallCmd),
+    Shim(ShimCmd),
+    Hook(HookCmd),
+    Daemon(DaemonCmd),
+}
+
+fn is_help_flag(arg: &str) -> bool {
+    arg == "-h" || arg == "--help"
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter().any(|a| is_help_flag(a))
+}
+
+fn subcommand_help(name: &str) -> CliAction {
+    let spec = find_command(name).expect("registered subcommand");
+    CliAction::Help(render_subcommand_help(spec))
+}
+
+fn subcommand_usage(name: &str) -> &'static str {
+    find_command(name).expect("registered subcommand").usage
+}
+
+/// Parse CLI arguments (excluding `argv[0]`) into a validated [`CliAction`].
+pub fn parse(args: &[String]) -> Result<CliAction, CliError> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Err(CliError::usage(
+            "missing command or subcommand; run 'axish --help' for usage",
+        ));
+    };
+
+    match first {
+        "-h" | "--help" => {
+            if args.len() > 1 {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{}' after '{}'; use 'axish help [subcommand]'",
+                    args[1], first
+                )));
+            }
+            Ok(CliAction::Help(render_top_level_help()))
+        }
+        "help" => parse_help_cmd(&args[1..]),
+        "--version" | "-V" => {
+            if has_help_flag(&args[1..]) {
+                return Ok(CliAction::Help(render_top_level_help()));
+            }
+            if args.len() > 1 {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{}' after '{}'",
+                    args[1], first
+                )));
+            }
+            Ok(CliAction::Version)
+        }
+        "--daemon" => {
+            if args.len() > 1 {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{}' after '--daemon'",
+                    args[1]
+                )));
+            }
+            Ok(CliAction::DaemonServe)
+        }
+        "--mcp" => {
+            if has_help_flag(&args[1..]) {
+                return Ok(CliAction::Help(render_top_level_help()));
+            }
+            if args.len() > 1 {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{}' after '--mcp'",
+                    args[1]
+                )));
+            }
+            Ok(CliAction::McpServe)
+        }
+        "--job-host" => {
+            if args.len() != 3 {
+                return Err(CliError::usage("axish --job-host <dir> <id>"));
+            }
+            Ok(CliAction::JobHost {
+                dir: PathBuf::from(&args[1]),
+                id: args[2].clone(),
+            })
+        }
+        "job" => parse_job_cmd(&args[1..]),
+        "log" => parse_log_cmd(&args[1..]),
+        "stats" => parse_stats_cmd(&args[1..]),
+        "bench" => parse_bench_cmd(&args[1..]),
+        "install" => parse_install_cmd(&args[1..]),
+        "shim" => parse_shim_cmd(&args[1..]),
+        "hook" => parse_hook_cmd(&args[1..]),
+        "daemon" => parse_daemon_cmd(&args[1..]),
+        _ => parse_shell_invocation(args),
+    }
+}
+
+fn parse_help_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    match args {
+        [] => Ok(CliAction::Help(render_top_level_help())),
+        [single] if is_help_flag(single) => Ok(CliAction::Help(render_top_level_help())),
+        [sub] => {
+            let Some(spec) = find_command(sub) else {
+                return Err(CliError::usage(format!(
+                    "unknown subcommand '{sub}'; run 'axish --help' for available commands"
+                )));
+            };
+            Ok(CliAction::Help(render_subcommand_help(spec)))
+        }
+        _ => Err(CliError::usage("axish help [subcommand]")),
+    }
+}
+
+fn flag_value<'a>(
+    args: &'a [String],
+    i: usize,
+    inline: Option<&'a str>,
+    flag: &str,
+    usage: &str,
+) -> Result<(&'a str, usize), CliError> {
+    match inline {
+        Some(v) => Ok((v, 1)),
+        None => match args.get(i + 1) {
+            Some(v) => Ok((v.as_str(), 2)),
+            None => Err(CliError::usage(format!(
+                "missing value for '{flag}'; usage: {usage}"
+            ))),
+        },
+    }
+}
+
+fn parse_tail(raw: &str, usage: &str) -> Result<usize, CliError> {
+    match raw.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        Ok(_) => Err(CliError::usage(format!(
+            "invalid tail count '0' (expected positive integer); usage: {usage}"
+        ))),
+        Err(_) => Err(CliError::usage(format!(
+            "invalid tail count '{raw}' (expected positive integer); usage: {usage}"
+        ))),
+    }
+}
+
+fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("job"));
+    }
+    let usage = subcommand_usage("job");
+    match args.first().map(String::as_str) {
+        None => Ok(CliAction::Job(JobCmd::List)),
+        Some("list") => {
+            if args.len() > 1 {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{}' for 'job list'; expected: {usage}",
+                    args[1]
+                )));
+            }
+            Ok(CliAction::Job(JobCmd::List))
+        }
+        Some("output") => {
+            let Some(id) = args.get(1) else {
+                return Err(CliError::usage(format!(
+                    "missing <id> for 'job output'; expected: {usage}"
+                )));
+            };
+            if id.starts_with('-') {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{id}' for 'job output'; expected: {usage}"
+                )));
+            }
+            let mut since_line: Option<usize> = None;
+            let mut tail: Option<usize> = None;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                let (flag, inline) = match arg.split_once('=') {
+                    Some((f @ ("--since-line" | "--tail"), v)) => (f, Some(v)),
+                    _ => (arg, None),
+                };
+                match flag {
+                    "--since-line" => {
+                        if since_line.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--since-line' flag; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--since-line", &usage)?;
+                        since_line = Some(raw.parse::<usize>().map_err(|_| {
+                            CliError::usage(format!(
+                                "invalid --since-line value '{raw}' (expected non-negative integer); usage: {usage}"
+                            ))
+                        })?);
+                        i += step;
+                    }
+                    "--tail" => {
+                        if tail.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate tail count; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--tail", &usage)?;
+                        tail = Some(parse_tail(raw, &usage)?);
+                        i += step;
+                    }
+                    _ if !arg.starts_with('-') && tail.is_none() => {
+                        tail = Some(parse_tail(arg, &usage)?);
+                        i += 1;
+                    }
+                    _ => {
+                        return Err(CliError::usage(format!(
+                            "unexpected argument '{arg}' for 'job output'; expected: {usage}"
+                        )));
+                    }
+                }
+            }
+            Ok(CliAction::Job(JobCmd::Output {
+                id: id.clone(),
+                since_line,
+                tail,
+            }))
+        }
+        Some("kill") => {
+            let Some(id) = args.get(1) else {
+                return Err(CliError::usage(format!(
+                    "missing <id|all> for 'job kill'; expected: {usage}"
+                )));
+            };
+            if id.starts_with('-') {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{id}' for 'job kill'; expected: {usage}"
+                )));
+            }
+            if args.len() > 2 {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{}' for 'job kill'; expected: {usage}",
+                    args[2]
+                )));
+            }
+            Ok(CliAction::Job(JobCmd::Kill { id: id.clone() }))
+        }
+        Some(other) => Err(CliError::usage(format!(
+            "unknown job argument '{other}'; expected: {usage}"
+        ))),
+    }
+}
+
+fn parse_line_range(raw: &str) -> Result<(usize, usize), CliError> {
+    let usage = subcommand_usage("log");
+    let Some((a, b)) = raw.split_once("..") else {
+        return Err(CliError::usage(format!(
+            "invalid --lines range '{raw}' (expected <start>..<end>, e.g. 1..200); usage: {usage}"
+        )));
+    };
+    let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) else {
+        return Err(CliError::usage(format!(
+            "invalid --lines range '{raw}' (expected positive integers <start>..<end>); usage: {usage}"
+        )));
+    };
+    if start == 0 || start > end {
+        return Err(CliError::usage(format!(
+            "invalid --lines range '{raw}' (expected 1 <= start <= end); usage: {usage}"
+        )));
+    }
+    Ok((start, end))
+}
+
+fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("log"));
+    }
+    let usage = subcommand_usage("log");
+    let mut run_id: Option<String> = None;
+    let mut lines: Option<(usize, usize)> = None;
+    let mut pattern: Option<String> = None;
+    let mut ignore_case = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--lines" {
+            if lines.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--lines' flag; usage: {usage}"
+                )));
+            }
+            let Some(val) = args.get(i + 1) else {
+                return Err(CliError::usage(format!(
+                    "missing value for '--lines' (expected <start>..<end>); usage: {usage}"
+                )));
+            };
+            lines = Some(parse_line_range(val)?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--lines=") {
+            if lines.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--lines' flag; usage: {usage}"
+                )));
+            }
+            lines = Some(parse_line_range(val)?);
+            i += 1;
+            continue;
+        }
+        if arg == "--pattern" || arg.starts_with("--pattern=") {
+            if pattern.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--pattern' flag; usage: {usage}"
+                )));
+            }
+            let inline = arg.strip_prefix("--pattern=");
+            let (val, step) = flag_value(args, i, inline, "--pattern", &usage)?;
+            pattern = Some(val.to_string());
+            i += step;
+            continue;
+        }
+        if arg == "-i" || arg == "--ignore-case" {
+            ignore_case = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::usage(format!(
+                "unknown flag '{arg}'; usage: {usage}"
+            )));
+        }
+        if run_id.is_none() {
+            run_id = Some(arg.to_string());
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected positional argument '{arg}'; usage: {usage}"
+            )));
+        }
+        i += 1;
+    }
+
+    let Some(run_id) = run_id else {
+        return Err(CliError::usage(usage));
+    };
+    let (start, end) = lines.map_or((1, None), |(s, e)| (s, Some(e)));
+    Ok(CliAction::Log(LogCmd {
+        run_id,
+        start,
+        end,
+        pattern,
+        ignore_case,
+    }))
+}
+
+fn parse_stats_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("stats"));
+    }
+    if let Some(arg) = args.first() {
+        let usage = subcommand_usage("stats");
+        return Err(CliError::usage(format!(
+            "unexpected argument '{arg}'; usage: {usage}"
+        )));
+    }
+    Ok(CliAction::Stats)
+}
+
+fn parse_bench_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("bench"));
+    }
+    let usage = subcommand_usage("bench");
+    match args {
+        [] => Ok(CliAction::Bench { runs: 20 }),
+        [raw] => {
+            if raw.starts_with('-') {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{raw}'; usage: {usage}"
+                )));
+            }
+            let runs = raw.parse::<usize>().map_err(|_| {
+                CliError::usage(format!(
+                    "invalid iteration count '{raw}' (expected positive integer); usage: {usage}"
+                ))
+            })?;
+            if runs == 0 {
+                return Err(CliError::usage(format!(
+                    "invalid iteration count '0' (expected positive integer); usage: {usage}"
+                )));
+            }
+            Ok(CliAction::Bench { runs })
+        }
+        _ => Err(CliError::usage(format!(
+            "unexpected argument '{}'; usage: {usage}",
+            args[1]
+        ))),
+    }
+}
+
+fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("install"));
+    }
+    let usage = subcommand_usage("install");
+    let mut with_hooks = false;
+    let mut with_shims = false;
+    let mut target_dir: Option<PathBuf> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "--hooks" => with_hooks = true,
+            "--shims" => with_shims = true,
+            "--all" => {
+                with_hooks = true;
+                with_shims = true;
+            }
+            s if s.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{s}'; usage: {usage}"
+                )));
+            }
+            s if target_dir.is_none() => target_dir = Some(PathBuf::from(s)),
+            s => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{s}'; usage: {usage}"
+                )));
+            }
+        }
+    }
+
+    Ok(CliAction::Install(InstallCmd {
+        target_dir,
+        with_hooks,
+        with_shims,
+    }))
+}
+
+fn parse_shim_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("shim"));
+    }
+    let usage = subcommand_usage("shim");
+    if args.first().map(String::as_str) != Some("install") {
+        return Err(CliError::usage(usage));
+    }
+    if args.len() > 2 {
+        return Err(CliError::usage(format!(
+            "unexpected argument '{}'; usage: {usage}",
+            args[2]
+        )));
+    }
+    let target_dir = match args.get(1) {
+        None => None,
+        Some(arg) if arg.starts_with('-') => {
+            return Err(CliError::usage(format!(
+                "unknown flag '{arg}'; usage: {usage}"
+            )));
+        }
+        Some(arg) => Some(PathBuf::from(arg)),
+    };
+    Ok(CliAction::Shim(ShimCmd::Install { target_dir }))
+}
+
+fn parse_hook_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("hook"));
+    }
+    let usage = subcommand_usage("hook");
+    match args {
+        [action] if action == "claude" => Ok(CliAction::Hook(HookCmd::Claude)),
+        [action] if action == "uninstall" => Ok(CliAction::Hook(HookCmd::Uninstall)),
+        [action, extra, ..] if action == "claude" || action == "uninstall" => Err(CliError::usage(
+            format!("unexpected argument '{extra}' for 'hook {action}'; usage: {usage}"),
+        )),
+        _ => Err(CliError::usage(usage)),
+    }
+}
+
+fn parse_daemon_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("daemon"));
+    }
+    let usage = subcommand_usage("daemon");
+    match args {
+        [action] if action == "status" => Ok(CliAction::Daemon(DaemonCmd::Status)),
+        [action] if action == "start" => Ok(CliAction::Daemon(DaemonCmd::Start)),
+        [action] if action == "stop" => Ok(CliAction::Daemon(DaemonCmd::Stop)),
+        [action, extra, ..] if matches!(action.as_str(), "status" | "start" | "stop") => {
+            Err(CliError::usage(format!(
+                "unexpected argument '{extra}' for 'daemon {action}'; usage: {usage}"
+            )))
+        }
+        _ => Err(CliError::usage(usage)),
+    }
+}
+
+fn parse_shell_invocation(args: &[String]) -> Result<CliAction, CliError> {
+    let mut raw_output = false;
+    let mut no_daemon = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if is_help_flag(arg) {
+            return Ok(CliAction::Help(render_top_level_help()));
+        }
+        let lower = arg.to_ascii_lowercase();
+        match lower.as_str() {
+            "--raw" => raw_output = true,
+            "--no-daemon" => no_daemon = true,
+            "-c" | "/c" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::usage(format!(
+                        "missing command after '{arg}'; expected: axish [options] -c <command>"
+                    )));
+                }
+                return Ok(CliAction::Shell(ShellInvocation {
+                    command: args[i + 1..].join(" "),
+                    is_powershell: false,
+                    raw_output,
+                    no_daemon,
+                }));
+            }
+            "-command" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::usage(format!(
+                        "missing command after '{arg}'; expected: axish [options] -Command <pwsh>"
+                    )));
+                }
+                return Ok(CliAction::Shell(ShellInvocation {
+                    command: args[i + 1..].join(" "),
+                    is_powershell: true,
+                    raw_output,
+                    no_daemon,
+                }));
+            }
+            "-noprofile" | "-noninteractive" | "-nologo" => {}
+            "-executionpolicy" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::usage(format!(
+                        "missing policy value after '{arg}'; run 'axish --help' for usage"
+                    )));
+                }
+                i += 1;
+            }
+            _ => {
+                return Err(CliError::usage(format!(
+                    "unknown argument '{arg}'; run 'axish --help' for usage"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Err(CliError::usage(
+        "missing '-c <command>' or '-Command <pwsh>'; run 'axish --help' for usage",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn top_level_help_lists_all_commands_and_flags_without_internals() {
+        for argv in [s(&["-h"]), s(&["--help"]), s(&["help"]), s(&["help", "-h"])] {
+            let Ok(CliAction::Help(text)) = parse(&argv) else {
+                panic!("expected help for {argv:?}");
+            };
+            for flag in [
+                "-c",
+                "/c",
+                "-Command",
+                "--raw",
+                "--no-daemon",
+                "--version",
+                "-V",
+                "--mcp",
+                "--help",
+                "-h",
+            ] {
+                assert!(
+                    text.contains(flag),
+                    "top-level help missing flag '{flag}':\n{text}"
+                );
+            }
+            for cmd in COMMANDS {
+                assert!(
+                    text.contains(cmd.name),
+                    "top-level help missing subcommand '{}':\n{text}",
+                    cmd.name
+                );
+            }
+            assert!(!text.contains("--daemon"), "internal --daemon leaked");
+            assert!(!text.contains("--job-host"), "internal --job-host leaked");
+        }
+    }
+
+    #[test]
+    fn every_public_subcommand_supports_help_forms() {
+        let expected = [
+            "job", "log", "stats", "bench", "install", "shim", "hook", "daemon",
+        ];
+        assert_eq!(COMMANDS.len(), expected.len());
+        for name in expected {
+            for argv in [s(&[name, "--help"]), s(&[name, "-h"]), s(&["help", name])] {
+                let Ok(CliAction::Help(text)) = parse(&argv) else {
+                    panic!("expected subcommand help for {argv:?}");
+                };
+                assert!(
+                    text.contains(&format!("axish {name}")),
+                    "help for {argv:?} missing header:\n{text}"
+                );
+            }
+        }
+        // Nested help forms also print subcommand help
+        for argv in [
+            s(&["job", "output", "--help"]),
+            s(&["shim", "install", "-h"]),
+            s(&["hook", "claude", "--help"]),
+            s(&["daemon", "stop", "-h"]),
+        ] {
+            assert!(matches!(parse(&argv), Ok(CliAction::Help(_))));
+        }
+    }
+
+    #[test]
+    fn unknown_help_subcommand_and_empty_args_fail_with_axi_usage() {
+        for argv in [
+            s(&[]),
+            s(&["help", "nope"]),
+            s(&["help", "log", "extra"]),
+            s(&["--help", "log"]),
+        ] {
+            let Err(err) = parse(&argv) else {
+                panic!("expected error for {argv:?}");
+            };
+            assert!(
+                err.to_string().starts_with("[AXI: usage]"),
+                "missing prefix for {argv:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_parses_valid_counts_and_rejects_invalid_inputs() {
+        assert_eq!(parse(&s(&["bench"])), Ok(CliAction::Bench { runs: 20 }));
+        assert_eq!(parse(&s(&["bench", "5"])), Ok(CliAction::Bench { runs: 5 }));
+
+        for bad in [
+            s(&["bench", "notanumber"]),
+            s(&["bench", "0"]),
+            s(&["bench", "--unknown"]),
+            s(&["bench", "5", "10"]),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert!(err.to_string().starts_with("[AXI: usage]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn log_parses_ranges_and_rejects_malformed_values() {
+        assert_eq!(
+            parse(&s(&["log", "run-123"])),
+            Ok(CliAction::Log(LogCmd {
+                run_id: "run-123".into(),
+                start: 1,
+                end: None,
+                pattern: None,
+                ignore_case: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["log", "run-123", "--lines", "10..50"])),
+            Ok(CliAction::Log(LogCmd {
+                run_id: "run-123".into(),
+                start: 10,
+                end: Some(50),
+                pattern: None,
+                ignore_case: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["log", "run-123", "--pattern", "err.*", "-i"])),
+            Ok(CliAction::Log(LogCmd {
+                run_id: "run-123".into(),
+                start: 1,
+                end: None,
+                pattern: Some("err.*".into()),
+                ignore_case: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["log", "run-123", "--pattern=x", "--lines=2..3"])),
+            Ok(CliAction::Log(LogCmd {
+                run_id: "run-123".into(),
+                start: 2,
+                end: Some(3),
+                pattern: Some("x".into()),
+                ignore_case: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["log", "--lines=5..5", "run-123"])),
+            Ok(CliAction::Log(LogCmd {
+                run_id: "run-123".into(),
+                start: 5,
+                end: Some(5),
+                pattern: None,
+                ignore_case: false,
+            }))
+        );
+
+        for bad in [
+            s(&["log"]),
+            s(&["log", "abc", "--lines", "bad"]),
+            s(&["log", "abc", "--lines", "0..10"]),
+            s(&["log", "abc", "--lines", "50..10"]),
+            s(&["log", "abc", "--lines"]),
+            s(&["log", "abc", "--pattern"]),
+            s(&["log", "abc", "--pattern", "a", "--pattern", "b"]),
+            s(&["log", "abc", "--unknown"]),
+            s(&["log", "abc", "extra"]),
+            s(&["log", "abc", "--lines", "1..5", "--lines", "6..10"]),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert!(
+                err.to_string().starts_with("[AXI: usage]"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn stats_job_daemon_shim_hook_install_validate_strictly() {
+        assert_eq!(parse(&s(&["stats"])), Ok(CliAction::Stats));
+        assert!(parse(&s(&["stats", "--unknown"])).is_err());
+        assert!(parse(&s(&["stats", "extra"])).is_err());
+
+        assert_eq!(parse(&s(&["job"])), Ok(CliAction::Job(JobCmd::List)));
+        assert_eq!(
+            parse(&s(&["job", "list"])),
+            Ok(CliAction::Job(JobCmd::List))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "25"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: None,
+                tail: Some(25),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "job",
+                "output",
+                "j1",
+                "--since-line",
+                "7",
+                "--tail=3"
+            ])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: Some(7),
+                tail: Some(3),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "--since-line=0"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: Some(0),
+                tail: None,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "kill", "all"])),
+            Ok(CliAction::Job(JobCmd::Kill { id: "all".into() }))
+        );
+        for bad in [
+            s(&["job", "list", "extra"]),
+            s(&["job", "output"]),
+            s(&["job", "output", "j1", "bad"]),
+            s(&["job", "output", "j1", "0"]),
+            s(&["job", "output", "j1", "5", "extra"]),
+            s(&["job", "output", "j1", "--since-line"]),
+            s(&["job", "output", "j1", "--since-line", "x"]),
+            s(&["job", "output", "j1", "--bogus"]),
+            s(&["job", "kill"]),
+            s(&["job", "kill", "j1", "extra"]),
+            s(&["job", "--unknown"]),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(
+            parse(&s(&["daemon", "status"])),
+            Ok(CliAction::Daemon(DaemonCmd::Status))
+        );
+        assert_eq!(
+            parse(&s(&["daemon", "start"])),
+            Ok(CliAction::Daemon(DaemonCmd::Start))
+        );
+        assert_eq!(
+            parse(&s(&["daemon", "stop"])),
+            Ok(CliAction::Daemon(DaemonCmd::Stop))
+        );
+        for bad in [
+            s(&["daemon"]),
+            s(&["daemon", "restart"]),
+            s(&["daemon", "stop", "extra"]),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(
+            parse(&s(&["shim", "install"])),
+            Ok(CliAction::Shim(ShimCmd::Install { target_dir: None }))
+        );
+        assert_eq!(
+            parse(&s(&["shim", "install", "/tmp/shims"])),
+            Ok(CliAction::Shim(ShimCmd::Install {
+                target_dir: Some(PathBuf::from("/tmp/shims")),
+            }))
+        );
+        for bad in [
+            s(&["shim"]),
+            s(&["shim", "uninstall"]),
+            s(&["shim", "install", "--unknown"]),
+            s(&["shim", "install", "a", "b"]),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(
+            parse(&s(&["hook", "claude"])),
+            Ok(CliAction::Hook(HookCmd::Claude))
+        );
+        assert_eq!(
+            parse(&s(&["hook", "uninstall"])),
+            Ok(CliAction::Hook(HookCmd::Uninstall))
+        );
+        for bad in [
+            s(&["hook"]),
+            s(&["hook", "other"]),
+            s(&["hook", "claude", "extra"]),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(
+            parse(&s(&["install", "--all", "/tmp/bin"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: Some(PathBuf::from("/tmp/bin")),
+                with_hooks: true,
+                with_shims: true,
+            }))
+        );
+        for bad in [
+            s(&["install", "--unknown"]),
+            s(&["install", "dir1", "dir2"]),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn shell_invocation_preserves_flags_and_passes_inner_help_verbatim() {
+        assert_eq!(
+            parse(&s(&["-c", "echo --help"])),
+            Ok(CliAction::Shell(ShellInvocation {
+                command: "echo --help".into(),
+                is_powershell: false,
+                raw_output: false,
+                no_daemon: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["-c", "git", "--help"])),
+            Ok(CliAction::Shell(ShellInvocation {
+                command: "git --help".into(),
+                is_powershell: false,
+                raw_output: false,
+                no_daemon: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["-Command", "Get-Help"])),
+            Ok(CliAction::Shell(ShellInvocation {
+                command: "Get-Help".into(),
+                is_powershell: true,
+                raw_output: false,
+                no_daemon: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "--raw",
+                "--no-daemon",
+                "-NoProfile",
+                "-NonInteractive",
+                "-NoLogo",
+                "-ExecutionPolicy",
+                "Bypass",
+                "/c",
+                "echo ok"
+            ])),
+            Ok(CliAction::Shell(ShellInvocation {
+                command: "echo ok".into(),
+                is_powershell: false,
+                raw_output: true,
+                no_daemon: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn shell_invocation_rejects_unknown_flags_before_command() {
+        for bad in [
+            s(&["--unknown", "-c", "echo hi"]),
+            s(&["--unknown"]),
+            s(&["foo", "-c", "echo hi"]),
+            s(&["-c"]),
+            s(&["-Command"]),
+            s(&["--raw"]),
+            s(&["-ExecutionPolicy"]),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert!(
+                err.to_string().starts_with("[AXI: usage]"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_and_internal_flags_work_as_expected() {
+        assert_eq!(parse(&s(&["--version"])), Ok(CliAction::Version));
+        assert_eq!(parse(&s(&["-V"])), Ok(CliAction::Version));
+        assert_eq!(parse(&s(&["--mcp"])), Ok(CliAction::McpServe));
+        assert_eq!(parse(&s(&["--daemon"])), Ok(CliAction::DaemonServe));
+        assert_eq!(
+            parse(&s(&["--job-host", "/tmp/jobs", "j1"])),
+            Ok(CliAction::JobHost {
+                dir: PathBuf::from("/tmp/jobs"),
+                id: "j1".into(),
+            })
+        );
+        assert!(parse(&s(&["--job-host", "/tmp/jobs"])).is_err());
+        assert!(parse(&s(&["--version", "extra"])).is_err());
+        assert!(parse(&s(&["--mcp", "--unknown"])).is_err());
+    }
+}
