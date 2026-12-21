@@ -4,15 +4,190 @@ use std::io::{self, Read, Write};
 
 pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
 
+fn sanitized_user() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string());
+    user.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn sanitize_pipe_component(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn format_pipe_name(sid_and_il: Option<(&str, u32)>, user: &str) -> String {
+    let sanitized_user: String = user
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if let Some((sid, il)) = sid_and_il {
+        let sanitized_sid = sanitize_pipe_component(sid);
+        format!(r"\\.\pipe\axishd-{sanitized_sid}-il{il:x}-{sanitized_user}")
+    } else {
+        format!(r"\\.\pipe\axishd-{sanitized_user}")
+    }
+}
+
+#[cfg(windows)]
+fn current_process_sid_and_il() -> Option<(String, u32)> {
+    use std::ffi::c_void;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TokenUser, PSID, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn query_token_buf(token: HANDLE, class: i32) -> Option<Vec<u64>> {
+        let mut needed: u32 = 0;
+        let ok = GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed);
+        if ok != 0 {
+            return None;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
+            return None;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            class,
+            buf.as_mut_ptr().cast::<c_void>(),
+            (words * std::mem::size_of::<u64>()) as u32,
+            &mut ret_len,
+        );
+        if ok == 0 {
+            return None;
+        }
+        Some(buf)
+    }
+
+    unsafe fn sid_to_string(sid: PSID) -> Option<String> {
+        if sid.is_null() {
+            return None;
+        }
+        let mut raw_ptr: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut raw_ptr) == 0 || raw_ptr.is_null() {
+            return None;
+        }
+        let _guard = LocalGuard(raw_ptr.cast::<c_void>());
+        let mut len = 0usize;
+        while *raw_ptr.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+            raw_ptr, len,
+        )))
+    }
+
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let _token_guard = HandleGuard(token);
+
+        let user_buf = query_token_buf(token, TokenUser)?;
+        let token_user = &*(user_buf.as_ptr().cast::<TOKEN_USER>());
+        let sid_str = sid_to_string(token_user.User.Sid)?;
+
+        let il_buf = query_token_buf(token, TokenIntegrityLevel)?;
+        let mandatory_label = &*(il_buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+        let il_sid = mandatory_label.Label.Sid;
+        if il_sid.is_null() {
+            return None;
+        }
+        let sub_count = *GetSidSubAuthorityCount(il_sid);
+        if sub_count == 0 {
+            return None;
+        }
+        let il_rid = *GetSidSubAuthority(il_sid, u32::from(sub_count - 1));
+
+        Some((sid_str, il_rid))
+    }
+}
+
+#[cfg(not(windows))]
+fn current_process_sid_and_il() -> Option<(String, u32)> {
+    None
+}
+
 pub fn pipe_name() -> String {
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "default".to_string());
-    let sanitized: String = user
+    let sid_and_il = current_process_sid_and_il();
+    format_pipe_name(
+        sid_and_il.as_ref().map(|(sid, il)| (sid.as_str(), *il)),
+        &user,
+    )
+}
+
+/// User-scoped Named Pipe path hosted by a detached interactive job supervisor.
+pub fn job_input_pipe_name(job_id: &str, started_ms: u64) -> String {
+    let sanitized_id: String = job_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    format!(r"\\.\pipe\axishd-{sanitized}")
+    format!(
+        r"\\.\pipe\axish-job-{}-{sanitized_id}-{started_ms}",
+        sanitized_user()
+    )
+}
+
+/// Frame sent from the daemon to an interactive job supervisor's Named Pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobInputFrame {
+    #[serde(default)]
+    pub data: Vec<u8>,
+    #[serde(default)]
+    pub eof: bool,
+}
+
+/// Acknowledgement returned by the interactive job supervisor after handling a `JobInputFrame`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobInputAck {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -73,6 +248,9 @@ pub enum DaemonRequest {
         /// The job ends when this process exits (an `axish --mcp` session); `None` keeps it.
         #[serde(default)]
         owner_pid: Option<u32>,
+        /// When true, attach a writable stdin pipe and per-job Named Pipe for `JobInput`.
+        #[serde(default)]
+        interactive: bool,
     },
     JobOutput {
         id: String,
@@ -80,6 +258,18 @@ pub enum DaemonRequest {
         since_line: Option<usize>,
         #[serde(default)]
         tail: Option<usize>,
+    },
+    /// Writes input bytes (and optionally EOF) to an interactive job and waits for new output.
+    JobInput {
+        id: String,
+        #[serde(default)]
+        input: Option<String>,
+        #[serde(default)]
+        eof: bool,
+        #[serde(default)]
+        wait_for: Option<String>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
     },
     JobKill {
         id: String,
@@ -187,6 +377,35 @@ mod tests {
         let p = pipe_name();
         assert!(p.starts_with(r"\\.\pipe\axishd-"));
         assert!(p.len() > r"\\.\pipe\axishd-".len());
+        #[cfg(windows)]
+        {
+            assert!(
+                p.contains("S-1-"),
+                "expected Windows pipe name to include user SID, got {p}"
+            );
+            assert!(
+                p.contains("-il"),
+                "expected Windows pipe name to include integrity level, got {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_pipe_name_scopes_by_sid_and_integrity_level() {
+        let med = format_pipe_name(Some(("S-1-5-21-100-200-300-1001", 0x2000)), "alice");
+        let high = format_pipe_name(Some(("S-1-5-21-100-200-300-1001", 0x3000)), "alice");
+        let other = format_pipe_name(Some(("S-1-5-21-100-200-300-1002", 0x2000)), "alice");
+
+        assert_eq!(
+            med,
+            r"\\.\pipe\axishd-S-1-5-21-100-200-300-1001-il2000-alice"
+        );
+        assert_eq!(
+            high,
+            r"\\.\pipe\axishd-S-1-5-21-100-200-300-1001-il3000-alice"
+        );
+        assert_ne!(med, high);
+        assert_ne!(med, other);
     }
 
     #[test]
@@ -195,6 +414,73 @@ mod tests {
         let env: IpcEnvelope = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(env.build_id, "test-build");
         assert_eq!(env.caller, CallerInterface::Cli);
+    }
+
+    #[test]
+    fn job_input_pipe_name_isolates_current_user_and_sanitizes_id() {
+        let p = job_input_pipe_name("j1", 12345);
+        assert!(p.starts_with(r"\\.\pipe\axish-job-"));
+        assert!(p.ends_with("-j1-12345"), "{p}");
+        assert!(p.contains(&sanitized_user()), "{p}");
+
+        let weird = job_input_pipe_name("j1/../../x", 99);
+        assert!(!weird.contains(".."), "{weird}");
+        assert!(weird.ends_with("-j1_______x-99"), "{weird}");
+    }
+
+    #[test]
+    fn job_start_defaults_interactive_to_false_and_job_input_round_trips() {
+        let legacy =
+            r#"{"kind":"job_start","command":"echo hi","cwd":".","env":{},"wait_ms":1000}"#;
+        let req: DaemonRequest = serde_json::from_str(legacy).unwrap();
+        match req {
+            DaemonRequest::JobStart { interactive, .. } => assert!(!interactive),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let input_req = DaemonRequest::JobInput {
+            id: "j1".into(),
+            input: Some("1 + 1\n".into()),
+            eof: true,
+            wait_for: Some("2".into()),
+            wait_ms: Some(1500),
+        };
+        let json = serde_json::to_string(&input_req).unwrap();
+        let decoded: DaemonRequest = serde_json::from_str(&json).unwrap();
+        match decoded {
+            DaemonRequest::JobInput {
+                id,
+                input,
+                eof,
+                wait_for,
+                wait_ms,
+            } => {
+                assert_eq!(id, "j1");
+                assert_eq!(input.as_deref(), Some("1 + 1\n"));
+                assert!(eof);
+                assert_eq!(wait_for.as_deref(), Some("2"));
+                assert_eq!(wait_ms, Some(1500));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let frame = JobInputFrame {
+            data: b"hello\n".to_vec(),
+            eof: false,
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &frame).unwrap();
+        let decoded_frame: JobInputFrame = read_frame(&mut wire.as_slice()).unwrap();
+        assert_eq!(decoded_frame, frame);
+
+        let ack = JobInputAck {
+            ok: false,
+            error: Some("stdin closed".into()),
+        };
+        let mut ack_wire = Vec::new();
+        write_frame(&mut ack_wire, &ack).unwrap();
+        let decoded_ack: JobInputAck = read_frame(&mut ack_wire.as_slice()).unwrap();
+        assert_eq!(decoded_ack, ack);
     }
 
     #[test]

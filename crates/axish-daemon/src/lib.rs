@@ -27,10 +27,12 @@ use axish_core::ipc::{
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::pipe::{
-    connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
+    connect_pipe_client, create_pipe_server, try_connect_pipe_once, verify_pipe_client_identity,
+    wait_for_client,
 };
 use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
 use jobs::JobRegistry;
+pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
 use shell::{CancelFlag, BLOCKED_EXIT_CODE};
 
 pub struct DaemonCore {
@@ -282,6 +284,7 @@ impl DaemonCore {
                         None,
                         DEFAULT_JOB_WAIT_MS,
                         owner_pid,
+                        false,
                         caller,
                     );
                 }
@@ -347,6 +350,7 @@ impl DaemonCore {
                 wait_for,
                 wait_ms,
                 owner_pid,
+                interactive,
             } => self.start_job(
                 &command,
                 &cwd,
@@ -354,6 +358,7 @@ impl DaemonCore {
                 wait_for.as_deref(),
                 wait_ms,
                 owner_pid,
+                interactive,
                 caller,
             ),
             DaemonRequest::JobOutput {
@@ -361,6 +366,20 @@ impl DaemonCore {
                 since_line,
                 tail,
             } => job_response(self.jobs.output(&id, since_line, tail, caller)),
+            DaemonRequest::JobInput {
+                id,
+                input,
+                eof,
+                wait_for,
+                wait_ms,
+            } => job_response(self.jobs.input(
+                &id,
+                input.as_deref(),
+                eof,
+                wait_for.as_deref(),
+                Duration::from_millis(wait_ms.unwrap_or(DEFAULT_JOB_INPUT_WAIT_MS)),
+                caller,
+            )),
             DaemonRequest::JobKill { id } => job_response(self.jobs.kill(&id, caller)),
             DaemonRequest::JobList => DaemonResponse::ok_msg("job", self.jobs.list()),
             DaemonRequest::ExecRg {
@@ -522,6 +541,7 @@ impl DaemonCore {
         wait_for: Option<&str>,
         wait_ms: u64,
         owner_pid: Option<u32>,
+        interactive: bool,
         caller: CallerInterface,
     ) -> DaemonResponse {
         let cfg = self.config.read().unwrap().clone();
@@ -544,6 +564,7 @@ impl DaemonCore {
             wait_for,
             Duration::from_millis(wait_ms),
             owner_pid,
+            interactive,
             caller,
         ))
     }
@@ -720,6 +741,9 @@ pub fn run_daemon_server_with_build_id(
         let pipe_wake = pipe.to_string();
         thread::spawn(move || {
             let mut reader = connected;
+            if verify_pipe_client_identity(&reader).is_err() {
+                return;
+            }
             while let Ok(env) = read_frame::<_, IpcEnvelope>(&mut reader) {
                 let is_shutdown = matches!(env.request, DaemonRequest::Shutdown);
                 let resp = core_ref.handle_envelope(env);
@@ -803,6 +827,10 @@ pub fn send_or_autostart_as(
             Err(e) => Err(e),
             Ok(resp) => Ok(resp),
         },
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to connect to daemon pipe {pipe}: {e}"),
+        )),
         Err(_) => {
             spawn_daemon_detached()?;
             let mut conn = connect_pipe_client(&pipe, 1500)?;
@@ -1068,6 +1096,7 @@ mod tests {
                 wait_for: None,
                 wait_ms: 100,
                 owner_pid: None,
+                interactive: false,
             },
             CallerInterface::Mcp,
         );
@@ -1080,5 +1109,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_pipe_rejects_duplicate_first_instance_with_permission_denied() {
+        let test_pipe = format!(r"\\.\pipe\axishd-acl-dup-{}", std::process::id());
+        let _first = create_pipe_server(&test_pipe, true).expect("first instance created");
+        let err = create_pipe_server(&test_pipe, true)
+            .expect_err("duplicate first instance must fail with access denied");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

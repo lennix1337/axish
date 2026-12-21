@@ -42,6 +42,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strip-ansi-escapes",
+ "windows-sys",
 ]
 
 [[package]]

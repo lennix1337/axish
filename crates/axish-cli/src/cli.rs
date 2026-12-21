@@ -110,7 +110,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "job",
         summary: "Manage background jobs",
-        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] | kill <id|all>]",
+        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | kill <id|all>]",
         args: &[
             ArgSpec {
                 name: "list",
@@ -119,6 +119,10 @@ pub const COMMANDS: &[CommandSpec] = &[
             ArgSpec {
                 name: "output <id> [tail]",
                 description: "Read output for job <id>, optionally from line <n> or limited to the last [tail] lines",
+            },
+            ArgSpec {
+                name: "input <id> [text]",
+                description: "Send text (or piped stdin) and optional --eof to an interactive job and wait for incremental output",
             },
             ArgSpec {
                 name: "kill <id|all>",
@@ -449,6 +453,13 @@ pub enum JobCmd {
         since_line: Option<usize>,
         tail: Option<usize>,
     },
+    Input {
+        id: String,
+        text: Option<String>,
+        eof: bool,
+        wait_for: Option<String>,
+        wait_ms: Option<u64>,
+    },
     Kill {
         id: String,
     },
@@ -755,6 +766,92 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                 id: id.clone(),
                 since_line,
                 tail,
+            }))
+        }
+        Some("input") => {
+            let Some(id) = args.get(1) else {
+                return Err(CliError::usage(format!(
+                    "missing <id> for 'job input'; expected: {usage}"
+                )));
+            };
+            if id.starts_with('-') {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{id}' for 'job input'; expected: {usage}"
+                )));
+            }
+            let mut text: Option<String> = None;
+            let mut eof = false;
+            let mut wait_for: Option<String> = None;
+            let mut wait_ms: Option<u64> = None;
+            let mut positional_only = false;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if positional_only {
+                    if text.is_some() {
+                        return Err(CliError::usage(format!(
+                            "unexpected argument '{arg}' for 'job input'; expected: {usage}"
+                        )));
+                    }
+                    text = Some(arg.to_string());
+                    i += 1;
+                    continue;
+                }
+                if arg == "--" {
+                    positional_only = true;
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = match arg.split_once('=') {
+                    Some((f @ ("--wait-for" | "--wait-ms"), v)) => (f, Some(v)),
+                    _ => (arg, None),
+                };
+                match flag {
+                    "--eof" => {
+                        eof = true;
+                        i += 1;
+                    }
+                    "--wait-for" => {
+                        if wait_for.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--wait-for' flag; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--wait-for", usage)?;
+                        wait_for = Some(raw.to_string());
+                        i += step;
+                    }
+                    "--wait-ms" => {
+                        if wait_ms.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--wait-ms' flag; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--wait-ms", usage)?;
+                        wait_ms = Some(raw.parse::<u64>().map_err(|_| {
+                            CliError::usage(format!(
+                                "invalid --wait-ms value '{raw}' (expected non-negative integer); usage: {usage}"
+                            ))
+                        })?);
+                        i += step;
+                    }
+                    _ if !arg.starts_with('-') && text.is_none() => {
+                        text = Some(arg.to_string());
+                        i += 1;
+                    }
+                    _ => {
+                        return Err(CliError::usage(format!(
+                            "unexpected argument '{arg}' for 'job input'; expected: {usage}"
+                        )));
+                    }
+                }
+            }
+            Ok(CliAction::Job(JobCmd::Input {
+                id: id.clone(),
+                text,
+                eof,
+                wait_for,
+                wait_ms,
             }))
         }
         Some("kill") => {
@@ -1478,6 +1575,55 @@ mod tests {
             }))
         );
         assert_eq!(
+            parse(&s(&["job", "input", "j1", "y\n"])),
+            Ok(CliAction::Job(JobCmd::Input {
+                id: "j1".into(),
+                text: Some("y\n".into()),
+                eof: false,
+                wait_for: None,
+                wait_ms: None,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "job",
+                "input",
+                "j1",
+                "print(1)\n",
+                "--eof",
+                "--wait-for",
+                "^1$",
+                "--wait-ms=2500"
+            ])),
+            Ok(CliAction::Job(JobCmd::Input {
+                id: "j1".into(),
+                text: Some("print(1)\n".into()),
+                eof: true,
+                wait_for: Some("^1$".into()),
+                wait_ms: Some(2500),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "input", "j1", "--eof"])),
+            Ok(CliAction::Job(JobCmd::Input {
+                id: "j1".into(),
+                text: None,
+                eof: true,
+                wait_for: None,
+                wait_ms: None,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "input", "j1", "--", "--flag-like-text"])),
+            Ok(CliAction::Job(JobCmd::Input {
+                id: "j1".into(),
+                text: Some("--flag-like-text".into()),
+                eof: false,
+                wait_for: None,
+                wait_ms: None,
+            }))
+        );
+        assert_eq!(
             parse(&s(&["job", "kill", "all"])),
             Ok(CliAction::Job(JobCmd::Kill { id: "all".into() }))
         );
@@ -1490,6 +1636,15 @@ mod tests {
             s(&["job", "output", "j1", "--since-line"]),
             s(&["job", "output", "j1", "--since-line", "x"]),
             s(&["job", "output", "j1", "--bogus"]),
+            s(&["job", "input"]),
+            s(&["job", "input", "--eof"]),
+            s(&["job", "input", "j1", "a", "b"]),
+            s(&["job", "input", "j1", "--wait-for"]),
+            s(&["job", "input", "j1", "--wait-for", "a", "--wait-for", "b"]),
+            s(&["job", "input", "j1", "--wait-ms"]),
+            s(&["job", "input", "j1", "--wait-ms", "nope"]),
+            s(&["job", "input", "j1", "--wait-ms", "1", "--wait-ms", "2"]),
+            s(&["job", "input", "j1", "--bogus"]),
             s(&["job", "kill"]),
             s(&["job", "kill", "j1", "extra"]),
             s(&["job", "--unknown"]),

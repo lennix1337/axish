@@ -19,14 +19,20 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axish_builtins::LineMatcher;
 use axish_core::axi::{clean_output, default_data_dir};
-use axish_core::ipc::CallerInterface;
+use axish_core::ipc::{
+    job_input_pipe_name, read_frame, write_frame, CallerInterface, JobInputAck, JobInputFrame,
+};
+use axish_win32::pipe::{
+    connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
+};
 use axish_win32::runner::{spawn_detached_with_env, spawn_piped_in_job, ProcessHandle};
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +51,12 @@ const KILL_POLL_MS: u32 = 50;
 /// Most lines one `output` call returns.
 pub const MAX_OUTPUT_LINES: usize = 200;
 pub const DEFAULT_TAIL_LINES: usize = 40;
+/// Default time `job input` waits for new output, `wait_for`, or job exit.
+pub const DEFAULT_JOB_INPUT_WAIT_MS: u64 = 1_000;
+/// Quiet period after new output arrives before `job input` settles and returns early.
+const INPUT_SETTLE_QUIET: Duration = Duration::from_millis(150);
+/// Poll interval while `job input` waits for output or exit.
+const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Streaming read chunk size when scanning `<id>.log` for newline byte offsets.
 const INDEX_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -85,6 +97,9 @@ struct JobRecord {
     /// Why a job was killed when it was not an explicit `kill`.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether the job was started with a pipe-backed writable stdin.
+    #[serde(default)]
+    interactive: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -92,6 +107,8 @@ struct JobSpec {
     program: String,
     args: Vec<String>,
     cwd: PathBuf,
+    #[serde(default)]
+    interactive: bool,
 }
 
 fn now_ms() -> u64 {
@@ -390,6 +407,7 @@ impl JobRegistry {
         command: &str,
         cwd: &Path,
         owner_pid: Option<u32>,
+        interactive: bool,
     ) -> Result<JobRecord, String> {
         let _guard = self.alloc.lock().unwrap();
         let mut n = self.ids().last().and_then(|id| job_number(id)).unwrap_or(0) + 1;
@@ -412,6 +430,7 @@ impl JobRegistry {
                         ended_ms: None,
                         owner_pid,
                         reason: None,
+                        interactive,
                     };
                     write_record(&self.dir, &rec).map_err(|e| format!("write job record: {e}"))?;
                     return Ok(rec);
@@ -425,6 +444,7 @@ impl JobRegistry {
     /// Starts `plan` under a detached supervisor and waits up to `wait` for `wait_for` to match a
     /// line (or for the job to end). With `owner_pid`, the job ends when that process exits.
     /// Returns the status text for the agent.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         command: &str,
@@ -432,6 +452,7 @@ impl JobRegistry {
         wait_for: Option<&str>,
         wait: Duration,
         owner_pid: Option<u32>,
+        interactive: bool,
         caller: CallerInterface,
     ) -> Result<String, String> {
         let matcher = wait_for
@@ -440,12 +461,13 @@ impl JobRegistry {
         fs::create_dir_all(&self.dir).map_err(|e| format!("create {}: {e}", self.dir.display()))?;
         self.gc();
 
-        let mut rec = self.claim(command, &plan.cwd, owner_pid)?;
+        let mut rec = self.claim(command, &plan.cwd, owner_pid, interactive)?;
         let id = rec.id.clone();
         let spec = JobSpec {
             program: plan.program.clone(),
             args: plan.args.clone(),
             cwd: plan.cwd.clone(),
+            interactive,
         };
         let spawn = fs::write(
             file(&self.dir, &id, "spec.json"),
@@ -503,7 +525,7 @@ impl JobRegistry {
         let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
         text.push_str(&ready_note);
         if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
-            text.push_str(&format_job_start_hint(&id, caller));
+            text.push_str(&format_job_start_hint(&id, caller, interactive));
         }
         Ok(text)
     }
@@ -585,6 +607,140 @@ impl JobRegistry {
         )
     }
 
+    /// Writes `input` bytes (and optionally closes stdin when `eof` is true) to an interactive
+    /// background job, waits up to `wait` for `wait_for`, job exit, or output settling, and
+    /// returns incremental output produced since before the write.
+    pub fn input(
+        &self,
+        id: &str,
+        input: Option<&str>,
+        eof: bool,
+        wait_for: Option<&str>,
+        wait: Duration,
+        caller: CallerInterface,
+    ) -> Result<String, String> {
+        let matcher = wait_for
+            .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
+            .transpose()?;
+        let rec = self.record(id)?;
+        if !rec.interactive {
+            let hint = match caller {
+                CallerInterface::Mcp => {
+                    "restart with exec(command=..., background=true, interactive=true)"
+                }
+                CallerInterface::Cli => "restart the job with interactive=true",
+            };
+            return Err(format!(
+                "job {} is not interactive (stdin is NUL); {hint}",
+                rec.id
+            ));
+        }
+        let status = effective_status(&self.dir, &rec);
+        if !status.is_live() {
+            return Err(format!(
+                "job {} is not running ({})",
+                rec.id,
+                format_job_status(&rec, status)
+            ));
+        }
+        let data = input.unwrap_or("").as_bytes().to_vec();
+        if data.is_empty() && !eof {
+            return Err("job input requires non-empty input or eof=true".to_string());
+        }
+
+        // Record baseline LogIndex position before writing so incomplete trailing prompts (e.g.
+        // `>>> `) stay attached to the response lines written onto them.
+        let log_path = file(&self.dir, &rec.id, "log");
+        let (baseline_line, mut checked_lines, mut last_scanned_len) = {
+            let mut map = self.log_index.lock().unwrap();
+            let idx = map.entry(rec.id.clone()).or_default();
+            let read = idx.advance(&log_path);
+            let completed = idx.completed_lines();
+            let scanned = idx.scanned_len;
+            drop(map);
+            self.record_bytes_read(read);
+            (completed, completed, scanned)
+        };
+        let baseline_scanned_len = last_scanned_len;
+
+        let pipe = job_input_pipe_name(&rec.id, rec.started_ms);
+        let mut conn = connect_pipe_client(&pipe, 2_000).map_err(|e| {
+            let fresh_status = read_record(&self.dir, &rec.id)
+                .map(|r| format_job_status(&r, effective_status(&self.dir, &r)))
+                .unwrap_or_else(|| "unavailable".to_string());
+            format!("connect to job {} stdin pipe ({fresh_status}): {e}", rec.id)
+        })?;
+        let frame = JobInputFrame { data, eof };
+        write_frame(&mut conn, &frame).map_err(|e| format!("send input to job {}: {e}", rec.id))?;
+        let ack: JobInputAck = read_frame(&mut conn)
+            .map_err(|e| format!("read input ack from job {}: {e}", rec.id))?;
+        if !ack.ok {
+            return Err(ack
+                .error
+                .unwrap_or_else(|| format!("job {} rejected stdin input", rec.id)));
+        }
+        drop(conn);
+
+        let deadline = Instant::now() + wait;
+        let mut ready_note = String::new();
+        let mut prev_len = baseline_scanned_len;
+        let mut last_change: Option<Instant> = None;
+        loop {
+            let fresh = read_record(&self.dir, &rec.id);
+            let cur_status = fresh
+                .as_ref()
+                .map_or(JobStatus::Lost, |r| effective_status(&self.dir, r));
+            if let Some(m) = &matcher {
+                if let Some(hit) =
+                    self.find_match_since(&rec.id, m, &mut checked_lines, &mut last_scanned_len)
+                {
+                    ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
+                    break;
+                }
+            }
+            if !cur_status.is_live() {
+                break;
+            }
+            if matcher.is_none() && !eof {
+                let cur_len = self.advance_scanned_len(&rec.id);
+                if cur_len > prev_len {
+                    prev_len = cur_len;
+                    last_change = Some(Instant::now());
+                }
+                if let Some(changed_at) = last_change {
+                    if changed_at.elapsed() >= INPUT_SETTLE_QUIET {
+                        break;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                if let Some(p) = wait_for {
+                    ready_note = format!(
+                        "[AXI: wait_for {p:?} not matched after {}ms; job still running]\n",
+                        wait.as_millis()
+                    );
+                }
+                break;
+            }
+            thread::sleep(INPUT_POLL_INTERVAL);
+        }
+
+        let mut text = self.render(&rec.id, Some(baseline_line), MAX_OUTPUT_LINES, caller)?;
+        text.push_str(&ready_note);
+        Ok(text)
+    }
+
+    fn advance_scanned_len(&self, id: &str) -> u64 {
+        let log_path = file(&self.dir, id, "log");
+        let mut map = self.log_index.lock().unwrap();
+        let idx = map.entry(id.to_string()).or_default();
+        let read = idx.advance(&log_path);
+        let len = idx.scanned_len;
+        drop(map);
+        self.record_bytes_read(read);
+        len
+    }
+
     /// Kills one job (or every live job for `all`) and waits for its supervisor to confirm.
     pub fn kill(&self, id: &str, caller: CallerInterface) -> Result<String, String> {
         if id.trim() == "all" {
@@ -645,16 +801,7 @@ impl JobRegistry {
 
     fn header(&self, rec: &JobRecord, line_count: usize) -> String {
         let status = effective_status(&self.dir, rec);
-        let state = match status {
-            JobStatus::Exited => format!("exited {}", rec.exit_code.unwrap_or(-1)),
-            JobStatus::Killed if rec.reason.is_some() => {
-                format!("killed ({})", rec.reason.as_deref().unwrap_or_default())
-            }
-            other => serde_json::to_value(other)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default(),
-        };
+        let state = format_job_status(rec, status);
         let end = if status.is_live() {
             now_ms()
         } else {
@@ -720,13 +867,32 @@ impl JobRegistry {
     }
 }
 
-fn format_job_start_hint(id: &str, caller: CallerInterface) -> String {
-    match caller {
-        CallerInterface::Cli => format!(
+fn format_job_status(rec: &JobRecord, status: JobStatus) -> String {
+    match status {
+        JobStatus::Exited => format!("exited {}", rec.exit_code.unwrap_or(-1)),
+        JobStatus::Killed if rec.reason.is_some() => {
+            format!("killed ({})", rec.reason.as_deref().unwrap_or_default())
+        }
+        other => serde_json::to_value(other)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default(),
+    }
+}
+
+fn format_job_start_hint(id: &str, caller: CallerInterface, interactive: bool) -> String {
+    match (caller, interactive) {
+        (CallerInterface::Cli, false) => format!(
             "[AXI: poll with axish job output {id} --since-line <n>; stop with axish job kill {id}]\n"
         ),
-        CallerInterface::Mcp => format!(
+        (CallerInterface::Cli, true) => format!(
+            "[AXI: send input with axish job input {id} <text>; poll with axish job output {id} --since-line <n>; stop with axish job kill {id}]\n"
+        ),
+        (CallerInterface::Mcp, false) => format!(
             "[AXI: poll with job(action=\"output\", id=\"{id}\", since_line=<n>); stop with job(action=\"kill\", id=\"{id}\")]\n"
+        ),
+        (CallerInterface::Mcp, true) => format!(
+            "[AXI: send input with job(action=\"input\", id=\"{id}\", input=<text>); poll with job(action=\"output\", id=\"{id}\", since_line=<n>); stop with job(action=\"kill\", id=\"{id}\")]\n"
         ),
     }
 }
@@ -789,7 +955,7 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
         &spec.args,
         Some(&spec.cwd),
         None, // the supervisor's own environment is the job's environment
-        false,
+        spec.interactive,
         true,
     ) {
         Ok(s) => s,
@@ -805,6 +971,27 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
             return write_record(dir, &rec);
         }
     };
+
+    // Host the per-job Named Pipe before advertising `Running` so immediate `job input` calls
+    // never race supervisor startup.
+    let input_server = if spec.interactive {
+        let pipe = job_input_pipe_name(&rec.id, rec.started_ms);
+        match start_input_pipe_server(pipe, spawned.stdin.take()) {
+            Ok(srv) => Some(srv),
+            Err(e) => {
+                let _ = writeln!(log.lock().unwrap(), "[AXI: pipe_error] {e}");
+                let _ = spawned.job.terminate_tree(1);
+                let _ = spawned.process.wait_ms(2000);
+                rec.status = JobStatus::Failed;
+                rec.exit_code = Some(1);
+                rec.ended_ms = Some(now_ms());
+                return write_record(dir, &rec);
+            }
+        }
+    } else {
+        None
+    };
+
     rec.pid = spawned.process.pid();
     rec.status = JobStatus::Running;
     write_record(dir, &rec)?;
@@ -832,8 +1019,15 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
             break;
         }
     }
-    // The job ends with its main process: stop leftover children so nothing leaks.
+    if let Some(ref srv) = input_server {
+        srv.shutdown.store(true, Ordering::SeqCst);
+    }
+    // The job ends with its main process: stop leftover children so nothing leaks, and close the
+    // child's stdin read handle so any stalled stdin write unblocks immediately.
     let _ = spawned.job.terminate_tree(1);
+    if let Some(srv) = input_server {
+        srv.stop();
+    }
     for r in readers {
         let _ = r.join();
     }
@@ -841,6 +1035,129 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
     write_record(dir, &rec)?;
     let _ = fs::remove_file(kill_path);
     Ok(())
+}
+
+type InputCommand = (JobInputFrame, mpsc::Sender<JobInputAck>);
+
+struct InputPipeServer {
+    pipe_name: String,
+    shutdown: Arc<AtomicBool>,
+    listener: thread::JoinHandle<()>,
+    writer: thread::JoinHandle<()>,
+}
+
+impl InputPipeServer {
+    fn stop(self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = try_connect_pipe_once(&self.pipe_name, 50);
+        let _ = self.listener.join();
+        let _ = self.writer.join();
+    }
+}
+
+fn start_input_pipe_server(
+    pipe_name: String,
+    mut stdin: Option<File>,
+) -> io::Result<InputPipeServer> {
+    let first_pipe = create_pipe_server(&pipe_name, true)?;
+    let spare_pipe = create_pipe_server(&pipe_name, false)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<InputCommand>();
+
+    let writer = thread::spawn(move || {
+        while let Ok((frame, ack_tx)) = rx.recv() {
+            let ack = match stdin.as_mut() {
+                None => JobInputAck {
+                    ok: false,
+                    error: Some("job stdin is already closed (EOF was sent)".to_string()),
+                },
+                Some(file) => {
+                    let write_res = if frame.data.is_empty() {
+                        Ok(())
+                    } else {
+                        file.write_all(&frame.data).and_then(|()| file.flush())
+                    };
+                    match write_res {
+                        Ok(()) => {
+                            if frame.eof {
+                                stdin = None;
+                            }
+                            JobInputAck {
+                                ok: true,
+                                error: None,
+                            }
+                        }
+                        Err(e) => {
+                            stdin = None;
+                            JobInputAck {
+                                ok: false,
+                                error: Some(format!("write to job stdin failed: {e}")),
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = ack_tx.send(ack);
+        }
+    });
+
+    let listener_pipe = pipe_name.clone();
+    let listener_shutdown = shutdown.clone();
+    let listener = thread::spawn(move || {
+        let mut current_pipe = first_pipe;
+        let mut spare_pipe = spare_pipe;
+        loop {
+            if wait_for_client(&current_pipe).is_err() {
+                if listener_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                current_pipe = spare_pipe;
+                match create_pipe_server(&listener_pipe, false) {
+                    Ok(p) => spare_pipe = p,
+                    Err(_) => break,
+                }
+                continue;
+            }
+            if listener_shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let connected = current_pipe;
+            current_pipe = spare_pipe;
+            let next_spare = create_pipe_server(&listener_pipe, false);
+            let conn_tx = tx.clone();
+            thread::spawn(move || handle_input_connection(connected, conn_tx));
+            match next_spare {
+                Ok(p) => spare_pipe = p,
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok(InputPipeServer {
+        pipe_name,
+        shutdown,
+        listener,
+        writer,
+    })
+}
+
+fn handle_input_connection(mut conn: File, tx: mpsc::Sender<InputCommand>) {
+    let Ok(frame) = read_frame::<_, JobInputFrame>(&mut conn) else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let ack = if tx.send((frame, ack_tx)).is_err() {
+        JobInputAck {
+            ok: false,
+            error: Some("job stdin closed".to_string()),
+        }
+    } else {
+        ack_rx.recv().unwrap_or(JobInputAck {
+            ok: false,
+            error: Some("job stdin closed".to_string()),
+        })
+    };
+    let _ = write_frame(&mut conn, &ack);
 }
 
 fn pump_to_log(mut src: File, log: Arc<Mutex<File>>) -> thread::JoinHandle<()> {
@@ -887,6 +1204,7 @@ mod tests {
             None,
             Duration::from_millis(200),
             None,
+            false,
             CallerInterface::Cli,
         );
         let spec = fs::read_to_string(file(&dir, "j1", "spec.json")).expect("spec written");
@@ -925,6 +1243,7 @@ mod tests {
             ended_ms: Some(now_ms()),
             owner_pid: None,
             reason: None,
+            interactive: false,
         };
         write_record(dir, &rec).unwrap();
         fs::write(file(dir, id, "log"), content).unwrap();
@@ -1197,16 +1516,85 @@ mod tests {
 
     #[test]
     fn start_and_more_lines_hints_match_caller_interface() {
-        let cli_start = format_job_start_hint("j3", CallerInterface::Cli);
+        let cli_start = format_job_start_hint("j3", CallerInterface::Cli, false);
         assert!(cli_start.contains("axish job output j3 --since-line <n>"));
         assert!(cli_start.contains("axish job kill j3"));
+        assert!(!cli_start.contains("axish job input"));
         assert!(!cli_start.contains("read_log"));
 
-        let mcp_start = format_job_start_hint("j3", CallerInterface::Mcp);
+        let cli_interactive = format_job_start_hint("j3", CallerInterface::Cli, true);
+        assert!(cli_interactive.contains("axish job input j3 <text>"));
+        assert!(cli_interactive.contains("axish job output j3 --since-line <n>"));
+        assert!(cli_interactive.contains("axish job kill j3"));
+
+        let mcp_start = format_job_start_hint("j3", CallerInterface::Mcp, false);
         assert!(mcp_start.contains("job(action=\"output\", id=\"j3\", since_line=<n>)"));
         assert!(mcp_start.contains("job(action=\"kill\", id=\"j3\")"));
+        assert!(!mcp_start.contains("action=\"input\""));
         assert!(!mcp_start.contains("axish "));
         assert!(!mcp_start.contains("job output"));
+
+        let mcp_interactive = format_job_start_hint("j3", CallerInterface::Mcp, true);
+        assert!(mcp_interactive.contains("job(action=\"input\", id=\"j3\", input=<text>)"));
+        assert!(mcp_interactive.contains("job(action=\"output\", id=\"j3\", since_line=<n>)"));
+        assert!(mcp_interactive.contains("job(action=\"kill\", id=\"j3\")"));
+        assert!(!mcp_interactive.contains("axish "));
+    }
+
+    #[test]
+    fn input_rejects_non_interactive_and_exited_jobs() {
+        let dir = temp_job_dir("inputerr");
+        let reg = JobRegistry::with_dir(dir.clone());
+
+        // Non-interactive job (even if exited) explains interactive=true.
+        seed_job(&dir, "j1", b"hello\n");
+        let err = reg
+            .input(
+                "j1",
+                Some("y\n"),
+                false,
+                None,
+                Duration::from_millis(100),
+                CallerInterface::Mcp,
+            )
+            .unwrap_err();
+        assert!(err.contains("not interactive"), "{err}");
+        assert!(err.contains("interactive=true"), "{err}");
+
+        // Interactive but exited job reports exited status.
+        let mut exited_rec = read_record(&dir, "j1").unwrap();
+        exited_rec.id = "j2".to_string();
+        exited_rec.interactive = true;
+        exited_rec.status = JobStatus::Exited;
+        exited_rec.exit_code = Some(0);
+        write_record(&dir, &exited_rec).unwrap();
+        let err = reg
+            .input(
+                "j2",
+                Some("y\n"),
+                false,
+                None,
+                Duration::from_millis(100),
+                CallerInterface::Cli,
+            )
+            .unwrap_err();
+        assert!(err.contains("not running"), "{err}");
+        assert!(err.contains("exited 0"), "{err}");
+
+        // Unknown job id returns unknown job error.
+        let err = reg
+            .input(
+                "j99",
+                Some("y\n"),
+                false,
+                None,
+                Duration::from_millis(100),
+                CallerInterface::Cli,
+            )
+            .unwrap_err();
+        assert!(err.contains("unknown job id"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

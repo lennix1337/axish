@@ -23,8 +23,9 @@ const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell for agents. \
 Use `exec` for commands (POSIX-lite or PowerShell) and `search` for code search. \
 Independent calls run in parallel. Long output is truncated with a run_id: read more with \
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
-For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex), \
-then `job` to read output or kill it. Use `get_config` to inspect active limits, safety guardrails, \
+For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
+add interactive=true for REPLs, prompts, or shells that read stdin, then use `job` to send input, \
+read output, or kill it. Use `get_config` to inspect active limits, safety guardrails, \
 PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting.";
 
 pub fn run_mcp_server() -> io::Result<()> {
@@ -246,6 +247,7 @@ fn tool_definitions() -> Value {
                     "timeout_ms": { "type": "integer", "description": "Total time budget for the whole command line. Default: AXISH_TIMEOUT_MS or 120000." },
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
+                    "interactive": { "type": "boolean", "description": "With background: attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
                     "wait_for": { "type": "string", "description": "With background: regex that marks the job as ready (e.g. \"Local:|listening on\"). Returns as soon as a line matches." },
                     "wait_ms": { "type": "integer", "description": "With background: how long to wait for wait_for or early exit. Default: 30000 with wait_for, else 2000." },
                     "persist": { "type": "boolean", "description": "With background: keep the job running after this agent session ends. Default: the job stops with the session." }
@@ -295,14 +297,18 @@ fn tool_definitions() -> Value {
         {
             "name": "job",
             "title": "Manage background jobs",
-            "description": "Background jobs started by exec background=true. action=list shows all jobs; action=output returns new lines after since_line (or the last `tail` lines); action=kill stops the job and its whole process tree.",
+            "description": "Background jobs started by exec background=true. action=list shows all jobs; action=output returns new lines after since_line (or the last `tail` lines); action=input writes text (and optional EOF) to an interactive job's stdin and returns incremental output; action=kill stops the job and its whole process tree.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "output", "kill"] },
+                    "action": { "type": "string", "enum": ["list", "output", "input", "kill"] },
                     "id": { "type": "string", "description": "Job id, e.g. j1." },
                     "since_line": { "type": "integer", "description": "For output: return lines after this line number." },
-                    "tail": { "type": "integer", "description": "For output: number of last lines. Default 40." }
+                    "tail": { "type": "integer", "description": "For output: number of last lines. Default 40." },
+                    "input": { "type": "string", "description": "For input: text to write to the interactive job's stdin (include \\n for Enter)." },
+                    "eof": { "type": "boolean", "description": "For input: close the job's stdin pipe (send EOF) after writing any input." },
+                    "wait_for": { "type": "string", "description": "For input: regex to wait for in new output before returning." },
+                    "wait_ms": { "type": "integer", "description": "For input: max milliseconds to wait for output, wait_for, or exit. Default 1000." }
                 },
                 "required": ["action"]
             }
@@ -414,6 +420,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             wait_for,
             wait_ms: u64_arg(args, "wait_ms").unwrap_or(default_wait),
             owner_pid: session_owner(args),
+            interactive: bool_arg(args, "interactive"),
         };
         return daemon_text_result(client.send(&req));
     }
@@ -571,13 +578,30 @@ fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
                 tail: u64_arg(args, "tail").map(|n| n as usize),
             }
         }
+        Some("input") => {
+            let Some(id) = id() else {
+                return tool_error("job input needs an id");
+            };
+            let input = str_arg(args, "input").map(str::to_string);
+            let eof = bool_arg(args, "eof");
+            if input.as_deref().unwrap_or("").is_empty() && !eof {
+                return tool_error("job input needs `input` text or `eof=true`");
+            }
+            DaemonRequest::JobInput {
+                id,
+                input,
+                eof,
+                wait_for: str_arg(args, "wait_for").map(str::to_string),
+                wait_ms: u64_arg(args, "wait_ms"),
+            }
+        }
         Some("kill") => {
             let Some(id) = id() else {
                 return tool_error("job kill needs an id");
             };
             DaemonRequest::JobKill { id }
         }
-        _ => return tool_error("action must be one of: list, output, kill"),
+        _ => return tool_error("action must be one of: list, output, input, kill"),
     };
     daemon_text_result(client.send(&req))
 }
@@ -716,6 +740,40 @@ mod tests {
                 "set_config"
             ]
         );
+        let tools = v2["result"]["tools"].as_array().unwrap();
+        let exec_props = &tools[0]["inputSchema"]["properties"];
+        assert_eq!(exec_props["interactive"]["type"], "boolean");
+        let job_props = &tools[3]["inputSchema"]["properties"];
+        assert_eq!(
+            job_props["action"]["enum"],
+            json!(["list", "output", "input", "kill"])
+        );
+        assert_eq!(job_props["input"]["type"], "string");
+        assert_eq!(job_props["eof"]["type"], "boolean");
+        assert_eq!(job_props["wait_for"]["type"], "string");
+        assert_eq!(job_props["wait_ms"]["type"], "integer");
+        assert!(v1["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("interactive=true"));
+    }
+
+    #[test]
+    fn job_tool_validates_input_arguments_before_ipc() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+        let missing_id = job_tool(&client, &json!({"action": "input", "input": "hi\n"}));
+        assert_eq!(missing_id["isError"], true);
+        assert!(missing_id["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needs an id"));
+
+        let empty_input = job_tool(&client, &json!({"action": "input", "id": "j1"}));
+        assert_eq!(empty_input["isError"], true);
+        assert!(empty_input["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("eof=true"));
     }
 
     #[test]
