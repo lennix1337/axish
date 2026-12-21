@@ -117,9 +117,10 @@ git clone https://github.com/lennix1337/axish.git
 cd axish
 cargo build --release
 .\target\release\axish.exe install          # binary only
+.\target\release\axish.exe install --mcp    # binary + auto-detected MCP clients
 .\target\release\axish.exe install --hooks  # + Claude Code PreToolUse Bash interception
 .\target\release\axish.exe install --shims  # + rg.exe / python.exe PATH shims
-.\target\release\axish.exe install --all    # binary + hooks + shims
+.\target\release\axish.exe install --all    # binary + MCP + hooks + shims
 ```
 
 `axish install` copies the release binary to `%LOCALAPPDATA%\axish\bin\axish.exe` using a Windows-safe rename-on-lock swap (`.old`) so you can upgrade even while MCP clients are running, without locking `target\release\axish.exe`.
@@ -130,7 +131,37 @@ cargo build --release
 
 Using MCP mode avoids modifying your global `PATH` and eliminates per-call process spawn overhead.
 
-### Claude Code (`~/.claude.json`)
+### Automatic Setup & Removal (Recommended)
+
+Run one command to install `axish.exe` to `%LOCALAPPDATA%\axish\bin\axish.exe` and register it with your installed MCP clients (Claude Code, Codex CLI, Gemini CLI, Antigravity CLI):
+
+```powershell
+# Auto-detect installed clients and register axish MCP server
+axish install --mcp
+
+# Or via npx without a global install
+npx @lennix1337/axish install --mcp
+
+# Preview planned config changes without writing to disk
+axish install --mcp --dry-run
+
+# Target specific clients (claude, codex, gemini, antigravity, or all)
+axish install --mcp=claude,codex
+axish install --mcp=all
+
+# Remove axish MCP entries and Claude Code hooks (keeps all other servers, hooks, and comments)
+axish uninstall
+
+# Full removal: stop axishd and remove MCP entries, hooks, shims, and installed binary
+axish uninstall --all
+axish uninstall --all --dry-run
+```
+
+Config updates preserve JSON key order, TOML comments, and sibling MCP servers, and write atomically via temp-file-and-rename.
+
+### Manual Configuration (Fallback Reference)
+
+#### Claude Code (`~/.claude.json`)
 
 ```json
 {
@@ -144,7 +175,7 @@ Using MCP mode avoids modifying your global `PATH` and eliminates per-call proce
 }
 ```
 
-### Codex CLI (`~/.codex/config.toml`)
+#### Codex CLI (`~/.codex/config.toml`)
 
 ```toml
 [mcp_servers.axish]
@@ -152,7 +183,7 @@ command = "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe"
 args = ["--mcp"]
 ```
 
-### Gemini CLI (`~/.gemini/settings.json`) / Antigravity CLI (`~/.gemini/config/mcp_config.json`)
+#### Gemini CLI (`~/.gemini/settings.json`) / Antigravity CLI (`~/.gemini/config/mcp_config.json`)
 
 ```json
 {
@@ -220,6 +251,13 @@ axish job kill all
 # Stop resident daemon cleanly
 axish daemon stop
 
+# Register MCP server for detected clients (or --mcp=claude,codex / --dry-run)
+axish install --mcp
+
+# Remove MCP entries and hooks (or --all to also remove shims and binary)
+axish uninstall
+axish uninstall --all
+
 # Optional: install rg.exe / python.exe shims into %LOCALAPPDATA%\axish\shims
 # (Use only inside isolated agent environments; avoid prepending to global Windows PATH)
 axish install --shims   # or: axish shim install
@@ -227,7 +265,7 @@ axish install --shims   # or: axish shim install
 # Optional: install Claude Code PreToolUse hook (routes Bash tool calls through axish -c)
 axish install --hooks
 
-# Remove the hook again (keeps every other hook and setting)
+# Remove only the Claude Code hook (keeps every other hook and setting)
 axish hook uninstall
 ```
 

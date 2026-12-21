@@ -9,6 +9,7 @@ const AXISH: &str = env!("CARGO_BIN_EXE_axish");
 struct Sandbox {
     user: String,
     data: PathBuf,
+    home: PathBuf,
 }
 
 impl Sandbox {
@@ -17,9 +18,12 @@ impl Sandbox {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let user = format!("axishcli{tag}{}x{n}", std::process::id());
         let data = std::env::temp_dir().join(&user);
+        let home = std::env::temp_dir().join(format!("{user}-home"));
         let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&data).unwrap();
-        Self { user, data }
+        std::fs::create_dir_all(&home).unwrap();
+        Self { user, data, home }
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -27,6 +31,7 @@ impl Sandbox {
             .args(args)
             .env("USERNAME", &self.user)
             .env("LOCALAPPDATA", &self.data)
+            .env("USERPROFILE", &self.home)
             .output()
             .expect("axish binary executed")
     }
@@ -36,6 +41,7 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = self.run(&["daemon", "stop"]);
         let _ = std::fs::remove_dir_all(&self.data);
+        let _ = std::fs::remove_dir_all(&self.home);
     }
 }
 
@@ -65,6 +71,7 @@ fn top_level_help_exits_zero_and_lists_all_public_commands() {
             "stats",
             "bench",
             "install",
+            "uninstall",
             "shim",
             "hook",
             "daemon",
@@ -81,7 +88,15 @@ fn top_level_help_exits_zero_and_lists_all_public_commands() {
 fn every_subcommand_help_exits_zero_on_stdout_without_side_effects() {
     let sb = Sandbox::new("subhelp");
     for sub in [
-        "job", "log", "stats", "bench", "install", "shim", "hook", "daemon",
+        "job",
+        "log",
+        "stats",
+        "bench",
+        "install",
+        "uninstall",
+        "shim",
+        "hook",
+        "daemon",
     ] {
         for args in [vec![sub, "--help"], vec![sub, "-h"], vec!["help", sub]] {
             let out = sb.run(&args);
@@ -145,4 +160,102 @@ fn shell_invocation_forwards_help_flags_to_inner_command() {
     assert_eq!(out_pwsh.status.code(), Some(0));
     let stdout_pwsh = String::from_utf8_lossy(&out_pwsh.stdout);
     assert_eq!(stdout_pwsh.trim(), "--help");
+}
+
+#[test]
+fn install_mcp_dry_run_and_full_lifecycle_with_uninstall_all() {
+    let sb = Sandbox::new("mcplife");
+
+    // Seed existing Codex TOML with comment & sibling server
+    let codex_dir = sb.home.join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let codex_path = codex_dir.join("config.toml");
+    std::fs::write(
+        &codex_path,
+        "# User codex comment\n[mcp_servers.other]\ncommand = \"other\"\nargs = []\n",
+    )
+    .unwrap();
+
+    // 1. Dry-run install must make zero filesystem changes
+    let dry = sb.run(&["install", "--mcp=all", "--hooks", "--shims", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(!sb.data.join("axish").join("bin").join("axish.exe").exists());
+    assert!(!sb.home.join(".claude.json").exists());
+    assert!(!sb.home.join(".gemini").exists());
+    assert!(!sb.home.join(".claude").exists());
+
+    // 2. Real install across all four MCP clients + hooks + shims
+    let inst = sb.run(&[
+        "install",
+        "--mcp=claude,codex,gemini,antigravity",
+        "--hooks",
+        "--shims",
+    ]);
+    assert_eq!(
+        inst.status.code(),
+        Some(0),
+        "install failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let installed_exe = sb.data.join("axish").join("bin").join("axish.exe");
+    assert!(installed_exe.is_file());
+    assert!(sb.home.join(".claude.json").is_file());
+    assert!(sb.home.join(".gemini").join("settings.json").is_file());
+    assert!(sb
+        .home
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json")
+        .is_file());
+    assert!(sb.home.join(".claude").join("settings.json").is_file());
+    assert!(sb.data.join("axish").join("shims").join("rg.exe").is_file());
+
+    let codex_after = std::fs::read_to_string(&codex_path).unwrap();
+    assert!(codex_after.contains("# User codex comment"));
+    assert!(codex_after.contains("[mcp_servers.other]"));
+    assert!(codex_after.contains("[mcp_servers.axish]"));
+
+    // 3. Second install is idempotent
+    let inst2 = sb.run(&["install", "--mcp=all"]);
+    assert_eq!(inst2.status.code(), Some(0));
+    let inst2_stdout = String::from_utf8_lossy(&inst2.stdout);
+    assert!(inst2_stdout.contains("already up to date"));
+
+    // 4. Dry-run uninstall makes zero filesystem changes
+    let udry = sb.run(&["uninstall", "--all", "--dry-run"]);
+    assert_eq!(udry.status.code(), Some(0));
+    assert!(installed_exe.is_file());
+    assert!(std::fs::read_to_string(&codex_path)
+        .unwrap()
+        .contains("[mcp_servers.axish]"));
+
+    // 5. Real uninstall --all removes axish entries, hooks, shims, and binary
+    let uninst = sb.run(&["uninstall", "--all"]);
+    assert_eq!(
+        uninst.status.code(),
+        Some(0),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninst.stderr)
+    );
+    assert!(!installed_exe.exists());
+    assert!(!sb.data.join("axish").join("shims").join("rg.exe").exists());
+
+    let codex_final = std::fs::read_to_string(&codex_path).unwrap();
+    assert!(codex_final.contains("# User codex comment"));
+    assert!(codex_final.contains("[mcp_servers.other]"));
+    assert!(!codex_final.contains("axish"));
+}
+
+#[test]
+fn invalid_mcp_config_causes_nonzero_exit_and_leaves_file_untouched() {
+    let sb = Sandbox::new("mcpcorrupt");
+    let claude_path = sb.home.join(".claude.json");
+    let broken = "{ invalid json";
+    std::fs::write(&claude_path, broken).unwrap();
+
+    let out = sb.run(&["install", "--mcp=claude", "--dry-run"]);
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(".claude.json"), "stderr: {stderr}");
+    assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), broken);
 }
