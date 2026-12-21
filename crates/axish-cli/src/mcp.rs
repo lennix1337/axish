@@ -808,7 +808,7 @@ mod tests {
             2,
             "search",
             json!({"pattern": "--no-daemon", "fixed_strings": true, "cwd": crate_dir,
-                   "path": "src/main.rs"}),
+                   "path": "src/cli.rs"}),
         );
         let res = run_lines(&input, &client);
         assert!(text(&res[&1]).contains("mcp.rs:"), "{}", text(&res[&1]));
