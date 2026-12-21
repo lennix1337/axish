@@ -54,6 +54,8 @@
 Run before finishing any change:
 
 ```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release
 .\target\release\axish.exe bench
