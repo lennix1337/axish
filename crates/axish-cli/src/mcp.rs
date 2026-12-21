@@ -25,8 +25,10 @@ Independent calls run in parallel. Long output is truncated with a run_id: read 
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
 add interactive=true for REPLs, prompts, or shells that read stdin, then use `job` to send input, \
-read output, or kill it. Use `get_config` to inspect active limits, safety guardrails, \
-PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting.";
+read output, or kill it. Use `list_processes` (filterable by pid, name, or locked file_path) and \
+`kill_process` to inspect or stop external Windows OS processes such as file-lock holders or stray \
+dev servers. Use `get_config` to inspect active limits, safety guardrails, PythonPool health, and \
+detected shells, or `set_config` to tune runtime limits without restarting.";
 
 pub fn run_mcp_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -352,6 +354,35 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["key", "value"]
             }
+        },
+        {
+            "name": "list_processes",
+            "title": "List OS processes",
+            "description": "List running Windows OS processes with PID, parent PID, CPU time, working-set memory, and executable name. Filter by exact pid, case-insensitive name substring, or file_path (finds processes holding locks on that file via Windows Restart Manager).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer", "description": "Filter by exact process ID." },
+                    "name": { "type": "string", "description": "Filter by case-insensitive executable name substring (e.g. \"node\" or \"python.exe\")." },
+                    "file_path": { "type": "string", "description": "Filter to processes currently holding a file lock on this path." },
+                    "cwd": { "type": "string", "description": "Base directory for relative file_path. Default: the MCP server's directory." }
+                },
+                "required": []
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "kill_process",
+            "title": "Terminate OS process",
+            "description": "Terminate an external Windows OS process by PID (and optionally its child process tree with tree=true). Blocks critical Windows system PIDs, the active axishd daemon, and this MCP session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer", "description": "Target process ID to terminate." },
+                    "tree": { "type": "boolean", "description": "Also terminate descendant child processes of this PID. Default: false." }
+                },
+                "required": ["pid"]
+            }
         }
     ])
 }
@@ -394,6 +425,8 @@ fn dispatch_tool(
         "job" => job_tool(client, args),
         "get_config" => get_config_tool(client),
         "set_config" => set_config_tool(client, args),
+        "list_processes" => list_processes_tool(client, args),
+        "kill_process" => kill_process_tool(client, args),
         _ => tool_error(&format!("unknown tool: {name}")),
     }
 }
@@ -623,6 +656,45 @@ fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
     }))
 }
 
+fn list_processes_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let pid = match args.get("pid") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(p) => Some(p),
+            None => {
+                return tool_error("invalid argument: pid must be a non-negative 32-bit integer")
+            }
+        },
+    };
+    let file_path = str_arg(args, "file_path").map(str::to_string);
+    let cwd = if file_path.is_some() {
+        Some(
+            str_arg(args, "cwd")
+                .map(str::to_string)
+                .unwrap_or_else(current_cwd_string),
+        )
+    } else {
+        str_arg(args, "cwd").map(str::to_string)
+    };
+    daemon_text_result(client.send(&DaemonRequest::ListProcesses {
+        pid,
+        name: str_arg(args, "name").map(str::to_string),
+        file_path,
+        cwd,
+    }))
+}
+
+fn kill_process_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let Some(pid) = u64_arg(args, "pid").and_then(|n| u32::try_from(n).ok()) else {
+        return tool_error("missing or invalid required argument: pid");
+    };
+    daemon_text_result(client.send(&DaemonRequest::KillProcess {
+        pid,
+        tree: bool_arg(args, "tree"),
+        owner_pid: Some(std::process::id()),
+    }))
+}
+
 fn daemon_text_result(resp: io::Result<DaemonResponse>) -> Value {
     match resp {
         Ok(r) => {
@@ -737,7 +809,9 @@ mod tests {
                 "read_log",
                 "job",
                 "get_config",
-                "set_config"
+                "set_config",
+                "list_processes",
+                "kill_process"
             ]
         );
         let tools = v2["result"]["tools"].as_array().unwrap();
@@ -752,10 +826,12 @@ mod tests {
         assert_eq!(job_props["eof"]["type"], "boolean");
         assert_eq!(job_props["wait_for"]["type"], "string");
         assert_eq!(job_props["wait_ms"]["type"], "integer");
-        assert!(v1["result"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("interactive=true"));
+        assert_eq!(tools[6]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[7]["inputSchema"]["required"], json!(["pid"]));
+        let instructions = v1["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("interactive=true"));
+        assert!(instructions.contains("list_processes"));
+        assert!(instructions.contains("kill_process"));
     }
 
     #[test]
@@ -1071,6 +1147,172 @@ mod tests {
             ),
             &client,
         );
+
+        stop_test_daemon(&client, srv);
+    }
+
+    #[test]
+    fn list_processes_and_kill_process_work_end_to_end_over_mcp() {
+        let (pipe, srv) = start_test_daemon("proc");
+        let client = PipeRpcClient::new(pipe, false);
+
+        // Spawn an external process outside Axish
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let target_pid = child.id();
+
+        // 1. list_processes filtered by exact PID returns structured PID, name, CPU, and memory
+        let res = run_lines(
+            &call(1, "list_processes", json!({"pid": target_pid})),
+            &client,
+        );
+        assert_eq!(res[&1]["result"]["isError"], false, "{}", text(&res[&1]));
+        let list_text = text(&res[&1]);
+        assert!(list_text.contains(&target_pid.to_string()), "{list_text}");
+        assert!(
+            list_text.to_ascii_lowercase().contains("ping"),
+            "{list_text}"
+        );
+
+        // 2. list_processes filtered by name finds it
+        let res = run_lines(&call(2, "list_processes", json!({"name": "PING"})), &client);
+        assert_eq!(res[&2]["result"]["isError"], false, "{}", text(&res[&2]));
+        assert!(text(&res[&2]).contains(&target_pid.to_string()));
+
+        // 3. kill_process stops the external process cleanly
+        let res = run_lines(
+            &call(3, "kill_process", json!({"pid": target_pid})),
+            &client,
+        );
+        assert_eq!(res[&3]["result"]["isError"], false, "{}", text(&res[&3]));
+        assert!(
+            text(&res[&3]).contains("Terminated"),
+            "expected termination confirmation, got: {}",
+            text(&res[&3])
+        );
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+
+        // 4. Protected PIDs (0, 4, MCP session PID) fail with permission_denied
+        for (req_id, bad_pid) in [(4u64, 0u32), (5u64, 4u32), (6u64, std::process::id())] {
+            let res = run_lines(
+                &call(req_id, "kill_process", json!({"pid": bad_pid})),
+                &client,
+            );
+            assert_eq!(res[&req_id]["result"]["isError"], true);
+            assert!(
+                text(&res[&req_id]).contains("[AXI: permission_denied]"),
+                "expected permission_denied for pid {bad_pid}, got: {}",
+                text(&res[&req_id])
+            );
+        }
+
+        // 5. ps and kill through exec work in-process
+        let mut child2 = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid2 = child2.id();
+        let res_ps = run_lines(
+            &call(7, "exec", json!({"command": format!("ps -p {pid2}")})),
+            &client,
+        );
+        assert_eq!(
+            res_ps[&7]["result"]["isError"],
+            false,
+            "{}",
+            text(&res_ps[&7])
+        );
+        assert!(text(&res_ps[&7]).contains(&pid2.to_string()));
+        let res_kill = run_lines(
+            &call(8, "exec", json!({"command": format!("kill {pid2}")})),
+            &client,
+        );
+        assert_eq!(
+            res_kill[&8]["result"]["isError"],
+            false,
+            "{}",
+            text(&res_kill[&8])
+        );
+        let _ = child2.wait();
+
+        // 6. Scenario 1: list_processes(file_path=...) identifies an external file-lock holder
+        //    and kill_process releases the lock.
+        let lock_dir = std::env::temp_dir().join(format!("axish-mcp-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lock_dir);
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let locked_file = lock_dir.join("locked.txt");
+        let ready_file = lock_dir.join("ready.txt");
+        let script = format!(
+            "$fs = [System.IO.File]::Open('{}', 'OpenOrCreate', 'ReadWrite', 'None'); \
+             Set-Content -Path '{}' -Value $PID; \
+             Start-Sleep -Seconds 30; \
+             $fs.Close()",
+            locked_file.display(),
+            ready_file.display()
+        );
+        let mut locker = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-Command", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let locker_pid = locker.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(s) = std::fs::read_to_string(&ready_file) {
+                if s.trim().parse::<u32>().ok() == Some(locker_pid) {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let res_lock = run_lines(
+            &call(
+                9,
+                "list_processes",
+                json!({"file_path": locked_file.to_string_lossy()}),
+            ),
+            &client,
+        );
+        assert_eq!(
+            res_lock[&9]["result"]["isError"],
+            false,
+            "{}",
+            text(&res_lock[&9])
+        );
+        assert!(
+            text(&res_lock[&9]).contains(&locker_pid.to_string()),
+            "expected locker pid {locker_pid} in {}",
+            text(&res_lock[&9])
+        );
+
+        let res_unlock = run_lines(
+            &call(10, "kill_process", json!({"pid": locker_pid})),
+            &client,
+        );
+        assert_eq!(
+            res_unlock[&10]["result"]["isError"],
+            false,
+            "{}",
+            text(&res_unlock[&10])
+        );
+        let _ = locker.wait();
+        assert!(
+            std::fs::read(&locked_file).is_ok(),
+            "locked file should be readable after kill_process"
+        );
+        let _ = std::fs::remove_dir_all(&lock_dir);
 
         stop_test_daemon(&client, srv);
     }

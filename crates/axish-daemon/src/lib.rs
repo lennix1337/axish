@@ -30,6 +30,10 @@ use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, verify_pipe_client_identity,
     wait_for_client,
 };
+use axish_win32::process::{
+    format_process_table, kill_process as win32_kill_process,
+    list_processes as win32_list_processes, ProcessFilter,
+};
 use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
 use jobs::JobRegistry;
 pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
@@ -306,7 +310,7 @@ impl DaemonCore {
                         .clone(),
                     None => Arc::new(AtomicBool::new(false)),
                 };
-                let out = shell::eval_posix_command(
+                let out = shell::eval_posix_command_with_owner(
                     &command,
                     &cwd_path,
                     env,
@@ -314,6 +318,7 @@ impl DaemonCore {
                     self.pypool.as_ref(),
                     Some(cancel),
                     &cfg,
+                    owner_pid,
                 );
                 if let Some(ref key) = request_key {
                     self.inflight.lock().unwrap().remove(key);
@@ -382,6 +387,100 @@ impl DaemonCore {
             )),
             DaemonRequest::JobKill { id } => job_response(self.jobs.kill(&id, caller)),
             DaemonRequest::JobList => DaemonResponse::ok_msg("job", self.jobs.list()),
+            DaemonRequest::ListProcesses {
+                pid,
+                name,
+                file_path,
+                cwd,
+            } => {
+                let resolved_file_path = file_path.map(|raw| {
+                    let normalized = raw.replace('/', "\\");
+                    let p = PathBuf::from(&normalized);
+                    if p.is_absolute() {
+                        p
+                    } else if let Some(ref base) = cwd {
+                        PathBuf::from(base).join(p)
+                    } else {
+                        p
+                    }
+                });
+                let filter = ProcessFilter {
+                    pid,
+                    name,
+                    file_path: resolved_file_path,
+                };
+                match win32_list_processes(&filter) {
+                    Ok(processes) => {
+                        let table = format_process_table(&processes);
+                        self.finalize_response(
+                            0,
+                            table.as_bytes(),
+                            &[],
+                            false,
+                            "process",
+                            false,
+                            start.elapsed().as_millis() as u64,
+                            caller,
+                        )
+                    }
+                    Err(e) => DaemonResponse::error_msg(
+                        "process",
+                        format!("[AXI: process_error] Failed to list processes: {e}\n"),
+                    ),
+                }
+            }
+            DaemonRequest::KillProcess {
+                pid,
+                tree,
+                owner_pid,
+            } => {
+                let mut protected = vec![std::process::id()];
+                if let Some(owner) = owner_pid {
+                    protected.push(owner);
+                }
+                match win32_kill_process(pid, tree, &protected) {
+                    Ok(outcome) => {
+                        let msg = if outcome.already_exited {
+                            format!("Process {pid} is not running (already exited).\n")
+                        } else {
+                            let label = outcome
+                                .name
+                                .as_deref()
+                                .map(|n| format!(" ({n})"))
+                                .unwrap_or_default();
+                            let mut text = if outcome.terminated_pids.len() > 1 {
+                                let pid_list = outcome
+                                    .terminated_pids
+                                    .iter()
+                                    .map(u32::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!(
+                                    "Terminated process {pid}{label} and {} child process(es) (PIDs: {pid_list}).\n",
+                                    outcome.terminated_pids.len() - 1
+                                )
+                            } else {
+                                format!("Terminated process {pid}{label}.\n")
+                            };
+                            for (child_pid, err_msg) in outcome.failed_children {
+                                text.push_str(&format!(
+                                    "Warning: could not terminate child PID {child_pid}: {err_msg}\n"
+                                ));
+                            }
+                            text
+                        };
+                        let mut resp = DaemonResponse::ok_msg("process", msg);
+                        resp.duration_ms = start.elapsed().as_millis() as u64;
+                        resp
+                    }
+                    Err(err) => {
+                        let mut resp =
+                            DaemonResponse::error_msg("process", format!("{}\n", err.format_axi()));
+                        resp.duration_ms = start.elapsed().as_millis() as u64;
+                        resp
+                    }
+                }
+            }
             DaemonRequest::ExecRg {
                 args,
                 cwd,
@@ -1118,5 +1217,96 @@ mod tests {
         let err = create_pipe_server(&test_pipe, true)
             .expect_err("duplicate first instance must fail with access denied");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn daemon_process_requests_enforce_truncation_and_guardrails() {
+        let dir = std::env::temp_dir().join(format!("axish-daemon-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let log_dir = dir.join("logs");
+        let core = DaemonCore::with_config_and_log_dir("test-proc".into(), cfg_path, log_dir);
+
+        // Tight max_lines forces standard AXI truncation & spill log on unfiltered list
+        let _ = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "head_lines".to_string(),
+                value: serde_json::json!(2),
+            },
+            CallerInterface::Cli,
+        );
+        let _ = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "tail_lines".to_string(),
+                value: serde_json::json!(2),
+            },
+            CallerInterface::Cli,
+        );
+        let _ = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "max_lines".to_string(),
+                value: serde_json::json!(5),
+            },
+            CallerInterface::Cli,
+        );
+
+        let unfiltered = core.handle_for(
+            DaemonRequest::ListProcesses {
+                pid: None,
+                name: None,
+                file_path: None,
+                cwd: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(unfiltered.exit_code, 0, "{}", unfiltered.stderr);
+        assert_eq!(unfiltered.route, "process");
+        assert!(
+            unfiltered.stdout.contains("[AXI: truncated"),
+            "expected AXI truncation on unfiltered process list: {}",
+            unfiltered.stdout
+        );
+
+        // Protected PIDs (0, 4, daemon PID, owner_pid) are blocked with permission_denied
+        for (pid, owner) in [
+            (0u32, None),
+            (4u32, None),
+            (std::process::id(), None),
+            (999_998u32, Some(999_998u32)),
+        ] {
+            let resp = core.handle_for(
+                DaemonRequest::KillProcess {
+                    pid,
+                    tree: false,
+                    owner_pid: owner,
+                },
+                CallerInterface::Mcp,
+            );
+            assert_ne!(resp.exit_code, 0);
+            assert!(
+                resp.stderr.contains("[AXI: permission_denied]"),
+                "expected permission_denied for pid {pid}, got: {}",
+                resp.stderr
+            );
+        }
+
+        // ps runs on builtin route for supported flags
+        let ps_resp = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: format!("ps -p {}", std::process::id()),
+                cwd: current_cwd_string(),
+                env: BTreeMap::new(),
+                timeout_ms: 5_000,
+                raw_output: true,
+                request_key: None,
+                owner_pid: None,
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(ps_resp.exit_code, 0, "{}", ps_resp.stderr);
+        assert_eq!(ps_resp.route, "builtin");
+        assert!(ps_resp.stdout.contains(&std::process::id().to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

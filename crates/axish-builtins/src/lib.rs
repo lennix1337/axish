@@ -1,4 +1,5 @@
 pub mod fs;
+pub mod proc;
 pub mod pwsh;
 pub mod rg;
 
@@ -23,6 +24,17 @@ pub fn try_run_builtin(
     env: &BTreeMap<String, String>,
     stdin: &[u8],
 ) -> BuiltinOutcome {
+    try_run_builtin_with_protected(cmd, args, cwd, env, stdin, &[])
+}
+
+pub fn try_run_builtin_with_protected(
+    cmd: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdin: &[u8],
+    protected_pids: &[u32],
+) -> BuiltinOutcome {
     let lower = cmd.to_ascii_lowercase();
     let stem = Path::new(&lower)
         .file_stem()
@@ -31,6 +43,8 @@ pub fn try_run_builtin(
 
     match stem {
         "rg" => rg::run_rg(args, cwd),
+        "ps" => proc::run_ps(args),
+        "kill" => proc::run_kill(args, protected_pids),
         "cat" | "head" | "tail" | "wc" | "ls" | "dir" | "fd" | "pwd" | "which" | "where"
         | "stat" | "mkdir" | "rm" | "cp" | "mv" | "touch" | "echo" | "true" | "false" | "env" => {
             fs::run_fs_builtin(stem, args, cwd, env, stdin)

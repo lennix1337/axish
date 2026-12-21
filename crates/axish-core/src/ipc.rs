@@ -275,6 +275,23 @@ pub enum DaemonRequest {
         id: String,
     },
     JobList,
+    ListProcesses {
+        #[serde(default)]
+        pid: Option<u32>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    KillProcess {
+        pid: u32,
+        #[serde(default)]
+        tree: bool,
+        #[serde(default)]
+        owner_pid: Option<u32>,
+    },
     ExecRg {
         args: Vec<String>,
         cwd: String,
@@ -517,6 +534,68 @@ mod tests {
             let json = serde_json::to_string(&env).unwrap();
             let decoded: IpcEnvelope = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded.caller, CallerInterface::Mcp);
+        }
+    }
+
+    #[test]
+    fn process_requests_round_trip() {
+        let list_req = DaemonRequest::ListProcesses {
+            pid: Some(1234),
+            name: Some("node".to_string()),
+            file_path: Some("locked.txt".to_string()),
+            cwd: Some(r"C:\work".to_string()),
+        };
+        let list_json = serde_json::to_string(&list_req).unwrap();
+        let list_decoded: DaemonRequest = serde_json::from_str(&list_json).unwrap();
+        match list_decoded {
+            DaemonRequest::ListProcesses {
+                pid,
+                name,
+                file_path,
+                cwd,
+            } => {
+                assert_eq!(pid, Some(1234));
+                assert_eq!(name.as_deref(), Some("node"));
+                assert_eq!(file_path.as_deref(), Some("locked.txt"));
+                assert_eq!(cwd.as_deref(), Some(r"C:\work"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let kill_req = DaemonRequest::KillProcess {
+            pid: 4321,
+            tree: true,
+            owner_pid: Some(9999),
+        };
+        let kill_json = serde_json::to_string(&kill_req).unwrap();
+        let kill_decoded: DaemonRequest = serde_json::from_str(&kill_json).unwrap();
+        match kill_decoded {
+            DaemonRequest::KillProcess {
+                pid,
+                tree,
+                owner_pid,
+            } => {
+                assert_eq!(pid, 4321);
+                assert!(tree);
+                assert_eq!(owner_pid, Some(9999));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Defaults for optional fields
+        let minimal_kill: DaemonRequest =
+            serde_json::from_str(r#"{"kind":"kill_process","pid":42}"#).unwrap();
+        match minimal_kill {
+            DaemonRequest::KillProcess {
+                pid,
+                tree,
+                owner_pid,
+            } => {
+                assert_eq!(pid, 42);
+                assert!(!tree);
+                assert_eq!(owner_pid, None);
+            }
+            other => panic!("unexpected: {other:?}"),
         }
     }
 }

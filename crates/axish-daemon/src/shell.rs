@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axish_builtins::{try_run_builtin, BuiltinOutcome};
+use axish_builtins::{try_run_builtin_with_protected, BuiltinOutcome};
 use axish_core::config::{format_blocked_command_error, RuntimeConfig};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
@@ -41,6 +41,7 @@ struct ShellEnv {
     cancel: Option<CancelFlag>,
     pypool: Option<PythonPool>,
     config: RuntimeConfig,
+    owner_pid: Option<u32>,
     routes: Vec<String>,
     fallback_used: bool,
     timed_out: bool,
@@ -92,6 +93,20 @@ pub fn eval_posix_command(
     cancel: Option<CancelFlag>,
     config: &RuntimeConfig,
 ) -> ShellExecOutput {
+    eval_posix_command_with_owner(command, cwd, vars, timeout, pypool, cancel, config, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_posix_command_with_owner(
+    command: &str,
+    cwd: &Path,
+    vars: BTreeMap<String, String>,
+    timeout: Duration,
+    pypool: Option<&PythonPool>,
+    cancel: Option<CancelFlag>,
+    config: &RuntimeConfig,
+    owner_pid: Option<u32>,
+) -> ShellExecOutput {
     if let Err(msg) = config.check_allowed_directory(cwd) {
         return blocked_shell_output(msg);
     }
@@ -134,6 +149,7 @@ pub fn eval_posix_command(
         cancel,
         pypool: pypool.cloned(),
         config: config.clone(),
+        owner_pid,
         routes: Vec::new(),
         fallback_used: false,
         timed_out: false,
@@ -459,6 +475,7 @@ fn eval_command(
                 cancel: ctx.cancel.clone(),
                 pypool: ctx.pypool.clone(),
                 config: ctx.config.clone(),
+                owner_pid: ctx.owner_pid,
                 routes: Vec::new(),
                 fallback_used: false,
                 timed_out: false,
@@ -675,23 +692,33 @@ fn eval_simple_command(
             ctx.fallback_used = true;
             run_external_with_job(cmd, args, &merged_env, stdin, ctx)
         }
-        _ => match try_run_builtin(cmd, args, &ctx.cwd, &merged_env, stdin.unwrap_or(&[])) {
-            BuiltinOutcome::Handled {
-                exit_code,
-                stdout,
-                stderr,
-                route,
-            } => {
-                ctx.routes.push(route.to_string());
-                (exit_code, stdout, stderr)
-            }
-            BuiltinOutcome::Fallback => {
-                if stem == "rg" {
-                    ctx.fallback_used = true;
+        _ => {
+            let protected: Vec<u32> = ctx.owner_pid.into_iter().collect();
+            match try_run_builtin_with_protected(
+                cmd,
+                args,
+                &ctx.cwd,
+                &merged_env,
+                stdin.unwrap_or(&[]),
+                &protected,
+            ) {
+                BuiltinOutcome::Handled {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    route,
+                } => {
+                    ctx.routes.push(route.to_string());
+                    (exit_code, stdout, stderr)
                 }
-                run_external_with_job(cmd, args, &merged_env, stdin, ctx)
+                BuiltinOutcome::Fallback => {
+                    if stem == "rg" {
+                        ctx.fallback_used = true;
+                    }
+                    run_external_with_job(cmd, args, &merged_env, stdin, ctx)
+                }
             }
-        },
+        }
     }
 }
 
@@ -972,6 +999,7 @@ fn plan_direct(
         cancel: None,
         pypool: None,
         config: RuntimeConfig::default(),
+        owner_pid: None,
         routes: Vec::new(),
         fallback_used: false,
         timed_out: false,
