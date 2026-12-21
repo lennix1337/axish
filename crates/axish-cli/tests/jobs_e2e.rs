@@ -444,3 +444,200 @@ fn cli_log_pattern_filtering_matches_salient_hint_and_validates_args() {
         String::from_utf8_lossy(&bad.stderr)
     );
 }
+
+#[test]
+fn interactive_python_repl_accepts_multiple_inputs_and_exits_cleanly_on_eof() {
+    let sb = Sandbox::new("irepl");
+    let mut mcp = sb.mcp();
+    let (started, is_err) = mcp.call(
+        "exec",
+        json!({
+            "command": "python -u -i",
+            "background": true,
+            "interactive": true,
+            "wait_ms": 1500
+        }),
+    );
+    assert!(!is_err, "{started}");
+    assert!(started.contains("[AXI: job j1 · running"), "{started}");
+    assert!(
+        started.contains("job(action=\"input\", id=\"j1\""),
+        "{started}"
+    );
+
+    let (first, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "print('ans1', 6 * 7)\n",
+            "wait_for": "ans1 42",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{first}");
+    assert!(first.contains("ans1 42"), "{first}");
+
+    let secret = "secret-stdin-payload-9f8e";
+    let (second, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": format!("s = '{secret}'; print('ans2', len(s))\n"),
+            "wait_for": format!("ans2 {}", secret.len()),
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{second}");
+    assert!(
+        second.contains(&format!("ans2 {}", secret.len())),
+        "{second}"
+    );
+    assert!(
+        !second.contains("ans1 42"),
+        "expected incremental output: {second}"
+    );
+
+    let (closed, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "eof": true,
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{closed}");
+    assert!(closed.contains("· exited 0 ·"), "{closed}");
+
+    // Input payloads must never be persisted to disk.
+    for path in files_under(&sb.data) {
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(secret),
+            "input payload written to {}",
+            path.display()
+        );
+    }
+
+    // Sending input after exit returns a clear [AXI: job_error].
+    let (after_exit, is_err) = mcp.call(
+        "job",
+        json!({"action": "input", "id": "j1", "input": "1\n"}),
+    );
+    assert!(is_err, "{after_exit}");
+    assert!(after_exit.contains("[AXI: job_error]"), "{after_exit}");
+}
+
+#[test]
+fn interactive_job_survives_daemon_restart_and_supports_cli_piped_input() {
+    let sb = Sandbox::new("irestart");
+    let mut mcp = sb.mcp();
+    let (started, is_err) = mcp.call(
+        "exec",
+        json!({
+            "command": "python -u -i",
+            "background": true,
+            "interactive": true,
+            "persist": true,
+            "wait_ms": 1500
+        }),
+    );
+    assert!(!is_err, "{started}");
+    assert!(started.contains("· running ·"), "{started}");
+    let pid = header_pid(&started);
+
+    // Restarting axishd must not break subsequent job input or kill calls.
+    assert!(sb.cli(&["daemon", "stop"]).contains("axishd stopped"));
+    thread::sleep(Duration::from_millis(300));
+    assert!(process_alive(pid), "interactive job died with the daemon");
+
+    let (after, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "print('after_restart_ok')\n",
+            "wait_for": "after_restart_ok",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{after}");
+    assert!(after.contains("after_restart_ok"), "{after}");
+
+    // CLI `axish job input <id>` reads from piped stdin when [text] is omitted.
+    let mut cli_child = sb
+        .command(&[
+            "job",
+            "input",
+            "j1",
+            "--wait-for",
+            "cli_pipe_ok",
+            "--wait-ms",
+            "5000",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("axish job input spawned");
+    cli_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"print('cli_pipe_ok')\n")
+        .unwrap();
+    let cli_out = cli_child.wait_with_output().expect("axish job input ran");
+    assert!(
+        cli_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(cli_stdout.contains("cli_pipe_ok"), "{cli_stdout}");
+
+    let (killed, is_err) = mcp.call("job", json!({"action": "kill", "id": "j1"}));
+    assert!(!is_err, "{killed}");
+    assert!(killed.contains("· killed ·"), "{killed}");
+    assert!(wait_until(Duration::from_secs(3), || !process_alive(pid)));
+}
+
+#[test]
+fn interactive_job_rejects_non_interactive_and_cleans_up_on_session_end() {
+    let sb = Sandbox::new("iclean");
+    let pid = {
+        let mut mcp = sb.mcp();
+        let (non_inter, is_err) = mcp.call(
+            "exec",
+            json!({"command": "ping -n 60 127.0.0.1", "background": true}),
+        );
+        assert!(!is_err, "{non_inter}");
+        let (rejected, is_err) = mcp.call(
+            "job",
+            json!({"action": "input", "id": "j1", "input": "y\n"}),
+        );
+        assert!(is_err, "{rejected}");
+        assert!(rejected.contains("[AXI: job_error]"), "{rejected}");
+        assert!(rejected.contains("interactive=true"), "{rejected}");
+
+        let (inter, is_err) = mcp.call(
+            "exec",
+            json!({
+                "command": "python -u -i",
+                "background": true,
+                "interactive": true,
+                "wait_ms": 1500
+            }),
+        );
+        assert!(!is_err, "{inter}");
+        assert!(inter.contains("j2 · running"), "{inter}");
+        header_pid(&inter)
+    };
+    assert!(
+        wait_until(Duration::from_secs(3), || !process_alive(pid)),
+        "interactive job survived MCP session end"
+    );
+    let listed = sb.cli(&["job", "list"]);
+    assert!(listed.contains("j2 · killed (session ended)"), "{listed}");
+}

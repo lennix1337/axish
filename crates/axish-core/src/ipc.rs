@@ -4,6 +4,15 @@ use std::io::{self, Read, Write};
 
 pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
 
+fn sanitized_user() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string());
+    user.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
 fn sanitize_pipe_component(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -152,6 +161,35 @@ pub fn pipe_name() -> String {
     )
 }
 
+/// User-scoped Named Pipe path hosted by a detached interactive job supervisor.
+pub fn job_input_pipe_name(job_id: &str, started_ms: u64) -> String {
+    let sanitized_id: String = job_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!(
+        r"\\.\pipe\axish-job-{}-{sanitized_id}-{started_ms}",
+        sanitized_user()
+    )
+}
+
+/// Frame sent from the daemon to an interactive job supervisor's Named Pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobInputFrame {
+    #[serde(default)]
+    pub data: Vec<u8>,
+    #[serde(default)]
+    pub eof: bool,
+}
+
+/// Acknowledgement returned by the interactive job supervisor after handling a `JobInputFrame`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobInputAck {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallerInterface {
@@ -203,6 +241,9 @@ pub enum DaemonRequest {
         /// The job ends when this process exits (an `axish --mcp` session); `None` keeps it.
         #[serde(default)]
         owner_pid: Option<u32>,
+        /// When true, attach a writable stdin pipe and per-job Named Pipe for `JobInput`.
+        #[serde(default)]
+        interactive: bool,
     },
     JobOutput {
         id: String,
@@ -210,6 +251,18 @@ pub enum DaemonRequest {
         since_line: Option<usize>,
         #[serde(default)]
         tail: Option<usize>,
+    },
+    /// Writes input bytes (and optionally EOF) to an interactive job and waits for new output.
+    JobInput {
+        id: String,
+        #[serde(default)]
+        input: Option<String>,
+        #[serde(default)]
+        eof: bool,
+        #[serde(default)]
+        wait_for: Option<String>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
     },
     JobKill {
         id: String,
@@ -354,6 +407,73 @@ mod tests {
         let env: IpcEnvelope = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(env.build_id, "test-build");
         assert_eq!(env.caller, CallerInterface::Cli);
+    }
+
+    #[test]
+    fn job_input_pipe_name_isolates_current_user_and_sanitizes_id() {
+        let p = job_input_pipe_name("j1", 12345);
+        assert!(p.starts_with(r"\\.\pipe\axish-job-"));
+        assert!(p.ends_with("-j1-12345"), "{p}");
+        assert!(p.contains(&sanitized_user()), "{p}");
+
+        let weird = job_input_pipe_name("j1/../../x", 99);
+        assert!(!weird.contains(".."), "{weird}");
+        assert!(weird.ends_with("-j1_______x-99"), "{weird}");
+    }
+
+    #[test]
+    fn job_start_defaults_interactive_to_false_and_job_input_round_trips() {
+        let legacy =
+            r#"{"kind":"job_start","command":"echo hi","cwd":".","env":{},"wait_ms":1000}"#;
+        let req: DaemonRequest = serde_json::from_str(legacy).unwrap();
+        match req {
+            DaemonRequest::JobStart { interactive, .. } => assert!(!interactive),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let input_req = DaemonRequest::JobInput {
+            id: "j1".into(),
+            input: Some("1 + 1\n".into()),
+            eof: true,
+            wait_for: Some("2".into()),
+            wait_ms: Some(1500),
+        };
+        let json = serde_json::to_string(&input_req).unwrap();
+        let decoded: DaemonRequest = serde_json::from_str(&json).unwrap();
+        match decoded {
+            DaemonRequest::JobInput {
+                id,
+                input,
+                eof,
+                wait_for,
+                wait_ms,
+            } => {
+                assert_eq!(id, "j1");
+                assert_eq!(input.as_deref(), Some("1 + 1\n"));
+                assert!(eof);
+                assert_eq!(wait_for.as_deref(), Some("2"));
+                assert_eq!(wait_ms, Some(1500));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let frame = JobInputFrame {
+            data: b"hello\n".to_vec(),
+            eof: false,
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &frame).unwrap();
+        let decoded_frame: JobInputFrame = read_frame(&mut wire.as_slice()).unwrap();
+        assert_eq!(decoded_frame, frame);
+
+        let ack = JobInputAck {
+            ok: false,
+            error: Some("stdin closed".into()),
+        };
+        let mut ack_wire = Vec::new();
+        write_frame(&mut ack_wire, &ack).unwrap();
+        let decoded_ack: JobInputAck = read_frame(&mut ack_wire.as_slice()).unwrap();
+        assert_eq!(decoded_ack, ack);
     }
 
     #[test]
