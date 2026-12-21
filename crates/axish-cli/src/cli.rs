@@ -317,7 +317,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "config",
         summary: "Inspect or update persistent runtime configuration",
-        usage: "axish config <get [key] | set <key> <value> | reset>",
+        usage: "axish config <get [key] | set <key> <value> [--force] | add <key> <value> [--force] | remove <key> <value> [--force] | reset>",
         args: &[
             ArgSpec {
                 name: "get [key]",
@@ -328,11 +328,27 @@ pub const COMMANDS: &[CommandSpec] = &[
                 description: "Validate, persist, and apply a configuration key",
             },
             ArgSpec {
+                name: "add <key> <value>",
+                description: "Append a single item to a list key (blocked_commands, allowed_directories)",
+            },
+            ArgSpec {
+                name: "remove <key> <value>",
+                description: "Remove a single item from a list key (blocked_commands, allowed_directories)",
+            },
+            ArgSpec {
                 name: "reset",
                 description: "Reset config.json back to built-in defaults",
             },
         ],
-        flags: &[HELP_FLAG],
+        flags: &[
+            FlagSpec {
+                short: None,
+                long: "--force",
+                value: None,
+                description: "Overwrite malformed config.json with defaults when updating offline",
+            },
+            HELP_FLAG,
+        ],
     },
 ];
 
@@ -513,8 +529,24 @@ pub enum DaemonCmd {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigCmd {
-    Get { key: Option<String> },
-    Set { key: String, value: String },
+    Get {
+        key: Option<String>,
+    },
+    Set {
+        key: String,
+        value: String,
+        force: bool,
+    },
+    Add {
+        key: String,
+        value: String,
+        force: bool,
+    },
+    Remove {
+        key: String,
+        value: String,
+        force: bool,
+    },
     Reset,
 }
 
@@ -1239,6 +1271,34 @@ fn parse_daemon_cmd(args: &[String]) -> Result<CliAction, CliError> {
     }
 }
 
+fn parse_config_kv_with_force(
+    action: &str,
+    rest: &[String],
+    usage: &str,
+) -> Result<(String, String, bool), CliError> {
+    let mut force = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    for arg in rest {
+        if arg == "--force" {
+            force = true;
+            continue;
+        }
+        if positionals.is_empty() && arg.starts_with('-') {
+            return Err(CliError::usage(format!(
+                "unknown flag '{arg}' for 'config {action}'; usage: {usage}"
+            )));
+        }
+        positionals.push(arg.as_str());
+    }
+    match positionals.as_slice() {
+        [key, value] => Ok(((*key).to_string(), (*value).to_string(), force)),
+        [_, _, extra, ..] => Err(CliError::usage(format!(
+            "unexpected argument '{extra}' for 'config {action}'; usage: {usage}"
+        ))),
+        _ => Err(CliError::usage(usage)),
+    }
+}
+
 fn parse_config_cmd(args: &[String]) -> Result<CliAction, CliError> {
     if has_help_flag(args) {
         return Ok(subcommand_help("config"));
@@ -1259,20 +1319,18 @@ fn parse_config_cmd(args: &[String]) -> Result<CliAction, CliError> {
         [action, _, extra, ..] if action == "get" => Err(CliError::usage(format!(
             "unexpected argument '{extra}' for 'config get'; usage: {usage}"
         ))),
-        [action, key, value] if action == "set" => {
-            if key.starts_with('-') {
-                return Err(CliError::usage(format!(
-                    "unknown flag '{key}' for 'config set'; usage: {usage}"
-                )));
-            }
-            Ok(CliAction::Config(ConfigCmd::Set {
-                key: key.clone(),
-                value: value.clone(),
-            }))
+        [action, rest @ ..] if action == "set" => {
+            let (key, value, force) = parse_config_kv_with_force("set", rest, usage)?;
+            Ok(CliAction::Config(ConfigCmd::Set { key, value, force }))
         }
-        [action, _, _, extra, ..] if action == "set" => Err(CliError::usage(format!(
-            "unexpected argument '{extra}' for 'config set'; usage: {usage}"
-        ))),
+        [action, rest @ ..] if action == "add" => {
+            let (key, value, force) = parse_config_kv_with_force("add", rest, usage)?;
+            Ok(CliAction::Config(ConfigCmd::Add { key, value, force }))
+        }
+        [action, rest @ ..] if action == "remove" => {
+            let (key, value, force) = parse_config_kv_with_force("remove", rest, usage)?;
+            Ok(CliAction::Config(ConfigCmd::Remove { key, value, force }))
+        }
         [action] if action == "reset" => Ok(CliAction::Config(ConfigCmd::Reset)),
         [action, extra, ..] if action == "reset" => Err(CliError::usage(format!(
             "unexpected argument '{extra}' for 'config reset'; usage: {usage}"
@@ -1687,6 +1745,53 @@ mod tests {
             Ok(CliAction::Config(ConfigCmd::Set {
                 key: "max_lines".into(),
                 value: "300".into(),
+                force: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["config", "set", "--force", "max_lines", "300"])),
+            Ok(CliAction::Config(ConfigCmd::Set {
+                key: "max_lines".into(),
+                value: "300".into(),
+                force: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["config", "set", "max_lines", "300", "--force"])),
+            Ok(CliAction::Config(ConfigCmd::Set {
+                key: "max_lines".into(),
+                value: "300".into(),
+                force: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["config", "add", "allowed_directories", r"C:\work"])),
+            Ok(CliAction::Config(ConfigCmd::Add {
+                key: "allowed_directories".into(),
+                value: r"C:\work".into(),
+                force: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["config", "remove", "blocked_commands", "reg"])),
+            Ok(CliAction::Config(ConfigCmd::Remove {
+                key: "blocked_commands".into(),
+                value: "reg".into(),
+                force: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "config",
+                "remove",
+                "--force",
+                "blocked_commands",
+                "reg"
+            ])),
+            Ok(CliAction::Config(ConfigCmd::Remove {
+                key: "blocked_commands".into(),
+                value: "reg".into(),
+                force: true,
             }))
         );
         assert_eq!(
@@ -1697,7 +1802,13 @@ mod tests {
             s(&["config"]),
             s(&["config", "get", "a", "b"]),
             s(&["config", "set", "max_lines"]),
+            s(&["config", "set", "max_lines", "--force"]),
+            s(&["config", "set", "--unknown", "max_lines", "1"]),
             s(&["config", "set", "max_lines", "1", "extra"]),
+            s(&["config", "add", "allowed_directories"]),
+            s(&["config", "add", "allowed_directories", r"C:\work", "extra"]),
+            s(&["config", "remove", "blocked_commands"]),
+            s(&["config", "remove", "blocked_commands", "reg", "extra"]),
             s(&["config", "reset", "extra"]),
             s(&["config", "unknown"]),
         ] {
