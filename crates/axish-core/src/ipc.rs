@@ -207,6 +207,18 @@ pub struct IpcEnvelope {
     pub request: DaemonRequest,
 }
 
+fn default_expected_replacements() -> usize {
+    1
+}
+
+fn default_list_depth() -> usize {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DaemonRequest {
@@ -287,6 +299,47 @@ pub enum DaemonRequest {
         stdin_data: Option<Vec<u8>>,
         timeout_ms: u64,
         raw_output: bool,
+    },
+    ReadFile {
+        path: String,
+        cwd: String,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        head: Option<usize>,
+        #[serde(default)]
+        tail: Option<usize>,
+    },
+    WriteFile {
+        path: String,
+        cwd: String,
+        content: String,
+        #[serde(default)]
+        append: bool,
+        #[serde(default)]
+        create_dirs: bool,
+    },
+    EditFile {
+        path: String,
+        cwd: String,
+        old_text: String,
+        new_text: String,
+        #[serde(default = "default_expected_replacements")]
+        expected_replacements: usize,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    ListDirectory {
+        path: String,
+        cwd: String,
+        #[serde(default = "default_list_depth")]
+        depth: usize,
+        #[serde(default = "default_true")]
+        respect_gitignore: bool,
+        #[serde(default)]
+        include_hidden: bool,
     },
 }
 
@@ -517,6 +570,85 @@ mod tests {
             let json = serde_json::to_string(&env).unwrap();
             let decoded: IpcEnvelope = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded.caller, CallerInterface::Mcp);
+        }
+    }
+
+    #[test]
+    fn file_tool_requests_round_trip_and_apply_defaults() {
+        let reqs = [
+            DaemonRequest::ReadFile {
+                path: "src/lib.rs".into(),
+                cwd: ".".into(),
+                offset: Some(10),
+                limit: Some(50),
+                head: None,
+                tail: None,
+            },
+            DaemonRequest::WriteFile {
+                path: "out/hello.txt".into(),
+                cwd: ".".into(),
+                content: "hello\n".into(),
+                append: true,
+                create_dirs: true,
+            },
+            DaemonRequest::EditFile {
+                path: "src/lib.rs".into(),
+                cwd: ".".into(),
+                old_text: "foo".into(),
+                new_text: "bar".into(),
+                expected_replacements: 2,
+                dry_run: true,
+            },
+            DaemonRequest::ListDirectory {
+                path: ".".into(),
+                cwd: ".".into(),
+                depth: 3,
+                respect_gitignore: false,
+                include_hidden: true,
+            },
+        ];
+        for req in reqs {
+            let env = IpcEnvelope {
+                build_id: "b1".to_string(),
+                caller: CallerInterface::Mcp,
+                request: req,
+            };
+            let json = serde_json::to_string(&env).unwrap();
+            let decoded: IpcEnvelope = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.caller, CallerInterface::Mcp);
+        }
+
+        // Verify serde defaults when optional fields are omitted
+        let edit_default: DaemonRequest = serde_json::from_str(
+            r#"{"kind":"edit_file","path":"a.rs","cwd":".","old_text":"a","new_text":"b"}"#,
+        )
+        .unwrap();
+        match edit_default {
+            DaemonRequest::EditFile {
+                expected_replacements,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(expected_replacements, 1);
+                assert!(!dry_run);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let list_default: DaemonRequest =
+            serde_json::from_str(r#"{"kind":"list_directory","path":".","cwd":"."}"#).unwrap();
+        match list_default {
+            DaemonRequest::ListDirectory {
+                depth,
+                respect_gitignore,
+                include_hidden,
+                ..
+            } => {
+                assert_eq!(depth, 1);
+                assert!(respect_gitignore);
+                assert!(!include_hidden);
+            }
+            other => panic!("unexpected: {other:?}"),
         }
     }
 }

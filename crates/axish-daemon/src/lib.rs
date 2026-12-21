@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axish_builtins::file_ops::{
+    self, EditFileOptions, ListDirOptions, ReadFileOptions, WriteFileOptions,
+};
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
     cleanup_spill_logs, default_data_dir, format_axi_output, format_rg_axi_output, AxiPolicy,
@@ -529,6 +532,132 @@ impl DaemonCore {
                     },
                 }
             }
+            DaemonRequest::ReadFile {
+                path,
+                cwd,
+                offset,
+                limit,
+                head,
+                tail,
+            } => {
+                let target = file_ops::resolve_target_path(Path::new(&cwd), &path);
+                let cfg = self.config.read().unwrap().clone();
+                if let Err(msg) = cfg.check_allowed_directory(&target) {
+                    return blocked_daemon_response(msg, &self.build_id);
+                }
+                let opts = ReadFileOptions {
+                    offset,
+                    limit,
+                    head,
+                    tail,
+                };
+                self.finalize_file_op(
+                    file_ops::read_file(&target, &opts),
+                    start.elapsed().as_millis() as u64,
+                    caller,
+                )
+            }
+            DaemonRequest::WriteFile {
+                path,
+                cwd,
+                content,
+                append,
+                create_dirs,
+            } => {
+                let target = file_ops::resolve_target_path(Path::new(&cwd), &path);
+                let cfg = self.config.read().unwrap().clone();
+                if let Err(msg) = cfg.check_allowed_directory(&target) {
+                    return blocked_daemon_response(msg, &self.build_id);
+                }
+                let opts = WriteFileOptions {
+                    content,
+                    append,
+                    create_dirs,
+                };
+                self.finalize_file_op(
+                    file_ops::write_file(&target, &opts),
+                    start.elapsed().as_millis() as u64,
+                    caller,
+                )
+            }
+            DaemonRequest::EditFile {
+                path,
+                cwd,
+                old_text,
+                new_text,
+                expected_replacements,
+                dry_run,
+            } => {
+                let target = file_ops::resolve_target_path(Path::new(&cwd), &path);
+                let cfg = self.config.read().unwrap().clone();
+                if let Err(msg) = cfg.check_allowed_directory(&target) {
+                    return blocked_daemon_response(msg, &self.build_id);
+                }
+                let opts = EditFileOptions {
+                    old_text,
+                    new_text,
+                    expected_replacements,
+                    dry_run,
+                };
+                self.finalize_file_op(
+                    file_ops::edit_file(&target, &opts),
+                    start.elapsed().as_millis() as u64,
+                    caller,
+                )
+            }
+            DaemonRequest::ListDirectory {
+                path,
+                cwd,
+                depth,
+                respect_gitignore,
+                include_hidden,
+            } => {
+                let target = file_ops::resolve_target_path(Path::new(&cwd), &path);
+                let cfg = self.config.read().unwrap().clone();
+                if let Err(msg) = cfg.check_allowed_directory(&target) {
+                    return blocked_daemon_response(msg, &self.build_id);
+                }
+                let opts = ListDirOptions {
+                    depth,
+                    respect_gitignore,
+                    include_hidden,
+                };
+                self.finalize_file_op(
+                    file_ops::list_directory(&target, &opts),
+                    start.elapsed().as_millis() as u64,
+                    caller,
+                )
+            }
+        }
+    }
+
+    fn finalize_file_op(
+        &self,
+        res: Result<String, String>,
+        duration_ms: u64,
+        caller: CallerInterface,
+    ) -> DaemonResponse {
+        match res {
+            Ok(out) => self.finalize_response(
+                0,
+                out.as_bytes(),
+                &[],
+                false,
+                "file-ops",
+                false,
+                duration_ms,
+                caller,
+            ),
+            Err(err) => self.finalize_response(
+                1,
+                &[],
+                err.as_bytes(),
+                false,
+                "file-ops",
+                false,
+                duration_ms,
+                caller,
+            ),
         }
     }
 
@@ -689,12 +818,40 @@ pub fn run_daemon_server_with_build_id(
     build_id: String,
     ready_tx: Option<std::sync::mpsc::Sender<()>>,
 ) -> io::Result<()> {
+    run_daemon_server_with_core(
+        pipe,
+        idle_timeout,
+        Arc::new(DaemonCore::with_build_id(build_id)),
+        ready_tx,
+    )
+}
+
+pub fn run_daemon_server_with_config(
+    pipe: &str,
+    idle_timeout: Duration,
+    config_path: PathBuf,
+    log_dir: PathBuf,
+    ready_tx: Option<std::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
+    let core = Arc::new(DaemonCore::with_config_and_log_dir(
+        BUILD_ID.to_string(),
+        config_path,
+        log_dir,
+    ));
+    run_daemon_server_with_core(pipe, idle_timeout, core, ready_tx)
+}
+
+fn run_daemon_server_with_core(
+    pipe: &str,
+    idle_timeout: Duration,
+    core: Arc<DaemonCore>,
+    ready_tx: Option<std::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
     let first_pipe = create_pipe_server(pipe, true)?;
     let mut spare_pipe = create_pipe_server(pipe, false)?;
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
-    let core = Arc::new(DaemonCore::with_build_id(build_id));
 
     {
         let core = core.clone();
@@ -1118,5 +1275,108 @@ mod tests {
         let err = create_pipe_server(&test_pipe, true)
             .expect_err("duplicate first instance must fail with access denied");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn daemon_file_ops_enforce_live_allowed_directories_and_axi_truncation() {
+        let base = std::env::temp_dir().join(format!("axish-dfileops-{}", std::process::id()));
+        let allowed = base.join("allowed");
+        let forbidden = base.join("forbidden");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&forbidden).unwrap();
+        let cfg_path = base.join("config.json");
+        let log_dir = base.join("logs");
+
+        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
+
+        // Configure allowed_directories live via SetConfig
+        let set_resp = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "allowed_directories".to_string(),
+                value: serde_json::json!([allowed.to_string_lossy()]),
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(set_resp.exit_code, 0, "{}", set_resp.stderr);
+
+        // Write, edit, read, and list inside allowed directory succeed
+        let write_resp = core.handle_for(
+            DaemonRequest::WriteFile {
+                path: "notes.txt".into(),
+                cwd: allowed.to_string_lossy().into_owned(),
+                content: (1..=250).map(|i| format!("row {i}\n")).collect::<String>(),
+                append: false,
+                create_dirs: false,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(write_resp.exit_code, 0, "{}", write_resp.stderr);
+
+        // Oversized read_file respects AxiPolicy truncation and spills to read_log
+        let read_resp = core.handle_for(
+            DaemonRequest::ReadFile {
+                path: "notes.txt".into(),
+                cwd: allowed.to_string_lossy().into_owned(),
+                offset: None,
+                limit: None,
+                head: None,
+                tail: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(read_resp.exit_code, 0, "{}", read_resp.stderr);
+        assert!(
+            read_resp.stdout.contains("read_log(run_id=\""),
+            "{}",
+            read_resp.stdout
+        );
+
+        // Path traversal outside allowed_directories is blocked for all 4 operations
+        let traversal = "../forbidden/secret.txt".to_string();
+        let cwd_allowed = allowed.to_string_lossy().into_owned();
+        for req in [
+            DaemonRequest::ReadFile {
+                path: traversal.clone(),
+                cwd: cwd_allowed.clone(),
+                offset: None,
+                limit: None,
+                head: None,
+                tail: None,
+            },
+            DaemonRequest::WriteFile {
+                path: traversal.clone(),
+                cwd: cwd_allowed.clone(),
+                content: "nope".into(),
+                append: false,
+                create_dirs: false,
+            },
+            DaemonRequest::EditFile {
+                path: traversal,
+                cwd: cwd_allowed.clone(),
+                old_text: "a".into(),
+                new_text: "b".into(),
+                expected_replacements: 1,
+                dry_run: false,
+            },
+            DaemonRequest::ListDirectory {
+                path: "../forbidden".into(),
+                cwd: cwd_allowed,
+                depth: 1,
+                respect_gitignore: true,
+                include_hidden: false,
+            },
+        ] {
+            let resp = core.handle_for(req, CallerInterface::Mcp);
+            assert_eq!(resp.exit_code, BLOCKED_EXIT_CODE);
+            assert_eq!(resp.route, "blocked");
+            assert!(
+                resp.stderr.contains("[AXI: blocked_directory]"),
+                "{}",
+                resp.stderr
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

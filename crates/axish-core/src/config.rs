@@ -862,8 +862,61 @@ fn extract_substitutions(tok: &str) -> Vec<String> {
     out
 }
 
+/// Canonicalizes `path` if it exists; otherwise walks up to the nearest existing ancestor
+/// (also following dangling symlinks) so symlink escapes and `..` traversals on new files
+/// resolve against the true filesystem location.
+fn canonicalize_or_nearest_ancestor(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        if let Ok(canon) = fs::canonicalize(&current) {
+            return canon;
+        }
+        let mut cur = current.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut followed_link: Option<PathBuf> = None;
+
+        while let Some(parent) = cur.parent() {
+            if let Ok(meta) = fs::symlink_metadata(cur) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = fs::read_link(cur) {
+                        let mut next = if target.is_absolute() {
+                            target
+                        } else {
+                            parent.join(target)
+                        };
+                        for seg in tail.iter().rev() {
+                            next.push(seg);
+                        }
+                        followed_link = Some(next);
+                        break;
+                    }
+                }
+            }
+            let Some(name) = cur.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            cur = parent;
+            if let Ok(canon_parent) = fs::canonicalize(cur) {
+                let mut resolved = canon_parent;
+                for seg in tail.iter().rev() {
+                    resolved.push(seg);
+                }
+                return resolved;
+            }
+        }
+
+        if let Some(next) = followed_link {
+            current = next;
+        } else {
+            return current;
+        }
+    }
+    current
+}
+
 fn normalize_dir_for_compare(path: &Path) -> Vec<String> {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = canonicalize_or_nearest_ancestor(path);
     let s = resolved.to_string_lossy();
     let stripped = s
         .strip_prefix(r"\\?\")
@@ -1129,8 +1182,32 @@ mod tests {
         cfg.allowed_directories = vec![base.to_string_lossy().into_owned()];
         assert!(cfg.check_allowed_directory(&base).is_ok());
         assert!(cfg.check_allowed_directory(&sub).is_ok());
+        // Non-existent nested file inside allowed directory is permitted
+        assert!(cfg
+            .check_allowed_directory(&sub.join("new_dir").join("new_file.txt"))
+            .is_ok());
+        // Path traversal escaping allowed directory is rejected even for non-existent targets
+        let traversal = sub
+            .join("..")
+            .join("..")
+            .join(sibling.file_name().expect("sibling name"))
+            .join("escape.txt");
+        let err = cfg.check_allowed_directory(&traversal).unwrap_err();
+        assert!(err.contains("[AXI: blocked_directory]"), "{err}");
+
         let err = cfg.check_allowed_directory(&sibling).unwrap_err();
         assert!(err.contains("[AXI: blocked_directory]"), "{err}");
+
+        // Symlink inside allowed directory pointing outside must be rejected for new files too
+        #[cfg(unix)]
+        {
+            let link = sub.join("escape_link");
+            std::os::unix::fs::symlink(&sibling, &link).unwrap();
+            let err = cfg
+                .check_allowed_directory(&link.join("new_file.txt"))
+                .unwrap_err();
+            assert!(err.contains("[AXI: blocked_directory]"), "{err}");
+        }
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&sibling);

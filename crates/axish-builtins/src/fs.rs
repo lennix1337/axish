@@ -10,8 +10,12 @@ use ignore::{WalkBuilder, WalkState};
 
 use crate::BuiltinOutcome;
 
-fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
-    let normalized = raw.replace('/', "\\");
+pub(crate) fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
+    let normalized = if cfg!(windows) {
+        raw.replace('/', "\\")
+    } else {
+        raw.to_string()
+    };
     let p = Path::new(&normalized);
     if p.is_absolute() {
         p.to_path_buf()
@@ -29,7 +33,7 @@ fn handled(code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> BuiltinOutcome {
     }
 }
 
-fn err_with_lock_hint(op: &str, path: &Path, err: &std::io::Error) -> String {
+pub(crate) fn err_with_lock_hint(op: &str, path: &Path, err: &std::io::Error) -> String {
     if err.raw_os_error() == Some(32) {
         if let Some(locks) = describe_file_locks(path) {
             return format!("{op}: {}: {err} [locked by: {locks}]\n", path.display());

@@ -19,8 +19,10 @@ const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"]
 /// Default wait after a background start when `wait_for` is given.
 const DEFAULT_READY_WAIT_MS: u64 = 30_000;
 
-const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell for agents. \
-Use `exec` for commands (POSIX-lite or PowerShell) and `search` for code search. \
+const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell and file toolset for agents. \
+Use `exec` for commands (POSIX-lite or PowerShell), `search` for code search, and the dedicated \
+file tools (`read_file`, `write_file`, `edit_file`, `list_directory`) for structured file reading, \
+atomic writing, surgical search-and-replace editing, and directory exploration without shell escaping. \
 Independent calls run in parallel. Long output is truncated with a run_id: read more with \
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
@@ -352,6 +354,76 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["key", "value"]
             }
+        },
+        {
+            "name": "read_file",
+            "title": "Read file with line pagination",
+            "description": "Read a text file with 1-based line numbers without spawning a shell. Supports offset/limit, head, or tail slicing, detects binary files, enforces live allowed_directories, and spills oversized output to read_log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path to read (absolute or relative to cwd)." },
+                    "cwd": { "type": "string", "description": "Base directory for relative paths. Default: the MCP server's directory." },
+                    "offset": { "type": "integer", "minimum": 1, "description": "1-based starting line number (default: 1)." },
+                    "limit": { "type": "integer", "minimum": 0, "description": "Maximum number of lines to return starting from offset." },
+                    "head": { "type": "integer", "minimum": 0, "description": "Return only the first N lines (cannot be combined with tail, offset, or limit)." },
+                    "tail": { "type": "integer", "minimum": 0, "description": "Return only the last N lines (cannot be combined with head, offset, or limit)." }
+                },
+                "required": ["path"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "write_file",
+            "title": "Write file atomically",
+            "description": "Create, overwrite, or append to a file atomically via temp-file-and-rename. Optionally creates missing parent directories, enforces live allowed_directories, and reports Win32 locking processes on sharing violations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target file path (absolute or relative to cwd)." },
+                    "content": { "type": "string", "description": "Text content to write." },
+                    "cwd": { "type": "string", "description": "Base directory for relative paths. Default: the MCP server's directory." },
+                    "mode": { "type": "string", "enum": ["overwrite", "append"], "description": "Write mode: overwrite (default) or append." },
+                    "create_dirs": { "type": "boolean", "description": "Create missing parent directories before writing. Default: false." }
+                },
+                "required": ["path", "content"]
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "edit_file",
+            "title": "Apply surgical text edit",
+            "description": "Apply an exact search-and-replace edit to a text file atomically. Preserves original CRLF or LF line endings, validates expected_replacements, supports dry_run unified diff previews, and returns fuzzy mismatch hints on failure.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target file path (absolute or relative to cwd)." },
+                    "old_text": { "type": "string", "description": "Exact text block to find and replace." },
+                    "new_text": { "type": "string", "description": "Replacement text block." },
+                    "cwd": { "type": "string", "description": "Base directory for relative paths. Default: the MCP server's directory." },
+                    "expected_replacements": { "type": "integer", "minimum": 1, "description": "Exact number of occurrences expected to match. Default: 1." },
+                    "dry_run": { "type": "boolean", "description": "Preview the unified diff without modifying the file. Default: false." }
+                },
+                "required": ["path", "old_text", "new_text"]
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "list_directory",
+            "title": "List directory entries",
+            "description": "List sorted directory entries with file type and byte size. Supports optional recursion depth, .gitignore filtering, and hidden file inclusion, enforces live allowed_directories, and spills oversized listings to read_log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory path to list (absolute or relative to cwd). Default: \".\"." },
+                    "cwd": { "type": "string", "description": "Base directory for relative paths. Default: the MCP server's directory." },
+                    "depth": { "type": "integer", "minimum": 1, "description": "Maximum recursion depth (1 = immediate children only). Default: 1." },
+                    "respect_gitignore": { "type": "boolean", "description": "Honor .gitignore and .ignore rules. Default: true." },
+                    "include_hidden": { "type": "boolean", "description": "Include hidden dotfiles and directories. Default: false." }
+                },
+                "required": []
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }
     ])
 }
@@ -394,6 +466,10 @@ fn dispatch_tool(
         "job" => job_tool(client, args),
         "get_config" => get_config_tool(client),
         "set_config" => set_config_tool(client, args),
+        "read_file" => read_file_tool(client, args),
+        "write_file" => write_file_tool(client, args),
+        "edit_file" => edit_file_tool(client, args),
+        "list_directory" => list_directory_tool(client, args),
         _ => tool_error(&format!("unknown tool: {name}")),
     }
 }
@@ -623,6 +699,96 @@ fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
     }))
 }
 
+fn read_file_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let Some(path) = str_arg(args, "path") else {
+        return tool_error("missing required argument: path");
+    };
+    let cwd = str_arg(args, "cwd")
+        .map(str::to_string)
+        .unwrap_or_else(current_cwd_string);
+    let req = DaemonRequest::ReadFile {
+        path: path.to_string(),
+        cwd,
+        offset: u64_arg(args, "offset").map(|n| n as usize),
+        limit: u64_arg(args, "limit").map(|n| n as usize),
+        head: u64_arg(args, "head").map(|n| n as usize),
+        tail: u64_arg(args, "tail").map(|n| n as usize),
+    };
+    daemon_text_result(client.send(&req))
+}
+
+fn write_file_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let Some(path) = str_arg(args, "path") else {
+        return tool_error("missing required argument: path");
+    };
+    let Some(content) = str_arg(args, "content") else {
+        return tool_error("missing required argument: content");
+    };
+    let append = match str_arg(args, "mode").unwrap_or("overwrite") {
+        "overwrite" => false,
+        "append" => true,
+        other => {
+            return tool_error(&format!(
+                "write_file: invalid mode '{other}'; expected 'overwrite' or 'append'"
+            ));
+        }
+    };
+    let cwd = str_arg(args, "cwd")
+        .map(str::to_string)
+        .unwrap_or_else(current_cwd_string);
+    let req = DaemonRequest::WriteFile {
+        path: path.to_string(),
+        cwd,
+        content: content.to_string(),
+        append,
+        create_dirs: bool_arg(args, "create_dirs"),
+    };
+    daemon_text_result(client.send(&req))
+}
+
+fn edit_file_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let Some(path) = str_arg(args, "path") else {
+        return tool_error("missing required argument: path");
+    };
+    let Some(old_text) = str_arg(args, "old_text") else {
+        return tool_error("missing required argument: old_text");
+    };
+    let Some(new_text) = str_arg(args, "new_text") else {
+        return tool_error("missing required argument: new_text");
+    };
+    let cwd = str_arg(args, "cwd")
+        .map(str::to_string)
+        .unwrap_or_else(current_cwd_string);
+    let req = DaemonRequest::EditFile {
+        path: path.to_string(),
+        cwd,
+        old_text: old_text.to_string(),
+        new_text: new_text.to_string(),
+        expected_replacements: u64_arg(args, "expected_replacements").unwrap_or(1) as usize,
+        dry_run: bool_arg(args, "dry_run"),
+    };
+    daemon_text_result(client.send(&req))
+}
+
+fn list_directory_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let path = str_arg(args, "path").unwrap_or(".").to_string();
+    let cwd = str_arg(args, "cwd")
+        .map(str::to_string)
+        .unwrap_or_else(current_cwd_string);
+    let respect_gitignore = args
+        .get("respect_gitignore")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let req = DaemonRequest::ListDirectory {
+        path,
+        cwd,
+        depth: u64_arg(args, "depth").unwrap_or(1) as usize,
+        respect_gitignore,
+        include_hidden: bool_arg(args, "include_hidden"),
+    };
+    daemon_text_result(client.send(&req))
+}
+
 fn daemon_text_result(resp: io::Result<DaemonResponse>) -> Value {
     match resp {
         Ok(r) => {
@@ -737,7 +903,11 @@ mod tests {
                 "read_log",
                 "job",
                 "get_config",
-                "set_config"
+                "set_config",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "list_directory"
             ]
         );
         let tools = v2["result"]["tools"].as_array().unwrap();
@@ -752,10 +922,16 @@ mod tests {
         assert_eq!(job_props["eof"]["type"], "boolean");
         assert_eq!(job_props["wait_for"]["type"], "string");
         assert_eq!(job_props["wait_ms"]["type"], "integer");
-        assert!(v1["result"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("interactive=true"));
+        assert_eq!(tools[6]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[7]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools[8]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools[9]["annotations"]["readOnlyHint"], true);
+        let instructions = v1["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("interactive=true"));
+        assert!(instructions.contains("read_file"));
+        assert!(instructions.contains("write_file"));
+        assert!(instructions.contains("edit_file"));
+        assert!(instructions.contains("list_directory"));
     }
 
     #[test]
@@ -1073,5 +1249,234 @@ mod tests {
         );
 
         stop_test_daemon(&client, srv);
+    }
+
+    fn start_isolated_test_daemon(
+        tag: &str,
+        config_path: std::path::PathBuf,
+    ) -> (String, JoinHandle<()>) {
+        let pipe = format!(r"\\.\pipe\axishd-mcp-{tag}-{}", std::process::id());
+        let (tx, rx) = mpsc::channel();
+        let srv_pipe = pipe.clone();
+        let log_dir = AxiPolicy::default().log_dir;
+        let srv = thread::spawn(move || {
+            let _ = axish_daemon::run_daemon_server_with_config(
+                &srv_pipe,
+                Duration::from_secs(30),
+                config_path,
+                log_dir,
+                Some(tx),
+            );
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("daemon ready");
+        (pipe, srv)
+    }
+
+    #[test]
+    fn mcp_file_and_edit_tools_work_end_to_end_and_enforce_live_allowed_directories() {
+        let base = std::env::temp_dir().join(format!("axish-mcp-fileops-{}", std::process::id()));
+        let allowed = base.join("workspace");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top secret\n").unwrap();
+
+        let (pipe, srv) = start_isolated_test_daemon("fileops", base.join("config.json"));
+        let client = PipeRpcClient::new(pipe.clone(), false);
+        let cwd = allowed.to_string_lossy().into_owned();
+
+        // 1. write_file creates parent dirs and writes CRLF file atomically
+        let res = run_lines(
+            &call(
+                1,
+                "write_file",
+                json!({
+                    "path": "sub/demo.txt",
+                    "cwd": cwd,
+                    "content": "one\r\ntwo\r\nthree\r\nfour\r\n",
+                    "create_dirs": true
+                }),
+            ),
+            &client,
+        );
+        assert_eq!(res[&1]["result"]["isError"], false, "{}", text(&res[&1]));
+        assert!(text(&res[&1]).contains("mode: overwrite"));
+
+        // 2. write_file append mode
+        let res = run_lines(
+            &call(
+                2,
+                "write_file",
+                json!({
+                    "path": "sub/demo.txt",
+                    "cwd": cwd,
+                    "content": "five\r\n",
+                    "mode": "append"
+                }),
+            ),
+            &client,
+        );
+        assert_eq!(res[&2]["result"]["isError"], false, "{}", text(&res[&2]));
+
+        // 3. read_file with offset/limit, head, and tail
+        let input = call(
+            3,
+            "read_file",
+            json!({"path": "sub/demo.txt", "cwd": cwd, "offset": 2, "limit": 2}),
+        ) + &call(
+            4,
+            "read_file",
+            json!({"path": "sub/demo.txt", "cwd": cwd, "head": 2}),
+        ) + &call(
+            5,
+            "read_file",
+            json!({"path": "sub/demo.txt", "cwd": cwd, "tail": 2}),
+        );
+        let res = run_lines(&input, &client);
+        assert_eq!(
+            text(&res[&3]),
+            "2: two\n3: three\n[showing lines 2-3 of 5]\n"
+        );
+        assert_eq!(text(&res[&4]), "1: one\n2: two\n[showing lines 1-2 of 5]\n");
+        assert_eq!(
+            text(&res[&5]),
+            "4: four\n5: five\n[showing lines 4-5 of 5]\n"
+        );
+
+        // 4. edit_file dry_run preview, CRLF preservation, and fuzzy mismatch hint
+        let res = run_lines(
+            &call(
+                6,
+                "edit_file",
+                json!({
+                    "path": "sub/demo.txt",
+                    "cwd": cwd,
+                    "old_text": "two\nthree",
+                    "new_text": "TWO\nTHREE",
+                    "dry_run": true
+                }),
+            ),
+            &client,
+        );
+        assert_eq!(res[&6]["result"]["isError"], false);
+        assert!(text(&res[&6]).contains("[dry_run]"), "{}", text(&res[&6]));
+        assert!(text(&res[&6]).contains("+TWO"), "{}", text(&res[&6]));
+        // File was not modified by dry_run
+        assert_eq!(
+            std::fs::read(allowed.join("sub").join("demo.txt")).unwrap(),
+            b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n"
+        );
+
+        let res = run_lines(
+            &call(
+                7,
+                "edit_file",
+                json!({
+                    "path": "sub/demo.txt",
+                    "cwd": cwd,
+                    "old_text": "two\nthree",
+                    "new_text": "TWO\nTHREE",
+                    "expected_replacements": 1
+                }),
+            ),
+            &client,
+        );
+        assert_eq!(res[&7]["result"]["isError"], false, "{}", text(&res[&7]));
+        // Original CRLF line endings are preserved
+        assert_eq!(
+            std::fs::read(allowed.join("sub").join("demo.txt")).unwrap(),
+            b"one\r\nTWO\r\nTHREE\r\nfour\r\nfive\r\n"
+        );
+
+        let res = run_lines(
+            &call(
+                8,
+                "edit_file",
+                json!({
+                    "path": "sub/demo.txt",
+                    "cwd": cwd,
+                    "old_text": "one\nTWO_typo\nTHREE",
+                    "new_text": "x"
+                }),
+            ),
+            &client,
+        );
+        assert_eq!(res[&8]["result"]["isError"], true);
+        assert!(
+            text(&res[&8]).contains("Closest match"),
+            "{}",
+            text(&res[&8])
+        );
+
+        // 5. list_directory honors depth and .gitignore
+        std::fs::write(allowed.join(".gitignore"), "ignored.tmp\n").unwrap();
+        std::fs::write(allowed.join("ignored.tmp"), "skip").unwrap();
+        std::fs::write(allowed.join("alpha.txt"), "abc").unwrap();
+        let res = run_lines(
+            &call(
+                9,
+                "list_directory",
+                json!({"path": ".", "cwd": cwd, "depth": 2, "respect_gitignore": true}),
+            ),
+            &client,
+        );
+        assert_eq!(res[&9]["result"]["isError"], false, "{}", text(&res[&9]));
+        let listing = text(&res[&9]);
+        assert!(listing.contains("alpha.txt"), "{listing}");
+        assert!(listing.contains("sub/demo.txt"), "{listing}");
+        assert!(!listing.contains("ignored.tmp"), "{listing}");
+
+        // 6. Update allowed_directories live on axishd (as CLI) and verify all 4 tools immediately reject outside paths
+        {
+            let mut cli_conn = connect_pipe_client(&pipe, 1000).unwrap();
+            let resp = send_rpc_on_conn_as(
+                &mut cli_conn,
+                BUILD_ID,
+                CallerInterface::Cli,
+                &DaemonRequest::SetConfig {
+                    key: "allowed_directories".into(),
+                    value: json!([allowed.to_string_lossy()]),
+                },
+            )
+            .unwrap();
+            assert_eq!(resp.exit_code, 0, "{}", resp.stderr);
+        }
+
+        let blocked_calls = call(
+            10,
+            "read_file",
+            json!({"path": "../outside/secret.txt", "cwd": cwd}),
+        ) + &call(
+            11,
+            "write_file",
+            json!({"path": "../outside/escape.txt", "cwd": cwd, "content": "bad"}),
+        ) + &call(
+            12,
+            "edit_file",
+            json!({"path": "../outside/secret.txt", "cwd": cwd, "old_text": "top", "new_text": "no"}),
+        ) + &call(
+            13,
+            "list_directory",
+            json!({"path": "../outside", "cwd": cwd}),
+        );
+        let res = run_lines(&blocked_calls, &client);
+        for id in 10..=13 {
+            assert_eq!(
+                res[&id]["result"]["isError"],
+                true,
+                "expected id {id} to be blocked: {}",
+                text(&res[&id])
+            );
+            assert!(
+                text(&res[&id]).contains("[AXI: blocked_directory]"),
+                "id {id}: {}",
+                text(&res[&id])
+            );
+        }
+
+        stop_test_daemon(&client, srv);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
