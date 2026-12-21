@@ -603,7 +603,7 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                                 "duplicate '--since-line' flag; usage: {usage}"
                             )));
                         }
-                        let (raw, step) = flag_value(args, i, inline, "--since-line", &usage)?;
+                        let (raw, step) = flag_value(args, i, inline, "--since-line", usage)?;
                         since_line = Some(raw.parse::<usize>().map_err(|_| {
                             CliError::usage(format!(
                                 "invalid --since-line value '{raw}' (expected non-negative integer); usage: {usage}"
@@ -617,12 +617,12 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                                 "duplicate tail count; usage: {usage}"
                             )));
                         }
-                        let (raw, step) = flag_value(args, i, inline, "--tail", &usage)?;
-                        tail = Some(parse_tail(raw, &usage)?);
+                        let (raw, step) = flag_value(args, i, inline, "--tail", usage)?;
+                        tail = Some(parse_tail(raw, usage)?);
                         i += step;
                     }
                     _ if !arg.starts_with('-') && tail.is_none() => {
-                        tail = Some(parse_tail(arg, &usage)?);
+                        tail = Some(parse_tail(arg, usage)?);
                         i += 1;
                     }
                     _ => {
@@ -728,7 +728,7 @@ fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
                 )));
             }
             let inline = arg.strip_prefix("--pattern=");
-            let (val, step) = flag_value(args, i, inline, "--pattern", &usage)?;
+            let (val, step) = flag_value(args, i, inline, "--pattern", usage)?;
             pattern = Some(val.to_string());
             i += step;
             continue;
