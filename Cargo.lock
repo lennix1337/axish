@@ -39,10 +39,10 @@ dependencies = [
 name = "axish-core"
 version = "0.2.1"
 dependencies = [
+ "axish-win32",
  "serde",
  "serde_json",
  "strip-ansi-escapes",
- "windows-sys",
 ]
 
 [[package]]
