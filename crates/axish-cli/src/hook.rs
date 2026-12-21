@@ -196,6 +196,15 @@ fn has_embedded_msys_path(command: &str) -> bool {
 
 /// Idempotently registers `axish hook claude` in Claude Code's `settings.json` (`PreToolUse`).
 pub fn install_claude_hook(axish_exe: &Path, settings_path: &Path) -> Result<String, String> {
+    install_claude_hook_with_dry_run(axish_exe, settings_path, false)
+}
+
+/// Registers `axish hook claude` in `settings.json`, or previews the change when `dry_run` is true.
+pub fn install_claude_hook_with_dry_run(
+    axish_exe: &Path,
+    settings_path: &Path,
+    dry_run: bool,
+) -> Result<String, String> {
     let mut root = read_settings(settings_path)?;
 
     let hook_cmd = format!(
@@ -244,6 +253,18 @@ pub fn install_claude_hook(axish_exe: &Path, settings_path: &Path) -> Result<Str
         }));
     }
 
+    if dry_run {
+        return Ok(format!(
+            "[dry-run] Claude Code PreToolUse hook would be {} in {}",
+            if updated_existing {
+                "updated"
+            } else {
+                "installed"
+            },
+            settings_path.display()
+        ));
+    }
+
     write_settings(settings_path, &root)?;
 
     Ok(format!(
@@ -259,9 +280,18 @@ pub fn install_claude_hook(axish_exe: &Path, settings_path: &Path) -> Result<Str
 
 /// Removes every `axish hook claude` entry and the containers it leaves empty.
 pub fn uninstall_claude_hook(settings_path: &Path) -> Result<String, String> {
+    uninstall_claude_hook_with_dry_run(settings_path, false)
+}
+
+/// Removes `axish hook claude` entries, or previews the change when `dry_run` is true.
+pub fn uninstall_claude_hook_with_dry_run(
+    settings_path: &Path,
+    dry_run: bool,
+) -> Result<String, String> {
+    let prefix = if dry_run { "[dry-run] " } else { "" };
     if !settings_path.exists() {
         return Ok(format!(
-            "No hook to remove: {} not found",
+            "{prefix}No hook to remove: {} not found",
             settings_path.display()
         ));
     }
@@ -293,7 +323,16 @@ pub fn uninstall_claude_hook(settings_path: &Path) -> Result<String, String> {
         }
     }
     if removed == 0 {
-        return Ok(format!("No axish hook in {}", settings_path.display()));
+        return Ok(format!(
+            "{prefix}No axish hook in {}",
+            settings_path.display()
+        ));
+    }
+    if dry_run {
+        return Ok(format!(
+            "[dry-run] Claude Code PreToolUse hook would be removed from {}",
+            settings_path.display()
+        ));
     }
     write_settings(settings_path, &root)?;
     Ok(format!(

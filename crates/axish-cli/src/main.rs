@@ -3,6 +3,7 @@ mod cli;
 mod hook;
 mod log;
 mod mcp;
+mod mcp_setup;
 
 use std::env;
 use std::fs;
@@ -10,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::cli::{CliAction, ConfigCmd, DaemonCmd, InstallCmd, JobCmd, LogCmd, ShimCmd};
+use crate::cli::{
+    CliAction, ConfigCmd, DaemonCmd, InstallCmd, JobCmd, LogCmd, ShimCmd, UninstallCmd,
+};
 
 use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
@@ -90,6 +93,7 @@ fn main() -> ExitCode {
         CliAction::Stats => handle_stats_cmd(),
         CliAction::Bench { runs } => bench::run_bench(runs),
         CliAction::Install(cmd) => handle_install_cmd(cmd),
+        CliAction::Uninstall(cmd) => handle_uninstall_cmd(cmd),
         CliAction::Shim(cmd) => handle_shim_cmd(cmd),
         CliAction::Hook(cmd) => hook::handle_hook_cmd(cmd),
         CliAction::Daemon(cmd) => handle_daemon_cmd(cmd),
@@ -580,62 +584,250 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
 fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
     let with_hooks = cmd.with_hooks;
     let with_shims = cmd.with_shims;
+    let dry_run = cmd.dry_run;
     let bin_dir = cmd
         .target_dir
         .unwrap_or_else(|| default_data_dir().join("bin"));
+    let dst_exe = bin_dir.join("axish.exe");
 
     let Ok(src_exe) = env::current_exe() else {
         eprintln!("[AXI: install_error] cannot resolve current_exe");
         return ExitCode::from(1);
     };
 
-    if let Err(e) = stop_daemon_if_running() {
-        eprintln!("[AXI: install_warn] stop daemon: {e}");
-    }
-
-    let msg = match install_binary_to(&src_exe, &bin_dir, &["--version"]) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("[AXI: install_error] {e}");
-            return ExitCode::from(1);
-        }
-    };
-    println!("{msg}");
-
-    let dst_exe = bin_dir.join("axish.exe");
-
-    if with_hooks {
-        let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) else {
-            eprintln!(
-                "[AXI: install_error] USERPROFILE not set; cannot locate ~/.claude/settings.json"
+    if dry_run {
+        let same_path = matches!(
+            (fs::canonicalize(&src_exe), fs::canonicalize(&dst_exe)),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if same_path {
+            println!(
+                "[dry-run] Binary already installed at {}",
+                dst_exe.display()
             );
-            return ExitCode::from(1);
-        };
-        let settings_path = home.join(".claude").join("settings.json");
-        match hook::install_claude_hook(&dst_exe, &settings_path) {
-            Ok(m) => println!("{m}"),
+        } else {
+            println!(
+                "[dry-run] Would install {} -> {}",
+                src_exe.display(),
+                dst_exe.display()
+            );
+        }
+    } else {
+        if let Err(e) = stop_daemon_if_running() {
+            eprintln!("[AXI: install_warn] stop daemon: {e}");
+        }
+
+        let msg = match install_binary_to(&src_exe, &bin_dir, &["--version"]) {
+            Ok(m) => m,
             Err(e) => {
                 eprintln!("[AXI: install_error] {e}");
                 return ExitCode::from(1);
+            }
+        };
+        println!("{msg}");
+    }
+
+    if cmd.mcp.is_some() || with_hooks {
+        let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) else {
+            eprintln!(
+                "[AXI: install_error] USERPROFILE not set; cannot locate user config directory"
+            );
+            return ExitCode::from(1);
+        };
+
+        if let Some(ref mcp_target) = cmd.mcp {
+            match mcp_setup::install_mcp_clients(&home, &dst_exe, mcp_target, dry_run) {
+                Ok(msgs) => {
+                    for m in msgs {
+                        println!("{m}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[AXI: install_error] {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+
+        if with_hooks {
+            let settings_path = home.join(".claude").join("settings.json");
+            let res = if dry_run {
+                hook::install_claude_hook_with_dry_run(&dst_exe, &settings_path, true)
+            } else {
+                hook::install_claude_hook(&dst_exe, &settings_path)
+            };
+            match res {
+                Ok(m) => println!("{m}"),
+                Err(e) => {
+                    eprintln!("[AXI: install_error] {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
     }
 
     if with_shims {
         let shim_dir = default_data_dir().join("shims");
-        if let Err(e) = install_shims_to(&dst_exe, &shim_dir) {
+        if dry_run {
+            println!(
+                "[dry-run] Would install shims (rg.exe, python.exe, python3.exe) in {}",
+                shim_dir.display()
+            );
+        } else if let Err(e) = install_shims_to(&dst_exe, &shim_dir) {
             eprintln!("[AXI: shim_error] {e}");
             return ExitCode::from(1);
         }
     }
 
-    if !with_hooks && !with_shims {
+    if cmd.mcp.is_none() && !with_hooks && !with_shims {
         println!(
-            "Optional interception: 'axish install --hooks' (Claude Code PreToolUse) | 'axish install --shims' (rg/python PATH shims) | '--all'"
+            "Optional integrations: 'axish install --mcp' (MCP clients) | 'axish install --hooks' (Claude Code PreToolUse) | 'axish install --shims' (rg/python PATH shims) | '--all'"
         );
     }
 
     ExitCode::SUCCESS
+}
+
+fn handle_uninstall_cmd(cmd: UninstallCmd) -> ExitCode {
+    let dry_run = cmd.dry_run;
+    let bin_dir = cmd
+        .target_dir
+        .unwrap_or_else(|| default_data_dir().join("bin"));
+
+    if cmd.mcp.is_some() || cmd.remove_hooks {
+        let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) else {
+            eprintln!(
+                "[AXI: uninstall_error] USERPROFILE not set; cannot locate user config directory"
+            );
+            return ExitCode::from(1);
+        };
+
+        if let Some(ref mcp_target) = cmd.mcp {
+            match mcp_setup::uninstall_mcp_clients(&home, mcp_target, dry_run) {
+                Ok(msgs) => {
+                    for m in msgs {
+                        println!("{m}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[AXI: uninstall_error] {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+
+        if cmd.remove_hooks {
+            let settings_path = home.join(".claude").join("settings.json");
+            let res = if dry_run {
+                hook::uninstall_claude_hook_with_dry_run(&settings_path, true)
+            } else {
+                hook::uninstall_claude_hook(&settings_path)
+            };
+            match res {
+                Ok(m) => println!("{m}"),
+                Err(e) => {
+                    eprintln!("[AXI: uninstall_error] {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    if cmd.remove_shims {
+        let shim_dir = default_data_dir().join("shims");
+        match uninstall_shims_from(&shim_dir, dry_run) {
+            Ok(m) => println!("{m}"),
+            Err(e) => {
+                eprintln!("[AXI: uninstall_error] {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if cmd.remove_binary {
+        uninstall_binary_from(&bin_dir, dry_run);
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn uninstall_shims_from(dir: &Path, dry_run: bool) -> Result<String, String> {
+    let prefix = if dry_run { "[dry-run] " } else { "" };
+    if !dir.exists() {
+        return Ok(format!("{prefix}Shims: none found in {}", dir.display()));
+    }
+
+    let names = ["rg.exe", "python.exe", "python3.exe", ".axish-shim-dir"];
+    let mut found = Vec::new();
+    for name in names {
+        let path = dir.join(name);
+        if path.exists() {
+            found.push(path);
+        }
+    }
+
+    if found.is_empty() {
+        return Ok(format!("{prefix}Shims: none found in {}", dir.display()));
+    }
+
+    if dry_run {
+        return Ok(format!(
+            "[dry-run] Shims: would remove {} file(s) from {}",
+            found.len(),
+            dir.display()
+        ));
+    }
+
+    for path in &found {
+        fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    }
+    let _ = fs::remove_dir(dir);
+    Ok(format!(
+        "Shims: removed {} file(s) from {}",
+        found.len(),
+        dir.display()
+    ))
+}
+
+fn uninstall_binary_from(bin_dir: &Path, dry_run: bool) {
+    let dst_exe = bin_dir.join("axish.exe");
+    if dry_run {
+        if dst_exe.exists() {
+            println!(
+                "[dry-run] Binary: would stop axishd and remove {}",
+                dst_exe.display()
+            );
+        } else {
+            println!("[dry-run] Binary: not found at {}", dst_exe.display());
+        }
+        return;
+    }
+
+    match stop_daemon_if_running() {
+        Ok(true) => println!("axishd stopped"),
+        Ok(false) => {}
+        Err(e) => eprintln!("[AXI: uninstall_warn] stop daemon: {e}"),
+    }
+
+    cleanup_stale_old_binaries(bin_dir);
+
+    if !dst_exe.exists() {
+        println!("Binary: not found at {}", dst_exe.display());
+        return;
+    }
+
+    match fs::remove_file(&dst_exe) {
+        Ok(()) => {
+            let _ = fs::remove_dir(bin_dir);
+            println!("Binary: removed {}", dst_exe.display());
+        }
+        Err(e) => {
+            eprintln!(
+                "[AXI: uninstall_warn] Could not remove {} (file may be locked by an active MCP client or this process): {e}. Close active MCP clients and remove it manually.",
+                dst_exe.display()
+            );
+        }
+    }
 }
 
 fn cleanup_stale_old_binaries(bin_dir: &Path) {
