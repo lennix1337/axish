@@ -500,28 +500,132 @@ fn quote_win32_arg(arg: &str) -> String {
 }
 
 /// Quotes an argument passed to `cmd.exe /D /S /C "..."` for `.cmd`/`.bat` execution.
-fn quote_cmd_arg(arg: &str) -> String {
-    let needs_quotes = arg.is_empty()
+///
+/// Rejects `\r`, `\n`, and `\0` with [`io::ErrorKind::InvalidInput`]. Keeps all non-`%`
+/// characters strictly inside double quotes (escaping embedded `"` as `""` and doubling
+/// immediately preceding backslashes for `CommandLineToArgvW` compatibility), and
+/// neutralizes `%` outside quotes as `^%` so `cmd.exe` cannot expand `%VAR%` references
+/// or break out of quotes to execute injected commands.
+fn quote_cmd_arg(arg: &str) -> io::Result<String> {
+    if arg.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "batch arguments cannot contain CR, LF, or NUL",
+        ));
+    }
+
+    let needs_quoting = arg.is_empty()
         || arg.bytes().any(|b| {
             matches!(
                 b,
-                b' ' | b'\t' | b'"' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' | b'^'
+                b' ' | b'\t'
+                    | b'"'
+                    | b'&'
+                    | b'|'
+                    | b'<'
+                    | b'>'
+                    | b'('
+                    | b')'
+                    | b'^'
+                    | b'%'
+                    | b'!'
+                    | b','
+                    | b';'
+                    | b'='
             )
         });
-    if !needs_quotes {
-        return arg.to_string();
+    if !needs_quoting {
+        return Ok(arg.to_string());
     }
+
     let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
+    let mut in_quotes = false;
+    let mut backslashes = 0usize;
+
     for ch in arg.chars() {
-        if ch == '"' {
-            out.push_str("\\\"");
-        } else {
-            out.push(ch);
+        match ch {
+            '\\' => {
+                if !in_quotes {
+                    out.push('"');
+                    in_quotes = true;
+                }
+                backslashes += 1;
+            }
+            '"' => {
+                if !in_quotes {
+                    out.push('"');
+                    in_quotes = true;
+                }
+                out.extend(std::iter::repeat_n('\\', backslashes * 2));
+                out.push_str("\"\"");
+                backslashes = 0;
+            }
+            '%' => {
+                if in_quotes {
+                    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+                    out.push('"');
+                    in_quotes = false;
+                    backslashes = 0;
+                }
+                out.push_str("^%");
+            }
+            _ => {
+                if !in_quotes {
+                    out.push('"');
+                    in_quotes = true;
+                }
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(ch);
+                backslashes = 0;
+            }
         }
     }
-    out.push('"');
-    out
+
+    if in_quotes {
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+        out.push('"');
+    } else if out.is_empty() {
+        out.push_str("\"\"");
+    }
+
+    Ok(out)
+}
+
+/// Validates and quotes the batch script target path for `cmd.exe /D /S /C "..."`.
+///
+/// Rejects empty paths as well as `\r`, `\n`, `\0`, and `"` (all illegal in Windows paths
+/// and capable of breaking out of the quoted target token to inject `&`/`|` commands), then
+/// delegates to [`quote_cmd_arg`] so paths containing spaces, `&`, `%`, or UTF-8 characters
+/// remain safely quoted.
+fn quote_cmd_target(target: &str) -> io::Result<String> {
+    if target.is_empty()
+        || target
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'"'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "batch target path cannot be empty or contain CR, LF, NUL, or double quotes",
+        ));
+    }
+    quote_cmd_arg(target)
+}
+
+/// Builds the full `cmd.exe /D /S /C "..."` command line for executing a `.cmd`/`.bat` file.
+fn build_batch_command_line(
+    cmd_exe: &Path,
+    target_path: &Path,
+    args: &[String],
+) -> io::Result<String> {
+    let mut inner = quote_cmd_target(&target_path.to_string_lossy())?;
+    for a in args {
+        inner.push(' ');
+        inner.push_str(&quote_cmd_arg(a)?);
+    }
+    Ok(format!(
+        "{} /D /S /C \"{inner}\"",
+        quote_win32_arg(&cmd_exe.to_string_lossy())
+    ))
 }
 
 fn is_batch_file(path: &Path) -> bool {
@@ -625,15 +729,7 @@ pub fn spawn_piped_in_job(
     let (app_path, cmdline) = if is_batch_file(&target_path) {
         let cmd_exe = resolve_real_binary("cmd")
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        let mut inner = quote_cmd_arg(&target_path.to_string_lossy());
-        for a in args {
-            inner.push(' ');
-            inner.push_str(&quote_cmd_arg(a));
-        }
-        let full = format!(
-            "{} /D /S /C \"{inner}\"",
-            quote_win32_arg(&cmd_exe.to_string_lossy())
-        );
+        let full = build_batch_command_line(&cmd_exe, &target_path, args)?;
         (Some(cmd_exe), full)
     } else {
         let mut full = quote_win32_arg(&target_path.to_string_lossy());
@@ -990,6 +1086,146 @@ mod tests {
     }
 
     #[test]
+    fn quote_cmd_arg_hardens_metacharacters_quotes_and_percent() {
+        // Simple arguments pass through unquoted.
+        assert_eq!(quote_cmd_arg("hello").unwrap(), "hello");
+        assert_eq!(quote_cmd_arg("--version").unwrap(), "--version");
+        assert_eq!(quote_cmd_arg("").unwrap(), "\"\"");
+
+        // Spaces, UTF-8, and cmd metacharacters stay inside quotes.
+        assert_eq!(quote_cmd_arg("a & b").unwrap(), "\"a & b\"");
+        assert_eq!(quote_cmd_arg("ação & espaço").unwrap(), "\"ação & espaço\"");
+        assert_eq!(
+            quote_cmd_arg("a^b|c<d>e(f)g!h").unwrap(),
+            "\"a^b|c<d>e(f)g!h\""
+        );
+        assert_eq!(quote_cmd_arg("k=v;x,y").unwrap(), "\"k=v;x,y\"");
+
+        // Embedded quotes use doubled `""` so cmd.exe never breaks out of quotes.
+        assert_eq!(quote_cmd_arg("say \"hi\"").unwrap(), "\"say \"\"hi\"\"\"");
+        assert_eq!(
+            quote_cmd_arg("a\"&echo MARKER&\"").unwrap(),
+            "\"a\"\"&echo MARKER&\"\"\""
+        );
+        assert_eq!(quote_cmd_arg("foo\\\"").unwrap(), "\"foo\\\\\"\"\"");
+        assert_eq!(quote_cmd_arg("foo bar\\").unwrap(), "\"foo bar\\\\\"");
+
+        // Percent signs are emitted outside quotes as `^%` to prevent %VAR% expansion.
+        assert_eq!(quote_cmd_arg("100% ok").unwrap(), "\"100\"^%\" ok\"");
+        assert_eq!(quote_cmd_arg("%COMSPEC%").unwrap(), "^%\"COMSPEC\"^%");
+        assert_eq!(quote_cmd_arg("%PATH%").unwrap(), "^%\"PATH\"^%");
+        assert_eq!(quote_cmd_arg("%%").unwrap(), "^%^%");
+        assert_eq!(
+            quote_cmd_arg("foo\\%COMSPEC%").unwrap(),
+            "\"foo\\\\\"^%\"COMSPEC\"^%"
+        );
+        assert_eq!(
+            quote_cmd_arg("\"%COMSPEC%&echo PWNED\"").unwrap(),
+            "\"\"\"\"^%\"COMSPEC\"^%\"&echo PWNED\"\"\""
+        );
+
+        // CR, LF, and NUL are rejected with InvalidInput.
+        for bad in ["a\rb", "a\nb", "a\r\nb", "a\0b", "\n"] {
+            let err = quote_cmd_arg(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "input: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn quote_cmd_arg_preserves_cmd_quote_and_percent_invariants() {
+        let samples = [
+            "",
+            "plain",
+            "a & b",
+            "100% ok",
+            "say \"hi\"",
+            "a\"&echo MARKER&\"",
+            "a\"&echo MARKER&",
+            "\"%COMSPEC%&echo PWNED\"",
+            "%PATH%",
+            "%COMSPEC%",
+            "a^b|c<d>e(f)g!h",
+            "foo\\\"bar\\%BAZ%\\",
+            "\"\"%",
+            "%\"foo",
+        ];
+
+        for sample in samples {
+            let quoted = quote_cmd_arg(sample).unwrap();
+            let mut in_quotes = false;
+            let bytes = quoted.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        in_quotes = !in_quotes;
+                        i += 1;
+                    }
+                    b'^' if !in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'%' => {
+                        // Escaped `%` outside quotes is the only permitted unquoted metacharacter.
+                        i += 2;
+                    }
+                    b if !in_quotes
+                        && matches!(
+                            b,
+                            b'&' | b'|' | b'<' | b'>' | b'(' | b')' | b'^' | b'%' | b'!'
+                        ) =>
+                    {
+                        panic!(
+                            "unquoted cmd metacharacter {:?} in {quoted:?} for input {sample:?}",
+                            b as char
+                        );
+                    }
+                    _ => i += 1,
+                }
+            }
+            assert!(
+                !in_quotes,
+                "unbalanced quotes in {quoted:?} for input {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quote_cmd_target_and_build_batch_command_line_validate_inputs() {
+        assert_eq!(
+            quote_cmd_target(r"C:\tmp\ação & espaço\fake_npm.cmd").unwrap(),
+            "\"C:\\tmp\\ação & espaço\\fake_npm.cmd\""
+        );
+        for bad_target in [
+            "",
+            "foo\"&calc&.cmd",
+            "foo\ncalc.cmd",
+            "foo\rcalc.cmd",
+            "foo\0.cmd",
+        ] {
+            let err = quote_cmd_target(bad_target).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "target: {bad_target:?}"
+            );
+        }
+
+        let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        let target = Path::new(r"C:\tmp\ação & espaço\fake_npm.cmd");
+        let args = vec![
+            "a & b".to_string(),
+            "a\"&echo MARKER&\"".to_string(),
+            "%COMSPEC%".to_string(),
+        ];
+        let full = build_batch_command_line(cmd_exe, target, &args).unwrap();
+        assert_eq!(
+            full,
+            r#"C:\Windows\System32\cmd.exe /D /S /C ""C:\tmp\ação & espaço\fake_npm.cmd" "a & b" "a""&echo MARKER&""" ^%"COMSPEC"^%""#
+        );
+
+        let bad_args = vec!["ok".to_string(), "bad\necho PWNED".to_string()];
+        let err = build_batch_command_line(cmd_exe, target, &bad_args).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn runs_cmd_script_with_spaces_quotes_ampersand_percent_and_utf8_paths() {
         let base = std::env::temp_dir().join(format!("axish-cmdtest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -998,7 +1234,7 @@ mod tests {
         let script = dir.join("fake_npm.cmd");
         std::fs::write(
             &script,
-            "@echo off\r\necho A1=%1\r\necho A2=%2\r\necho A3=%3\r\n",
+            "@echo off\r\necho A1=%1\r\necho A2=%2\r\necho A3=%3\r\necho A4=%4\r\necho A5=%5\r\n",
         )
         .unwrap();
 
@@ -1006,6 +1242,8 @@ mod tests {
             "a & b".to_string(),
             "100% ok".to_string(),
             "say \"hi\"".to_string(),
+            "a\"&echo INJECTED_MARKER&\"".to_string(),
+            "%COMSPEC%".to_string(),
         ];
         let res = run_command(
             &script.to_string_lossy(),
@@ -1017,12 +1255,52 @@ mod tests {
         )
         .expect("cmd script ran");
 
-        let _ = std::fs::remove_dir_all(&base);
         assert_eq!(res.exit_code, 0);
         let out = String::from_utf8_lossy(&res.stdout).replace("\r\n", "\n");
         assert!(out.contains("A1=\"a & b\""), "out: {out}");
-        assert!(out.contains("A2=\"100% ok\""), "out: {out}");
-        assert!(out.contains("A3=\"say \\\"hi\\\"\""), "out: {out}");
+        assert!(out.contains("A2=\"100\"%\" ok\""), "out: {out}");
+        assert!(out.contains("A3=\"say \"\"hi\"\"\""), "out: {out}");
+        assert!(
+            out.contains("A4=\"a\"\"&echo INJECTED_MARKER&\"\"\""),
+            "out: {out}"
+        );
+        assert!(
+            !out.lines().any(|line| line.trim() == "INJECTED_MARKER"),
+            "quote breakout executed injected command: {out}"
+        );
+        assert!(out.contains("A5=%\"COMSPEC\"%"), "out: {out}");
+        assert!(
+            !out.to_ascii_lowercase().contains("cmd.exe"),
+            "%COMSPEC% was unexpectedly expanded: {out}"
+        );
+
+        // Newlines, carriage returns, and NUL bytes must be rejected before spawning cmd.exe.
+        for bad in ["line1\nline2", "line1\rline2", "has\0nul"] {
+            let err = run_command(
+                &script.to_string_lossy(),
+                &[bad.to_string()],
+                Some(&dir),
+                None,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "bad arg: {bad:?}");
+        }
+
+        // Unsafe batch target paths must also be rejected before spawning cmd.exe.
+        let err = run_command(
+            "bad\"&echo PWNED&.cmd",
+            &[],
+            Some(&dir),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
