@@ -11,11 +11,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::cli::{CliAction, DaemonCmd, InstallCmd, JobCmd, LogCmd, ShimCmd, UninstallCmd};
+use crate::cli::{
+    CliAction, ConfigCmd, DaemonCmd, InstallCmd, JobCmd, LogCmd, ShimCmd, UninstallCmd,
+};
 
 use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{default_data_dir, format_axi_output, AxiPolicy};
+use axish_core::config::{
+    format_blocked_command_error, ConfigSnapshot, DaemonDiagnostics, RuntimeConfig,
+};
 use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_core::stats::TelemetryStats;
 use axish_daemon::{
@@ -59,11 +64,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::DaemonServe => {
-            let idle_secs = env::var("AXISH_IDLE_SECS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(30 * 60);
-            if let Err(e) = run_daemon_server(Duration::from_secs(idle_secs)) {
+            let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
+            if let Err(e) = run_daemon_server(Duration::from_secs(cfg.idle_secs)) {
                 // Another daemon instance already holds the pipe -> exit quietly
                 if e.raw_os_error() != Some(5) {
                     eprintln!("[AXI: daemon_error] {e}");
@@ -95,6 +97,7 @@ fn main() -> ExitCode {
         CliAction::Shim(cmd) => handle_shim_cmd(cmd),
         CliAction::Hook(cmd) => hook::handle_hook_cmd(cmd),
         CliAction::Daemon(cmd) => handle_daemon_cmd(cmd),
+        CliAction::Config(cmd) => handle_config_cmd(cmd),
         CliAction::Shell(shell_inv) => {
             if shell_inv.is_powershell {
                 if let Some(translated) = translate_trivial_pwsh(&shell_inv.command) {
@@ -117,10 +120,10 @@ fn main() -> ExitCode {
 }
 
 fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool) -> ExitCode {
-    let timeout_ms = env::var("AXISH_TIMEOUT_MS")
+    let env_timeout_ms = env::var("AXISH_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(120_000);
+        .filter(|&n| n > 0);
     let cwd = current_cwd_string();
     let env_map = current_env_map();
 
@@ -129,7 +132,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             command: cmd_line.to_string(),
             cwd: cwd.clone(),
             env: env_map.clone(),
-            timeout_ms,
+            timeout_ms: env_timeout_ms.unwrap_or(0),
             raw_output,
             request_key: None,
             // CLI jobs (`axish -c "cmd &"`) behave like `nohup`: no owning session.
@@ -141,6 +144,8 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
     }
 
     // Direct in-process fallback (used if --no-daemon or pipe unavailable)
+    let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
+    let timeout_ms = env_timeout_ms.unwrap_or(cfg.default_timeout_ms);
     let out = shell::eval_posix_command(
         cmd_line,
         Path::new(&cwd),
@@ -148,6 +153,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
         Duration::from_millis(timeout_ms),
         None,
         None,
+        &cfg,
     );
     emit_raw_buffers(
         out.exit_code,
@@ -155,14 +161,23 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
         &out.stderr,
         out.timed_out,
         raw_output,
+        &cfg.to_axi_policy(),
     )
 }
 
 fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
-    let timeout_ms = env::var("AXISH_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(120_000);
+    let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
+    let cwd = current_cwd_string();
+    if let Err(msg) = cfg.check_allowed_directory(Path::new(&cwd)) {
+        eprint!("{msg}");
+        return ExitCode::from(shell::BLOCKED_EXIT_CODE as u8);
+    }
+    if let Some(matched) = cfg.find_blocked_in_command_line(cmd_line) {
+        eprint!("{}", format_blocked_command_error(&matched));
+        return ExitCode::from(shell::BLOCKED_EXIT_CODE as u8);
+    }
+
+    let timeout_ms = cfg.default_timeout_ms;
     let args = vec![
         "-NoProfile".to_string(),
         "-NonInteractive".to_string(),
@@ -177,7 +192,14 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
         None,
         Duration::from_millis(timeout_ms),
     ) {
-        Ok(r) => emit_raw_buffers(r.exit_code, &r.stdout, &r.stderr, r.timed_out, raw_output),
+        Ok(r) => emit_raw_buffers(
+            r.exit_code,
+            &r.stdout,
+            &r.stderr,
+            r.timed_out,
+            raw_output,
+            &cfg.to_axi_policy(),
+        ),
         Err(e) => {
             eprintln!("[AXI: pwsh_spawn_error] {e}");
             ExitCode::from(1)
@@ -288,13 +310,13 @@ fn emit_raw_buffers(
     stderr: &[u8],
     timed_out: bool,
     raw_output: bool,
+    policy: &AxiPolicy,
 ) -> ExitCode {
-    let policy = AxiPolicy::default();
     if !stdout.is_empty() {
         if raw_output {
             use std::io::Write;
             let _ = std::io::stdout().write_all(stdout);
-        } else if let Ok(f) = format_axi_output(stdout, &policy, CallerInterface::Cli) {
+        } else if let Ok(f) = format_axi_output(stdout, policy, CallerInterface::Cli) {
             print!("{}", f.text);
         }
     }
@@ -302,7 +324,7 @@ fn emit_raw_buffers(
         if raw_output {
             use std::io::Write;
             let _ = std::io::stderr().write_all(stderr);
-        } else if let Ok(f) = format_axi_output(stderr, &policy, CallerInterface::Cli) {
+        } else if let Ok(f) = format_axi_output(stderr, policy, CallerInterface::Cli) {
             eprint!("{}", f.text);
         }
     }
@@ -441,6 +463,33 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
     match cmd {
         DaemonCmd::Status => match try_connect_pipe_once(&pipe_name(), 50) {
             Ok(mut conn) => {
+                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Diagnostics)
+                {
+                    if resp.exit_code == 0 {
+                        if let Ok(diag) = serde_json::from_str::<DaemonDiagnostics>(&resp.stdout) {
+                            println!("axishd running (pong, build {})", diag.build_id);
+                            println!("config: {}", diag.config_path);
+                            if let Some(err) = &diag.pypool.error {
+                                println!("pypool: {} ({err})", diag.pypool.status);
+                            } else {
+                                println!(
+                                    "pypool: {} ({} warm workers)",
+                                    diag.pypool.status, diag.pypool.warm_workers
+                                );
+                            }
+                            println!("jobs: {} active", diag.active_jobs);
+                            let shells: Vec<String> = diag
+                                .shells
+                                .iter()
+                                .map(|(name, path)| {
+                                    format!("{name}={}", path.as_deref().unwrap_or("missing"))
+                                })
+                                .collect();
+                            println!("shells: {}", shells.join(" "));
+                            return ExitCode::SUCCESS;
+                        }
+                    }
+                }
                 if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping) {
                     println!("axishd running ({}, build {})", resp.stdout, resp.build_id);
                     return ExitCode::SUCCESS;
@@ -483,6 +532,93 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+    }
+}
+
+fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
+    let path = RuntimeConfig::default_path();
+    match cmd {
+        ConfigCmd::Get { key } => {
+            let cfg = if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
+                match send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig) {
+                    Ok(resp) if resp.exit_code == 0 => {
+                        serde_json::from_str::<ConfigSnapshot>(&resp.stdout)
+                            .map(|s| s.config)
+                            .unwrap_or_else(|_| RuntimeConfig::load_with_env(&path))
+                    }
+                    _ => RuntimeConfig::load_with_env(&path),
+                }
+            } else {
+                RuntimeConfig::load_with_env(&path)
+            };
+
+            if let Some(k) = key {
+                match cfg.get_key(&k) {
+                    Ok(val) => {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{}", err.format_axi());
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+        }
+        ConfigCmd::Set { key, value } => {
+            let parsed = match RuntimeConfig::parse_cli_value(&key, &value) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("{}", err.format_axi());
+                    return ExitCode::from(2);
+                }
+            };
+            if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
+                let req = DaemonRequest::SetConfig {
+                    key: key.clone(),
+                    value: parsed.clone(),
+                };
+                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &req) {
+                    if resp.route != "version-mismatch" {
+                        return emit_daemon_response(resp);
+                    }
+                }
+            }
+            let mut cfg = RuntimeConfig::load(&path);
+            if let Err(err) = cfg.set_key(&key, &parsed, CallerInterface::Cli) {
+                eprintln!("{}", err.format_axi());
+                return ExitCode::from(1);
+            }
+            if let Err(err) = cfg.save(&path) {
+                eprintln!("[AXI: config_save_error] {}: {err}", path.display());
+                return ExitCode::from(1);
+            }
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        ConfigCmd::Reset => {
+            if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
+                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::ResetConfig)
+                {
+                    if resp.route != "version-mismatch" {
+                        return emit_daemon_response(resp);
+                    }
+                }
+            }
+            let fresh = RuntimeConfig::default();
+            if let Err(err) = fresh.save(&path) {
+                eprintln!("[AXI: config_save_error] {}: {err}", path.display());
+                return ExitCode::from(1);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&fresh).unwrap_or_default()
+            );
+            ExitCode::SUCCESS
+        }
     }
 }
 

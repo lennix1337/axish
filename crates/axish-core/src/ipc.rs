@@ -213,6 +213,13 @@ pub enum DaemonRequest {
     Ping,
     Shutdown,
     Stats,
+    GetConfig,
+    SetConfig {
+        key: String,
+        value: serde_json::Value,
+    },
+    ResetConfig,
+    Diagnostics,
     ExecShell {
         command: String,
         cwd: String,
@@ -487,6 +494,29 @@ mod tests {
             let json = serde_json::to_string(&env).unwrap();
             let decoded: IpcEnvelope = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded.caller, caller);
+        }
+    }
+
+    #[test]
+    fn config_and_diagnostics_requests_round_trip() {
+        let reqs = [
+            DaemonRequest::GetConfig,
+            DaemonRequest::SetConfig {
+                key: "max_lines".to_string(),
+                value: serde_json::json!(250),
+            },
+            DaemonRequest::ResetConfig,
+            DaemonRequest::Diagnostics,
+        ];
+        for req in reqs {
+            let env = IpcEnvelope {
+                build_id: "b1".to_string(),
+                caller: CallerInterface::Mcp,
+                request: req,
+            };
+            let json = serde_json::to_string(&env).unwrap();
+            let decoded: IpcEnvelope = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.caller, CallerInterface::Mcp);
         }
     }
 }

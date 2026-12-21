@@ -25,7 +25,8 @@ Independent calls run in parallel. Long output is truncated with a run_id: read 
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
 add interactive=true for REPLs, prompts, or shells that read stdin, then use `job` to send input, \
-read output, or kill it.";
+read output, or kill it. Use `get_config` to inspect active limits, safety guardrails, \
+PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting.";
 
 pub fn run_mcp_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -311,6 +312,46 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["action"]
             }
+        },
+        {
+            "name": "get_config",
+            "title": "Get configuration and diagnostics",
+            "description": "Read active axish runtime configuration (truncation limits, timeouts, blocked_commands, allowed_directories) and live daemon diagnostics (PythonPool health, active background jobs, detected fallback shells).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            },
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "set_config",
+            "title": "Update runtime configuration",
+            "description": "Update a runtime configuration key in axishd and persist it to config.json. Changes take effect on the next command without restarting. Security keys (blocked_commands, allowed_directories, allow_mcp_security_edits) cannot be modified over MCP unless allow_mcp_security_edits is enabled locally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "enum": [
+                            "max_lines",
+                            "head_lines",
+                            "tail_lines",
+                            "max_bytes",
+                            "default_timeout_ms",
+                            "idle_secs",
+                            "blocked_commands",
+                            "allowed_directories",
+                            "allow_mcp_security_edits"
+                        ],
+                        "description": "Configuration key to update."
+                    },
+                    "value": {
+                        "description": "New value for the key (integer, boolean, or array of strings depending on key)."
+                    }
+                },
+                "required": ["key", "value"]
+            }
         }
     ])
 }
@@ -320,11 +361,11 @@ fn session_owner(args: &Value) -> Option<u32> {
     (!bool_arg(args, "persist")).then(std::process::id)
 }
 
-fn default_timeout_ms() -> u64 {
+fn env_timeout_ms_or_daemon_default() -> u64 {
     std::env::var("AXISH_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(120_000)
+        .unwrap_or(0)
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -351,6 +392,8 @@ fn dispatch_tool(
         "search" => search_tool(client, args),
         "read_log" => read_log_tool(policy, args),
         "job" => job_tool(client, args),
+        "get_config" => get_config_tool(client),
+        "set_config" => set_config_tool(client, args),
         _ => tool_error(&format!("unknown tool: {name}")),
     }
 }
@@ -386,7 +429,9 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         command: command.to_string(),
         cwd,
         env: current_env_map(),
-        timeout_ms: u64_arg(args, "timeout_ms").unwrap_or_else(default_timeout_ms),
+        timeout_ms: u64_arg(args, "timeout_ms")
+            .map(|n| n.max(1))
+            .unwrap_or_else(env_timeout_ms_or_daemon_default),
         raw_output: bool_arg(args, "raw"),
         request_key: Some(request_key.to_string()),
         owner_pid: session_owner(args),
@@ -561,6 +606,23 @@ fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
     daemon_text_result(client.send(&req))
 }
 
+fn get_config_tool(client: &PipeRpcClient) -> Value {
+    daemon_text_result(client.send(&DaemonRequest::GetConfig))
+}
+
+fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let Some(key) = str_arg(args, "key") else {
+        return tool_error("missing required argument: key");
+    };
+    let Some(value) = args.get("value") else {
+        return tool_error("missing required argument: value");
+    };
+    daemon_text_result(client.send(&DaemonRequest::SetConfig {
+        key: key.to_string(),
+        value: value.clone(),
+    }))
+}
+
 fn daemon_text_result(resp: io::Result<DaemonResponse>) -> Value {
     match resp {
         Ok(r) => {
@@ -667,7 +729,17 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["exec", "search", "read_log", "job"]);
+        assert_eq!(
+            names,
+            [
+                "exec",
+                "search",
+                "read_log",
+                "job",
+                "get_config",
+                "set_config"
+            ]
+        );
         let tools = v2["result"]["tools"].as_array().unwrap();
         let exec_props = &tools[0]["inputSchema"]["properties"];
         assert_eq!(exec_props["interactive"]["type"], "boolean");
@@ -909,6 +981,97 @@ mod tests {
             &client,
         );
         assert_eq!(text(&res[&2]), "7: FAILED case 7\n250: FAILED case 250\n");
+        stop_test_daemon(&client, srv);
+    }
+
+    #[test]
+    fn get_config_set_config_and_blocklist_work_live_over_mcp() {
+        let (pipe, srv) = start_test_daemon("config");
+        let client = PipeRpcClient::new(pipe, false);
+
+        // 1. get_config returns active config and live diagnostics
+        let res = run_lines(&call(1, "get_config", json!({})), &client);
+        assert_eq!(res[&1]["result"]["isError"], false);
+        let snap: Value = serde_json::from_str(&text(&res[&1])).expect("valid config JSON");
+        assert!(snap["config"]["max_lines"].is_u64());
+        assert!(snap["diagnostics"]["pypool"]["status"].is_string());
+        assert!(snap["diagnostics"]["shells"].is_object());
+
+        // 2. set_config rejects security keys over MCP by default
+        let res = run_lines(
+            &call(
+                2,
+                "set_config",
+                json!({"key": "blocked_commands", "value": []}),
+            ),
+            &client,
+        );
+        assert_eq!(res[&2]["result"]["isError"], true);
+        assert!(
+            text(&res[&2]).contains("[AXI: permission_denied]"),
+            "{}",
+            text(&res[&2])
+        );
+
+        // 3. blocked command fails before spawn over MCP exec
+        let res = run_lines(
+            &call(3, "exec", json!({"command": "diskpart /s script.txt"})),
+            &client,
+        );
+        assert_eq!(res[&3]["result"]["isError"], true);
+        assert!(
+            text(&res[&3]).contains("[AXI: blocked_command]"),
+            "{}",
+            text(&res[&3])
+        );
+
+        // 4. set_config for max_lines takes effect on the very next exec without restarting axishd
+        let orig_max_lines = snap["config"]["max_lines"].as_u64().unwrap_or(180);
+        let py_200 = "for i in range(1, 201): print('line %d' % i)";
+        let res = run_lines(
+            &call(
+                4,
+                "exec",
+                json!({"command": format!("python -c \"{py_200}\"")}),
+            ),
+            &client,
+        );
+        assert!(
+            text(&res[&4]).contains("[AXI: truncated"),
+            "expected truncation at default max_lines=180: {}",
+            text(&res[&4])
+        );
+
+        let res = run_lines(
+            &call(5, "set_config", json!({"key": "max_lines", "value": 250})),
+            &client,
+        );
+        assert_eq!(res[&5]["result"]["isError"], false, "{}", text(&res[&5]));
+
+        let res = run_lines(
+            &call(
+                6,
+                "exec",
+                json!({"command": format!("python -c \"{py_200}\"")}),
+            ),
+            &client,
+        );
+        assert!(
+            !text(&res[&6]).contains("[AXI: truncated"),
+            "expected no truncation after live max_lines=250: {}",
+            text(&res[&6])
+        );
+
+        // Restore original max_lines so other tests see clean defaults
+        let _ = run_lines(
+            &call(
+                7,
+                "set_config",
+                json!({"key": "max_lines", "value": orig_max_lines}),
+            ),
+            &client,
+        );
+
         stop_test_daemon(&client, srv);
     }
 }

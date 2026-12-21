@@ -301,7 +301,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[
             ArgSpec {
                 name: "status",
-                description: "Check whether axishd is running",
+                description: "Check axishd health, active config path, PythonPool, and detected shells",
             },
             ArgSpec {
                 name: "start",
@@ -310,6 +310,26 @@ pub const COMMANDS: &[CommandSpec] = &[
             ArgSpec {
                 name: "stop",
                 description: "Stop the running axishd instance",
+            },
+        ],
+        flags: &[HELP_FLAG],
+    },
+    CommandSpec {
+        name: "config",
+        summary: "Inspect or update persistent runtime configuration",
+        usage: "axish config <get [key] | set <key> <value> | reset>",
+        args: &[
+            ArgSpec {
+                name: "get [key]",
+                description: "Print the full active configuration or a single key",
+            },
+            ArgSpec {
+                name: "set <key> <value>",
+                description: "Validate, persist, and apply a configuration key",
+            },
+            ArgSpec {
+                name: "reset",
+                description: "Reset config.json back to built-in defaults",
             },
         ],
         flags: &[HELP_FLAG],
@@ -492,6 +512,13 @@ pub enum DaemonCmd {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCmd {
+    Get { key: Option<String> },
+    Set { key: String, value: String },
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Help(String),
     Version,
@@ -508,6 +535,7 @@ pub enum CliAction {
     Shim(ShimCmd),
     Hook(HookCmd),
     Daemon(DaemonCmd),
+    Config(ConfigCmd),
 }
 
 fn is_help_flag(arg: &str) -> bool {
@@ -597,6 +625,7 @@ pub fn parse(args: &[String]) -> Result<CliAction, CliError> {
         "shim" => parse_shim_cmd(&args[1..]),
         "hook" => parse_hook_cmd(&args[1..]),
         "daemon" => parse_daemon_cmd(&args[1..]),
+        "config" => parse_config_cmd(&args[1..]),
         _ => parse_shell_invocation(args),
     }
 }
@@ -1210,6 +1239,48 @@ fn parse_daemon_cmd(args: &[String]) -> Result<CliAction, CliError> {
     }
 }
 
+fn parse_config_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("config"));
+    }
+    let usage = subcommand_usage("config");
+    match args {
+        [action] if action == "get" => Ok(CliAction::Config(ConfigCmd::Get { key: None })),
+        [action, key] if action == "get" => {
+            if key.starts_with('-') {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{key}' for 'config get'; usage: {usage}"
+                )));
+            }
+            Ok(CliAction::Config(ConfigCmd::Get {
+                key: Some(key.clone()),
+            }))
+        }
+        [action, _, extra, ..] if action == "get" => Err(CliError::usage(format!(
+            "unexpected argument '{extra}' for 'config get'; usage: {usage}"
+        ))),
+        [action, key, value] if action == "set" => {
+            if key.starts_with('-') {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{key}' for 'config set'; usage: {usage}"
+                )));
+            }
+            Ok(CliAction::Config(ConfigCmd::Set {
+                key: key.clone(),
+                value: value.clone(),
+            }))
+        }
+        [action, _, _, extra, ..] if action == "set" => Err(CliError::usage(format!(
+            "unexpected argument '{extra}' for 'config set'; usage: {usage}"
+        ))),
+        [action] if action == "reset" => Ok(CliAction::Config(ConfigCmd::Reset)),
+        [action, extra, ..] if action == "reset" => Err(CliError::usage(format!(
+            "unexpected argument '{extra}' for 'config reset'; usage: {usage}"
+        ))),
+        _ => Err(CliError::usage(usage)),
+    }
+}
+
 fn parse_shell_invocation(args: &[String]) -> Result<CliAction, CliError> {
     let mut raw_output = false;
     let mut no_daemon = false;
@@ -1328,6 +1399,7 @@ mod tests {
             "shim",
             "hook",
             "daemon",
+            "config",
         ];
         assert_eq!(COMMANDS.len(), expected.len());
         for name in expected {
@@ -1347,6 +1419,7 @@ mod tests {
             s(&["shim", "install", "-h"]),
             s(&["hook", "claude", "--help"]),
             s(&["daemon", "stop", "-h"]),
+            s(&["config", "set", "--help"]),
         ] {
             assert!(matches!(parse(&argv), Ok(CliAction::Help(_))));
         }
@@ -1595,6 +1668,38 @@ mod tests {
             s(&["daemon"]),
             s(&["daemon", "restart"]),
             s(&["daemon", "stop", "extra"]),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(
+            parse(&s(&["config", "get"])),
+            Ok(CliAction::Config(ConfigCmd::Get { key: None }))
+        );
+        assert_eq!(
+            parse(&s(&["config", "get", "max_lines"])),
+            Ok(CliAction::Config(ConfigCmd::Get {
+                key: Some("max_lines".into()),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["config", "set", "max_lines", "300"])),
+            Ok(CliAction::Config(ConfigCmd::Set {
+                key: "max_lines".into(),
+                value: "300".into(),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["config", "reset"])),
+            Ok(CliAction::Config(ConfigCmd::Reset))
+        );
+        for bad in [
+            s(&["config"]),
+            s(&["config", "get", "a", "b"]),
+            s(&["config", "set", "max_lines"]),
+            s(&["config", "set", "max_lines", "1", "extra"]),
+            s(&["config", "reset", "extra"]),
+            s(&["config", "unknown"]),
         ] {
             assert!(parse(&bad).is_err(), "expected error for {bad:?}");
         }
