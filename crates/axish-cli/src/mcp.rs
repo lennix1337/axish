@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 
-use axish_builtins::LineMatcher;
-use axish_core::axi::{read_log_range, AxiPolicy};
-use axish_core::ipc::{pipe_name, DaemonRequest, DaemonResponse, BUILD_ID};
+use axish_core::axi::AxiPolicy;
+use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_daemon::{
-    current_cwd_string, current_env_map, send_or_autostart, send_rpc_on_conn, DEFAULT_JOB_WAIT_MS,
+    current_cwd_string, current_env_map, send_or_autostart_as, send_rpc_on_conn_as,
+    DEFAULT_JOB_WAIT_MS,
 };
 use axish_win32::pipe::connect_pipe_client;
 use serde_json::{json, Value};
@@ -18,8 +18,6 @@ use serde_json::{json, Value};
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Default wait after a background start when `wait_for` is given.
 const DEFAULT_READY_WAIT_MS: u64 = 30_000;
-/// Most matching lines `read_log` returns for a `pattern` query.
-const MAX_PATTERN_MATCHES: usize = 200;
 
 const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell for agents. \
 Use `exec` for commands (POSIX-lite or PowerShell) and `search` for code search. \
@@ -56,7 +54,7 @@ impl PipeRpcClient {
             let Some(mut conn) = self.idle.lock().unwrap().pop() else {
                 break;
             };
-            if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, req) {
+            if let Ok(resp) = send_rpc_on_conn_as(&mut conn, BUILD_ID, CallerInterface::Mcp, req) {
                 if resp.route != "version-mismatch" && resp.build_id == BUILD_ID {
                     self.idle.lock().unwrap().push(conn);
                     return Ok(resp);
@@ -66,7 +64,7 @@ impl PipeRpcClient {
         }
 
         if self.allow_autostart {
-            let resp = send_or_autostart(req)?;
+            let resp = send_or_autostart_as(CallerInterface::Mcp, req)?;
             if let Ok(conn) = connect_pipe_client(&self.pipe, 200) {
                 self.idle.lock().unwrap().push(conn);
             }
@@ -74,7 +72,7 @@ impl PipeRpcClient {
         }
 
         let mut conn = connect_pipe_client(&self.pipe, 1000)?;
-        let resp = send_rpc_on_conn(&mut conn, BUILD_ID, req)?;
+        let resp = send_rpc_on_conn_as(&mut conn, BUILD_ID, CallerInterface::Mcp, req)?;
         self.idle.lock().unwrap().push(conn);
         Ok(resp)
     }
@@ -490,46 +488,27 @@ fn read_log_tool(policy: &AxiPolicy, args: &Value) -> Value {
         return tool_error("missing required argument: run_id");
     };
     let start = u64_arg(args, "start_line").unwrap_or(1) as usize;
+    let end = u64_arg(args, "end_line").map(|e| e as usize);
+    let pattern = str_arg(args, "pattern");
+    let ignore_case = bool_arg(args, "ignore_case");
 
-    if let Some(pattern) = str_arg(args, "pattern") {
-        let matcher = match LineMatcher::new(pattern, bool_arg(args, "ignore_case")) {
-            Ok(m) => m,
-            Err(e) => return tool_error(&format!("invalid pattern: {e}")),
-        };
-        let end = u64_arg(args, "end_line").map_or(usize::MAX, |e| e as usize);
-        let numbered = match read_log_range(&policy.log_dir, run_id, start, end) {
-            Ok(t) => t,
-            Err(e) => return tool_error(&format!("read_log failed: {e}")),
-        };
-        let mut out = String::new();
-        let mut hits = 0usize;
-        for line in numbered.lines() {
-            let content = line.split_once(": ").map_or(line, |(_, c)| c);
-            if matcher.is_match(content) {
-                hits += 1;
-                if hits <= MAX_PATTERN_MATCHES {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-            }
-        }
-        if hits == 0 {
-            out = "(no matches)".to_string();
-        } else if hits > MAX_PATTERN_MATCHES {
-            out.push_str(&format!(
-                "[AXI: {hits} matches, first {MAX_PATTERN_MATCHES} shown; narrow the pattern or use start_line]\n"
-            ));
-        }
-        return json!({ "content": [{ "type": "text", "text": out }], "isError": false });
-    }
-
-    let end = u64_arg(args, "end_line").unwrap_or((start + 199) as u64) as usize;
-    match read_log_range(&policy.log_dir, run_id, start, end) {
+    match crate::log::read_log_filtered(
+        &policy.log_dir,
+        run_id,
+        start,
+        end,
+        pattern,
+        ignore_case,
+        CallerInterface::Mcp,
+    ) {
         Ok(text) => json!({
             "content": [{ "type": "text", "text": text }],
             "isError": false
         }),
-        Err(e) => tool_error(&format!("read_log failed: {e}")),
+        Err(crate::log::ReadLogError::InvalidPattern(e)) => {
+            tool_error(&format!("invalid pattern: {e}"))
+        }
+        Err(crate::log::ReadLogError::Io(e)) => tool_error(&format!("read_log failed: {e}")),
     }
 }
 
@@ -853,11 +832,15 @@ mod tests {
             &client,
         );
         let body = text(&res[&1]);
+        assert!(
+            !body.contains("axish log"),
+            "MCP output leaked CLI hint: {body}"
+        );
         let run_id = body
-            .split("axish log ")
+            .split("read_log(run_id=\"")
             .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .expect("truncated output carries a run_id")
+            .and_then(|s| s.split('"').next())
+            .expect("truncated output carries a run_id in read_log hint")
             .to_string();
         let res = run_lines(
             &call(

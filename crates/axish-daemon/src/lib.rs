@@ -17,7 +17,8 @@ use axish_core::axi::{
     DEFAULT_SPILL_MAX_BYTES,
 };
 use axish_core::ipc::{
-    pipe_name, read_frame, write_frame, DaemonRequest, DaemonResponse, IpcEnvelope, BUILD_ID,
+    pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
+    IpcEnvelope, BUILD_ID,
 };
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
@@ -92,21 +93,25 @@ impl DaemonCore {
         {
             return DaemonResponse::version_mismatch(&self.build_id);
         }
-        let mut resp = self.handle(env.request);
+        let mut resp = self.handle_for(env.request, env.caller);
         resp.build_id = self.build_id.clone();
         resp
     }
 
     pub fn handle(&self, req: DaemonRequest) -> DaemonResponse {
+        self.handle_for(req, CallerInterface::Cli)
+    }
+
+    pub fn handle_for(&self, req: DaemonRequest, caller: CallerInterface) -> DaemonResponse {
         *self.last_activity.lock().unwrap() = Instant::now();
         self.active_requests.fetch_add(1, Ordering::SeqCst);
-        let res = self.handle_inner(req);
+        let res = self.handle_inner(req, caller);
         self.active_requests.fetch_sub(1, Ordering::SeqCst);
         *self.last_activity.lock().unwrap() = Instant::now();
         res
     }
 
-    fn handle_inner(&self, req: DaemonRequest) -> DaemonResponse {
+    fn handle_inner(&self, req: DaemonRequest, caller: CallerInterface) -> DaemonResponse {
         let start = Instant::now();
         match req {
             DaemonRequest::Ping => DaemonResponse::ok_msg("ping", "pong".to_string()),
@@ -131,7 +136,15 @@ impl DaemonCore {
             } => {
                 // `cmd &` asks for a background process: start a job instead of blocking.
                 if let Some(bg) = shell::strip_single_async(&command) {
-                    return self.start_job(&bg, &cwd, env, None, DEFAULT_JOB_WAIT_MS, owner_pid);
+                    return self.start_job(
+                        &bg,
+                        &cwd,
+                        env,
+                        None,
+                        DEFAULT_JOB_WAIT_MS,
+                        owner_pid,
+                        caller,
+                    );
                 }
                 let cwd_path = PathBuf::from(&cwd);
                 let cancel: CancelFlag = match request_key {
@@ -164,6 +177,7 @@ impl DaemonCore {
                     &out.route,
                     raw_output,
                     start.elapsed().as_millis() as u64,
+                    caller,
                 );
                 resp.cancelled = out.cancelled;
                 resp
@@ -187,13 +201,21 @@ impl DaemonCore {
                 wait_for,
                 wait_ms,
                 owner_pid,
-            } => self.start_job(&command, &cwd, env, wait_for.as_deref(), wait_ms, owner_pid),
+            } => self.start_job(
+                &command,
+                &cwd,
+                env,
+                wait_for.as_deref(),
+                wait_ms,
+                owner_pid,
+                caller,
+            ),
             DaemonRequest::JobOutput {
                 id,
                 since_line,
                 tail,
-            } => job_response(self.jobs.output(&id, since_line, tail)),
-            DaemonRequest::JobKill { id } => job_response(self.jobs.kill(&id)),
+            } => job_response(self.jobs.output(&id, since_line, tail, caller)),
+            DaemonRequest::JobKill { id } => job_response(self.jobs.kill(&id, caller)),
             DaemonRequest::JobList => DaemonResponse::ok_msg("job", self.jobs.list()),
             DaemonRequest::ExecRg {
                 args,
@@ -216,6 +238,7 @@ impl DaemonCore {
                         route,
                         raw_output,
                         start.elapsed().as_millis() as u64,
+                        caller,
                     ),
                     BuiltinOutcome::Fallback => {
                         match run_command(
@@ -234,6 +257,7 @@ impl DaemonCore {
                                 "fallback",
                                 raw_output,
                                 start.elapsed().as_millis() as u64,
+                                caller,
                             ),
                             Err(e) => DaemonResponse {
                                 exit_code: 2,
@@ -278,6 +302,7 @@ impl DaemonCore {
                                 "python-warm",
                                 raw_output,
                                 start.elapsed().as_millis() as u64,
+                                caller,
                             );
                         }
                     }
@@ -299,6 +324,7 @@ impl DaemonCore {
                         "fallback",
                         raw_output,
                         start.elapsed().as_millis() as u64,
+                        caller,
                     ),
                     Err(e) => DaemonResponse {
                         exit_code: 1,
@@ -316,6 +342,7 @@ impl DaemonCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_job(
         &self,
         command: &str,
@@ -324,6 +351,7 @@ impl DaemonCore {
         wait_for: Option<&str>,
         wait_ms: u64,
         owner_pid: Option<u32>,
+        caller: CallerInterface,
     ) -> DaemonResponse {
         let plan = shell::plan_background(command, Path::new(cwd), env);
         job_response(self.jobs.start(
@@ -332,6 +360,7 @@ impl DaemonCore {
             wait_for,
             Duration::from_millis(wait_ms),
             owner_pid,
+            caller,
         ))
     }
 
@@ -345,6 +374,7 @@ impl DaemonCore {
         route: &str,
         raw_output: bool,
         duration_ms: u64,
+        caller: CallerInterface,
     ) -> DaemonResponse {
         let (stdout, out_raw_b, out_emit_b, out_trunc) = if raw_output {
             let s = String::from_utf8_lossy(raw_out).into_owned();
@@ -352,9 +382,9 @@ impl DaemonCore {
             (s, len, len, false)
         } else {
             let fmt_res = if route == "rg-inproc" {
-                format_rg_axi_output(raw_out, &self.policy)
+                format_rg_axi_output(raw_out, &self.policy, caller)
             } else {
-                format_axi_output(raw_out, &self.policy)
+                format_axi_output(raw_out, &self.policy, caller)
             };
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
@@ -371,7 +401,7 @@ impl DaemonCore {
             let len = s.len();
             (s, len, len, false)
         } else {
-            match format_axi_output(raw_err, &self.policy) {
+            match format_axi_output(raw_err, &self.policy, caller) {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
                 Err(_) => {
                     let s = String::from_utf8_lossy(raw_err).into_owned();
@@ -517,8 +547,18 @@ pub fn send_rpc_on_conn(
     build_id: &str,
     req: &DaemonRequest,
 ) -> io::Result<DaemonResponse> {
+    send_rpc_on_conn_as(conn, build_id, CallerInterface::Cli, req)
+}
+
+pub fn send_rpc_on_conn_as(
+    conn: &mut File,
+    build_id: &str,
+    caller: CallerInterface,
+    req: &DaemonRequest,
+) -> io::Result<DaemonResponse> {
     let env = IpcEnvelope {
         build_id: build_id.to_string(),
+        caller,
         request: req.clone(),
     };
     write_frame(conn, &env)?;
@@ -542,16 +582,23 @@ pub fn shutdown_pipe_daemon(pipe: &str) {
 }
 
 pub fn send_or_autostart(req: &DaemonRequest) -> io::Result<DaemonResponse> {
+    send_or_autostart_as(CallerInterface::Cli, req)
+}
+
+pub fn send_or_autostart_as(
+    caller: CallerInterface,
+    req: &DaemonRequest,
+) -> io::Result<DaemonResponse> {
     let pipe = pipe_name();
     match try_connect_pipe_once(&pipe, 50) {
-        Ok(mut conn) => match send_rpc_on_conn(&mut conn, BUILD_ID, req) {
+        Ok(mut conn) => match send_rpc_on_conn_as(&mut conn, BUILD_ID, caller, req) {
             Ok(resp) if resp.route != "version-mismatch" && resp.build_id == BUILD_ID => Ok(resp),
             Ok(_) | Err(_) if !matches!(req, DaemonRequest::Shutdown) => {
                 drop(conn);
                 shutdown_pipe_daemon(&pipe);
                 spawn_daemon_detached()?;
                 let mut new_conn = connect_pipe_client(&pipe, 1500)?;
-                send_rpc_on_conn(&mut new_conn, BUILD_ID, req)
+                send_rpc_on_conn_as(&mut new_conn, BUILD_ID, caller, req)
             }
             Err(e) => Err(e),
             Ok(resp) => Ok(resp),
@@ -559,7 +606,7 @@ pub fn send_or_autostart(req: &DaemonRequest) -> io::Result<DaemonResponse> {
         Err(_) => {
             spawn_daemon_detached()?;
             let mut conn = connect_pipe_client(&pipe, 1500)?;
-            send_rpc_on_conn(&mut conn, BUILD_ID, req)
+            send_rpc_on_conn_as(&mut conn, BUILD_ID, caller, req)
         }
     }
 }

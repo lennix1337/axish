@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axish_builtins::LineMatcher;
 use axish_core::axi::{clean_output, default_data_dir};
+use axish_core::ipc::CallerInterface;
 use axish_win32::runner::{spawn_detached_with_env, spawn_piped_in_job, ProcessHandle};
 use serde::{Deserialize, Serialize};
 
@@ -431,6 +432,7 @@ impl JobRegistry {
         wait_for: Option<&str>,
         wait: Duration,
         owner_pid: Option<u32>,
+        caller: CallerInterface,
     ) -> Result<String, String> {
         let matcher = wait_for
             .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
@@ -498,12 +500,10 @@ impl JobRegistry {
             thread::sleep(Duration::from_millis(50));
         }
 
-        let mut text = self.render(&id, None, DEFAULT_TAIL_LINES)?;
+        let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
         text.push_str(&ready_note);
         if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
-            text.push_str(&format!(
-                "[AXI: poll with job output {id} since_line=<n>; stop with job kill {id}]\n"
-            ));
+            text.push_str(&format_job_start_hint(&id, caller));
         }
         Ok(text)
     }
@@ -574,19 +574,25 @@ impl JobRegistry {
         id: &str,
         since_line: Option<usize>,
         tail: Option<usize>,
+        caller: CallerInterface,
     ) -> Result<String, String> {
         let rec = self.record(id)?;
-        self.render(&rec.id, since_line, tail.unwrap_or(DEFAULT_TAIL_LINES))
+        self.render(
+            &rec.id,
+            since_line,
+            tail.unwrap_or(DEFAULT_TAIL_LINES),
+            caller,
+        )
     }
 
     /// Kills one job (or every live job for `all`) and waits for its supervisor to confirm.
-    pub fn kill(&self, id: &str) -> Result<String, String> {
+    pub fn kill(&self, id: &str, caller: CallerInterface) -> Result<String, String> {
         if id.trim() == "all" {
             let mut out = String::new();
             for jid in self.ids() {
                 if let Some(rec) = read_record(&self.dir, &jid) {
                     if effective_status(&self.dir, &rec).is_live() {
-                        out.push_str(self.kill(&jid)?.lines().next().unwrap_or_default());
+                        out.push_str(self.kill(&jid, caller)?.lines().next().unwrap_or_default());
                         out.push('\n');
                     }
                 }
@@ -611,7 +617,7 @@ impl JobRegistry {
                 thread::sleep(Duration::from_millis(25));
             }
         }
-        self.render(&rec.id, None, 10)
+        self.render(&rec.id, None, 10, caller)
     }
 
     /// Number of jobs whose supervisor is alive.
@@ -664,7 +670,13 @@ impl JobRegistry {
     }
 
     /// Renders the header plus either lines after `since_line` (capped) or the last `tail` lines.
-    fn render(&self, id: &str, since_line: Option<usize>, tail: usize) -> Result<String, String> {
+    fn render(
+        &self,
+        id: &str,
+        since_line: Option<usize>,
+        tail: usize,
+        caller: CallerInterface,
+    ) -> Result<String, String> {
         let rec = self.record(id)?;
         let log_path = file(&self.dir, id, "log");
         let (total, start, end, span, index_read) = {
@@ -702,12 +714,36 @@ impl JobRegistry {
             out.push('\n');
         }
         if end < total {
-            out.push_str(&format!(
-                "[AXI: {} more lines -> job output {id} since_line={end}]\n",
-                total - end
-            ));
+            out.push_str(&format_job_more_lines_hint(id, total - end, end, caller));
         }
         Ok(out)
+    }
+}
+
+fn format_job_start_hint(id: &str, caller: CallerInterface) -> String {
+    match caller {
+        CallerInterface::Cli => format!(
+            "[AXI: poll with axish job output {id} --since-line <n>; stop with axish job kill {id}]\n"
+        ),
+        CallerInterface::Mcp => format!(
+            "[AXI: poll with job(action=\"output\", id=\"{id}\", since_line=<n>); stop with job(action=\"kill\", id=\"{id}\")]\n"
+        ),
+    }
+}
+
+fn format_job_more_lines_hint(
+    id: &str,
+    remaining: usize,
+    end: usize,
+    caller: CallerInterface,
+) -> String {
+    match caller {
+        CallerInterface::Cli => {
+            format!("[AXI: {remaining} more lines -> axish job output {id} --since-line {end}]\n")
+        }
+        CallerInterface::Mcp => format!(
+            "[AXI: {remaining} more lines -> job(action=\"output\", id=\"{id}\", since_line={end})]\n"
+        ),
     }
 }
 
@@ -845,7 +881,14 @@ mod tests {
         };
         // Here current_exe is the test harness: it rejects `--job-host` and exits, so the spec
         // file stays on disk exactly as `start` wrote it.
-        let _ = reg.start("ping", &plan, None, Duration::from_millis(200), None);
+        let _ = reg.start(
+            "ping",
+            &plan,
+            None,
+            Duration::from_millis(200),
+            None,
+            CallerInterface::Cli,
+        );
         let spec = fs::read_to_string(file(&dir, "j1", "spec.json")).expect("spec written");
         assert!(spec.contains("ping"), "{spec}");
         for entry in fs::read_dir(&dir).unwrap().flatten() {
@@ -938,7 +981,9 @@ mod tests {
                 "baseline mismatch for case {name}"
             );
 
-            let full_rendered = reg.render(&id, Some(0), MAX_OUTPUT_LINES).unwrap();
+            let full_rendered = reg
+                .render(&id, Some(0), MAX_OUTPUT_LINES, CallerInterface::Cli)
+                .unwrap();
             let actual_lines: Vec<String> = render_body_lines(&full_rendered)
                 .into_iter()
                 .map(str::to_string)
@@ -948,7 +993,7 @@ mod tests {
                 "render(since_line=0) mismatch for {name}"
             );
 
-            let tail_rendered = reg.render(&id, None, 2).unwrap();
+            let tail_rendered = reg.render(&id, None, 2, CallerInterface::Cli).unwrap();
             let expected_tail = &expected[expected.len().saturating_sub(2)..];
             let actual_tail: Vec<String> = render_body_lines(&tail_rendered)
                 .into_iter()
@@ -966,7 +1011,7 @@ mod tests {
         assert_eq!(reg.line_count(id), 4);
         fs::write(file(&dir, id, "log"), b"short\n").unwrap();
         assert_eq!(reg.line_count(id), 1);
-        let rendered = reg.render(id, Some(0), 10).unwrap();
+        let rendered = reg.render(id, Some(0), 10, CallerInterface::Cli).unwrap();
         assert_eq!(render_body_lines(&rendered), vec!["short"]);
 
         // Verify remove_files evicts cached LogIndex entry.
@@ -1105,7 +1150,9 @@ mod tests {
         );
 
         // Render tail=40 reads only the last 40 lines (~3 KiB), far below file_len.
-        let tail_out = reg.render(id, None, DEFAULT_TAIL_LINES).unwrap();
+        let tail_out = reg
+            .render(id, None, DEFAULT_TAIL_LINES, CallerInterface::Cli)
+            .unwrap();
         let tail_read = reg.take_bytes_read();
         assert!(
             tail_read < 16 * 1024,
@@ -1117,7 +1164,9 @@ mod tests {
         assert!(tail_lines[39].starts_with("line-059999:"));
 
         // Render since_line=12345 reads only 200 lines (~14 KiB), far below file_len.
-        let slice_out = reg.render(id, Some(12_345), DEFAULT_TAIL_LINES).unwrap();
+        let slice_out = reg
+            .render(id, Some(12_345), DEFAULT_TAIL_LINES, CallerInterface::Cli)
+            .unwrap();
         let slice_read = reg.take_bytes_read();
         assert!(
             slice_read < 64 * 1024,
@@ -1127,9 +1176,37 @@ mod tests {
         assert_eq!(slice_lines.len(), MAX_OUTPUT_LINES);
         assert!(slice_lines[0].starts_with("line-012345:"));
         assert!(slice_lines[199].starts_with("line-012544:"));
-        assert!(slice_out.contains("since_line=12545"), "{slice_out}");
+        assert!(
+            slice_out.contains("axish job output j1 --since-line 12545"),
+            "{slice_out}"
+        );
+        assert!(!slice_out.contains("read_log"), "{slice_out}");
+
+        let mcp_slice = reg
+            .render(id, Some(12_345), DEFAULT_TAIL_LINES, CallerInterface::Mcp)
+            .unwrap();
+        assert!(
+            mcp_slice.contains("job(action=\"output\", id=\"j1\", since_line=12545)"),
+            "{mcp_slice}"
+        );
+        assert!(!mcp_slice.contains("axish job"), "{mcp_slice}");
+        assert!(!mcp_slice.contains("job output"), "{mcp_slice}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_and_more_lines_hints_match_caller_interface() {
+        let cli_start = format_job_start_hint("j3", CallerInterface::Cli);
+        assert!(cli_start.contains("axish job output j3 --since-line <n>"));
+        assert!(cli_start.contains("axish job kill j3"));
+        assert!(!cli_start.contains("read_log"));
+
+        let mcp_start = format_job_start_hint("j3", CallerInterface::Mcp);
+        assert!(mcp_start.contains("job(action=\"output\", id=\"j3\", since_line=<n>)"));
+        assert!(mcp_start.contains("job(action=\"kill\", id=\"j3\")"));
+        assert!(!mcp_start.contains("axish "));
+        assert!(!mcp_start.contains("job output"));
     }
 
     #[test]
@@ -1166,7 +1243,9 @@ mod tests {
 
         // Indexed render (tail=40)
         let t3 = Instant::now();
-        let _ = reg.render(id, None, DEFAULT_TAIL_LINES).unwrap();
+        let _ = reg
+            .render(id, None, DEFAULT_TAIL_LINES, CallerInterface::Cli)
+            .unwrap();
         let indexed_render = t3.elapsed();
 
         // 20-tick wait_for polling (baseline vs indexed)

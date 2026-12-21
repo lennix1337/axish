@@ -332,3 +332,115 @@ fn job_ends_with_its_mcp_session_unless_persist() {
     assert!(listed.contains("j1 · killed (session ended)"), "{listed}");
     assert!(listed.contains("j2 · running"), "{listed}");
 }
+
+#[test]
+fn cli_and_mcp_emit_native_job_hints_and_cli_supports_since_line_and_validation() {
+    let sb = Sandbox::new("hints");
+
+    // 1. MCP job start emits native MCP tool hints and never bare `job output` or `axish`.
+    let mut mcp = sb.mcp();
+    let (mcp_started, is_err) = mcp.call(
+        "exec",
+        json!({"command": ready_server_command(), "background": true, "wait_for": "READY on \\d+"}),
+    );
+    assert!(!is_err, "{mcp_started}");
+    assert!(
+        mcp_started.contains("job(action=\"output\", id=\"j1\", since_line=<n>)"),
+        "{mcp_started}"
+    );
+    assert!(
+        mcp_started.contains("job(action=\"kill\", id=\"j1\")"),
+        "{mcp_started}"
+    );
+    assert!(!mcp_started.contains("axish "), "{mcp_started}");
+    assert!(!mcp_started.contains("job output"), "{mcp_started}");
+
+    // 2. CLI `axish job output j1 --since-line 1` and legacy `since_line=1` both skip line 1.
+    for args in [
+        &["job", "output", "j1", "--since-line", "1"][..],
+        &["job", "output", "j1", "since_line=1"][..],
+    ] {
+        let out = sb.command(args).output().expect("axish job output ran");
+        assert!(out.status.success(), "{args:?} failed: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.lines().skip(1).any(|l| l == "READY on 4000"),
+            "{args:?}: {stdout}"
+        );
+        assert!(
+            !stdout.lines().skip(1).any(|l| l == "booting"),
+            "{args:?}: {stdout}"
+        );
+    }
+
+    // 3. CLI job start via trailing `&` emits CLI hints and never `read_log`.
+    let cli_started = sb.cli(&["-c", "ping -n 60 127.0.0.1 &"]);
+    assert!(
+        cli_started.contains("axish job output j2 --since-line <n>"),
+        "{cli_started}"
+    );
+    assert!(cli_started.contains("axish job kill j2"), "{cli_started}");
+    assert!(!cli_started.contains("read_log"), "{cli_started}");
+
+    // 4. Malformed CLI `axish job output` arguments exit with code 2 and usage on stderr.
+    let bad = sb
+        .command(&["job", "output", "j1", "notanumber"])
+        .output()
+        .expect("axish ran");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("[AXI: usage]"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+#[test]
+fn cli_log_pattern_filtering_matches_salient_hint_and_validates_args() {
+    let sb = Sandbox::new("logpat");
+
+    // Generate truncated CLI output with >20 error lines in the omitted middle.
+    let py = "print('\\n'.join(['head']*70 + [f'Error: boom {i}' if i % 2 == 0 else f'error: fail {i}' for i in range(1, 35)] + ['tail']*110))";
+    let cli_out = sb.cli(&["-c", &format!("python -c \"{py}\"")]);
+    assert!(cli_out.contains("axish log "), "{cli_out}");
+    assert!(cli_out.contains("--pattern <regex>"), "{cli_out}");
+    assert!(!cli_out.contains("read_log"), "{cli_out}");
+
+    let run_id = cli_out
+        .split("axish log ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("run_id in CLI banner");
+
+    // Case-sensitive `--pattern` matches only lowercase `error: fail`
+    let sens = sb
+        .command(&["log", run_id, "--pattern", "^error: fail"])
+        .output()
+        .expect("axish log ran");
+    assert!(sens.status.success());
+    let sens_text = String::from_utf8_lossy(&sens.stdout);
+    assert!(sens_text.contains("error: fail 1"), "{sens_text}");
+    assert!(!sens_text.contains("Error: boom"), "{sens_text}");
+
+    // Case-insensitive `-i` matches both `Error: boom` and `error: fail`
+    let insens = sb
+        .command(&["log", run_id, "--pattern", "^error:", "-i"])
+        .output()
+        .expect("axish log -i ran");
+    assert!(insens.status.success());
+    let insens_text = String::from_utf8_lossy(&insens.stdout);
+    assert!(insens_text.contains("Error: boom 2"), "{insens_text}");
+    assert!(insens_text.contains("error: fail 1"), "{insens_text}");
+
+    // Invalid `--lines` argument fails fast with exit code 2
+    let bad = sb
+        .command(&["log", run_id, "--lines", "invalid"])
+        .output()
+        .expect("axish log invalid ran");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("[AXI: usage]"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
