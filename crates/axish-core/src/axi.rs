@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -452,12 +453,18 @@ pub fn is_valid_run_id(run_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn read_log_range(
+/// Streams lines in the 1-based inclusive range `[start.max(1), end]` from `{run_id}.log`,
+/// reusing a single line buffer and stopping as soon as `end` is reached.
+pub fn visit_log_range<F>(
     log_dir: &Path,
     run_id: &str,
     start: usize,
     end: usize,
-) -> io::Result<String> {
+    mut on_line: F,
+) -> io::Result<()>
+where
+    F: FnMut(usize, &str),
+{
     if !is_valid_run_id(run_id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -466,19 +473,61 @@ pub fn read_log_range(
     }
 
     let path = log_dir.join(format!("{run_id}.log"));
-    let content = fs::read_to_string(path)?;
-    let lines: Vec<&str> = content.lines().collect();
+    let file = fs::File::open(path)?;
 
-    let s = start.saturating_sub(1).min(lines.len());
-    let e = end.min(lines.len());
-    if e <= s {
-        return Ok(String::new());
+    let first_line = start.max(1);
+    if end < first_line {
+        return Ok(());
     }
 
-    let mut out = String::new();
-    for (idx, line) in lines[s..e].iter().enumerate() {
-        out.push_str(&format!("{}: {}\n", s + idx + 1, line));
+    let mut reader = io::BufReader::new(file);
+    let mut buf = String::new();
+    let mut line_no = 0usize;
+
+    loop {
+        buf.clear();
+        if reader.read_line(&mut buf)? == 0 {
+            break;
+        }
+        line_no += 1;
+        if line_no < first_line {
+            continue;
+        }
+        let line = if let Some(stripped) = buf.strip_suffix('\n') {
+            stripped.strip_suffix('\r').unwrap_or(stripped)
+        } else {
+            buf.as_str()
+        };
+        on_line(line_no, line);
+        if line_no >= end {
+            break;
+        }
     }
+
+    Ok(())
+}
+
+pub fn read_log_range(
+    log_dir: &Path,
+    run_id: &str,
+    start: usize,
+    end: usize,
+) -> io::Result<String> {
+    const MAX_PREALLOC_LINES: usize = 512;
+    const EST_BYTES_PER_LINE: usize = 80;
+
+    let first_line = start.max(1);
+    let estimated_lines = if end >= first_line {
+        end.saturating_sub(first_line)
+            .saturating_add(1)
+            .min(MAX_PREALLOC_LINES)
+    } else {
+        0
+    };
+    let mut out = String::with_capacity(estimated_lines.saturating_mul(EST_BYTES_PER_LINE));
+    visit_log_range(log_dir, run_id, start, end, |line_no, line| {
+        let _ = writeln!(out, "{line_no}: {line}");
+    })?;
     Ok(out)
 }
 
@@ -576,6 +625,56 @@ mod tests {
         let dir = std::env::temp_dir();
         let err = read_log_range(&dir, "../secret", 1, 10).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = visit_log_range(&dir, "", 1, 10, |_, _| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_log_range_handles_edge_cases_and_line_endings() {
+        let dir = std::env::temp_dir().join(format!("axish-range-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing file returns NotFound even when end < start or end == 0
+        let err = read_log_range(&dir, "missing", 1, 10).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let err = read_log_range(&dir, "missing", 5, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let err = read_log_range(&dir, "missing", 0, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Mixed \r\n, \n, empty line, and final line without trailing newline
+        fs::write(dir.join("crlf.log"), "first\r\nsecond\n\r\nfourth").unwrap();
+
+        // start == 0 is treated as line 1
+        assert_eq!(
+            read_log_range(&dir, "crlf", 0, 2).unwrap(),
+            "1: first\n2: second\n"
+        );
+        // Full read including empty CRLF line and final line without trailing newline
+        assert_eq!(
+            read_log_range(&dir, "crlf", 1, usize::MAX).unwrap(),
+            "1: first\n2: second\n3: \n4: fourth\n"
+        );
+        // end < start and start == 0, end == 0 return empty string on existing file
+        assert_eq!(read_log_range(&dir, "crlf", 4, 2).unwrap(), "");
+        assert_eq!(read_log_range(&dir, "crlf", 0, 0).unwrap(), "");
+        // start past EOF returns empty string
+        assert_eq!(read_log_range(&dir, "crlf", 10, 20).unwrap(), "");
+
+        // visit_log_range stops at end (invalid UTF-8 after end is never read)
+        fs::write(dir.join("early.log"), b"line1\nline2\n\xff\xfe\n").unwrap();
+        let mut seen = Vec::new();
+        visit_log_range(&dir, "early", 1, 2, |no, line| {
+            seen.push((no, line.to_string()));
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![(1, "line1".to_string()), (2, "line2".to_string())]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
