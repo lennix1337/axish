@@ -4,15 +4,152 @@ use std::io::{self, Read, Write};
 
 pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
 
+fn sanitize_pipe_component(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn format_pipe_name(sid_and_il: Option<(&str, u32)>, user: &str) -> String {
+    let sanitized_user: String = user
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if let Some((sid, il)) = sid_and_il {
+        let sanitized_sid = sanitize_pipe_component(sid);
+        format!(r"\\.\pipe\axishd-{sanitized_sid}-il{il:x}-{sanitized_user}")
+    } else {
+        format!(r"\\.\pipe\axishd-{sanitized_user}")
+    }
+}
+
+#[cfg(windows)]
+fn current_process_sid_and_il() -> Option<(String, u32)> {
+    use std::ffi::c_void;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TokenUser, PSID, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn query_token_buf(token: HANDLE, class: i32) -> Option<Vec<u64>> {
+        let mut needed: u32 = 0;
+        let ok = GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed);
+        if ok != 0 {
+            return None;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
+            return None;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            class,
+            buf.as_mut_ptr().cast::<c_void>(),
+            (words * std::mem::size_of::<u64>()) as u32,
+            &mut ret_len,
+        );
+        if ok == 0 {
+            return None;
+        }
+        Some(buf)
+    }
+
+    unsafe fn sid_to_string(sid: PSID) -> Option<String> {
+        if sid.is_null() {
+            return None;
+        }
+        let mut raw_ptr: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut raw_ptr) == 0 || raw_ptr.is_null() {
+            return None;
+        }
+        let _guard = LocalGuard(raw_ptr.cast::<c_void>());
+        let mut len = 0usize;
+        while *raw_ptr.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+            raw_ptr, len,
+        )))
+    }
+
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let _token_guard = HandleGuard(token);
+
+        let user_buf = query_token_buf(token, TokenUser)?;
+        let token_user = &*(user_buf.as_ptr().cast::<TOKEN_USER>());
+        let sid_str = sid_to_string(token_user.User.Sid)?;
+
+        let il_buf = query_token_buf(token, TokenIntegrityLevel)?;
+        let mandatory_label = &*(il_buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+        let il_sid = mandatory_label.Label.Sid;
+        if il_sid.is_null() {
+            return None;
+        }
+        let sub_count = *GetSidSubAuthorityCount(il_sid);
+        if sub_count == 0 {
+            return None;
+        }
+        let il_rid = *GetSidSubAuthority(il_sid, u32::from(sub_count - 1));
+
+        Some((sid_str, il_rid))
+    }
+}
+
+#[cfg(not(windows))]
+fn current_process_sid_and_il() -> Option<(String, u32)> {
+    None
+}
+
 pub fn pipe_name() -> String {
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "default".to_string());
-    let sanitized: String = user
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!(r"\\.\pipe\axishd-{sanitized}")
+    let sid_and_il = current_process_sid_and_il();
+    format_pipe_name(
+        sid_and_il.as_ref().map(|(sid, il)| (sid.as_str(), *il)),
+        &user,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -180,6 +317,35 @@ mod tests {
         let p = pipe_name();
         assert!(p.starts_with(r"\\.\pipe\axishd-"));
         assert!(p.len() > r"\\.\pipe\axishd-".len());
+        #[cfg(windows)]
+        {
+            assert!(
+                p.contains("S-1-"),
+                "expected Windows pipe name to include user SID, got {p}"
+            );
+            assert!(
+                p.contains("-il"),
+                "expected Windows pipe name to include integrity level, got {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_pipe_name_scopes_by_sid_and_integrity_level() {
+        let med = format_pipe_name(Some(("S-1-5-21-100-200-300-1001", 0x2000)), "alice");
+        let high = format_pipe_name(Some(("S-1-5-21-100-200-300-1001", 0x3000)), "alice");
+        let other = format_pipe_name(Some(("S-1-5-21-100-200-300-1002", 0x2000)), "alice");
+
+        assert_eq!(
+            med,
+            r"\\.\pipe\axishd-S-1-5-21-100-200-300-1001-il2000-alice"
+        );
+        assert_eq!(
+            high,
+            r"\\.\pipe\axishd-S-1-5-21-100-200-300-1001-il3000-alice"
+        );
+        assert_ne!(med, high);
+        assert_ne!(med, other);
     }
 
     #[test]

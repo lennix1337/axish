@@ -23,7 +23,8 @@ use axish_core::ipc::{
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::pipe::{
-    connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
+    connect_pipe_client, create_pipe_server, try_connect_pipe_once, verify_pipe_client_identity,
+    wait_for_client,
 };
 use axish_win32::runner::{run_command, spawn_detached_no_inherit};
 use jobs::JobRegistry;
@@ -520,6 +521,9 @@ pub fn run_daemon_server_with_build_id(
         let pipe_wake = pipe.to_string();
         thread::spawn(move || {
             let mut reader = connected;
+            if verify_pipe_client_identity(&reader).is_err() {
+                return;
+            }
             while let Ok(env) = read_frame::<_, IpcEnvelope>(&mut reader) {
                 let is_shutdown = matches!(env.request, DaemonRequest::Shutdown);
                 let resp = core_ref.handle_envelope(env);
@@ -603,6 +607,10 @@ pub fn send_or_autostart_as(
             Err(e) => Err(e),
             Ok(resp) => Ok(resp),
         },
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to connect to daemon pipe {pipe}: {e}"),
+        )),
         Err(_) => {
             spawn_daemon_detached()?;
             let mut conn = connect_pipe_client(&pipe, 1500)?;
@@ -801,5 +809,14 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("server ready");
         srv_handle.join().expect("daemon exited cleanly on idle");
+    }
+
+    #[test]
+    fn daemon_pipe_rejects_duplicate_first_instance_with_permission_denied() {
+        let test_pipe = format!(r"\\.\pipe\axishd-acl-dup-{}", std::process::id());
+        let _first = create_pipe_server(&test_pipe, true).expect("first instance created");
+        let err = create_pipe_server(&test_pipe, true)
+            .expect_err("duplicate first instance must fail with access denied");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
