@@ -462,6 +462,7 @@ mod tests {
         RevertToSelf, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
     fn make_test_identity(user_sid: &str, integrity_level: u32) -> ProcessIdentity {
         ProcessIdentity {
@@ -470,6 +471,33 @@ mod tests {
             integrity_level,
             integrity_sid: format!("S-1-16-{integrity_level}"),
         }
+    }
+
+    /// Renders a security descriptor as SDDL, letting Windows pick its well-known aliases
+    /// (for example `LA` for the built-in Administrator account, RID 500).
+    unsafe fn sd_to_sddl(sd: PSECURITY_DESCRIPTOR, info: u32) -> String {
+        let mut raw_sddl: *mut u16 = ptr::null_mut();
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            info,
+            &mut raw_sddl,
+            ptr::null_mut(),
+        );
+        assert_ne!(
+            ok,
+            0,
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW failed: {}",
+            io::Error::last_os_error()
+        );
+        assert!(!raw_sddl.is_null());
+        let _sddl_guard = LocalAllocGuard(raw_sddl.cast::<c_void>());
+
+        let mut len = 0usize;
+        while *raw_sddl.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(raw_sddl, len))
     }
 
     fn query_pipe_sddl(pipe: &File) -> String {
@@ -489,29 +517,99 @@ mod tests {
             assert_eq!(status, 0, "GetSecurityInfo failed with error {status}");
             assert!(!sd.is_null());
             let _sd_guard = LocalAllocGuard(sd);
+            sd_to_sddl(sd, info)
+        }
+    }
 
-            let mut raw_sddl: *mut u16 = ptr::null_mut();
-            let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
-                SDDL_REVISION_1,
-                info,
-                &mut raw_sddl,
-                ptr::null_mut(),
-            );
+    /// The full-access allow ACE for `sid` exactly as Windows prints it in a DACL, so the
+    /// expectation survives alias substitution (a RID-500 user prints as `LA`, not `S-1-5-...-500`).
+    fn expected_full_access_ace(sid: &str) -> String {
+        let wide = to_wide_null(&format!("D:(A;;FA;;;{sid})"));
+        unsafe {
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
             assert_ne!(
-                ok,
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    ptr::null_mut(),
+                ),
                 0,
-                "ConvertSecurityDescriptorToStringSecurityDescriptorW failed: {}",
+                "failed to parse SDDL for SID {sid}: {}",
                 io::Error::last_os_error()
             );
-            assert!(!raw_sddl.is_null());
-            let _sddl_guard = LocalAllocGuard(raw_sddl.cast::<c_void>());
+            let _sd_guard = LocalAllocGuard(sd);
+            let sddl = sd_to_sddl(sd, DACL_SECURITY_INFORMATION);
+            sddl.strip_prefix("D:")
+                .unwrap_or_else(|| panic!("unexpected SDDL {sddl}"))
+                .to_string()
+        }
+    }
 
-            let mut len = 0usize;
-            while *raw_sddl.add(len) != 0 {
-                len += 1;
+    /// Has the pipe server impersonate its connected client, then tries to open the
+    /// resulting thread token. `Ok` means the server learned the client's identity.
+    fn impersonate_and_open_thread_token(server: &File) -> io::Result<()> {
+        unsafe {
+            if ImpersonateNamedPipeClient(server.as_raw_handle() as HANDLE) == 0 {
+                return Err(io::Error::last_os_error());
             }
-            String::from_utf16_lossy(std::slice::from_raw_parts(raw_sddl, len))
+            let mut token: HANDLE = ptr::null_mut();
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+            let err = io::Error::last_os_error();
+            RevertToSelf();
+            if opened == 0 {
+                return Err(err);
+            }
+            CloseHandle(token);
+            Ok(())
+        }
+    }
+
+    /// Connects with `connect`, lets the server read one probe byte and tries to impersonate.
+    fn impersonation_probe(
+        pipe_name: String,
+        connect: fn(&str) -> io::Result<File>,
+    ) -> io::Result<()> {
+        use std::io::{Read, Write};
+
+        let mut server = create_pipe_server(&pipe_name, true).expect("create pipe server");
+        let client_handle = std::thread::spawn(move || {
+            let mut conn = connect(&pipe_name).expect("client connected");
+            // The server must have read data before impersonation can be attempted.
+            conn.write_all(&[0x42]).expect("client wrote probe byte");
+            let _ = conn.flush();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+
+        wait_for_client(&server).expect("server accepted client");
+        verify_pipe_client_identity(&server).expect("same-user same-IL client accepted");
+        let mut probe = [0u8; 1];
+        server
+            .read_exact(&mut probe)
+            .expect("server read probe byte");
+        assert_eq!(probe[0], 0x42);
+
+        let result = impersonate_and_open_thread_token(&server);
+        client_handle.join().expect("client thread finished");
+        result
+    }
+
+    fn connect_with_default_impersonation(name: &str) -> io::Result<File> {
+        let wide = to_wide_null(name);
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(File::from_raw_handle(handle as _))
         }
     }
 
@@ -528,9 +626,10 @@ mod tests {
         );
         assert!(sddl.contains("SY)"), "expected SYSTEM ACE in SDDL: {sddl}");
         if !current.user_sid.eq_ignore_ascii_case("S-1-5-18") {
+            let user_ace = expected_full_access_ace(&current.user_sid);
             assert!(
-                sddl.contains(&current.user_sid),
-                "expected current user SID {} in SDDL: {sddl}",
+                sddl.contains(&user_ace),
+                "expected current user ACE {user_ace} (SID {}) in SDDL: {sddl}",
                 current.user_sid
             );
         }
@@ -548,51 +647,33 @@ mod tests {
 
     #[test]
     fn client_connect_uses_security_anonymous_and_blocks_impersonation() {
-        use std::io::{Read, Write};
-
         assert_eq!(
             CLIENT_PIPE_OPEN_FLAGS,
             SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS
         );
 
-        let pipe_name = format!(r"\\.\pipe\axish-anon-test-{}", std::process::id());
-        let mut server = create_pipe_server(&pipe_name, true).expect("create pipe server");
-        let pipe_for_client = pipe_name.clone();
+        // Control: a client using the default impersonation level is readable by the server,
+        // so a failure for the anonymous client below is caused by the SQOS flags.
+        let control = impersonation_probe(
+            format!(r"\\.\pipe\axish-imp-ctl-{}", std::process::id()),
+            connect_with_default_impersonation,
+        );
+        assert!(
+            control.is_ok(),
+            "default-level client should be impersonable: {control:?}"
+        );
 
-        let client_handle = std::thread::spawn(move || {
-            let mut conn = try_connect_pipe_once(&pipe_for_client, 500)
-                .expect("client connected with anonymous SQOS");
-            // Write 1 byte so the pipe server is past the ERROR_CANNOT_IMPERSONATE state
-            // and ImpersonateNamedPipeClient genuinely tests the SQOS impersonation level.
-            conn.write_all(&[0x42]).expect("client wrote probe byte");
-            let _ = conn.flush();
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            drop(conn);
-        });
-
-        wait_for_client(&server).expect("server accepted client");
-        verify_pipe_client_identity(&server).expect("same-user same-IL client accepted");
-        let mut probe = [0u8; 1];
-        server
-            .read_exact(&mut probe)
-            .expect("server read probe byte");
-        assert_eq!(probe[0], 0x42);
-
-        unsafe {
-            let impersonated = ImpersonateNamedPipeClient(server.as_raw_handle() as HANDLE);
-            if impersonated != 0 {
-                let _ = RevertToSelf();
-                panic!("server was unexpectedly allowed to impersonate anonymous pipe client");
-            }
-            let err = io::Error::last_os_error();
-            assert_eq!(
-                err.raw_os_error(),
-                Some(ERROR_CANT_OPEN_ANONYMOUS as i32),
-                "expected ERROR_CANT_OPEN_ANONYMOUS (1347), got {err:?}"
-            );
-        }
-
-        client_handle.join().expect("client thread finished");
+        // The production client path must not leak its identity to the server.
+        let anonymous = impersonation_probe(
+            format!(r"\\.\pipe\axish-anon-test-{}", std::process::id()),
+            |name| try_connect_pipe_once(name, 500),
+        );
+        let err = anonymous.expect_err("server read the identity of an anonymous pipe client");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(ERROR_CANT_OPEN_ANONYMOUS as i32),
+            "expected ERROR_CANT_OPEN_ANONYMOUS (1347), got {err:?}"
+        );
     }
 
     #[test]
