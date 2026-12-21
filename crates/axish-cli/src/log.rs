@@ -1,8 +1,9 @@
+use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
 use axish_builtins::LineMatcher;
-use axish_core::axi::read_log_range;
+use axish_core::axi::{read_log_range, visit_log_range};
 use axish_core::ipc::CallerInterface;
 
 /// Most matching lines returned for a `pattern` query across both CLI and MCP.
@@ -28,29 +29,29 @@ pub fn read_log_filtered(
         let matcher =
             LineMatcher::new(pattern, ignore_case).map_err(ReadLogError::InvalidPattern)?;
         let end = end.unwrap_or(usize::MAX);
-        let numbered = read_log_range(log_dir, run_id, start, end).map_err(ReadLogError::Io)?;
         let mut out = String::new();
         let mut hits = 0usize;
-        for line in numbered.lines() {
-            let content = line.split_once(": ").map_or(line, |(_, c)| c);
-            if matcher.is_match(content) {
+        visit_log_range(log_dir, run_id, start, end, |line_no, line| {
+            if matcher.is_match(line) {
                 hits += 1;
                 if hits <= MAX_PATTERN_MATCHES {
-                    out.push_str(line);
-                    out.push('\n');
+                    let _ = writeln!(out, "{line_no}: {line}");
                 }
             }
-        }
+        })
+        .map_err(ReadLogError::Io)?;
         if hits == 0 {
-            out = "(no matches)".to_string();
-        } else if hits > MAX_PATTERN_MATCHES {
+            return Ok("(no matches)".to_string());
+        }
+        if hits > MAX_PATTERN_MATCHES {
             let range_hint = match caller {
                 CallerInterface::Cli => "--lines",
                 CallerInterface::Mcp => "start_line",
             };
-            out.push_str(&format!(
-                "[AXI: {hits} matches, first {MAX_PATTERN_MATCHES} shown; narrow the pattern or use {range_hint}]\n"
-            ));
+            let _ = writeln!(
+                out,
+                "[AXI: {hits} matches, first {MAX_PATTERN_MATCHES} shown; narrow the pattern or use {range_hint}]"
+            );
         }
         return Ok(out);
     }
@@ -160,6 +161,105 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ReadLogError::InvalidPattern(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filtered_read_handles_edge_cases_line_endings_and_errors() {
+        let dir = std::env::temp_dir().join(format!("axish-logedge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Invalid pattern is validated before file I/O (even for missing file or invalid run_id)
+        let err = read_log_filtered(
+            &dir,
+            "../bad",
+            1,
+            None,
+            Some("[unclosed"),
+            false,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReadLogError::InvalidPattern(_)));
+
+        // Missing file returns Io(NotFound) even when end < start
+        let err = read_log_filtered(
+            &dir,
+            "missing",
+            5,
+            Some(2),
+            Some("error"),
+            false,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReadLogError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+
+        // Invalid run_id returns Io(InvalidInput)
+        let err = read_log_filtered(
+            &dir,
+            "../secret",
+            1,
+            None,
+            Some("error"),
+            false,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReadLogError::Io(e) if e.kind() == io::ErrorKind::InvalidInput));
+
+        // CRLF endings and final line without trailing newline
+        fs::write(
+            dir.join("crlf.log"),
+            "alpha: one\r\nbeta: two\r\ngamma: three",
+        )
+        .unwrap();
+
+        // start == 0 behaves like line 1
+        let from_zero = read_log_filtered(
+            &dir,
+            "crlf",
+            0,
+            Some(2),
+            Some("^(alpha|beta):"),
+            false,
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        assert_eq!(from_zero, "1: alpha: one\n2: beta: two\n");
+
+        // Final line without trailing newline matches end-of-line anchor `$`
+        let tail = read_log_filtered(
+            &dir,
+            "crlf",
+            1,
+            None,
+            Some("three$"),
+            false,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_eq!(tail, "3: gamma: three\n");
+
+        // end < start on existing file yields "(no matches)" for pattern queries
+        let inverted = read_log_filtered(
+            &dir,
+            "crlf",
+            3,
+            Some(1),
+            Some("alpha"),
+            false,
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        assert_eq!(inverted, "(no matches)");
+
+        // end < start without pattern yields empty string
+        let inverted_plain =
+            read_log_filtered(&dir, "crlf", 3, Some(1), None, false, CallerInterface::Cli).unwrap();
+        assert_eq!(inverted_plain, "");
 
         let _ = fs::remove_dir_all(&dir);
     }
