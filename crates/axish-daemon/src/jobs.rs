@@ -322,7 +322,10 @@ pub struct JobRegistry {
     /// Serializes id allocation within this daemon; `create_new` guards across processes.
     alloc: Mutex<()>,
     /// Per-job incremental byte-offset line index for `<id>.log`.
-    log_index: Mutex<HashMap<String, LogIndex>>,
+    ///
+    /// Sharded with per-job mutexes so scanning one job's log never blocks unrelated jobs
+    /// or garbage collection. Never nest the outer map lock with a per-job mutex.
+    log_index: Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>,
     #[cfg(test)]
     bytes_read: AtomicU64,
 }
@@ -392,6 +395,16 @@ impl JobRegistry {
                 self.remove_files(&rec.id);
             }
         }
+    }
+
+    fn log_index_for(&self, id: &str) -> Arc<Mutex<LogIndex>> {
+        let mut map = self.log_index.lock().unwrap();
+        if let Some(entry) = map.get(id) {
+            return Arc::clone(entry);
+        }
+        let entry = Arc::new(Mutex::new(LogIndex::new()));
+        map.insert(id.to_string(), Arc::clone(&entry));
+        entry
     }
 
     fn remove_files(&self, id: &str) {
@@ -538,11 +551,11 @@ impl JobRegistry {
 
     fn line_count(&self, id: &str) -> usize {
         let log_path = file(&self.dir, id, "log");
-        let mut map = self.log_index.lock().unwrap();
-        let idx = map.entry(id.to_string()).or_default();
+        let entry = self.log_index_for(id);
+        let mut idx = entry.lock().unwrap();
         let read = idx.advance(&log_path);
         let total = idx.total_lines();
-        drop(map);
+        drop(idx);
         self.record_bytes_read(read);
         total
     }
@@ -556,8 +569,8 @@ impl JobRegistry {
     ) -> Option<String> {
         let log_path = file(&self.dir, id, "log");
         let (span, index_read) = {
-            let mut map = self.log_index.lock().unwrap();
-            let idx = map.entry(id.to_string()).or_default();
+            let entry = self.log_index_for(id);
+            let mut idx = entry.lock().unwrap();
             let read = idx.advance(&log_path);
             let completed = idx.completed_lines();
             let total = idx.total_lines();
@@ -652,12 +665,12 @@ impl JobRegistry {
         // `>>> `) stay attached to the response lines written onto them.
         let log_path = file(&self.dir, &rec.id, "log");
         let (baseline_line, mut checked_lines, mut last_scanned_len) = {
-            let mut map = self.log_index.lock().unwrap();
-            let idx = map.entry(rec.id.clone()).or_default();
+            let entry = self.log_index_for(&rec.id);
+            let mut idx = entry.lock().unwrap();
             let read = idx.advance(&log_path);
             let completed = idx.completed_lines();
             let scanned = idx.scanned_len;
-            drop(map);
+            drop(idx);
             self.record_bytes_read(read);
             (completed, completed, scanned)
         };
@@ -732,11 +745,11 @@ impl JobRegistry {
 
     fn advance_scanned_len(&self, id: &str) -> u64 {
         let log_path = file(&self.dir, id, "log");
-        let mut map = self.log_index.lock().unwrap();
-        let idx = map.entry(id.to_string()).or_default();
+        let entry = self.log_index_for(id);
+        let mut idx = entry.lock().unwrap();
         let read = idx.advance(&log_path);
         let len = idx.scanned_len;
-        drop(map);
+        drop(idx);
         self.record_bytes_read(read);
         len
     }
@@ -827,8 +840,8 @@ impl JobRegistry {
         let rec = self.record(id)?;
         let log_path = file(&self.dir, id, "log");
         let (total, start, end, span, index_read) = {
-            let mut map = self.log_index.lock().unwrap();
-            let idx = map.entry(id.to_string()).or_default();
+            let entry = self.log_index_for(id);
+            let mut idx = entry.lock().unwrap();
             let read = idx.advance(&log_path);
             let total = idx.total_lines();
             let (start, end) = match since_line {
@@ -1598,6 +1611,60 @@ mod tests {
     }
 
     #[test]
+    fn per_job_log_index_mutex_does_not_block_other_jobs_or_gc() {
+        let dir = temp_job_dir("sharded");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        seed_job(&dir, "j1", b"job1 line1\njob1 line2\n");
+        let j2_body = b"job2 alpha\njob2 ready\njob2 omega\n";
+        seed_job(&dir, "j2", j2_body);
+
+        // Hold j1's per-job mutex across all operations on j2 and GC eviction.
+        let j1_entry = reg.log_index_for("j1");
+        let _j1_guard = j1_entry.lock().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let reg_bg = Arc::clone(&reg);
+        let handle = thread::spawn(move || {
+            assert_eq!(reg_bg.line_count("j2"), 3);
+            assert_eq!(reg_bg.advance_scanned_len("j2"), j2_body.len() as u64);
+
+            let matcher = LineMatcher::new("ready", false).unwrap();
+            let mut checked_lines = 0usize;
+            let mut last_scanned_len = 0u64;
+            let hit = reg_bg
+                .find_match_since("j2", &matcher, &mut checked_lines, &mut last_scanned_len)
+                .expect("should match line in j2 without blocking on j1");
+            assert_eq!(hit, "job2 ready");
+
+            let rendered = reg_bg
+                .render("j2", Some(0), MAX_OUTPUT_LINES, CallerInterface::Cli)
+                .unwrap();
+            assert_eq!(
+                render_body_lines(&rendered),
+                vec!["job2 alpha", "job2 ready", "job2 omega"]
+            );
+
+            assert!(reg_bg.log_index.lock().unwrap().contains_key("j2"));
+            reg_bg.remove_files("j2");
+            assert!(!reg_bg.log_index.lock().unwrap().contains_key("j2"));
+
+            // Removing j1 detaches its map entry without acquiring j1's held per-job mutex.
+            reg_bg.remove_files("j1");
+            assert!(!reg_bg.log_index.lock().unwrap().contains_key("j1"));
+
+            tx.send(()).unwrap();
+        });
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("operations on j2 or remove_files blocked while j1 mutex was held");
+        drop(_j1_guard);
+        handle.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "benchmark: run with cargo test -p axish-daemon --release -- --ignored --nocapture"]
     fn bench_16mib_log_baseline_vs_indexed() {
         let dir = temp_job_dir("bench16m");
@@ -1665,6 +1732,84 @@ mod tests {
              indexed render(40):    {indexed_render:?}\n  \
              baseline 20-tick poll: {base_poll_20:?}\n  \
              indexed  20-tick poll: {indexed_poll_20:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with cargo test -p axish-daemon --release -- --ignored --nocapture"]
+    fn bench_64mib_scan_does_not_stall_unrelated_job() {
+        use std::sync::Barrier;
+
+        let dir = temp_job_dir("bench64m_conc");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        let line =
+            b"\x1b[36m[info]\x1b[0m 2026-01-01T00:00:00Z worker=01 processed batch=42 status=ok\n";
+        let target_bytes = MAX_JOB_LOG_BYTES as usize;
+        let line_count = target_bytes / line.len();
+        let mut raw = Vec::with_capacity(line_count * line.len());
+        for _ in 0..line_count {
+            raw.extend_from_slice(line);
+        }
+        seed_job(&dir, "j1", &raw);
+        seed_job(&dir, "j2", b"small line 1\nsmall line 2\nsmall line 3\n");
+
+        // Warm j2 and measure uncontended latency.
+        assert_eq!(reg.line_count("j2"), 3);
+        let mut uncontended = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t = Instant::now();
+            assert_eq!(reg.line_count("j2"), 3);
+            uncontended.push(t.elapsed());
+        }
+        uncontended.sort_unstable();
+        let uncontended_p50 = uncontended[uncontended.len() / 2];
+
+        // Scan j1 (64 MiB cold) concurrently while polling j2 continuously.
+        let barrier = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let reg_small = Arc::clone(&reg);
+        let barrier_small = Arc::clone(&barrier);
+        let done_small = Arc::clone(&done);
+        let small_handle = thread::spawn(move || {
+            let mut samples = Vec::new();
+            barrier_small.wait();
+            while !done_small.load(Ordering::Relaxed) {
+                let t = Instant::now();
+                assert_eq!(reg_small.line_count("j2"), 3);
+                samples.push(t.elapsed());
+            }
+            samples
+        });
+
+        barrier.wait();
+        let t_scan = Instant::now();
+        let scanned_lines = reg.line_count("j1");
+        let scan_elapsed = t_scan.elapsed();
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(scanned_lines, line_count);
+
+        let mut concurrent = small_handle.join().unwrap();
+        concurrent.sort_unstable();
+        let count = concurrent.len();
+        let conc_p50 = concurrent.get(count / 2).copied().unwrap_or_default();
+        let conc_p99 = concurrent
+            .get((count * 99) / 100)
+            .copied()
+            .unwrap_or_default();
+        let conc_max = concurrent.last().copied().unwrap_or_default();
+
+        eprintln!(
+            "64 MiB concurrent scan benchmark ({line_count} lines):\n  \
+             j1 64 MiB cold scan:     {scan_elapsed:?}\n  \
+             j2 uncontended p50:      {uncontended_p50:?}\n  \
+             j2 concurrent samples:   {count}\n  \
+             j2 concurrent p50:       {conc_p50:?}\n  \
+             j2 concurrent p99:       {conc_p99:?}\n  \
+             j2 concurrent max:       {conc_max:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);
