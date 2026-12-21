@@ -1,6 +1,7 @@
 mod bench;
 mod cli;
 mod hook;
+mod log;
 mod mcp;
 
 use std::env;
@@ -13,8 +14,8 @@ use crate::cli::{CliAction, DaemonCmd, InstallCmd, JobCmd, LogCmd, ShimCmd};
 
 use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
-use axish_core::axi::{default_data_dir, format_axi_output, read_log_range, AxiPolicy};
-use axish_core::ipc::{pipe_name, DaemonRequest, DaemonResponse, BUILD_ID};
+use axish_core::axi::{default_data_dir, format_axi_output, AxiPolicy};
+use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_core::stats::TelemetryStats;
 use axish_daemon::{
     current_cwd_string, current_env_map, run_daemon_server, send_or_autostart, send_rpc_on_conn,
@@ -291,7 +292,7 @@ fn emit_raw_buffers(
         if raw_output {
             use std::io::Write;
             let _ = std::io::stdout().write_all(stdout);
-        } else if let Ok(f) = format_axi_output(stdout, &policy) {
+        } else if let Ok(f) = format_axi_output(stdout, &policy, CallerInterface::Cli) {
             print!("{}", f.text);
         }
     }
@@ -299,7 +300,7 @@ fn emit_raw_buffers(
         if raw_output {
             use std::io::Write;
             let _ = std::io::stderr().write_all(stderr);
-        } else if let Ok(f) = format_axi_output(stderr, &policy) {
+        } else if let Ok(f) = format_axi_output(stderr, &policy, CallerInterface::Cli) {
             eprint!("{}", f.text);
         }
     }
@@ -311,12 +312,29 @@ fn emit_raw_buffers(
 
 fn handle_log_cmd(cmd: LogCmd) -> ExitCode {
     let policy = AxiPolicy::default();
-    match read_log_range(&policy.log_dir, &cmd.run_id, cmd.start, cmd.end) {
+    match log::read_log_filtered(
+        &policy.log_dir,
+        &cmd.run_id,
+        cmd.start,
+        cmd.end,
+        cmd.pattern.as_deref(),
+        cmd.ignore_case,
+        CallerInterface::Cli,
+    ) {
         Ok(text) => {
-            print!("{text}");
+            if !text.is_empty() {
+                print!("{text}");
+                if !text.ends_with('\n') {
+                    println!();
+                }
+            }
             ExitCode::SUCCESS
         }
-        Err(e) => {
+        Err(log::ReadLogError::InvalidPattern(e)) => {
+            eprintln!("[AXI: invalid_pattern] {e}");
+            ExitCode::from(2)
+        }
+        Err(log::ReadLogError::Io(e)) => {
             eprintln!("[AXI: log_not_found] {}: {e}", cmd.run_id);
             ExitCode::from(1)
         }
@@ -326,9 +344,13 @@ fn handle_log_cmd(cmd: LogCmd) -> ExitCode {
 fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
     let req = match cmd {
         JobCmd::List => DaemonRequest::JobList,
-        JobCmd::Output { id, tail } => DaemonRequest::JobOutput {
+        JobCmd::Output {
             id,
-            since_line: None,
+            since_line,
+            tail,
+        } => DaemonRequest::JobOutput {
+            id,
+            since_line,
             tail,
         },
         JobCmd::Kill { id } => DaemonRequest::JobKill { id },

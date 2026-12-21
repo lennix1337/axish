@@ -21,7 +21,6 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
- "termcolor",
 ]
 
 [[package]]
@@ -32,7 +31,6 @@ dependencies = [
  "axish-core",
  "axish-daemon",
  "axish-win32",
- "serde",
  "serde_json",
 ]
 
@@ -57,7 +55,6 @@ dependencies = [
  "glob",
  "serde",
  "serde_json",
- "windows-sys",
 ]
 
 [[package]]

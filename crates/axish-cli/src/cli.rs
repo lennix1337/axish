@@ -108,7 +108,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "job",
         summary: "Manage background jobs",
-        usage: "axish job [list | output <id> [tail] | kill <id|all>]",
+        usage: "axish job [list | output <id> [--since-line <n>] [--tail <n>] | kill <id|all>]",
         args: &[
             ArgSpec {
                 name: "list",
@@ -116,19 +116,33 @@ pub const COMMANDS: &[CommandSpec] = &[
             },
             ArgSpec {
                 name: "output <id> [tail]",
-                description: "Read output for job <id>, optionally limited to last [tail] lines",
+                description: "Read output for job <id> (supports --since-line <n> and --tail <n>)",
             },
             ArgSpec {
                 name: "kill <id|all>",
                 description: "Terminate a background job or all running jobs",
             },
         ],
-        flags: &[HELP_FLAG],
+        flags: &[
+            FlagSpec {
+                short: None,
+                long: "--since-line",
+                value: Some("<n>"),
+                description: "Return job output lines strictly after line <n> (for job output)",
+            },
+            FlagSpec {
+                short: None,
+                long: "--tail",
+                value: Some("<n>"),
+                description: "Limit job output to the last <n> lines (for job output)",
+            },
+            HELP_FLAG,
+        ],
     },
     CommandSpec {
         name: "log",
         summary: "Read truncated spill logs by run ID",
-        usage: "axish log <run_id> [--lines <start>..<end>]",
+        usage: "axish log <run_id> [--lines <start>..<end>] [--pattern <regex>] [-i|--ignore-case]",
         args: &[ArgSpec {
             name: "<run_id>",
             description: "Spill log identifier emitted in truncated AXI output",
@@ -139,6 +153,18 @@ pub const COMMANDS: &[CommandSpec] = &[
                 long: "--lines",
                 value: Some("<start>..<end>"),
                 description: "1-based inclusive line range to display (default: 1..200)",
+            },
+            FlagSpec {
+                short: None,
+                long: "--pattern",
+                value: Some("<regex>"),
+                description: "Filter log lines matching a regex pattern",
+            },
+            FlagSpec {
+                short: Some("-i"),
+                long: "--ignore-case",
+                value: None,
+                description: "Case-insensitive matching for --pattern",
             },
             HELP_FLAG,
         ],
@@ -350,15 +376,23 @@ pub struct ShellInvocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobCmd {
     List,
-    Output { id: String, tail: Option<usize> },
-    Kill { id: String },
+    Output {
+        id: String,
+        since_line: Option<usize>,
+        tail: Option<usize>,
+    },
+    Kill {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogCmd {
     pub run_id: String,
     pub start: usize,
-    pub end: usize,
+    pub end: Option<usize>,
+    pub pattern: Option<String>,
+    pub ignore_case: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -537,18 +571,100 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                     "unknown flag '{id}' for 'job output'; expected: {usage}"
                 )));
             }
-            if args.len() > 3 {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{}' for 'job output'; expected: {usage}",
-                    args[3]
-                )));
-            }
-            let tail = match args.get(2) {
-                None => None,
-                Some(raw) => {
-                    let parsed = raw.parse::<usize>().map_err(|_| {
+            let mut since_line: Option<usize> = None;
+            let mut tail: Option<usize> = None;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if arg == "--since-line" {
+                    if since_line.is_some() {
+                        return Err(CliError::usage(format!(
+                            "duplicate '--since-line' flag; usage: {usage}"
+                        )));
+                    }
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(CliError::usage(format!(
+                            "missing value for '--since-line' (expected non-negative integer); usage: {usage}"
+                        )));
+                    };
+                    let n = val.parse::<usize>().map_err(|_| {
                         CliError::usage(format!(
-                            "invalid tail count '{raw}' (expected positive integer); usage: {usage}"
+                            "invalid --since-line value '{val}' (expected non-negative integer); usage: {usage}"
+                        ))
+                    })?;
+                    since_line = Some(n);
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--since-line=") {
+                    if since_line.is_some() {
+                        return Err(CliError::usage(format!(
+                            "duplicate '--since-line' flag; usage: {usage}"
+                        )));
+                    }
+                    let n = val.parse::<usize>().map_err(|_| {
+                        CliError::usage(format!(
+                            "invalid --since-line value '{val}' (expected non-negative integer); usage: {usage}"
+                        ))
+                    })?;
+                    since_line = Some(n);
+                    i += 1;
+                } else if let Some(val) = arg.strip_prefix("since_line=") {
+                    if since_line.is_some() {
+                        return Err(CliError::usage(format!(
+                            "duplicate 'since_line' argument; usage: {usage}"
+                        )));
+                    }
+                    let n = val.parse::<usize>().map_err(|_| {
+                        CliError::usage(format!(
+                            "invalid since_line value '{val}' (expected non-negative integer); usage: {usage}"
+                        ))
+                    })?;
+                    since_line = Some(n);
+                    i += 1;
+                } else if arg == "--tail" {
+                    if tail.is_some() {
+                        return Err(CliError::usage(format!(
+                            "duplicate '--tail' flag; usage: {usage}"
+                        )));
+                    }
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(CliError::usage(format!(
+                            "missing value for '--tail' (expected positive integer); usage: {usage}"
+                        )));
+                    };
+                    let n = val.parse::<usize>().map_err(|_| {
+                        CliError::usage(format!(
+                            "invalid --tail value '{val}' (expected positive integer); usage: {usage}"
+                        ))
+                    })?;
+                    if n == 0 {
+                        return Err(CliError::usage(format!(
+                            "invalid --tail value '0' (expected positive integer); usage: {usage}"
+                        )));
+                    }
+                    tail = Some(n);
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--tail=") {
+                    if tail.is_some() {
+                        return Err(CliError::usage(format!(
+                            "duplicate '--tail' flag; usage: {usage}"
+                        )));
+                    }
+                    let n = val.parse::<usize>().map_err(|_| {
+                        CliError::usage(format!(
+                            "invalid --tail value '{val}' (expected positive integer); usage: {usage}"
+                        ))
+                    })?;
+                    if n == 0 {
+                        return Err(CliError::usage(format!(
+                            "invalid --tail value '0' (expected positive integer); usage: {usage}"
+                        )));
+                    }
+                    tail = Some(n);
+                    i += 1;
+                } else if !arg.starts_with('-') && tail.is_none() {
+                    let parsed = arg.parse::<usize>().map_err(|_| {
+                        CliError::usage(format!(
+                            "invalid tail count '{arg}' (expected positive integer); usage: {usage}"
                         ))
                     })?;
                     if parsed == 0 {
@@ -556,11 +672,17 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                             "invalid tail count '0' (expected positive integer); usage: {usage}"
                         )));
                     }
-                    Some(parsed)
+                    tail = Some(parsed);
+                    i += 1;
+                } else {
+                    return Err(CliError::usage(format!(
+                        "unexpected argument '{arg}' for 'job output'; expected: {usage}"
+                    )));
                 }
-            };
+            }
             Ok(CliAction::Job(JobCmd::Output {
                 id: id.clone(),
+                since_line,
                 tail,
             }))
         }
@@ -616,6 +738,8 @@ fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
     let usage = subcommand_usage("log");
     let mut run_id: Option<String> = None;
     let mut lines: Option<(usize, usize)> = None;
+    let mut pattern: Option<String> = None;
+    let mut ignore_case = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -645,6 +769,36 @@ fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
             i += 1;
             continue;
         }
+        if arg == "--pattern" {
+            if pattern.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--pattern' flag; usage: {usage}"
+                )));
+            }
+            let Some(val) = args.get(i + 1) else {
+                return Err(CliError::usage(format!(
+                    "missing value for '--pattern' (expected <regex>); usage: {usage}"
+                )));
+            };
+            pattern = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--pattern=") {
+            if pattern.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--pattern' flag; usage: {usage}"
+                )));
+            }
+            pattern = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "-i" || arg == "--ignore-case" {
+            ignore_case = true;
+            i += 1;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(CliError::usage(format!(
                 "unknown flag '{arg}'; usage: {usage}"
@@ -663,8 +817,17 @@ fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
     let Some(run_id) = run_id else {
         return Err(CliError::usage(usage));
     };
-    let (start, end) = lines.unwrap_or((1, 200));
-    Ok(CliAction::Log(LogCmd { run_id, start, end }))
+    let (start, end) = match lines {
+        Some((s, e)) => (s, Some(e)),
+        None => (1, None),
+    };
+    Ok(CliAction::Log(LogCmd {
+        run_id,
+        start,
+        end,
+        pattern,
+        ignore_case,
+    }))
 }
 
 fn parse_stats_cmd(args: &[String]) -> Result<CliAction, CliError> {
@@ -978,38 +1141,62 @@ mod tests {
     }
 
     #[test]
-    fn log_parses_ranges_and_rejects_malformed_values() {
+    fn log_parses_ranges_pattern_ignore_case_and_rejects_malformed_values() {
         assert_eq!(
             parse(&s(&["log", "run-123"])),
             Ok(CliAction::Log(LogCmd {
                 run_id: "run-123".into(),
                 start: 1,
-                end: 200,
+                end: None,
+                pattern: None,
+                ignore_case: false,
             }))
         );
         assert_eq!(
-            parse(&s(&["log", "run-123", "--lines", "10..50"])),
+            parse(&s(&[
+                "log",
+                "run-123",
+                "--lines",
+                "10..50",
+                "--pattern",
+                "error",
+                "-i"
+            ])),
             Ok(CliAction::Log(LogCmd {
                 run_id: "run-123".into(),
                 start: 10,
-                end: 50,
+                end: Some(50),
+                pattern: Some("error".into()),
+                ignore_case: true,
             }))
         );
         assert_eq!(
-            parse(&s(&["log", "--lines=5..5", "run-123"])),
+            parse(&s(&[
+                "log",
+                "--pattern=WARN",
+                "--ignore-case",
+                "--lines=5..5",
+                "run-123"
+            ])),
             Ok(CliAction::Log(LogCmd {
                 run_id: "run-123".into(),
                 start: 5,
-                end: 5,
+                end: Some(5),
+                pattern: Some("WARN".into()),
+                ignore_case: true,
             }))
         );
 
         for bad in [
             s(&["log"]),
+            s(&["log", "--pattern", "err"]),
             s(&["log", "abc", "--lines", "bad"]),
+            s(&["log", "abc", "--lines", "1..abc"]),
             s(&["log", "abc", "--lines", "0..10"]),
             s(&["log", "abc", "--lines", "50..10"]),
             s(&["log", "abc", "--lines"]),
+            s(&["log", "abc", "--pattern"]),
+            s(&["log", "abc", "--pattern", "a", "--pattern", "b"]),
             s(&["log", "abc", "--unknown"]),
             s(&["log", "abc", "extra"]),
             s(&["log", "abc", "--lines", "1..5", "--lines", "6..10"]),
@@ -1037,7 +1224,48 @@ mod tests {
             parse(&s(&["job", "output", "j1", "25"])),
             Ok(CliAction::Job(JobCmd::Output {
                 id: "j1".into(),
+                since_line: None,
                 tail: Some(25),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "--since-line", "42"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: Some(42),
+                tail: None,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "--since-line=0"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: Some(0),
+                tail: None,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "since_line=15"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: Some(15),
+                tail: None,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "--tail", "25"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: None,
+                tail: Some(25),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "--since-line=10", "--tail=30"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: Some(10),
+                tail: Some(30),
             }))
         );
         assert_eq!(
@@ -1047,9 +1275,18 @@ mod tests {
         for bad in [
             s(&["job", "list", "extra"]),
             s(&["job", "output"]),
+            s(&["job", "output", "--since-line", "10"]),
             s(&["job", "output", "j1", "bad"]),
             s(&["job", "output", "j1", "0"]),
+            s(&["job", "output", "j1", "--since-line"]),
+            s(&["job", "output", "j1", "--since-line", "abc"]),
+            s(&["job", "output", "j1", "since_line=abc"]),
+            s(&["job", "output", "j1", "--tail"]),
+            s(&["job", "output", "j1", "--tail", "-1"]),
+            s(&["job", "output", "j1", "--tail", "0"]),
+            s(&["job", "output", "j1", "--unknown"]),
             s(&["job", "output", "j1", "5", "extra"]),
+            s(&["job", "output", "j1", "10", "20"]),
             s(&["job", "kill"]),
             s(&["job", "kill", "j1", "extra"]),
             s(&["job", "--unknown"]),

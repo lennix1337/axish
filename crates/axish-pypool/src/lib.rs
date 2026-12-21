@@ -123,7 +123,6 @@ pub struct PyExecResult {
     pub stderr: String,
     pub timed_out: bool,
     pub cancelled: bool,
-    pub duration_ms: u128,
 }
 
 #[derive(Clone)]
@@ -390,7 +389,6 @@ impl PythonPool {
                             stderr: String::new(),
                             timed_out: false,
                             cancelled: true,
-                            duration_ms: start.elapsed().as_millis(),
                         });
                     }
                 }
@@ -406,7 +404,6 @@ impl PythonPool {
                     stderr: parsed.stderr,
                     timed_out: false,
                     cancelled: false,
-                    duration_ms: start.elapsed().as_millis(),
                 })
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -417,7 +414,6 @@ impl PythonPool {
                     stderr: String::new(),
                     timed_out: true,
                     cancelled: false,
-                    duration_ms: start.elapsed().as_millis(),
                 })
             }
             _ => None,

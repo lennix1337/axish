@@ -12,6 +12,5 @@ axish-builtins = { path = "../axish-builtins" }
 axish-core = { path = "../axish-core" }
 axish-daemon = { path = "../axish-daemon" }
 axish-win32 = { path = "../axish-win32" }
-serde = { version = "1", features = ["derive"] }
 # preserve_order: rewriting ~/.claude/settings.json must keep the user's key order.
 serde_json = { version = "1", features = ["preserve_order"] }

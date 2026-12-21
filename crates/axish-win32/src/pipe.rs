@@ -12,7 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
@@ -59,12 +59,6 @@ pub fn wait_for_client(pipe: &File) -> io::Result<()> {
             return Ok(());
         }
         Err(err)
-    }
-}
-
-pub fn disconnect_client(pipe: &File) {
-    unsafe {
-        let _ = DisconnectNamedPipe(pipe.as_raw_handle() as _);
     }
 }
 

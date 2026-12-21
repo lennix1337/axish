@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -8,7 +8,7 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -124,7 +124,6 @@ pub struct ExecResult {
     pub timed_out: bool,
     /// True when the caller's cancel flag stopped the process tree before it exited.
     pub cancelled: bool,
-    pub duration_ms: u128,
 }
 
 /// Exit code reported for a process tree killed by cancellation (128 + SIGINT, as in POSIX shells).
@@ -217,6 +216,130 @@ pub struct SpawnedProcess {
     pub stderr: Option<File>,
 }
 
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+const RESOLVE_CACHE_MAX_ENTRIES: usize = 512;
+const POSITIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(1);
+
+struct SelfBinaryInfo {
+    exe: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    len: Option<u64>,
+}
+
+fn self_binary_info() -> &'static SelfBinaryInfo {
+    static INFO: OnceLock<SelfBinaryInfo> = OnceLock::new();
+    INFO.get_or_init(|| {
+        let exe = env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let dir = exe.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+        let len = exe
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len());
+        SelfBinaryInfo { exe, dir, len }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResolveCacheKey {
+    name_lower: String,
+    path_var: OsString,
+    pathext_var: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolveCacheEntry {
+    resolved: Option<PathBuf>,
+    cached_at: Instant,
+}
+
+struct ResolveCache {
+    entries: HashMap<ResolveCacheKey, ResolveCacheEntry>,
+    max_entries: usize,
+    positive_ttl: Duration,
+    negative_ttl: Duration,
+}
+
+impl ResolveCache {
+    fn new(max_entries: usize, positive_ttl: Duration, negative_ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            positive_ttl,
+            negative_ttl,
+        }
+    }
+
+    fn is_expired(&self, entry: &ResolveCacheEntry, now: Instant) -> bool {
+        let ttl = if entry.resolved.is_some() {
+            self.positive_ttl
+        } else {
+            self.negative_ttl
+        };
+        now.saturating_duration_since(entry.cached_at) >= ttl
+    }
+
+    fn get(&self, key: &ResolveCacheKey, now: Instant) -> Option<Option<PathBuf>> {
+        let entry = self.entries.get(key)?;
+        if self.is_expired(entry, now) {
+            return None;
+        }
+        Some(entry.resolved.clone())
+    }
+
+    fn insert(&mut self, key: ResolveCacheKey, resolved: Option<PathBuf>, now: Instant) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+            let positive_ttl = self.positive_ttl;
+            let negative_ttl = self.negative_ttl;
+            self.entries.retain(|_, entry| {
+                let ttl = if entry.resolved.is_some() {
+                    positive_ttl
+                } else {
+                    negative_ttl
+                };
+                now.saturating_duration_since(entry.cached_at) < ttl
+            });
+            if self.entries.len() >= self.max_entries {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            ResolveCacheEntry {
+                resolved,
+                cached_at: now,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &ResolveCacheKey) {
+        self.entries.remove(key);
+    }
+}
+
+fn resolve_cache() -> &'static RwLock<ResolveCache> {
+    static CACHE: OnceLock<RwLock<ResolveCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        RwLock::new(ResolveCache::new(
+            RESOLVE_CACHE_MAX_ENTRIES,
+            POSITIVE_CACHE_TTL,
+            NEGATIVE_CACHE_TTL,
+        ))
+    })
+}
+
 /// Resolves an executable on PATH while skipping any directory containing our own shim binary.
 pub fn resolve_real_binary(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH");
@@ -224,21 +347,21 @@ pub fn resolve_real_binary(name: &str) -> Option<PathBuf> {
 }
 
 pub fn resolve_real_binary_with_path(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    let self_exe = env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    let self_dir = self_exe
-        .as_ref()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let self_len = self_exe
-        .as_ref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len());
+    let pathext_var = env::var("PATHEXT").unwrap_or_else(|_| DEFAULT_PATHEXT.to_string());
+    resolve_real_binary_with_path_and_ext(name, path_var, &pathext_var)
+}
+
+fn resolve_real_binary_with_path_and_ext(
+    name: &str,
+    path_var: Option<&OsStr>,
+    pathext_var: &str,
+) -> Option<PathBuf> {
+    let self_info = self_binary_info();
 
     let candidate_path = Path::new(name);
     if candidate_path.components().count() > 1 {
         if let Ok(canon) = std::fs::canonicalize(candidate_path) {
-            if !is_self_binary(&canon, self_exe.as_ref(), self_len) {
+            if !is_self_binary(&canon, self_info.exe.as_ref(), self_info.len) {
                 return Some(candidate_path.to_path_buf());
             }
         }
@@ -246,19 +369,49 @@ pub fn resolve_real_binary_with_path(name: &str, path_var: Option<&OsStr>) -> Op
     }
 
     let path_var = path_var?;
-    let pathext_var = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-    let exts: Vec<String> = if candidate_path.extension().is_some() {
-        vec![String::new()]
+    let key = ResolveCacheKey {
+        name_lower: name.to_lowercase(),
+        path_var: path_var.to_os_string(),
+        pathext_var: pathext_var.to_string(),
+    };
+
+    let cached = {
+        let guard = resolve_cache().read().unwrap_or_else(|e| e.into_inner());
+        guard.get(&key, Instant::now())
+    };
+
+    if let Some(hit) = cached {
+        let path = hit?;
+        if path.is_file() {
+            return Some(path);
+        }
+        let mut guard = resolve_cache().write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&key);
+    }
+
+    let resolved = resolve_real_binary_uncached(name, path_var, pathext_var, self_info);
+    {
+        let mut guard = resolve_cache().write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, resolved.clone(), Instant::now());
+    }
+    resolved
+}
+
+fn resolve_real_binary_uncached(
+    name: &str,
+    path_var: &OsStr,
+    pathext_var: &str,
+    self_info: &SelfBinaryInfo,
+) -> Option<PathBuf> {
+    let candidate_path = Path::new(name);
+    let exts: Vec<&str> = if candidate_path.extension().is_some() {
+        vec![""]
     } else {
-        pathext_var
-            .split(';')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect()
+        pathext_var.split(';').filter(|s| !s.is_empty()).collect()
     };
 
     for dir in env::split_paths(path_var) {
-        if let Some(ref sd) = self_dir {
+        if let Some(ref sd) = self_info.dir {
             if let Ok(canon_dir) = std::fs::canonicalize(&dir) {
                 if &canon_dir == sd {
                     continue;
@@ -286,7 +439,7 @@ pub fn resolve_real_binary_with_path(name: &str, path_var: Option<&OsStr>) -> Op
                 // multi-call binaries behind symlinks (rustup's cargo.exe -> rustup.exe)
                 // dispatch on argv[0] and must not see the link target's name.
                 if let Ok(canon) = std::fs::canonicalize(&full) {
-                    if is_self_binary(&canon, self_exe.as_ref(), self_len) {
+                    if is_self_binary(&canon, self_info.exe.as_ref(), self_info.len) {
                         continue;
                     }
                 }
@@ -692,7 +845,6 @@ pub fn run_command_with_cancel(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<ExecResult> {
-    let start = Instant::now();
     let mut spawned = spawn_piped_in_job(
         program,
         args,
@@ -747,7 +899,6 @@ pub fn run_command_with_cancel(
         stderr,
         timed_out,
         cancelled,
-        duration_ms: start.elapsed().as_millis(),
     })
 }
 
@@ -872,5 +1023,295 @@ mod tests {
         assert!(out.contains("A1=\"a & b\""), "out: {out}");
         assert!(out.contains("A2=\"100% ok\""), "out: {out}");
         assert!(out.contains("A3=\"say \\\"hi\\\"\""), "out: {out}");
+    }
+
+    #[test]
+    fn evicts_deleted_cached_binary_and_resolves_fallback_or_none() {
+        let base = std::env::temp_dir().join(format!("axish-cache-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir1 = base.join("dir1");
+        let dir2 = base.join("dir2");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+
+        let first = dir1.join("cachetool.exe");
+        let fallback = dir2.join("cachetool.exe");
+        std::fs::write(&first, b"primary-binary").unwrap();
+        std::fs::write(&fallback, b"fallback-binary").unwrap();
+
+        let joined = env::join_paths([&dir1, &dir2]).unwrap();
+
+        let r1 = resolve_real_binary_with_path("cachetool", Some(&joined)).unwrap();
+        assert!(r1
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&first.to_string_lossy()));
+
+        // Cached hit returns the same binary.
+        let r2 = resolve_real_binary_with_path("cachetool", Some(&joined)).unwrap();
+        assert!(r2
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&first.to_string_lossy()));
+
+        // Deleting the cached file invalidates the entry and resolves the fallback binary.
+        std::fs::remove_file(&first).unwrap();
+        let r3 = resolve_real_binary_with_path("cachetool", Some(&joined)).unwrap();
+        assert!(r3
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&fallback.to_string_lossy()));
+
+        // Deleting the fallback binary invalidates again and returns None.
+        std::fs::remove_file(&fallback).unwrap();
+        let r4 = resolve_real_binary_with_path("cachetool", Some(&joined));
+        assert!(r4.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn isolates_cache_entries_across_different_paths_and_pathext() {
+        let base = std::env::temp_dir().join(format!("axish-cache-isolate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let tool_a_exe = dir_a.join("isotool.exe");
+        let tool_a_cmd = dir_a.join("isotool.cmd");
+        let tool_b_exe = dir_b.join("isotool.exe");
+        std::fs::write(&tool_a_exe, b"a-exe").unwrap();
+        std::fs::write(&tool_a_cmd, b"a-cmd").unwrap();
+        std::fs::write(&tool_b_exe, b"b-exe").unwrap();
+
+        let res_a = resolve_real_binary_with_path("isotool", Some(dir_a.as_os_str())).unwrap();
+        assert!(res_a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&tool_a_exe.to_string_lossy()));
+
+        let res_b = resolve_real_binary_with_path("isotool", Some(dir_b.as_os_str())).unwrap();
+        assert!(res_b
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&tool_b_exe.to_string_lossy()));
+
+        // Confirm dir_a entry was not polluted by dir_b lookup.
+        let res_a_again =
+            resolve_real_binary_with_path("isotool", Some(dir_a.as_os_str())).unwrap();
+        assert!(res_a_again
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&tool_a_exe.to_string_lossy()));
+
+        // Confirm PATHEXT isolation on the same PATH directory.
+        let res_cmd =
+            resolve_real_binary_with_path_and_ext("isotool", Some(dir_a.as_os_str()), ".CMD;.EXE")
+                .unwrap();
+        assert!(res_cmd
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&tool_a_cmd.to_string_lossy()));
+
+        let res_exe =
+            resolve_real_binary_with_path_and_ext("isotool", Some(dir_a.as_os_str()), ".EXE;.CMD")
+                .unwrap();
+        assert!(res_exe
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&tool_a_exe.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn skips_shim_marker_self_dir_and_self_copy_on_miss_and_refresh() {
+        let base = std::env::temp_dir().join(format!("axish-cache-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let marker_dir = base.join("marker");
+        let self_copy_dir = base.join("self_copy");
+        let real_dir1 = base.join("real1");
+        let real_dir2 = base.join("real2");
+        for d in [&marker_dir, &self_copy_dir, &real_dir1, &real_dir2] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // .axish-shim-dir marker directory
+        std::fs::write(marker_dir.join(".axish-shim-dir"), b"").unwrap();
+        std::fs::write(marker_dir.join("filtertool.exe"), b"shim-marker-binary").unwrap();
+
+        // Copy of our own executable
+        let self_exe = env::current_exe().unwrap();
+        std::fs::copy(&self_exe, self_copy_dir.join("filtertool.exe")).unwrap();
+
+        // Two real binaries so we can trigger a cache refresh
+        let real1 = real_dir1.join("filtertool.exe");
+        let real2 = real_dir2.join("filtertool.exe");
+        std::fs::write(&real1, b"real-binary-1").unwrap();
+        std::fs::write(&real2, b"real-binary-2").unwrap();
+
+        let self_dir = self_exe.parent().unwrap().to_path_buf();
+        let joined = env::join_paths([
+            &marker_dir,
+            &self_dir,
+            &self_copy_dir,
+            &real_dir1,
+            &real_dir2,
+        ])
+        .unwrap();
+
+        // Cache miss skips marker_dir, self_dir, and self_copy_dir.
+        let r1 = resolve_real_binary_with_path("filtertool", Some(&joined)).unwrap();
+        assert!(r1
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&real1.to_string_lossy()));
+
+        // Delete real1 to force cache eviction and refresh; filters must still hold.
+        std::fs::remove_file(&real1).unwrap();
+        let r2 = resolve_real_binary_with_path("filtertool", Some(&joined)).unwrap();
+        assert!(r2
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&real2.to_string_lossy()));
+
+        // Explicitly test skipping self_dir when resolving our own executable's filename.
+        let self_file_name = self_exe.file_name().unwrap().to_string_lossy().to_string();
+        let real_self_name1 = real_dir1.join(&self_file_name);
+        let real_self_name2 = real_dir2.join(&self_file_name);
+        std::fs::write(&real_self_name1, b"not-self-1").unwrap();
+        std::fs::write(&real_self_name2, b"not-self-2").unwrap();
+
+        let self_path = env::join_paths([&self_dir, &real_dir1, &real_dir2]).unwrap();
+        let s1 = resolve_real_binary_with_path(&self_file_name, Some(&self_path)).unwrap();
+        assert!(s1
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&real_self_name1.to_string_lossy()));
+
+        std::fs::remove_file(&real_self_name1).unwrap();
+        let s2 = resolve_real_binary_with_path(&self_file_name, Some(&self_path)).unwrap();
+        assert!(s2
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&real_self_name2.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_component_path_bypasses_cache_and_detects_deletion() {
+        let base = std::env::temp_dir().join(format!("axish-cache-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let bin = base.join("directtool.exe");
+        std::fs::write(&bin, b"direct-binary").unwrap();
+        let bin_str = bin.to_string_lossy().to_string();
+
+        assert_eq!(
+            resolve_real_binary_with_path(&bin_str, None),
+            Some(bin.clone())
+        );
+        std::fs::remove_file(&bin).unwrap();
+        assert_eq!(resolve_real_binary_with_path(&bin_str, None), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_respects_ttl_and_max_capacity_bounds() {
+        let mut cache = ResolveCache::new(2, Duration::from_secs(30), Duration::from_secs(1));
+        let t0 = Instant::now();
+        let k1 = ResolveCacheKey {
+            name_lower: "a".to_string(),
+            path_var: OsString::from("P1"),
+            pathext_var: DEFAULT_PATHEXT.to_string(),
+        };
+        let k2 = ResolveCacheKey {
+            name_lower: "b".to_string(),
+            path_var: OsString::from("P1"),
+            pathext_var: DEFAULT_PATHEXT.to_string(),
+        };
+        let k3 = ResolveCacheKey {
+            name_lower: "c".to_string(),
+            path_var: OsString::from("P1"),
+            pathext_var: DEFAULT_PATHEXT.to_string(),
+        };
+
+        cache.insert(k1.clone(), Some(PathBuf::from("a.exe")), t0);
+        cache.insert(k2.clone(), None, t0 + Duration::from_millis(10));
+
+        // Negative entry expires after 1s while positive entry remains valid.
+        assert_eq!(
+            cache.get(&k1, t0 + Duration::from_secs(2)),
+            Some(Some(PathBuf::from("a.exe")))
+        );
+        assert_eq!(cache.get(&k2, t0 + Duration::from_secs(2)), None);
+
+        // Positive entry expires after 30s.
+        assert_eq!(cache.get(&k1, t0 + Duration::from_secs(31)), None);
+
+        // Capacity bound evicts oldest live entry when full.
+        cache.insert(k1.clone(), Some(PathBuf::from("a.exe")), t0);
+        cache.insert(
+            k2.clone(),
+            Some(PathBuf::from("b.exe")),
+            t0 + Duration::from_millis(10),
+        );
+        cache.insert(
+            k3.clone(),
+            Some(PathBuf::from("c.exe")),
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get(&k1, t0 + Duration::from_millis(20)), None);
+        assert_eq!(
+            cache.get(&k2, t0 + Duration::from_millis(20)),
+            Some(Some(PathBuf::from("b.exe")))
+        );
+        assert_eq!(
+            cache.get(&k3, t0 + Duration::from_millis(20)),
+            Some(Some(PathBuf::from("c.exe")))
+        );
+    }
+
+    #[test]
+    fn cached_resolution_is_significantly_faster_than_uncached_scan() {
+        let base = std::env::temp_dir().join(format!("axish-cache-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut dirs = Vec::new();
+        for i in 0..40 {
+            let d = base.join(format!("dir_{i:02}"));
+            std::fs::create_dir_all(&d).unwrap();
+            dirs.push(d);
+        }
+        let target = dirs.last().unwrap().join("benchtool.exe");
+        std::fs::write(&target, b"bench-binary").unwrap();
+        let joined = env::join_paths(&dirs).unwrap();
+
+        let self_info = self_binary_info();
+        let iterations = 200;
+
+        let t_uncached = Instant::now();
+        for _ in 0..iterations {
+            let p = resolve_real_binary_uncached("benchtool", &joined, DEFAULT_PATHEXT, self_info)
+                .unwrap();
+            assert!(p
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&target.to_string_lossy()));
+        }
+        let uncached_elapsed = t_uncached.elapsed();
+
+        // Prime cache
+        let primed = resolve_real_binary_with_path("benchtool", Some(&joined)).unwrap();
+        assert!(primed
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target.to_string_lossy()));
+
+        let t_cached = Instant::now();
+        for _ in 0..iterations {
+            let p = resolve_real_binary_with_path("benchtool", Some(&joined)).unwrap();
+            assert!(p
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&target.to_string_lossy()));
+        }
+        let cached_elapsed = t_cached.elapsed();
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            cached_elapsed * 2 < uncached_elapsed,
+            "expected cached ({cached_elapsed:?}) to be >2x faster than uncached ({uncached_elapsed:?})"
+        );
     }
 }
