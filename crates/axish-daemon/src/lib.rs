@@ -80,14 +80,6 @@ impl DaemonCore {
         }
     }
 
-    pub fn build_id(&self) -> &str {
-        &self.build_id
-    }
-
-    pub fn policy(&self) -> &AxiPolicy {
-        &self.policy
-    }
-
     pub fn save_stats(&self) {
         let guard = self.stats.lock().unwrap();
         let _ = guard.save(&self.stats_path);
@@ -170,7 +162,6 @@ impl DaemonCore {
                     &out.stderr,
                     out.timed_out,
                     &out.route,
-                    out.fallback_used,
                     raw_output,
                     start.elapsed().as_millis() as u64,
                 );
@@ -223,7 +214,6 @@ impl DaemonCore {
                         &stderr,
                         false,
                         route,
-                        false,
                         raw_output,
                         start.elapsed().as_millis() as u64,
                     ),
@@ -242,7 +232,6 @@ impl DaemonCore {
                                 &r.stderr,
                                 r.timed_out,
                                 "fallback",
-                                true,
                                 raw_output,
                                 start.elapsed().as_millis() as u64,
                             ),
@@ -255,7 +244,6 @@ impl DaemonCore {
                                 route: "fallback".to_string(),
                                 duration_ms: start.elapsed().as_millis() as u64,
                                 bytes_saved: 0,
-                                fallback_to_external: true,
                                 build_id: self.build_id.clone(),
                             },
                         }
@@ -288,7 +276,6 @@ impl DaemonCore {
                                 res.stderr.as_bytes(),
                                 res.timed_out,
                                 "python-warm",
-                                false,
                                 raw_output,
                                 start.elapsed().as_millis() as u64,
                             );
@@ -310,7 +297,6 @@ impl DaemonCore {
                         &r.stderr,
                         r.timed_out,
                         "fallback",
-                        true,
                         raw_output,
                         start.elapsed().as_millis() as u64,
                     ),
@@ -323,7 +309,6 @@ impl DaemonCore {
                         route: "fallback".to_string(),
                         duration_ms: start.elapsed().as_millis() as u64,
                         bytes_saved: 0,
-                        fallback_to_external: true,
                         build_id: self.build_id.clone(),
                     },
                 }
@@ -358,7 +343,6 @@ impl DaemonCore {
         raw_err: &[u8],
         timed_out: bool,
         route: &str,
-        fallback_to_external: bool,
         raw_output: bool,
         duration_ms: u64,
     ) -> DaemonResponse {
@@ -419,7 +403,6 @@ impl DaemonCore {
             route: route.to_string(),
             duration_ms,
             bytes_saved,
-            fallback_to_external,
             build_id: self.build_id.clone(),
         }
     }

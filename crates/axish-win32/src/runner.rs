@@ -124,7 +124,6 @@ pub struct ExecResult {
     pub timed_out: bool,
     /// True when the caller's cancel flag stopped the process tree before it exited.
     pub cancelled: bool,
-    pub duration_ms: u128,
 }
 
 /// Exit code reported for a process tree killed by cancellation (128 + SIGINT, as in POSIX shells).
@@ -692,7 +691,6 @@ pub fn run_command_with_cancel(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<ExecResult> {
-    let start = Instant::now();
     let mut spawned = spawn_piped_in_job(
         program,
         args,
@@ -747,7 +745,6 @@ pub fn run_command_with_cancel(
         stderr,
         timed_out,
         cancelled,
-        duration_ms: start.elapsed().as_millis(),
     })
 }
 
