@@ -628,7 +628,7 @@ impl JobRegistry {
                 CallerInterface::Mcp => {
                     "restart with exec(command=..., background=true, interactive=true)"
                 }
-                CallerInterface::Cli => "restart the job with interactive=true",
+                CallerInterface::Cli => "restart with axish job start --interactive <command>",
             };
             return Err(format!(
                 "job {} is not interactive (stdin is NUL); {hint}",
@@ -807,8 +807,13 @@ impl JobRegistry {
         } else {
             rec.ended_ms.unwrap_or_else(now_ms)
         };
+        let interactive = if rec.interactive {
+            " · interactive"
+        } else {
+            ""
+        };
         format!(
-            "[AXI: job {} · {state} · pid {} · {:.1}s · {line_count} lines · {}]",
+            "[AXI: job {} · {state} · pid {} · {:.1}s · {line_count} lines{interactive} · {}]",
             rec.id,
             rec.pid,
             end.saturating_sub(rec.started_ms) as f64 / 1000.0,
@@ -1546,7 +1551,8 @@ mod tests {
         let dir = temp_job_dir("inputerr");
         let reg = JobRegistry::with_dir(dir.clone());
 
-        // Non-interactive job (even if exited) explains interactive=true.
+        // Non-interactive job (even if exited) explains interactive=true for MCP and
+        // `axish job start --interactive <command>` for CLI.
         seed_job(&dir, "j1", b"hello\n");
         let err = reg
             .input(
@@ -1561,13 +1567,53 @@ mod tests {
         assert!(err.contains("not interactive"), "{err}");
         assert!(err.contains("interactive=true"), "{err}");
 
-        // Interactive but exited job reports exited status.
+        let cli_err = reg
+            .input(
+                "j1",
+                Some("y\n"),
+                false,
+                None,
+                Duration::from_millis(100),
+                CallerInterface::Cli,
+            )
+            .unwrap_err();
+        assert!(cli_err.contains("not interactive"), "{cli_err}");
+        assert!(
+            cli_err.contains("axish job start --interactive <command>"),
+            "{cli_err}"
+        );
+        assert!(!cli_err.contains("interactive=true"), "{cli_err}");
+
+        // Interactive header token appears in list and output for interactive jobs only.
+        let non_inter_list = reg.list();
+        assert!(
+            !non_inter_list.contains("· interactive"),
+            "{non_inter_list}"
+        );
+        let non_inter_out = reg
+            .render("j1", None, DEFAULT_TAIL_LINES, CallerInterface::Cli)
+            .unwrap();
+        assert!(!non_inter_out.contains("· interactive"), "{non_inter_out}");
+
+        // Interactive but exited job reports exited status and shows `· interactive` in header.
         let mut exited_rec = read_record(&dir, "j1").unwrap();
         exited_rec.id = "j2".to_string();
         exited_rec.interactive = true;
         exited_rec.status = JobStatus::Exited;
         exited_rec.exit_code = Some(0);
         write_record(&dir, &exited_rec).unwrap();
+        let inter_list = reg.list();
+        assert!(
+            inter_list.contains("0 lines · interactive · "),
+            "{inter_list}"
+        );
+        let inter_out = reg
+            .render("j2", None, DEFAULT_TAIL_LINES, CallerInterface::Cli)
+            .unwrap();
+        assert!(
+            inter_out.contains("0 lines · interactive · "),
+            "{inter_out}"
+        );
         let err = reg
             .input(
                 "j2",

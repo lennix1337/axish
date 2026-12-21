@@ -110,11 +110,15 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "job",
         summary: "Manage background jobs",
-        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | kill <id|all>]",
+        usage: "axish job [list | start <command> [--interactive] [--wait-for <regex>] [--wait-ms <ms>] | output <id> [tail] [--since-line <n>] [--tail <n>] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | kill <id|all>]",
         args: &[
             ArgSpec {
                 name: "list",
                 description: "List background jobs (default when omitted)",
+            },
+            ArgSpec {
+                name: "start <command>",
+                description: "Start a background job (use --interactive for writable stdin, --wait-for <regex>, --wait-ms <ms>)",
             },
             ArgSpec {
                 name: "output <id> [tail]",
@@ -122,7 +126,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             },
             ArgSpec {
                 name: "input <id> [text]",
-                description: "Send text (or piped stdin) and optional --eof to an interactive job and wait for incremental output",
+                description: "Send positional [text] verbatim without a trailing newline (include \\n for Enter, or pipe stdin) and optional --eof to an interactive job",
             },
             ArgSpec {
                 name: "kill <id|all>",
@@ -448,6 +452,12 @@ pub struct ShellInvocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobCmd {
     List,
+    Start {
+        command: String,
+        interactive: bool,
+        wait_for: Option<String>,
+        wait_ms: Option<u64>,
+    },
     Output {
         id: String,
         since_line: Option<usize>,
@@ -691,6 +701,91 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                 )));
             }
             Ok(CliAction::Job(JobCmd::List))
+        }
+        Some("start") => {
+            let mut command: Option<String> = None;
+            let mut interactive = false;
+            let mut wait_for: Option<String> = None;
+            let mut wait_ms: Option<u64> = None;
+            let mut positional_only = false;
+            let mut i = 1;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if positional_only {
+                    if command.is_some() {
+                        return Err(CliError::usage(format!(
+                            "unexpected argument '{arg}' for 'job start'; expected: {usage}"
+                        )));
+                    }
+                    command = Some(arg.to_string());
+                    i += 1;
+                    continue;
+                }
+                if arg == "--" {
+                    positional_only = true;
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = match arg.split_once('=') {
+                    Some((f @ ("--wait-for" | "--wait-ms"), v)) => (f, Some(v)),
+                    _ => (arg, None),
+                };
+                match flag {
+                    "--interactive" => {
+                        interactive = true;
+                        i += 1;
+                    }
+                    "--wait-for" => {
+                        if wait_for.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--wait-for' flag; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--wait-for", usage)?;
+                        wait_for = Some(raw.to_string());
+                        i += step;
+                    }
+                    "--wait-ms" => {
+                        if wait_ms.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--wait-ms' flag; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--wait-ms", usage)?;
+                        wait_ms = Some(raw.parse::<u64>().map_err(|_| {
+                            CliError::usage(format!(
+                                "invalid --wait-ms value '{raw}' (expected non-negative integer); usage: {usage}"
+                            ))
+                        })?);
+                        i += step;
+                    }
+                    _ if !arg.starts_with('-') && command.is_none() => {
+                        command = Some(arg.to_string());
+                        i += 1;
+                    }
+                    _ => {
+                        return Err(CliError::usage(format!(
+                            "unexpected argument '{arg}' for 'job start'; expected: {usage}"
+                        )));
+                    }
+                }
+            }
+            let Some(command) = command else {
+                return Err(CliError::usage(format!(
+                    "missing <command> for 'job start'; expected: {usage}"
+                )));
+            };
+            if command.trim().is_empty() {
+                return Err(CliError::usage(format!(
+                    "empty <command> for 'job start'; expected: {usage}"
+                )));
+            }
+            Ok(CliAction::Job(JobCmd::Start {
+                command,
+                interactive,
+                wait_for,
+                wait_ms,
+            }))
         }
         Some("output") => {
             let Some(id) = args.get(1) else {
@@ -1415,6 +1510,7 @@ mod tests {
         }
         // Nested help forms also print subcommand help
         for argv in [
+            s(&["job", "start", "--help"]),
             s(&["job", "output", "--help"]),
             s(&["shim", "install", "-h"]),
             s(&["hook", "claude", "--help"]),
@@ -1423,6 +1519,16 @@ mod tests {
         ] {
             assert!(matches!(parse(&argv), Ok(CliAction::Help(_))));
         }
+
+        let Ok(CliAction::Help(job_help)) = parse(&s(&["job", "--help"])) else {
+            panic!("expected job help");
+        };
+        assert!(job_help.contains("start <command>"), "{job_help}");
+        assert!(job_help.contains("--interactive"), "{job_help}");
+        assert!(
+            job_help.contains("verbatim without a trailing newline"),
+            "{job_help}"
+        );
     }
 
     #[test]
@@ -1544,6 +1650,49 @@ mod tests {
             Ok(CliAction::Job(JobCmd::List))
         );
         assert_eq!(
+            parse(&s(&["job", "start", "python -u -i"])),
+            Ok(CliAction::Job(JobCmd::Start {
+                command: "python -u -i".into(),
+                interactive: false,
+                wait_for: None,
+                wait_ms: None,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "job",
+                "start",
+                "--interactive",
+                "python -u -i",
+                "--wait-for",
+                ">>>",
+                "--wait-ms=5000"
+            ])),
+            Ok(CliAction::Job(JobCmd::Start {
+                command: "python -u -i".into(),
+                interactive: true,
+                wait_for: Some(">>>".into()),
+                wait_ms: Some(5000),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "job",
+                "start",
+                "--wait-for=READY",
+                "--wait-ms",
+                "1200",
+                "--",
+                "-flag-command"
+            ])),
+            Ok(CliAction::Job(JobCmd::Start {
+                command: "-flag-command".into(),
+                interactive: false,
+                wait_for: Some("READY".into()),
+                wait_ms: Some(1200),
+            }))
+        );
+        assert_eq!(
             parse(&s(&["job", "output", "j1", "25"])),
             Ok(CliAction::Job(JobCmd::Output {
                 id: "j1".into(),
@@ -1629,6 +1778,16 @@ mod tests {
         );
         for bad in [
             s(&["job", "list", "extra"]),
+            s(&["job", "start"]),
+            s(&["job", "start", "--interactive"]),
+            s(&["job", "start", "   "]),
+            s(&["job", "start", "cmd1", "cmd2"]),
+            s(&["job", "start", "cmd", "--wait-for"]),
+            s(&["job", "start", "cmd", "--wait-for", "a", "--wait-for", "b"]),
+            s(&["job", "start", "cmd", "--wait-ms"]),
+            s(&["job", "start", "cmd", "--wait-ms", "nope"]),
+            s(&["job", "start", "cmd", "--wait-ms", "1", "--wait-ms", "2"]),
+            s(&["job", "start", "cmd", "--bogus"]),
             s(&["job", "output"]),
             s(&["job", "output", "j1", "bad"]),
             s(&["job", "output", "j1", "0"]),

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 /// MCP protocol revisions this server speaks, newest first.
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Default wait after a background start when `wait_for` is given.
-const DEFAULT_READY_WAIT_MS: u64 = 30_000;
+pub(crate) const DEFAULT_READY_WAIT_MS: u64 = 30_000;
 
 const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell for agents. \
 Use `exec` for commands (POSIX-lite or PowerShell) and `search` for code search. \
@@ -425,6 +425,31 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         return daemon_text_result(client.send(&req));
     }
 
+    let mut bg_only = Vec::new();
+    if bool_arg(args, "interactive") {
+        bg_only.push("interactive");
+    }
+    if args.get("wait_for").is_some_and(|v| !v.is_null()) {
+        bg_only.push("wait_for");
+    }
+    if args.get("wait_ms").is_some_and(|v| !v.is_null()) {
+        bg_only.push("wait_ms");
+    }
+    if bool_arg(args, "persist") {
+        bg_only.push("persist");
+    }
+    if !bg_only.is_empty() {
+        let verb = if bg_only.len() == 1 {
+            "requires"
+        } else {
+            "require"
+        };
+        return tool_error(&format!(
+            "{} {verb} background=true (set background=true to start a background job)",
+            bg_only.join(", ")
+        ));
+    }
+
     let resp = match client.send(&DaemonRequest::ExecShell {
         command: command.to_string(),
         cwd,
@@ -774,6 +799,49 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("eof=true"));
+    }
+
+    #[test]
+    fn exec_tool_rejects_background_only_flags_without_background_true() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+        for (case, args, expected_flag) in [
+            (
+                "interactive omitted background",
+                json!({"command": "python -u -i", "interactive": true}),
+                "interactive",
+            ),
+            (
+                "interactive false background",
+                json!({"command": "python -u -i", "background": false, "interactive": true}),
+                "interactive",
+            ),
+            (
+                "wait_for omitted background",
+                json!({"command": "python server.py", "wait_for": "READY"}),
+                "wait_for",
+            ),
+            (
+                "wait_ms omitted background",
+                json!({"command": "python server.py", "wait_ms": 5000}),
+                "wait_ms",
+            ),
+            (
+                "persist omitted background",
+                json!({"command": "python server.py", "persist": true}),
+                "persist",
+            ),
+            (
+                "multiple flags false background",
+                json!({"command": "python -u -i", "background": false, "interactive": true, "wait_for": ">>>", "wait_ms": 1000, "persist": true}),
+                "interactive, wait_for, wait_ms, persist",
+            ),
+        ] {
+            let res = exec_tool(&client, &args, "req-test");
+            assert_eq!(res["isError"], true, "{case}: {res}");
+            let msg = res["content"][0]["text"].as_str().unwrap_or_default();
+            assert!(msg.contains(expected_flag), "{case}: {msg}");
+            assert!(msg.contains("background=true"), "{case}: {msg}");
+        }
     }
 
     #[test]

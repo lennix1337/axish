@@ -25,7 +25,7 @@ use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse,
 use axish_core::stats::TelemetryStats;
 use axish_daemon::{
     current_cwd_string, current_env_map, run_daemon_server, send_or_autostart, send_rpc_on_conn,
-    shell, shutdown_pipe_daemon,
+    shell, shutdown_pipe_daemon, DEFAULT_JOB_WAIT_MS,
 };
 use axish_win32::pipe::try_connect_pipe_once;
 use axish_win32::runner::run_command;
@@ -368,6 +368,27 @@ fn handle_log_cmd(cmd: LogCmd) -> ExitCode {
 fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
     let req = match cmd {
         JobCmd::List => DaemonRequest::JobList,
+        JobCmd::Start {
+            command,
+            interactive,
+            wait_for,
+            wait_ms,
+        } => {
+            let default_wait = if wait_for.is_some() {
+                mcp::DEFAULT_READY_WAIT_MS
+            } else {
+                DEFAULT_JOB_WAIT_MS
+            };
+            DaemonRequest::JobStart {
+                command,
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                wait_for,
+                wait_ms: wait_ms.unwrap_or(default_wait),
+                owner_pid: None,
+                interactive,
+            }
+        }
         JobCmd::Output {
             id,
             since_line,

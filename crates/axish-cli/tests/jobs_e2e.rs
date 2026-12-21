@@ -641,3 +641,126 @@ fn interactive_job_rejects_non_interactive_and_cleans_up_on_session_end() {
     let listed = sb.cli(&["job", "list"]);
     assert!(listed.contains("j2 · killed (session ended)"), "{listed}");
 }
+
+#[test]
+fn cli_job_start_interactive_workflow_shows_header_token_and_cli_hints() {
+    let sb = Sandbox::new("clistart");
+
+    let start_out = sb
+        .command(&[
+            "job",
+            "start",
+            "--interactive",
+            "python -u -i",
+            "--wait-ms",
+            "1500",
+        ])
+        .output()
+        .expect("axish job start ran");
+    assert!(
+        start_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let started = String::from_utf8_lossy(&start_out.stdout);
+    assert!(started.contains("[AXI: job j1 · running ·"), "{started}");
+    assert!(started.contains("lines · interactive · "), "{started}");
+    assert!(started.contains("axish job input j1 <text>"), "{started}");
+
+    let listed = sb.cli(&["job", "list"]);
+    assert!(listed.contains("j1 · running ·"), "{listed}");
+    assert!(listed.contains("lines · interactive · "), "{listed}");
+
+    let output = sb.cli(&["job", "output", "j1"]);
+    assert!(output.contains("lines · interactive · "), "{output}");
+
+    let input_out = sb
+        .command(&[
+            "job",
+            "input",
+            "j1",
+            "print('cli_start_ok')\n",
+            "--wait-for",
+            "cli_start_ok",
+            "--wait-ms",
+            "5000",
+        ])
+        .output()
+        .expect("axish job input ran");
+    assert!(
+        input_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&input_out.stderr)
+    );
+    let input_stdout = String::from_utf8_lossy(&input_out.stdout);
+    assert!(input_stdout.contains("cli_start_ok"), "{input_stdout}");
+
+    let eof_out = sb
+        .command(&["job", "input", "j1", "--eof", "--wait-ms", "5000"])
+        .output()
+        .expect("axish job input --eof ran");
+    assert!(
+        eof_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&eof_out.stderr)
+    );
+    let eof_stdout = String::from_utf8_lossy(&eof_out.stdout);
+    assert!(eof_stdout.contains("· exited 0 ·"), "{eof_stdout}");
+
+    // Non-interactive job omits `· interactive` and rejects `job input` with CLI guidance.
+    let non_inter = sb
+        .command(&["job", "start", "ping -n 60 127.0.0.1"])
+        .output()
+        .expect("axish job start non-interactive ran");
+    assert!(
+        non_inter.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&non_inter.stderr)
+    );
+    let non_inter_stdout = String::from_utf8_lossy(&non_inter.stdout);
+    assert!(
+        non_inter_stdout.contains("[AXI: job j2 · running ·"),
+        "{non_inter_stdout}"
+    );
+    assert!(
+        !non_inter_stdout.contains("· interactive"),
+        "{non_inter_stdout}"
+    );
+
+    let j2_out = sb.cli(&["job", "output", "j2"]);
+    assert!(!j2_out.contains("· interactive"), "{j2_out}");
+
+    let rejected = sb
+        .command(&["job", "input", "j2", "x"])
+        .output()
+        .expect("axish job input on non-interactive ran");
+    assert!(!rejected.status.success());
+    let rejected_stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        rejected_stderr.contains("axish job start --interactive"),
+        "{rejected_stderr}"
+    );
+
+    let killed = sb.cli(&["job", "kill", "j2"]);
+    assert!(killed.contains("· killed ·"), "{killed}");
+}
+
+#[test]
+fn mcp_exec_rejects_background_only_flags_without_background_true() {
+    let sb = Sandbox::new("mcpbg");
+    let mut mcp = sb.mcp();
+    for args in [
+        json!({"command": "python -u -i", "interactive": true}),
+        json!({"command": "python -u -i", "background": false, "interactive": true}),
+        json!({"command": "ping -n 60 127.0.0.1", "wait_for": "Reply"}),
+        json!({"command": "ping -n 60 127.0.0.1", "wait_ms": 1500}),
+        json!({"command": "ping -n 60 127.0.0.1", "persist": true}),
+    ] {
+        let (msg, is_err) = mcp.call("exec", args.clone());
+        assert!(is_err, "{args}: {msg}");
+        assert!(msg.contains("background=true"), "{args}: {msg}");
+    }
+    let (listed, is_err) = mcp.call("job", json!({"action": "list"}));
+    assert!(!is_err, "{listed}");
+    assert!(listed.contains("(no background jobs)"), "{listed}");
+}
