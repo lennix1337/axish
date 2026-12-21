@@ -621,6 +621,20 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                         tail = Some(parse_tail(raw, usage)?);
                         i += step;
                     }
+                    _ if arg.starts_with("since_line=") => {
+                        if since_line.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--since-line' flag; usage: {usage}"
+                            )));
+                        }
+                        let raw = &arg["since_line=".len()..];
+                        since_line = Some(raw.parse::<usize>().map_err(|_| {
+                            CliError::usage(format!(
+                                "invalid since_line value '{raw}'; usage: {usage}"
+                            ))
+                        })?);
+                        i += 1;
+                    }
                     _ if !arg.starts_with('-') && tail.is_none() => {
                         tail = Some(parse_tail(arg, usage)?);
                         i += 1;
