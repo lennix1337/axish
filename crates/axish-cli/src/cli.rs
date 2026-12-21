@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::mcp_setup::McpTarget;
+
 /// Declarative metadata for a CLI flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlagSpec {
@@ -179,12 +181,18 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "install",
         summary: "Install axish binary and optional integrations",
-        usage: "axish install [target_dir] [--hooks] [--shims] [--all]",
+        usage: "axish install [target_dir] [--mcp[=<clients>]] [--hooks] [--shims] [--all] [--dry-run]",
         args: &[ArgSpec {
             name: "[target_dir]",
             description: "Destination directory (default: %LOCALAPPDATA%\\axish\\bin)",
         }],
         flags: &[
+            FlagSpec {
+                short: None,
+                long: "--mcp",
+                value: Some("[=<clients>]"),
+                description: "Register MCP server (auto-detect clients, or claude,codex,gemini,antigravity,all)",
+            },
             FlagSpec {
                 short: None,
                 long: "--hooks",
@@ -201,7 +209,61 @@ pub const COMMANDS: &[CommandSpec] = &[
                 short: None,
                 long: "--all",
                 value: None,
-                description: "Install binary, Claude Code hook, and PATH shims",
+                description: "Install binary, MCP configs, Claude Code hook, and PATH shims",
+            },
+            FlagSpec {
+                short: None,
+                long: "--dry-run",
+                value: None,
+                description: "Preview planned changes without modifying files",
+            },
+            HELP_FLAG,
+        ],
+    },
+    CommandSpec {
+        name: "uninstall",
+        summary: "Remove axish MCP entries, hooks, shims, or binary",
+        usage: "axish uninstall [target_dir] [--mcp[=<clients>]] [--hooks] [--shims] [--binary] [--all] [--dry-run]",
+        args: &[ArgSpec {
+            name: "[target_dir]",
+            description: "Installed binary directory (default: %LOCALAPPDATA%\\axish\\bin)",
+        }],
+        flags: &[
+            FlagSpec {
+                short: None,
+                long: "--mcp",
+                value: Some("[=<clients>]"),
+                description: "Remove axish MCP server entries (all clients, or comma-separated subset)",
+            },
+            FlagSpec {
+                short: None,
+                long: "--hooks",
+                value: None,
+                description: "Remove Claude Code PreToolUse Bash hook",
+            },
+            FlagSpec {
+                short: None,
+                long: "--shims",
+                value: None,
+                description: "Remove rg/python PATH shims",
+            },
+            FlagSpec {
+                short: None,
+                long: "--binary",
+                value: None,
+                description: "Stop axishd and remove installed axish.exe binary",
+            },
+            FlagSpec {
+                short: None,
+                long: "--all",
+                value: None,
+                description: "Remove MCP entries, hooks, shims, and installed binary",
+            },
+            FlagSpec {
+                short: None,
+                long: "--dry-run",
+                value: None,
+                description: "Preview planned removals without modifying files",
             },
             HELP_FLAG,
         ],
@@ -395,8 +457,20 @@ pub struct LogCmd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallCmd {
     pub target_dir: Option<PathBuf>,
+    pub mcp: Option<McpTarget>,
     pub with_hooks: bool,
     pub with_shims: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallCmd {
+    pub target_dir: Option<PathBuf>,
+    pub mcp: Option<McpTarget>,
+    pub remove_hooks: bool,
+    pub remove_shims: bool,
+    pub remove_binary: bool,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,6 +504,7 @@ pub enum CliAction {
     Stats,
     Bench { runs: usize },
     Install(InstallCmd),
+    Uninstall(UninstallCmd),
     Shim(ShimCmd),
     Hook(HookCmd),
     Daemon(DaemonCmd),
@@ -518,6 +593,7 @@ pub fn parse(args: &[String]) -> Result<CliAction, CliError> {
         "stats" => parse_stats_cmd(&args[1..]),
         "bench" => parse_bench_cmd(&args[1..]),
         "install" => parse_install_cmd(&args[1..]),
+        "uninstall" => parse_uninstall_cmd(&args[1..]),
         "shim" => parse_shim_cmd(&args[1..]),
         "hook" => parse_hook_cmd(&args[1..]),
         "daemon" => parse_daemon_cmd(&args[1..]),
@@ -927,18 +1003,43 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
         return Ok(subcommand_help("install"));
     }
     let usage = subcommand_usage("install");
+    let mut explicit_mcp: Option<McpTarget> = None;
     let mut with_hooks = false;
     let mut with_shims = false;
+    let mut with_all = false;
+    let mut dry_run = false;
     let mut target_dir: Option<PathBuf> = None;
 
     for arg in args {
+        if arg == "--mcp" {
+            if explicit_mcp.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--mcp' flag; usage: {usage}"
+                )));
+            }
+            explicit_mcp = Some(McpTarget::Auto);
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--mcp=") {
+            if explicit_mcp.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--mcp' flag; usage: {usage}"
+                )));
+            }
+            let target = McpTarget::parse_clients(raw)
+                .map_err(|e| CliError::usage(format!("{e}; usage: {usage}")))?;
+            explicit_mcp = Some(target);
+            continue;
+        }
         match arg.as_str() {
             "--hooks" => with_hooks = true,
             "--shims" => with_shims = true,
             "--all" => {
+                with_all = true;
                 with_hooks = true;
                 with_shims = true;
             }
+            "--dry-run" => dry_run = true,
             s if s.starts_with('-') => {
                 return Err(CliError::usage(format!(
                     "unknown flag '{s}'; usage: {usage}"
@@ -953,10 +1054,100 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
         }
     }
 
+    let mcp = explicit_mcp.or(if with_all {
+        Some(McpTarget::Auto)
+    } else {
+        None
+    });
+
     Ok(CliAction::Install(InstallCmd {
         target_dir,
+        mcp,
         with_hooks,
         with_shims,
+        dry_run,
+    }))
+}
+
+fn parse_uninstall_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("uninstall"));
+    }
+    let usage = subcommand_usage("uninstall");
+    let mut explicit_mcp: Option<McpTarget> = None;
+    let mut remove_hooks = false;
+    let mut remove_shims = false;
+    let mut remove_binary = false;
+    let mut remove_all = false;
+    let mut dry_run = false;
+    let mut target_dir: Option<PathBuf> = None;
+
+    for arg in args {
+        if arg == "--mcp" {
+            if explicit_mcp.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--mcp' flag; usage: {usage}"
+                )));
+            }
+            explicit_mcp = Some(McpTarget::All);
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--mcp=") {
+            if explicit_mcp.is_some() {
+                return Err(CliError::usage(format!(
+                    "duplicate '--mcp' flag; usage: {usage}"
+                )));
+            }
+            let target = McpTarget::parse_clients(raw)
+                .map_err(|e| CliError::usage(format!("{e}; usage: {usage}")))?;
+            explicit_mcp = Some(target);
+            continue;
+        }
+        match arg.as_str() {
+            "--hooks" => remove_hooks = true,
+            "--shims" => remove_shims = true,
+            "--binary" => remove_binary = true,
+            "--all" => {
+                remove_all = true;
+                remove_hooks = true;
+                remove_shims = true;
+                remove_binary = true;
+            }
+            "--dry-run" => dry_run = true,
+            s if s.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{s}'; usage: {usage}"
+                )));
+            }
+            s if target_dir.is_none() => target_dir = Some(PathBuf::from(s)),
+            s => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{s}'; usage: {usage}"
+                )));
+            }
+        }
+    }
+
+    let any_scope =
+        explicit_mcp.is_some() || remove_hooks || remove_shims || remove_binary || remove_all;
+    let mcp = if !any_scope {
+        remove_hooks = true;
+        Some(McpTarget::All)
+    } else {
+        explicit_mcp.or(if remove_all {
+            Some(McpTarget::All)
+        } else {
+            None
+        })
+    };
+
+    Ok(CliAction::Uninstall(UninstallCmd {
+        target_dir,
+        mcp,
+        remove_hooks,
+        remove_shims,
+        remove_binary,
+        dry_run,
     }))
 }
 
@@ -1128,7 +1319,15 @@ mod tests {
     #[test]
     fn every_public_subcommand_supports_help_forms() {
         let expected = [
-            "job", "log", "stats", "bench", "install", "shim", "hook", "daemon",
+            "job",
+            "log",
+            "stats",
+            "bench",
+            "install",
+            "uninstall",
+            "shim",
+            "hook",
+            "daemon",
         ];
         assert_eq!(COMMANDS.len(), expected.len());
         for name in expected {
@@ -1439,13 +1638,94 @@ mod tests {
             parse(&s(&["install", "--all", "/tmp/bin"])),
             Ok(CliAction::Install(InstallCmd {
                 target_dir: Some(PathBuf::from("/tmp/bin")),
+                mcp: Some(McpTarget::Auto),
                 with_hooks: true,
                 with_shims: true,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--mcp", "--dry-run"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::Auto),
+                with_hooks: false,
+                with_shims: false,
+                dry_run: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--mcp=claude,codex", "--dry-run"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::Clients(vec![
+                    crate::mcp_setup::McpClient::Claude,
+                    crate::mcp_setup::McpClient::Codex,
+                ])),
+                with_hooks: false,
+                with_shims: false,
+                dry_run: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--mcp=all"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::All),
+                with_hooks: false,
+                with_shims: false,
+                dry_run: false,
             }))
         );
         for bad in [
             s(&["install", "--unknown"]),
             s(&["install", "dir1", "dir2"]),
+            s(&["install", "--mcp="]),
+            s(&["install", "--mcp=bogus"]),
+            s(&["install", "--mcp", "--mcp=claude"]),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+
+        // Uninstall defaults to MCP + hooks when no scope flag is passed
+        assert_eq!(
+            parse(&s(&["uninstall"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::All),
+                remove_hooks: true,
+                remove_shims: false,
+                remove_binary: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["uninstall", "--all", "--dry-run"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::All),
+                remove_hooks: true,
+                remove_shims: true,
+                remove_binary: true,
+                dry_run: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["uninstall", "--binary", "/tmp/bin"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: Some(PathBuf::from("/tmp/bin")),
+                mcp: None,
+                remove_hooks: false,
+                remove_shims: false,
+                remove_binary: true,
+                dry_run: false,
+            }))
+        );
+        for bad in [
+            s(&["uninstall", "--unknown"]),
+            s(&["uninstall", "--mcp=nope"]),
+            s(&["uninstall", "--mcp", "--mcp=claude"]),
+            s(&["uninstall", "dir1", "dir2"]),
         ] {
             assert!(parse(&bad).is_err(), "expected error for {bad:?}");
         }
