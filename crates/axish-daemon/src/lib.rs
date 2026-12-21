@@ -7,14 +7,18 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
-    cleanup_spill_logs, format_axi_output, format_rg_axi_output, AxiPolicy, DEFAULT_SPILL_MAX_AGE,
-    DEFAULT_SPILL_MAX_BYTES,
+    cleanup_spill_logs, default_data_dir, format_axi_output, format_rg_axi_output, AxiPolicy,
+    DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
+};
+use axish_core::config::{
+    format_blocked_command_error, ConfigSnapshot, DaemonDiagnostics, PyPoolDiagnostics,
+    RuntimeConfig,
 };
 use axish_core::ipc::{
     pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
@@ -25,14 +29,19 @@ use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
 };
-use axish_win32::runner::{run_command, spawn_detached_no_inherit};
+use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
 use jobs::JobRegistry;
-use shell::CancelFlag;
+use shell::{CancelFlag, BLOCKED_EXIT_CODE};
 
 pub struct DaemonCore {
     build_id: String,
+    config_path: PathBuf,
+    config: RwLock<RuntimeConfig>,
+    idle_secs_override: AtomicBool,
+    log_dir: PathBuf,
     pypool: Option<PythonPool>,
-    policy: AxiPolicy,
+    pypool_error: Option<String>,
+    detected_shells: BTreeMap<String, Option<String>>,
     stats_path: PathBuf,
     stats: Mutex<TelemetryStats>,
     last_activity: Mutex<Instant>,
@@ -42,6 +51,19 @@ pub struct DaemonCore {
     /// different connections), so it inserts a raised flag that the command then picks up.
     inflight: Mutex<HashMap<String, (CancelFlag, Instant)>>,
     jobs: JobRegistry,
+}
+
+/// Binaries probed at daemon startup for live diagnostics.
+const PROBED_BINARIES: &[&str] = &["pwsh", "powershell", "python", "rg"];
+
+fn probe_shells() -> BTreeMap<String, Option<String>> {
+    PROBED_BINARIES
+        .iter()
+        .map(|&name| {
+            let found = resolve_real_binary(name).map(|p| p.to_string_lossy().into_owned());
+            (name.to_string(), found)
+        })
+        .collect()
 }
 
 /// How long a `Cancel` for a not-yet-started command stays armed.
@@ -56,21 +78,42 @@ impl DaemonCore {
     }
 
     pub fn with_build_id(build_id: String) -> Self {
+        Self::with_config_and_log_dir(
+            build_id,
+            RuntimeConfig::default_path(),
+            default_data_dir().join("logs"),
+        )
+    }
+
+    pub fn with_config_and_log_dir(
+        build_id: String,
+        config_path: PathBuf,
+        log_dir: PathBuf,
+    ) -> Self {
         let stats_path = TelemetryStats::default_path();
         let stats = TelemetryStats::load(&stats_path);
-        let policy = AxiPolicy::default();
-        let pypool = PythonPool::with_default_size().ok();
+        let config = RuntimeConfig::load_with_env(&config_path);
+        let (pypool, pypool_error) = match PythonPool::with_default_size() {
+            Ok(pool) => (Some(pool), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        let detected_shells = probe_shells();
 
         // One-time async spill log GC on daemon startup
-        let log_dir = policy.log_dir.clone();
+        let gc_log_dir = log_dir.clone();
         thread::spawn(move || {
-            let _ = cleanup_spill_logs(&log_dir, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES);
+            let _ = cleanup_spill_logs(&gc_log_dir, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES);
         });
 
         Self {
             build_id,
+            config_path,
+            config: RwLock::new(config),
+            idle_secs_override: AtomicBool::new(false),
+            log_dir,
             pypool,
-            policy,
+            pypool_error,
+            detected_shells,
             stats_path,
             stats: Mutex::new(stats),
             last_activity: Mutex::new(Instant::now()),
@@ -78,6 +121,43 @@ impl DaemonCore {
             shutdown: AtomicBool::new(false),
             inflight: Mutex::new(HashMap::new()),
             jobs: JobRegistry::new(),
+        }
+    }
+
+    pub fn active_policy(&self) -> AxiPolicy {
+        self.config
+            .read()
+            .unwrap()
+            .to_axi_policy_with_log_dir(self.log_dir.clone())
+    }
+
+    pub fn diagnostics(&self) -> DaemonDiagnostics {
+        let pypool = match &self.pypool {
+            Some(pool) => PyPoolDiagnostics {
+                status: "ready".to_string(),
+                warm_workers: pool.total_warm_count(),
+                error: None,
+            },
+            None => PyPoolDiagnostics {
+                status: "error".to_string(),
+                warm_workers: 0,
+                error: self.pypool_error.clone(),
+            },
+        };
+        DaemonDiagnostics {
+            build_id: self.build_id.clone(),
+            config_path: self.config_path.display().to_string(),
+            pypool,
+            active_jobs: self.jobs.live_count(),
+            shells: self.detected_shells.clone(),
+        }
+    }
+
+    fn effective_idle_timeout(&self, initial: Duration) -> Duration {
+        if self.idle_secs_override.load(Ordering::SeqCst) {
+            Duration::from_secs(self.config.read().unwrap().idle_secs)
+        } else {
+            initial
         }
     }
 
@@ -125,6 +205,65 @@ impl DaemonCore {
                 let json = serde_json::to_string_pretty(&s).unwrap_or_default();
                 DaemonResponse::ok_msg("stats", json)
             }
+            DaemonRequest::GetConfig => {
+                let config = self.config.read().unwrap().clone();
+                let snapshot = ConfigSnapshot {
+                    config_path: self.config_path.display().to_string(),
+                    config,
+                    diagnostics: self.diagnostics(),
+                };
+                let json = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
+                DaemonResponse::ok_msg("config", json)
+            }
+            DaemonRequest::SetConfig { key, value } => {
+                let mut guard = self.config.write().unwrap();
+                let mut candidate = guard.clone();
+                if let Err(err) = candidate.set_key(&key, &value, caller) {
+                    return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
+                }
+                if let Err(err) = candidate.save(&self.config_path) {
+                    return DaemonResponse::error_msg(
+                        "config",
+                        format!(
+                            "[AXI: config_save_error] {}: {err}\n",
+                            self.config_path.display()
+                        ),
+                    );
+                }
+                if key == "idle_secs" {
+                    self.idle_secs_override.store(true, Ordering::SeqCst);
+                }
+                *guard = candidate;
+                let json = serde_json::to_string_pretty(&*guard).unwrap_or_default();
+                DaemonResponse::ok_msg("config", json)
+            }
+            DaemonRequest::ResetConfig => {
+                let mut guard = self.config.write().unwrap();
+                if caller == CallerInterface::Mcp && !guard.allow_mcp_security_edits {
+                    return DaemonResponse::error_msg(
+                        "config",
+                        "[AXI: permission_denied] MCP cannot reset config while allow_mcp_security_edits is false; run 'axish config reset' locally\n".to_string(),
+                    );
+                }
+                let fresh = RuntimeConfig::default();
+                if let Err(err) = fresh.save(&self.config_path) {
+                    return DaemonResponse::error_msg(
+                        "config",
+                        format!(
+                            "[AXI: config_save_error] {}: {err}\n",
+                            self.config_path.display()
+                        ),
+                    );
+                }
+                *guard = fresh;
+                let json = serde_json::to_string_pretty(&*guard).unwrap_or_default();
+                DaemonResponse::ok_msg("config", json)
+            }
+            DaemonRequest::Diagnostics => {
+                let diag = self.diagnostics();
+                let json = serde_json::to_string_pretty(&diag).unwrap_or_default();
+                DaemonResponse::ok_msg("diagnostics", json)
+            }
             DaemonRequest::ExecShell {
                 command,
                 cwd,
@@ -146,6 +285,12 @@ impl DaemonCore {
                         caller,
                     );
                 }
+                let cfg = self.config.read().unwrap().clone();
+                let effective_timeout_ms = if timeout_ms == 0 {
+                    cfg.default_timeout_ms
+                } else {
+                    timeout_ms
+                };
                 let cwd_path = PathBuf::from(&cwd);
                 let cancel: CancelFlag = match request_key {
                     Some(ref key) => self
@@ -162,9 +307,10 @@ impl DaemonCore {
                     &command,
                     &cwd_path,
                     env,
-                    Duration::from_millis(timeout_ms.max(1)),
+                    Duration::from_millis(effective_timeout_ms.max(1)),
                     self.pypool.as_ref(),
                     Some(cancel),
+                    &cfg,
                 );
                 if let Some(ref key) = request_key {
                     self.inflight.lock().unwrap().remove(key);
@@ -223,6 +369,16 @@ impl DaemonCore {
                 raw_output,
             } => {
                 let cwd_path = PathBuf::from(&cwd);
+                let cfg = self.config.read().unwrap().clone();
+                if let Err(msg) = cfg.check_allowed_directory(&cwd_path) {
+                    return blocked_daemon_response(msg, &self.build_id);
+                }
+                if let Some(matched) = cfg.find_blocked_program("rg") {
+                    return blocked_daemon_response(
+                        format_blocked_command_error(&matched),
+                        &self.build_id,
+                    );
+                }
                 let env_empty = BTreeMap::new();
                 match try_run_builtin("rg", &args, &cwd_path, &env_empty, &[]) {
                     BuiltinOutcome::Handled {
@@ -283,7 +439,22 @@ impl DaemonCore {
                 raw_output,
             } => {
                 let cwd_path = PathBuf::from(&cwd);
-                let timeout = Duration::from_millis(timeout_ms.max(1));
+                let cfg = self.config.read().unwrap().clone();
+                if let Err(msg) = cfg.check_allowed_directory(&cwd_path) {
+                    return blocked_daemon_response(msg, &self.build_id);
+                }
+                if let Some(matched) = cfg.find_blocked_program("python") {
+                    return blocked_daemon_response(
+                        format_blocked_command_error(&matched),
+                        &self.build_id,
+                    );
+                }
+                let effective_timeout_ms = if timeout_ms == 0 {
+                    cfg.default_timeout_ms
+                } else {
+                    timeout_ms
+                };
+                let timeout = Duration::from_millis(effective_timeout_ms.max(1));
                 if let Some(ref pool) = self.pypool {
                     if let Some(job_spec) = parse_python_fastpath(&args) {
                         if let Some(res) = pool.try_execute(
@@ -353,7 +524,20 @@ impl DaemonCore {
         owner_pid: Option<u32>,
         caller: CallerInterface,
     ) -> DaemonResponse {
+        let cfg = self.config.read().unwrap().clone();
+        if let Err(msg) = cfg.check_allowed_directory(Path::new(cwd)) {
+            return blocked_daemon_response(msg, &self.build_id);
+        }
+        if let Some(matched) = cfg.find_blocked_in_command_line(command) {
+            return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
+        }
         let plan = shell::plan_background(command, Path::new(cwd), env);
+        if let Err(msg) = cfg.check_allowed_directory(&plan.cwd) {
+            return blocked_daemon_response(msg, &self.build_id);
+        }
+        if let Some(matched) = cfg.find_blocked_in_invocation(&plan.program, &plan.args) {
+            return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
+        }
         job_response(self.jobs.start(
             command,
             &plan,
@@ -376,15 +560,16 @@ impl DaemonCore {
         duration_ms: u64,
         caller: CallerInterface,
     ) -> DaemonResponse {
+        let policy = self.active_policy();
         let (stdout, out_raw_b, out_emit_b, out_trunc) = if raw_output {
             let s = String::from_utf8_lossy(raw_out).into_owned();
             let len = s.len();
             (s, len, len, false)
         } else {
             let fmt_res = if route == "rg-inproc" {
-                format_rg_axi_output(raw_out, &self.policy, caller)
+                format_rg_axi_output(raw_out, &policy, caller)
             } else {
-                format_axi_output(raw_out, &self.policy, caller)
+                format_axi_output(raw_out, &policy, caller)
             };
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
@@ -401,7 +586,7 @@ impl DaemonCore {
             let len = s.len();
             (s, len, len, false)
         } else {
-            match format_axi_output(raw_err, &self.policy, caller) {
+            match format_axi_output(raw_err, &policy, caller) {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
                 Err(_) => {
                     let s = String::from_utf8_lossy(raw_err).into_owned();
@@ -435,6 +620,20 @@ impl DaemonCore {
             bytes_saved,
             build_id: self.build_id.clone(),
         }
+    }
+}
+
+fn blocked_daemon_response(stderr: String, build_id: &str) -> DaemonResponse {
+    DaemonResponse {
+        exit_code: BLOCKED_EXIT_CODE,
+        stdout: String::new(),
+        stderr,
+        timed_out: false,
+        cancelled: false,
+        route: "blocked".to_string(),
+        duration_ms: 0,
+        bytes_saved: 0,
+        build_id: build_id.to_string(),
     }
 }
 
@@ -487,8 +686,9 @@ pub fn run_daemon_server_with_build_id(
                 break;
             }
             let idle = core.last_activity.lock().unwrap().elapsed();
+            let current_idle_limit = core.effective_idle_timeout(idle_timeout);
             // Background jobs run under their own supervisors, so they do not keep the daemon up.
-            if idle >= idle_timeout && core.active_requests.load(Ordering::SeqCst) == 0 {
+            if idle >= current_idle_limit && core.active_requests.load(Ordering::SeqCst) == 0 {
                 core.save_stats();
                 core.shutdown.store(true, Ordering::SeqCst);
                 let _ = connect_pipe_client(&pipe_wake, 50);
@@ -801,5 +1001,84 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("server ready");
         srv_handle.join().expect("daemon exited cleanly on idle");
+    }
+
+    #[test]
+    fn daemon_config_updates_live_and_enforces_mcp_security_guardrails() {
+        let dir = std::env::temp_dir().join(format!("axish-dcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let log_dir = dir.join("logs");
+        let core =
+            DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path.clone(), log_dir);
+
+        // Diagnostics reports build_id, config_path, pypool, and probed shells
+        let diag_resp = core.handle(DaemonRequest::Diagnostics);
+        assert_eq!(diag_resp.exit_code, 0);
+        let diag: DaemonDiagnostics = serde_json::from_str(&diag_resp.stdout).unwrap();
+        assert_eq!(diag.build_id, BUILD_ID);
+        assert_eq!(diag.config_path, cfg_path.display().to_string());
+        for bin in PROBED_BINARIES {
+            assert!(diag.shells.contains_key(*bin), "missing shell probe: {bin}");
+        }
+
+        // MCP cannot edit blocked_commands by default
+        let deny = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "blocked_commands".to_string(),
+                value: serde_json::json!([]),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(deny.exit_code, 0);
+        assert!(
+            deny.stderr.contains("[AXI: permission_denied]"),
+            "{}",
+            deny.stderr
+        );
+
+        // MCP can update max_lines and it persists atomically to config.json
+        let ok = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "max_lines".to_string(),
+                value: serde_json::json!(320),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(ok.exit_code, 0, "{}", ok.stderr);
+        assert_eq!(core.active_policy().max_lines, 320);
+        assert_eq!(RuntimeConfig::load(&cfg_path).max_lines, 320);
+
+        // CLI can update blocked_commands
+        let cli_ok = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "blocked_commands".to_string(),
+                value: serde_json::json!(["diskpart", "custom_danger"]),
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(cli_ok.exit_code, 0, "{}", cli_ok.stderr);
+
+        // Background job rejects blocked command before spawning supervisor
+        let job_blocked = core.handle_for(
+            DaemonRequest::JobStart {
+                command: "custom_danger --now".to_string(),
+                cwd: current_cwd_string(),
+                env: BTreeMap::new(),
+                wait_for: None,
+                wait_ms: 100,
+                owner_pid: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(job_blocked.exit_code, BLOCKED_EXIT_CODE);
+        assert_eq!(job_blocked.route, "blocked");
+        assert!(
+            job_blocked.stderr.contains("[AXI: blocked_command]"),
+            "{}",
+            job_blocked.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

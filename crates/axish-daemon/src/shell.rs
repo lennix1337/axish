@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
+use axish_core::config::{format_blocked_command_error, RuntimeConfig};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
 use axish_win32::runner::{resolve_real_binary, run_command_with_cancel, CANCELLED_EXIT_CODE};
@@ -29,6 +30,9 @@ pub struct ShellExecOutput {
 /// Shared flag a caller raises to stop a running command line and kill its process trees.
 pub type CancelFlag = Arc<AtomicBool>;
 
+/// Non-zero exit code returned when a command or working directory is blocked by safety config.
+pub const BLOCKED_EXIT_CODE: i32 = 126;
+
 struct ShellEnv {
     cwd: PathBuf,
     vars: BTreeMap<String, String>,
@@ -36,17 +40,19 @@ struct ShellEnv {
     deadline: Instant,
     cancel: Option<CancelFlag>,
     pypool: Option<PythonPool>,
+    config: RuntimeConfig,
     routes: Vec<String>,
     fallback_used: bool,
     timed_out: bool,
     cancelled: bool,
+    blocked: bool,
     /// Exit code of the last finished command, read by `$?`.
     last_exit: i32,
 }
 
 impl ShellEnv {
     fn stopped(&self) -> bool {
-        self.timed_out || self.cancelled
+        self.timed_out || self.cancelled || self.blocked
     }
 
     fn cancel_flag(&self) -> Option<&AtomicBool> {
@@ -84,7 +90,15 @@ pub fn eval_posix_command(
     timeout: Duration,
     pypool: Option<&PythonPool>,
     cancel: Option<CancelFlag>,
+    config: &RuntimeConfig,
 ) -> ShellExecOutput {
+    if let Err(msg) = config.check_allowed_directory(cwd) {
+        return blocked_shell_output(msg);
+    }
+    if let Some(matched) = config.find_blocked_in_command_line(command) {
+        return blocked_shell_output(format_blocked_command_error(&matched));
+    }
+
     let list = match parser::parse(command) {
         Ok(ast) => ast,
         Err(err) => {
@@ -97,11 +111,20 @@ pub fn eval_posix_command(
                 timeout,
                 cancel.as_deref(),
                 Some(parse_error),
+                config,
             );
         }
     };
     if invokes_unresolved_cmdlet(&list) {
-        return run_pwsh_fallback(command, cwd, &vars, timeout, cancel.as_deref(), None);
+        return run_pwsh_fallback(
+            command,
+            cwd,
+            &vars,
+            timeout,
+            cancel.as_deref(),
+            None,
+            config,
+        );
     }
 
     let mut ctx = ShellEnv {
@@ -110,10 +133,12 @@ pub fn eval_posix_command(
         deadline: Instant::now() + timeout,
         cancel,
         pypool: pypool.cloned(),
+        config: config.clone(),
         routes: Vec::new(),
         fallback_used: false,
         timed_out: false,
         cancelled: false,
+        blocked: false,
         last_exit: 0,
     };
 
@@ -129,6 +154,17 @@ pub fn eval_posix_command(
     }
 }
 
+fn blocked_shell_output(stderr: String) -> ShellExecOutput {
+    ShellExecOutput {
+        exit_code: BLOCKED_EXIT_CODE,
+        stdout: Vec::new(),
+        stderr: stderr.into_bytes(),
+        timed_out: false,
+        cancelled: false,
+        route: "blocked".to_string(),
+    }
+}
+
 fn run_pwsh_fallback(
     command: &str,
     cwd: &Path,
@@ -136,7 +172,15 @@ fn run_pwsh_fallback(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     parse_error: Option<String>,
+    config: &RuntimeConfig,
 ) -> ShellExecOutput {
+    if let Err(msg) = config.check_allowed_directory(cwd) {
+        return blocked_shell_output(msg);
+    }
+    if let Some(matched) = config.find_blocked_in_command_line(command) {
+        return blocked_shell_output(format_blocked_command_error(&matched));
+    }
+
     let not_run = |stderr: String| ShellExecOutput {
         exit_code: 2,
         stdout: Vec::new(),
@@ -414,10 +458,12 @@ fn eval_command(
                 deadline: ctx.deadline,
                 cancel: ctx.cancel.clone(),
                 pypool: ctx.pypool.clone(),
+                config: ctx.config.clone(),
                 routes: Vec::new(),
                 fallback_used: false,
                 timed_out: false,
                 cancelled: false,
+                blocked: false,
                 last_exit: ctx.last_exit,
             };
             let res = eval_list(list, &mut sub_ctx, effective_stdin.as_deref());
@@ -425,6 +471,7 @@ fn eval_command(
             ctx.fallback_used |= sub_ctx.fallback_used;
             ctx.timed_out |= sub_ctx.timed_out;
             ctx.cancelled |= sub_ctx.cancelled;
+            ctx.blocked |= sub_ctx.blocked;
             res
         }
     };
@@ -525,6 +572,16 @@ fn eval_simple_command(
 
     let cmd = &words[0];
     let args = &words[1..];
+    if let Some(matched) = ctx.config.find_blocked_in_invocation(cmd, args) {
+        ctx.blocked = true;
+        ctx.routes.push("blocked".to_string());
+        return (
+            BLOCKED_EXIT_CODE,
+            Vec::new(),
+            format_blocked_command_error(&matched).into_bytes(),
+        );
+    }
+
     let lower = cmd.to_ascii_lowercase();
     let stem = Path::new(&lower)
         .file_stem()
@@ -545,7 +602,13 @@ fn eval_simple_command(
             };
             match fs::canonicalize(&dir) {
                 Ok(canon) if canon.is_dir() => {
-                    ctx.cwd = strip_verbatim(canon);
+                    let clean = strip_verbatim(canon);
+                    if let Err(msg) = ctx.config.check_allowed_directory(&clean) {
+                        ctx.blocked = true;
+                        ctx.routes.push("blocked".to_string());
+                        return (BLOCKED_EXIT_CODE, Vec::new(), msg.into_bytes());
+                    }
+                    ctx.cwd = clean;
                     (0, Vec::new(), Vec::new())
                 }
                 Ok(_) => (
@@ -908,10 +971,12 @@ fn plan_direct(
         deadline: Instant::now() + Duration::from_secs(5),
         cancel: None,
         pypool: None,
+        config: RuntimeConfig::default(),
         routes: Vec::new(),
         fallback_used: false,
         timed_out: false,
         cancelled: false,
+        blocked: false,
         last_exit: 0,
     };
     let (last, prefix) = steps.split_last()?;
@@ -984,7 +1049,37 @@ mod tests {
 
     fn run(command: &str, cwd: &Path) -> ShellExecOutput {
         let vars: BTreeMap<String, String> = std::env::vars().collect();
-        eval_posix_command(command, cwd, vars, Duration::from_secs(30), None, None)
+        let cfg = RuntimeConfig::default();
+        eval_posix_command(
+            command,
+            cwd,
+            vars,
+            Duration::from_secs(30),
+            None,
+            None,
+            &cfg,
+        )
+    }
+
+    #[test]
+    fn blocklist_rejects_posix_pipeline_var_expansion_and_pwsh_fallback() {
+        let tmp = std::env::temp_dir();
+        for cmd in [
+            "diskpart /s script.txt",
+            "echo ok && reg query HKLM",
+            "echo hi | format C:",
+            "CMD=shutdown; $CMD /s /t 0",
+            "Get-Process | ForEach-Object { bcdedit /enum }",
+        ] {
+            let out = run(cmd, &tmp);
+            assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "cmd={cmd}");
+            assert_eq!(out.route, "blocked", "cmd={cmd}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("[AXI: blocked_command]"),
+                "cmd={cmd} err={err}"
+            );
+        }
     }
 
     #[test]

@@ -247,15 +247,40 @@ The evaluator handles the Git Bash habits that agents write: `$?`, `2>/dev/null`
 
 ---
 
-## Configuration (Environment Variables)
+## Configuration (`config.json` & Environment Overrides)
+
+`axishd` manages a persistent JSON config at `%LOCALAPPDATA%\axish\config.json` (written atomically via temp-file rename). Non-security runtime limits can be updated live via `axish config set` or the MCP `set_config` tool and take effect on the next command without restarting `axishd`.
+
+```powershell
+# Inspect active config or a single key
+axish config get
+axish config get max_lines
+
+# Tune truncation limits or timeouts live
+axish config set max_lines 300
+axish config set max_bytes 32768
+
+# Edit the advisory Windows command blocklist locally (MCP edits are blocked by default)
+axish config set blocked_commands "diskpart,format,bcdedit,reg,netsh,sc,shutdown,takeown,cipher"
+
+# Reset config.json back to defaults
+axish config reset
+
+# Inspect daemon health, config path, PythonPool status, active jobs, and detected shells
+axish daemon status
+```
+
+- **Default Windows blocklist**: `diskpart`, `format`, `bcdedit`, `reg`, `netsh`, `sc`, `shutdown`, `takeown`, `cipher` (advisory safety guardrail against accidental destructive commands across POSIX-lite, PowerShell fallback, and background jobs).
+- **MCP security guardrails**: `set_config` over MCP cannot modify `blocked_commands`, `allowed_directories`, or `allow_mcp_security_edits` unless `allow_mcp_security_edits` is explicitly enabled locally.
+- **Startup environment overrides**:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `AXISH_PYPOOL_SIZE` | `5` | Maximum warm one-shot Python workers kept ready per environment key |
 | `AXISH_PYPOOL_PREWARM` | `0` | Set to `1` to pre-warm 1 Python worker at daemon startup instead of lazy start |
 | `AXISH_PYPOOL_IDLE_SECS` | `300` | Seconds of Python inactivity before elastic pool scales back down to 0 workers |
-| `AXISH_IDLE_SECS` | `1800` | Resident daemon inactivity timeout in seconds before auto-exit |
-| `AXISH_TIMEOUT_MS` | `120000` | Default time budget in milliseconds for one command line (CLI and MCP `exec`) |
+| `AXISH_IDLE_SECS` | `1800` | Startup override for resident daemon inactivity timeout (`idle_secs`) in seconds |
+| `AXISH_TIMEOUT_MS` | `120000` | Startup override for default command line timeout (`default_timeout_ms`) in milliseconds |
 
 ---
 

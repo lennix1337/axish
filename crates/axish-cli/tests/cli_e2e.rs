@@ -68,6 +68,7 @@ fn top_level_help_exits_zero_and_lists_all_public_commands() {
             "shim",
             "hook",
             "daemon",
+            "config",
         ] {
             assert!(
                 stdout.contains(token),
@@ -81,7 +82,7 @@ fn top_level_help_exits_zero_and_lists_all_public_commands() {
 fn every_subcommand_help_exits_zero_on_stdout_without_side_effects() {
     let sb = Sandbox::new("subhelp");
     for sub in [
-        "job", "log", "stats", "bench", "install", "shim", "hook", "daemon",
+        "job", "log", "stats", "bench", "install", "shim", "hook", "daemon", "config",
     ] {
         for args in [vec![sub, "--help"], vec![sub, "-h"], vec!["help", sub]] {
             let out = sb.run(&args);
@@ -145,4 +146,42 @@ fn shell_invocation_forwards_help_flags_to_inner_command() {
     assert_eq!(out_pwsh.status.code(), Some(0));
     let stdout_pwsh = String::from_utf8_lossy(&out_pwsh.stdout);
     assert_eq!(stdout_pwsh.trim(), "--help");
+}
+
+#[test]
+fn config_cli_persists_and_blocklist_rejects_before_spawn() {
+    let sb = Sandbox::new("cfg");
+
+    // 1. Default config get succeeds and includes diskpart in blocked_commands
+    let get_out = sb.run(&["config", "get"]);
+    assert_eq!(get_out.status.code(), Some(0));
+    let get_json: serde_json::Value =
+        serde_json::from_slice(&get_out.stdout).expect("valid config json");
+    assert_eq!(get_json["max_lines"], 180);
+    assert_eq!(get_json["allow_mcp_security_edits"], false);
+
+    // 2. Blocked commands fail before spawn via -c and -Command
+    for args in [
+        &["--no-daemon", "-c", "diskpart /s script.txt"][..],
+        &["-Command", "reg delete HKCU\\Software\\NonExistent"][..],
+    ] {
+        let out = sb.run(args);
+        assert_ne!(out.status.code(), Some(0), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[AXI: blocked_command]"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
+
+    // 3. CLI config set persists atomically and config reset restores defaults
+    let set_out = sb.run(&["config", "set", "max_lines", "300"]);
+    assert_eq!(set_out.status.code(), Some(0));
+    let key_out = sb.run(&["config", "get", "max_lines"]);
+    assert_eq!(String::from_utf8_lossy(&key_out.stdout).trim(), "300");
+
+    let reset_out = sb.run(&["config", "reset"]);
+    assert_eq!(reset_out.status.code(), Some(0));
+    let key_after = sb.run(&["config", "get", "max_lines"]);
+    assert_eq!(String::from_utf8_lossy(&key_after.stdout).trim(), "180");
 }
