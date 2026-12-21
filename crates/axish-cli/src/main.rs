@@ -1,4 +1,5 @@
 mod bench;
+mod cli;
 mod hook;
 mod log;
 mod mcp;
@@ -8,6 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+
+use crate::cli::{CliAction, DaemonCmd, InstallCmd, JobCmd, LogCmd, ShimCmd};
 
 use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
@@ -36,13 +39,25 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    // 2. Internal control subcommands
-    match args.get(1).map(String::as_str) {
-        Some("--version") | Some("-V") => {
-            println!("axish {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+    // 2. Parse CLI flags, subcommands, and shell invocations
+    let action = match cli::parse(&args[1..]) {
+        Ok(action) => action,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
         }
-        Some("--daemon") => {
+    };
+
+    match action {
+        CliAction::Help(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        CliAction::Version => {
+            println!("axish {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        CliAction::DaemonServe => {
             let idle_secs = env::var("AXISH_IDLE_SECS")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
@@ -54,113 +69,49 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        Some("--mcp") => {
+        CliAction::McpServe => {
             if let Err(e) = mcp::run_mcp_server() {
                 eprintln!("[AXI: mcp_error] {e}");
                 return ExitCode::from(1);
             }
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        Some("--job-host") => {
+        CliAction::JobHost { dir, id } => {
             // Supervisor of one background job, spawned detached by the daemon.
-            let (Some(dir), Some(id)) = (args.get(2), args.get(3)) else {
-                return ExitCode::from(2);
-            };
-            return match axish_daemon::jobs::run_job_host(Path::new(dir), id) {
+            match axish_daemon::jobs::run_job_host(&dir, &id) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::from(1),
-            };
+            }
         }
-        Some("job") => return handle_job_cmd(&args[2..]),
-        Some("log") => return handle_log_cmd(&args[2..]),
-        Some("stats") => return handle_stats_cmd(),
-        Some("bench") => return bench::run_bench(&args[2..]),
-        Some("install") => return handle_install_cmd(&args[2..]),
-        Some("shim") => return handle_shim_cmd(&args[2..]),
-        Some("hook") => return hook::handle_hook_cmd(&args[2..]),
-        Some("daemon") => return handle_daemon_cmd(&args[2..]),
-        _ => {}
-    }
+        CliAction::Job(cmd) => handle_job_cmd(cmd),
+        CliAction::Log(cmd) => handle_log_cmd(cmd),
+        CliAction::Stats => handle_stats_cmd(),
+        CliAction::Bench { runs } => bench::run_bench(runs),
+        CliAction::Install(cmd) => handle_install_cmd(cmd),
+        CliAction::Shim(cmd) => handle_shim_cmd(cmd),
+        CliAction::Hook(cmd) => hook::handle_hook_cmd(cmd),
+        CliAction::Daemon(cmd) => handle_daemon_cmd(cmd),
+        CliAction::Shell(shell_inv) => {
+            if shell_inv.is_powershell {
+                if let Some(translated) = translate_trivial_pwsh(&shell_inv.command) {
+                    return execute_via_daemon_or_local(
+                        &translated,
+                        shell_inv.raw_output,
+                        shell_inv.no_daemon,
+                    );
+                }
+                return execute_pwsh_fallback(&shell_inv.command, shell_inv.raw_output);
+            }
 
-    // 3. Shell invocation (-c, /c, -Command)
-    let Some(shell_inv) = parse_shell_invocation(&args[1..]) else {
-        print_usage();
-        return ExitCode::from(2);
-    };
-
-    if shell_inv.is_powershell {
-        if let Some(translated) = translate_trivial_pwsh(&shell_inv.command) {
-            return execute_via_daemon_or_local(
-                &translated,
+            execute_via_daemon_or_local(
+                &shell_inv.command,
                 shell_inv.raw_output,
                 shell_inv.no_daemon,
-            );
+            )
         }
-        return execute_pwsh_fallback(&shell_inv.command, shell_inv.raw_output);
     }
-
-    execute_via_daemon_or_local(
-        &shell_inv.command,
-        shell_inv.raw_output,
-        shell_inv.no_daemon,
-    )
-}
-
-fn print_usage() {
-    eprintln!(
-        "[AXI: usage] axish -c \"<command>\" | axish -Command \"<pwsh>\" | axish --mcp | axish install [--hooks] [--shims] [--all] | axish bench | axish log <run_id> [--lines 1..200] [--pattern <regex>] [-i] | axish job list|output|kill | axish stats | axish daemon status|stop"
-    );
-}
-
-struct ShellInvocation {
-    command: String,
-    is_powershell: bool,
-    raw_output: bool,
-    no_daemon: bool,
-}
-
-fn parse_shell_invocation(args: &[String]) -> Option<ShellInvocation> {
-    let mut raw_output = false;
-    let mut no_daemon = false;
-    let mut i = 0;
-    while i < args.len() {
-        let lower = args[i].to_ascii_lowercase();
-        match lower.as_str() {
-            "--raw" => raw_output = true,
-            "--no-daemon" => no_daemon = true,
-            "-c" | "/c" => {
-                if i + 1 >= args.len() {
-                    return None;
-                }
-                return Some(ShellInvocation {
-                    command: args[i + 1..].join(" "),
-                    is_powershell: false,
-                    raw_output,
-                    no_daemon,
-                });
-            }
-            "-command" => {
-                if i + 1 >= args.len() {
-                    return None;
-                }
-                return Some(ShellInvocation {
-                    command: args[i + 1..].join(" "),
-                    is_powershell: true,
-                    raw_output,
-                    no_daemon,
-                });
-            }
-            "-noprofile" | "-noninteractive" | "-nologo" => {}
-            "-executionpolicy" => {
-                i += 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool) -> ExitCode {
@@ -359,104 +310,15 @@ fn emit_raw_buffers(
     ExitCode::from((exit_code.clamp(0, 255)) as u8)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct LogCmdArgs {
-    run_id: String,
-    start: usize,
-    end: Option<usize>,
-    pattern: Option<String>,
-    ignore_case: bool,
-}
-
-fn parse_lines_range(spec: &str) -> Result<(usize, usize), String> {
-    let Some((a, b)) = spec.split_once("..") else {
-        return Err(format!(
-            "invalid --lines range '{spec}' (expected <start>..<end>)"
-        ));
-    };
-    let start = a
-        .parse::<usize>()
-        .map_err(|_| format!("invalid start line '{a}' in --lines {spec}"))?;
-    let end = b
-        .parse::<usize>()
-        .map_err(|_| format!("invalid end line '{b}' in --lines {spec}"))?;
-    Ok((start, end))
-}
-
-fn parse_log_args(args: &[String]) -> Result<LogCmdArgs, String> {
-    let Some(run_id) = args.first() else {
-        return Err("missing <run_id>".to_string());
-    };
-    if run_id.starts_with('-') {
-        return Err(format!("expected <run_id>, got flag '{run_id}'"));
-    }
-
-    let mut start = 1usize;
-    let mut end: Option<usize> = None;
-    let mut pattern: Option<String> = None;
-    let mut ignore_case = false;
-
-    let mut i = 1;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--lines" {
-            let Some(val) = args.get(i + 1) else {
-                return Err("--lines requires <start>..<end>".to_string());
-            };
-            let (s, e) = parse_lines_range(val)?;
-            start = s;
-            end = Some(e);
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--lines=") {
-            let (s, e) = parse_lines_range(val)?;
-            start = s;
-            end = Some(e);
-            i += 1;
-        } else if arg == "--pattern" {
-            let Some(val) = args.get(i + 1) else {
-                return Err("--pattern requires <regex>".to_string());
-            };
-            pattern = Some(val.clone());
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--pattern=") {
-            pattern = Some(val.to_string());
-            i += 1;
-        } else if arg == "-i" || arg == "--ignore-case" {
-            ignore_case = true;
-            i += 1;
-        } else {
-            return Err(format!("unknown argument '{arg}'"));
-        }
-    }
-
-    Ok(LogCmdArgs {
-        run_id: run_id.clone(),
-        start,
-        end,
-        pattern,
-        ignore_case,
-    })
-}
-
-fn handle_log_cmd(args: &[String]) -> ExitCode {
-    let parsed = match parse_log_args(args) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!(
-                "[AXI: usage] {msg}\n  axish log <run_id> [--lines <start>..<end>] [--pattern <regex>] [-i|--ignore-case]"
-            );
-            return ExitCode::from(2);
-        }
-    };
-
+fn handle_log_cmd(cmd: LogCmd) -> ExitCode {
     let policy = AxiPolicy::default();
     match log::read_log_filtered(
         &policy.log_dir,
-        &parsed.run_id,
-        parsed.start,
-        parsed.end,
-        parsed.pattern.as_deref(),
-        parsed.ignore_case,
+        &cmd.run_id,
+        cmd.start,
+        cmd.end,
+        cmd.pattern.as_deref(),
+        cmd.ignore_case,
         CallerInterface::Cli,
     ) {
         Ok(text) => {
@@ -473,107 +335,25 @@ fn handle_log_cmd(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
         Err(log::ReadLogError::Io(e)) => {
-            eprintln!("[AXI: log_not_found] {}: {e}", parsed.run_id);
+            eprintln!("[AXI: log_not_found] {}: {e}", cmd.run_id);
             ExitCode::from(1)
         }
     }
 }
 
-fn parse_job_cmd(args: &[String]) -> Result<DaemonRequest, String> {
-    match args.first().map(String::as_str) {
-        None => Ok(DaemonRequest::JobList),
-        Some("list") => {
-            if args.len() > 1 {
-                return Err(format!("unexpected argument '{}' for job list", args[1]));
-            }
-            Ok(DaemonRequest::JobList)
-        }
-        Some("kill") => {
-            let Some(id) = args.get(1) else {
-                return Err("job kill requires <id|all>".to_string());
-            };
-            if args.len() > 2 {
-                return Err(format!("unexpected argument '{}' for job kill", args[2]));
-            }
-            Ok(DaemonRequest::JobKill { id: id.clone() })
-        }
-        Some("output") => {
-            let Some(id) = args.get(1) else {
-                return Err("job output requires <id>".to_string());
-            };
-            if id.starts_with('-') {
-                return Err(format!("expected job <id>, got flag '{id}'"));
-            }
-            let mut since_line: Option<usize> = None;
-            let mut tail: Option<usize> = None;
-            let mut i = 2;
-            while i < args.len() {
-                let arg = args[i].as_str();
-                if arg == "--since-line" {
-                    let Some(val) = args.get(i + 1) else {
-                        return Err("--since-line requires a non-negative integer".to_string());
-                    };
-                    let n = val
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid --since-line value '{val}'"))?;
-                    since_line = Some(n);
-                    i += 2;
-                } else if let Some(val) = arg.strip_prefix("--since-line=") {
-                    let n = val
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid --since-line value '{val}'"))?;
-                    since_line = Some(n);
-                    i += 1;
-                } else if let Some(val) = arg.strip_prefix("since_line=") {
-                    let n = val
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid since_line value '{val}'"))?;
-                    since_line = Some(n);
-                    i += 1;
-                } else if arg == "--tail" {
-                    let Some(val) = args.get(i + 1) else {
-                        return Err("--tail requires a non-negative integer".to_string());
-                    };
-                    let n = val
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid --tail value '{val}'"))?;
-                    tail = Some(n);
-                    i += 2;
-                } else if let Some(val) = arg.strip_prefix("--tail=") {
-                    let n = val
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid --tail value '{val}'"))?;
-                    tail = Some(n);
-                    i += 1;
-                } else if !arg.starts_with('-') && tail.is_none() {
-                    let n = arg
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid argument '{arg}'"))?;
-                    tail = Some(n);
-                    i += 1;
-                } else {
-                    return Err(format!("unexpected argument '{arg}'"));
-                }
-            }
-            Ok(DaemonRequest::JobOutput {
-                id: id.clone(),
-                since_line,
-                tail,
-            })
-        }
-        Some(other) => Err(format!("unknown job subcommand '{other}'")),
-    }
-}
-
-fn handle_job_cmd(args: &[String]) -> ExitCode {
-    let req = match parse_job_cmd(args) {
-        Ok(r) => r,
-        Err(msg) => {
-            eprintln!(
-                "[AXI: usage] {msg}\n  axish job list | axish job output <id> [--since-line <n>] [--tail <n>] | axish job kill <id|all>"
-            );
-            return ExitCode::from(2);
-        }
+fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
+    let req = match cmd {
+        JobCmd::List => DaemonRequest::JobList,
+        JobCmd::Output {
+            id,
+            since_line,
+            tail,
+        } => DaemonRequest::JobOutput {
+            id,
+            since_line,
+            tail,
+        },
+        JobCmd::Kill { id } => DaemonRequest::JobKill { id },
     };
     match send_or_autostart(&req) {
         Ok(resp) => emit_daemon_response(resp),
@@ -614,9 +394,9 @@ fn stop_daemon_if_running() -> Result<bool, String> {
     Ok(true)
 }
 
-fn handle_daemon_cmd(args: &[String]) -> ExitCode {
-    match args.first().map(String::as_str) {
-        Some("status") => match try_connect_pipe_once(&pipe_name(), 50) {
+fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
+    match cmd {
+        DaemonCmd::Status => match try_connect_pipe_once(&pipe_name(), 50) {
             Ok(mut conn) => {
                 if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping) {
                     println!("axishd running ({}, build {})", resp.stdout, resp.build_id);
@@ -630,7 +410,7 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Some("start") => match send_or_autostart(&DaemonRequest::Ping) {
+        DaemonCmd::Start => match send_or_autostart(&DaemonRequest::Ping) {
             Ok(resp) => {
                 println!("axishd running ({})", resp.stdout);
                 ExitCode::SUCCESS
@@ -640,7 +420,7 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Some("stop") => match stop_daemon_if_running() {
+        DaemonCmd::Stop => match stop_daemon_if_running() {
             Ok(true) => {
                 println!("axishd stopped");
                 let live = axish_daemon::jobs::JobRegistry::new().live_count();
@@ -660,43 +440,15 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        _ => {
-            eprintln!("[AXI: usage] axish daemon status|start|stop");
-            ExitCode::from(2)
-        }
     }
 }
 
-fn handle_install_cmd(args: &[String]) -> ExitCode {
-    let mut with_hooks = false;
-    let mut with_shims = false;
-    let mut custom_dir: Option<PathBuf> = None;
-
-    for a in args {
-        match a.as_str() {
-            "--hooks" => with_hooks = true,
-            "--shims" => with_shims = true,
-            "--all" => {
-                with_hooks = true;
-                with_shims = true;
-            }
-            "-h" | "--help" => {
-                println!("axish install [target_dir] [--hooks] [--shims] [--all]");
-                return ExitCode::SUCCESS;
-            }
-            s if s.starts_with('-') => {
-                eprintln!("[AXI: usage] axish install [target_dir] [--hooks] [--shims] [--all]");
-                return ExitCode::from(2);
-            }
-            s if custom_dir.is_none() => custom_dir = Some(PathBuf::from(s)),
-            _ => {
-                eprintln!("[AXI: usage] axish install [target_dir] [--hooks] [--shims] [--all]");
-                return ExitCode::from(2);
-            }
-        }
-    }
-
-    let bin_dir = custom_dir.unwrap_or_else(|| default_data_dir().join("bin"));
+fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
+    let with_hooks = cmd.with_hooks;
+    let with_shims = cmd.with_shims;
+    let bin_dir = cmd
+        .target_dir
+        .unwrap_or_else(|| default_data_dir().join("bin"));
 
     let Ok(src_exe) = env::current_exe() else {
         eprintln!("[AXI: install_error] cannot resolve current_exe");
@@ -818,16 +570,9 @@ pub(crate) fn install_binary_to(
     Ok(format!("Installed {} ({ver})", dst_exe.display()))
 }
 
-fn handle_shim_cmd(args: &[String]) -> ExitCode {
-    if args.first().map(String::as_str) != Some("install") {
-        eprintln!("[AXI: usage] axish shim install [target_dir]");
-        return ExitCode::from(2);
-    }
-
-    let dir = args
-        .get(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_data_dir().join("shims"));
+fn handle_shim_cmd(cmd: ShimCmd) -> ExitCode {
+    let ShimCmd::Install { target_dir } = cmd;
+    let dir = target_dir.unwrap_or_else(|| default_data_dir().join("shims"));
     let Ok(exe) = env::current_exe() else {
         eprintln!("[AXI: shim_error] cannot resolve current_exe");
         return ExitCode::from(1);
@@ -897,162 +642,5 @@ mod tests {
         assert!(!bin_dir.join("axish.exe.old").exists());
 
         let _ = fs::remove_dir_all(&bin_dir);
-    }
-
-    fn strs(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn parse_job_cmd_supports_since_line_tail_and_rejects_invalid_args() {
-        assert!(matches!(
-            parse_job_cmd(&strs(&[])),
-            Ok(DaemonRequest::JobList)
-        ));
-        assert!(matches!(
-            parse_job_cmd(&strs(&["list"])),
-            Ok(DaemonRequest::JobList)
-        ));
-        assert!(matches!(
-            parse_job_cmd(&strs(&["kill", "j1"])),
-            Ok(DaemonRequest::JobKill { ref id }) if id == "j1"
-        ));
-
-        match parse_job_cmd(&strs(&["output", "j1", "--since-line", "42"])).unwrap() {
-            DaemonRequest::JobOutput {
-                id,
-                since_line,
-                tail,
-            } => {
-                assert_eq!(id, "j1");
-                assert_eq!(since_line, Some(42));
-                assert_eq!(tail, None);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        match parse_job_cmd(&strs(&["output", "j1", "since_line=15"])).unwrap() {
-            DaemonRequest::JobOutput {
-                id,
-                since_line,
-                tail,
-            } => {
-                assert_eq!(id, "j1");
-                assert_eq!(since_line, Some(15));
-                assert_eq!(tail, None);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        match parse_job_cmd(&strs(&["output", "j1", "--tail", "25"])).unwrap() {
-            DaemonRequest::JobOutput {
-                id,
-                since_line,
-                tail,
-            } => {
-                assert_eq!(id, "j1");
-                assert_eq!(since_line, None);
-                assert_eq!(tail, Some(25));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        match parse_job_cmd(&strs(&["output", "j1", "30"])).unwrap() {
-            DaemonRequest::JobOutput {
-                id,
-                since_line,
-                tail,
-            } => {
-                assert_eq!(id, "j1");
-                assert_eq!(since_line, None);
-                assert_eq!(tail, Some(30));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        // Invalid invocations must fail fast
-        for bad in [
-            &["output"][..],
-            &["output", "--since-line", "10"][..],
-            &["output", "j1", "notanumber"][..],
-            &["output", "j1", "--since-line"][..],
-            &["output", "j1", "--since-line", "abc"][..],
-            &["output", "j1", "since_line=abc"][..],
-            &["output", "j1", "--tail", "-1"][..],
-            &["output", "j1", "--unknown"][..],
-            &["output", "j1", "10", "20"][..],
-            &["kill"][..],
-            &["bogus"][..],
-        ] {
-            assert!(
-                parse_job_cmd(&strs(bad)).is_err(),
-                "expected error for {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_log_args_supports_lines_pattern_ignore_case_and_rejects_invalid() {
-        assert_eq!(
-            parse_log_args(&strs(&["run1"])).unwrap(),
-            LogCmdArgs {
-                run_id: "run1".to_string(),
-                start: 1,
-                end: None,
-                pattern: None,
-                ignore_case: false,
-            }
-        );
-
-        assert_eq!(
-            parse_log_args(&strs(&[
-                "run1",
-                "--lines",
-                "10..50",
-                "--pattern",
-                "error",
-                "-i"
-            ]))
-            .unwrap(),
-            LogCmdArgs {
-                run_id: "run1".to_string(),
-                start: 10,
-                end: Some(50),
-                pattern: Some("error".to_string()),
-                ignore_case: true,
-            }
-        );
-
-        assert_eq!(
-            parse_log_args(&strs(&[
-                "run1",
-                "--pattern=WARN",
-                "--ignore-case",
-                "--lines=5..20"
-            ]))
-            .unwrap(),
-            LogCmdArgs {
-                run_id: "run1".to_string(),
-                start: 5,
-                end: Some(20),
-                pattern: Some("WARN".to_string()),
-                ignore_case: true,
-            }
-        );
-
-        for bad in [
-            &[][..],
-            &["--pattern", "err"][..],
-            &["run1", "--lines"][..],
-            &["run1", "--lines", "bad"][..],
-            &["run1", "--lines", "1..abc"][..],
-            &["run1", "--pattern"][..],
-            &["run1", "--bogus"][..],
-        ] {
-            assert!(
-                parse_log_args(&strs(bad)).is_err(),
-                "expected error for {bad:?}"
-            );
-        }
     }
 }
