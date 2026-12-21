@@ -15,10 +15,20 @@ pub fn pipe_name() -> String {
     format!(r"\\.\pipe\axishd-{sanitized}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerInterface {
+    #[default]
+    Cli,
+    Mcp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcEnvelope {
     #[serde(default)]
     pub build_id: String,
+    #[serde(default)]
+    pub caller: CallerInterface,
     pub request: DaemonRequest,
 }
 
@@ -173,5 +183,27 @@ mod tests {
         let p = pipe_name();
         assert!(p.starts_with(r"\\.\pipe\axishd-"));
         assert!(p.len() > r"\\.\pipe\axishd-".len());
+    }
+
+    #[test]
+    fn envelope_defaults_caller_to_cli_when_omitted() {
+        let legacy_json = r#"{"build_id":"test-build","request":{"kind":"ping"}}"#;
+        let env: IpcEnvelope = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(env.build_id, "test-build");
+        assert_eq!(env.caller, CallerInterface::Cli);
+    }
+
+    #[test]
+    fn envelope_round_trips_caller_interface() {
+        for caller in [CallerInterface::Cli, CallerInterface::Mcp] {
+            let env = IpcEnvelope {
+                build_id: "b1".to_string(),
+                caller,
+                request: DaemonRequest::Ping,
+            };
+            let json = serde_json::to_string(&env).unwrap();
+            let decoded: IpcEnvelope = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.caller, caller);
+        }
     }
 }
