@@ -1,4 +1,5 @@
 mod bench;
+mod cli;
 mod hook;
 mod mcp;
 
@@ -7,6 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+
+use crate::cli::{CliAction, DaemonCmd, InstallCmd, JobCmd, LogCmd, ShimCmd};
 
 use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
@@ -35,13 +38,25 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    // 2. Internal control subcommands
-    match args.get(1).map(String::as_str) {
-        Some("--version") | Some("-V") => {
-            println!("axish {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+    // 2. Parse CLI flags, subcommands, and shell invocations
+    let action = match cli::parse(&args[1..]) {
+        Ok(action) => action,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
         }
-        Some("--daemon") => {
+    };
+
+    match action {
+        CliAction::Help(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        CliAction::Version => {
+            println!("axish {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        CliAction::DaemonServe => {
             let idle_secs = env::var("AXISH_IDLE_SECS")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
@@ -53,113 +68,49 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        Some("--mcp") => {
+        CliAction::McpServe => {
             if let Err(e) = mcp::run_mcp_server() {
                 eprintln!("[AXI: mcp_error] {e}");
                 return ExitCode::from(1);
             }
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        Some("--job-host") => {
+        CliAction::JobHost { dir, id } => {
             // Supervisor of one background job, spawned detached by the daemon.
-            let (Some(dir), Some(id)) = (args.get(2), args.get(3)) else {
-                return ExitCode::from(2);
-            };
-            return match axish_daemon::jobs::run_job_host(Path::new(dir), id) {
+            match axish_daemon::jobs::run_job_host(&dir, &id) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::from(1),
-            };
+            }
         }
-        Some("job") => return handle_job_cmd(&args[2..]),
-        Some("log") => return handle_log_cmd(&args[2..]),
-        Some("stats") => return handle_stats_cmd(),
-        Some("bench") => return bench::run_bench(&args[2..]),
-        Some("install") => return handle_install_cmd(&args[2..]),
-        Some("shim") => return handle_shim_cmd(&args[2..]),
-        Some("hook") => return hook::handle_hook_cmd(&args[2..]),
-        Some("daemon") => return handle_daemon_cmd(&args[2..]),
-        _ => {}
-    }
+        CliAction::Job(cmd) => handle_job_cmd(cmd),
+        CliAction::Log(cmd) => handle_log_cmd(cmd),
+        CliAction::Stats => handle_stats_cmd(),
+        CliAction::Bench { runs } => bench::run_bench(runs),
+        CliAction::Install(cmd) => handle_install_cmd(cmd),
+        CliAction::Shim(cmd) => handle_shim_cmd(cmd),
+        CliAction::Hook(cmd) => hook::handle_hook_cmd(cmd),
+        CliAction::Daemon(cmd) => handle_daemon_cmd(cmd),
+        CliAction::Shell(shell_inv) => {
+            if shell_inv.is_powershell {
+                if let Some(translated) = translate_trivial_pwsh(&shell_inv.command) {
+                    return execute_via_daemon_or_local(
+                        &translated,
+                        shell_inv.raw_output,
+                        shell_inv.no_daemon,
+                    );
+                }
+                return execute_pwsh_fallback(&shell_inv.command, shell_inv.raw_output);
+            }
 
-    // 3. Shell invocation (-c, /c, -Command)
-    let Some(shell_inv) = parse_shell_invocation(&args[1..]) else {
-        print_usage();
-        return ExitCode::from(2);
-    };
-
-    if shell_inv.is_powershell {
-        if let Some(translated) = translate_trivial_pwsh(&shell_inv.command) {
-            return execute_via_daemon_or_local(
-                &translated,
+            execute_via_daemon_or_local(
+                &shell_inv.command,
                 shell_inv.raw_output,
                 shell_inv.no_daemon,
-            );
+            )
         }
-        return execute_pwsh_fallback(&shell_inv.command, shell_inv.raw_output);
     }
-
-    execute_via_daemon_or_local(
-        &shell_inv.command,
-        shell_inv.raw_output,
-        shell_inv.no_daemon,
-    )
-}
-
-fn print_usage() {
-    eprintln!(
-        "[AXI: usage] axish -c \"<command>\" | axish -Command \"<pwsh>\" | axish --mcp | axish install [--hooks] [--shims] [--all] | axish bench | axish log <run_id> --lines 1..200 | axish job list|output|kill | axish stats | axish daemon status|stop"
-    );
-}
-
-struct ShellInvocation {
-    command: String,
-    is_powershell: bool,
-    raw_output: bool,
-    no_daemon: bool,
-}
-
-fn parse_shell_invocation(args: &[String]) -> Option<ShellInvocation> {
-    let mut raw_output = false;
-    let mut no_daemon = false;
-    let mut i = 0;
-    while i < args.len() {
-        let lower = args[i].to_ascii_lowercase();
-        match lower.as_str() {
-            "--raw" => raw_output = true,
-            "--no-daemon" => no_daemon = true,
-            "-c" | "/c" => {
-                if i + 1 >= args.len() {
-                    return None;
-                }
-                return Some(ShellInvocation {
-                    command: args[i + 1..].join(" "),
-                    is_powershell: false,
-                    raw_output,
-                    no_daemon,
-                });
-            }
-            "-command" => {
-                if i + 1 >= args.len() {
-                    return None;
-                }
-                return Some(ShellInvocation {
-                    command: args[i + 1..].join(" "),
-                    is_powershell: true,
-                    raw_output,
-                    no_daemon,
-                });
-            }
-            "-noprofile" | "-noninteractive" | "-nologo" => {}
-            "-executionpolicy" => {
-                i += 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool) -> ExitCode {
@@ -358,45 +309,29 @@ fn emit_raw_buffers(
     ExitCode::from((exit_code.clamp(0, 255)) as u8)
 }
 
-fn handle_log_cmd(args: &[String]) -> ExitCode {
+fn handle_log_cmd(cmd: LogCmd) -> ExitCode {
     let policy = AxiPolicy::default();
-    let Some(run_id) = args.first() else {
-        eprintln!("[AXI: usage] axish log <run_id> --lines <start>..<end>");
-        return ExitCode::from(2);
-    };
-
-    let (start, end) = args
-        .windows(2)
-        .find(|w| w[0] == "--lines")
-        .and_then(|w| w[1].split_once(".."))
-        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
-        .unwrap_or((1, 200));
-
-    match read_log_range(&policy.log_dir, run_id, start, end) {
+    match read_log_range(&policy.log_dir, &cmd.run_id, cmd.start, cmd.end) {
         Ok(text) => {
             print!("{text}");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("[AXI: log_not_found] {run_id}: {e}");
+            eprintln!("[AXI: log_not_found] {}: {e}", cmd.run_id);
             ExitCode::from(1)
         }
     }
 }
 
-fn handle_job_cmd(args: &[String]) -> ExitCode {
-    let req = match (args.first().map(String::as_str), args.get(1)) {
-        (Some("list") | None, _) => DaemonRequest::JobList,
-        (Some("output"), Some(id)) => DaemonRequest::JobOutput {
-            id: id.clone(),
+fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
+    let req = match cmd {
+        JobCmd::List => DaemonRequest::JobList,
+        JobCmd::Output { id, tail } => DaemonRequest::JobOutput {
+            id,
             since_line: None,
-            tail: args.get(2).and_then(|n| n.parse().ok()),
+            tail,
         },
-        (Some("kill"), Some(id)) => DaemonRequest::JobKill { id: id.clone() },
-        _ => {
-            eprintln!("[AXI: usage] axish job list | axish job output <id> [tail] | axish job kill <id|all>");
-            return ExitCode::from(2);
-        }
+        JobCmd::Kill { id } => DaemonRequest::JobKill { id },
     };
     match send_or_autostart(&req) {
         Ok(resp) => emit_daemon_response(resp),
@@ -437,9 +372,9 @@ fn stop_daemon_if_running() -> Result<bool, String> {
     Ok(true)
 }
 
-fn handle_daemon_cmd(args: &[String]) -> ExitCode {
-    match args.first().map(String::as_str) {
-        Some("status") => match try_connect_pipe_once(&pipe_name(), 50) {
+fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
+    match cmd {
+        DaemonCmd::Status => match try_connect_pipe_once(&pipe_name(), 50) {
             Ok(mut conn) => {
                 if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping) {
                     println!("axishd running ({}, build {})", resp.stdout, resp.build_id);
@@ -453,7 +388,7 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Some("start") => match send_or_autostart(&DaemonRequest::Ping) {
+        DaemonCmd::Start => match send_or_autostart(&DaemonRequest::Ping) {
             Ok(resp) => {
                 println!("axishd running ({})", resp.stdout);
                 ExitCode::SUCCESS
@@ -463,7 +398,7 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Some("stop") => match stop_daemon_if_running() {
+        DaemonCmd::Stop => match stop_daemon_if_running() {
             Ok(true) => {
                 println!("axishd stopped");
                 let live = axish_daemon::jobs::JobRegistry::new().live_count();
@@ -483,43 +418,15 @@ fn handle_daemon_cmd(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        _ => {
-            eprintln!("[AXI: usage] axish daemon status|start|stop");
-            ExitCode::from(2)
-        }
     }
 }
 
-fn handle_install_cmd(args: &[String]) -> ExitCode {
-    let mut with_hooks = false;
-    let mut with_shims = false;
-    let mut custom_dir: Option<PathBuf> = None;
-
-    for a in args {
-        match a.as_str() {
-            "--hooks" => with_hooks = true,
-            "--shims" => with_shims = true,
-            "--all" => {
-                with_hooks = true;
-                with_shims = true;
-            }
-            "-h" | "--help" => {
-                println!("axish install [target_dir] [--hooks] [--shims] [--all]");
-                return ExitCode::SUCCESS;
-            }
-            s if s.starts_with('-') => {
-                eprintln!("[AXI: usage] axish install [target_dir] [--hooks] [--shims] [--all]");
-                return ExitCode::from(2);
-            }
-            s if custom_dir.is_none() => custom_dir = Some(PathBuf::from(s)),
-            _ => {
-                eprintln!("[AXI: usage] axish install [target_dir] [--hooks] [--shims] [--all]");
-                return ExitCode::from(2);
-            }
-        }
-    }
-
-    let bin_dir = custom_dir.unwrap_or_else(|| default_data_dir().join("bin"));
+fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
+    let with_hooks = cmd.with_hooks;
+    let with_shims = cmd.with_shims;
+    let bin_dir = cmd
+        .target_dir
+        .unwrap_or_else(|| default_data_dir().join("bin"));
 
     let Ok(src_exe) = env::current_exe() else {
         eprintln!("[AXI: install_error] cannot resolve current_exe");
@@ -641,16 +548,9 @@ pub(crate) fn install_binary_to(
     Ok(format!("Installed {} ({ver})", dst_exe.display()))
 }
 
-fn handle_shim_cmd(args: &[String]) -> ExitCode {
-    if args.first().map(String::as_str) != Some("install") {
-        eprintln!("[AXI: usage] axish shim install [target_dir]");
-        return ExitCode::from(2);
-    }
-
-    let dir = args
-        .get(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_data_dir().join("shims"));
+fn handle_shim_cmd(cmd: ShimCmd) -> ExitCode {
+    let ShimCmd::Install { target_dir } = cmd;
+    let dir = target_dir.unwrap_or_else(|| default_data_dir().join("shims"));
     let Ok(exe) = env::current_exe() else {
         eprintln!("[AXI: shim_error] cannot resolve current_exe");
         return ExitCode::from(1);
