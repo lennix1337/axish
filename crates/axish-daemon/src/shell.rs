@@ -24,7 +24,6 @@ pub struct ShellExecOutput {
     pub timed_out: bool,
     pub cancelled: bool,
     pub route: String,
-    pub fallback_used: bool,
 }
 
 /// Shared flag a caller raises to stop a running command line and kill its process trees.
@@ -127,7 +126,6 @@ pub fn eval_posix_command(
         timed_out: ctx.timed_out,
         cancelled: ctx.cancelled,
         route,
-        fallback_used: ctx.fallback_used,
     }
 }
 
@@ -146,7 +144,6 @@ fn run_pwsh_fallback(
         timed_out: false,
         cancelled: false,
         route: "parse-error".to_string(),
-        fallback_used: false,
     };
     let Some(program) = ["pwsh", "powershell"]
         .into_iter()
@@ -185,7 +182,6 @@ fn run_pwsh_fallback(
                 timed_out: res.timed_out,
                 cancelled: res.cancelled,
                 route: "fallback".to_string(),
-                fallback_used: true,
             }
         }
         Err(e) => not_run(format!("[AXI: spawn_error] {program}: {e}\n")),
@@ -824,8 +820,6 @@ pub struct BackgroundPlan {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
-    /// `true` when the command was not POSIX-lite enough to spawn directly and runs via pwsh.
-    pub via_pwsh: bool,
 }
 
 /// Returns the command without its trailing `&` when the whole line is one async item
@@ -874,7 +868,6 @@ pub fn plan_background(
         .collect(),
         cwd: cwd.to_path_buf(),
         env: vars,
-        via_pwsh: true,
     }
 }
 
@@ -966,7 +959,6 @@ fn plan_direct(
         args: args.to_vec(),
         cwd: ctx.cwd,
         env,
-        via_pwsh: false,
     })
 }
 

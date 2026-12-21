@@ -842,7 +842,6 @@ mod tests {
             args: vec!["-n".into(), "1".into(), "127.0.0.1".into()],
             cwd: std::env::temp_dir(),
             env: [("AXISH_SPEC_SECRET".to_string(), secret.to_string())].into(),
-            via_pwsh: false,
         };
         // Here current_exe is the test harness: it rejects `--job-host` and exits, so the spec
         // file stays on disk exactly as `start` wrote it.

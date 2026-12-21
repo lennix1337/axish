@@ -94,7 +94,6 @@ pub struct DaemonResponse {
     pub route: String,
     pub duration_ms: u64,
     pub bytes_saved: u64,
-    pub fallback_to_external: bool,
     #[serde(default)]
     pub build_id: String,
 }
@@ -118,7 +117,6 @@ impl DaemonResponse {
             route: route.to_string(),
             duration_ms: 0,
             bytes_saved: 0,
-            fallback_to_external: false,
             build_id: BUILD_ID.to_string(),
         }
     }
@@ -133,7 +131,6 @@ impl DaemonResponse {
             route: "version-mismatch".to_string(),
             duration_ms: 0,
             bytes_saved: 0,
-            fallback_to_external: false,
             build_id: server_build_id.to_string(),
         }
     }
