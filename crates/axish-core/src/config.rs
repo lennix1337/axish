@@ -161,7 +161,8 @@ pub struct PyPoolDiagnostics {
 pub struct DaemonDiagnostics {
     pub build_id: String,
     pub config_path: String,
-    /// Why `config.json` cannot be loaded; its settings are being ignored.
+    /// Why the daemon is not running on `config.json`: the file cannot be loaded now, or could not
+    /// be loaded at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
     pub pypool: PyPoolDiagnostics,
@@ -593,7 +594,7 @@ pub fn format_blocked_directory_error(cwd: &Path) -> String {
 
 pub fn format_config_load_error(path: &Path, err: &str) -> String {
     format!(
-        "[AXI: config_load_error] {} cannot be loaded, its settings are ignored: {err}. Fix the file or run: axish config reset\n",
+        "[AXI: config_load_error] {} is not in effect: {err}. Fix the file and run axish daemon stop, or discard its settings with axish config reset\n",
         path.display()
     )
 }

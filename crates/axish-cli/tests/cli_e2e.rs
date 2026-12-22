@@ -217,6 +217,29 @@ fn config_cli_persists_and_blocklist_rejects_before_spawn() {
 }
 
 #[test]
+fn config_file_fixed_under_a_running_daemon_is_still_reported_and_kept() {
+    let sb = Sandbox::new("cfgfix");
+    let cfg_path = sb.data.join("axish").join("config.json");
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, r#"{"allowed_directories": ["C:\\work"],}"#).unwrap();
+    assert_eq!(sb.run(&["daemon", "start"]).status.code(), Some(0));
+    let fixed = r#"{"allowed_directories": ["C:\\work"]}"#;
+    std::fs::write(&cfg_path, fixed).unwrap();
+
+    let status = sb.run(&["daemon", "status"]);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("[AXI: config_load_error]"), "{stdout}");
+    let get = sb.run(&["config", "get"]);
+    let set = sb.run(&["config", "set", "max_lines", "300"]);
+    assert_ne!(set.status.code(), Some(0));
+    for out in [&get, &set] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("[AXI: config_load_error]"), "{stderr}");
+    }
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), fixed);
+}
+
+#[test]
 fn install_mcp_dry_run_and_full_lifecycle_with_uninstall_all() {
     let sb = Sandbox::new("mcplife");
 

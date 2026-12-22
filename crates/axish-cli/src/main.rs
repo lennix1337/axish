@@ -546,21 +546,23 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
     let path = RuntimeConfig::default_path();
     match cmd {
         ConfigCmd::Get { key } => {
-            if let Err(err) = RuntimeConfig::try_load(&path) {
+            let snapshot = try_connect_pipe_once(&pipe_name(), 50)
+                .and_then(|mut conn| {
+                    send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig)
+                })
+                .ok()
+                .filter(|resp| resp.exit_code == 0)
+                .and_then(|resp| serde_json::from_str::<ConfigSnapshot>(&resp.stdout).ok());
+            let (cfg, load_error) = match snapshot {
+                Some(s) => (s.config, s.diagnostics.config_error),
+                None => (
+                    RuntimeConfig::load_with_env(&path),
+                    RuntimeConfig::try_load(&path).err(),
+                ),
+            };
+            if let Some(err) = load_error {
                 eprint!("{}", format_config_load_error(&path, &err));
             }
-            let cfg = if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
-                match send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig) {
-                    Ok(resp) if resp.exit_code == 0 => {
-                        serde_json::from_str::<ConfigSnapshot>(&resp.stdout)
-                            .map(|s| s.config)
-                            .unwrap_or_else(|_| RuntimeConfig::load_with_env(&path))
-                    }
-                    _ => RuntimeConfig::load_with_env(&path),
-                }
-            } else {
-                RuntimeConfig::load_with_env(&path)
-            };
 
             if let Some(k) = key {
                 match cfg.get_key(&k) {

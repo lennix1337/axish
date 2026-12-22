@@ -39,6 +39,9 @@ pub struct DaemonCore {
     build_id: String,
     config_path: PathBuf,
     config: RwLock<RuntimeConfig>,
+    /// Why `config` started from defaults instead of `config.json`. Fixing the file does not clear
+    /// it, because this daemon never reads the file again; a restart or `ResetConfig` does.
+    startup_config_error: Mutex<Option<String>>,
     idle_secs_override: AtomicBool,
     log_dir: PathBuf,
     pypool: Option<PythonPool>,
@@ -94,7 +97,11 @@ impl DaemonCore {
     ) -> Self {
         let stats_path = TelemetryStats::default_path();
         let stats = TelemetryStats::load(&stats_path);
-        let config = RuntimeConfig::load_with_env(&config_path);
+        let (mut config, startup_config_error) = match RuntimeConfig::try_load(&config_path) {
+            Ok(config) => (config, None),
+            Err(err) => (RuntimeConfig::default(), Some(err)),
+        };
+        config.apply_env_overrides(|k| std::env::var(k).ok());
         let (pypool, pypool_error) = match PythonPool::with_default_size() {
             Ok(pool) => (Some(pool), None),
             Err(err) => (None, Some(err.to_string())),
@@ -111,6 +118,7 @@ impl DaemonCore {
             build_id,
             config_path,
             config: RwLock::new(config),
+            startup_config_error: Mutex::new(startup_config_error),
             idle_secs_override: AtomicBool::new(false),
             log_dir,
             pypool,
@@ -133,6 +141,18 @@ impl DaemonCore {
             .to_axi_policy_with_log_dir(self.log_dir.clone())
     }
 
+    /// Why this daemon is not running on `config.json`, if so. While this is set, saving `config`
+    /// would replace settings that the user wrote and the daemon never read.
+    fn config_error(&self) -> Option<String> {
+        if let Err(err) = RuntimeConfig::try_load(&self.config_path) {
+            return Some(err);
+        }
+        let err = self.startup_config_error.lock().unwrap().clone()?;
+        Some(format!(
+            "the daemon started with defaults because of: {err}"
+        ))
+    }
+
     pub fn diagnostics(&self) -> DaemonDiagnostics {
         let pypool = match &self.pypool {
             Some(pool) => PyPoolDiagnostics {
@@ -149,7 +169,7 @@ impl DaemonCore {
         DaemonDiagnostics {
             build_id: self.build_id.clone(),
             config_path: self.config_path.display().to_string(),
-            config_error: RuntimeConfig::try_load(&self.config_path).err(),
+            config_error: self.config_error(),
             pypool,
             active_jobs: self.jobs.live_count(),
             shells: self.detected_shells.clone(),
@@ -224,8 +244,7 @@ impl DaemonCore {
                 if let Err(err) = candidate.set_key(&key, &value, caller) {
                     return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
                 }
-                // Saving would replace settings the user wrote but this daemon could not read.
-                if let Err(err) = RuntimeConfig::try_load(&self.config_path) {
+                if let Some(err) = self.config_error() {
                     return DaemonResponse::error_msg(
                         "config",
                         format_config_load_error(&self.config_path, &err),
@@ -266,6 +285,7 @@ impl DaemonCore {
                     );
                 }
                 *guard = fresh;
+                *self.startup_config_error.lock().unwrap() = None;
                 let json = serde_json::to_string_pretty(&*guard).unwrap_or_default();
                 DaemonResponse::ok_msg("config", json)
             }
@@ -1154,6 +1174,54 @@ mod tests {
         assert_eq!(core.diagnostics().config_error, None);
         assert_eq!(set().exit_code, 0);
         assert_eq!(RuntimeConfig::load(&cfg_path).max_lines, 320);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_file_fixed_after_a_broken_startup_keeps_its_settings() {
+        let dir = std::env::temp_dir().join(format!("axish-dcfg-fixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let start = || {
+            DaemonCore::with_config_and_log_dir(
+                BUILD_ID.to_string(),
+                cfg_path.clone(),
+                dir.join("logs"),
+            )
+        };
+        let set = |core: &DaemonCore| {
+            core.handle(DaemonRequest::SetConfig {
+                key: "max_lines".to_string(),
+                value: serde_json::json!(320),
+            })
+        };
+
+        std::fs::write(&cfg_path, r#"{"allowed_directories": ["C:\\work"],}"#).unwrap();
+        let core = start();
+        let fixed = r#"{"allowed_directories": ["C:\\work"]}"#;
+        std::fs::write(&cfg_path, fixed).unwrap();
+
+        // This daemon still runs on defaults, so it keeps reporting that and must not save them.
+        assert!(core.diagnostics().config_error.is_some());
+        let refused = set(&core);
+        assert_ne!(refused.exit_code, 0);
+        assert!(
+            refused.stderr.contains("[AXI: config_load_error]")
+                && refused.stderr.contains("axish daemon stop"),
+            "{}",
+            refused.stderr
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), fixed);
+
+        // A restarted daemon reads the fixed file, and later edits keep its settings.
+        let restarted = start();
+        assert_eq!(restarted.diagnostics().config_error, None);
+        assert_eq!(set(&restarted).exit_code, 0);
+        let saved = RuntimeConfig::load(&cfg_path);
+        assert_eq!(saved.max_lines, 320);
+        assert_eq!(saved.allowed_directories, [r"C:\work"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
