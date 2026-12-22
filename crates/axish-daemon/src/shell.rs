@@ -330,7 +330,7 @@ fn invokes_unresolved_cmdlet(list: &SequentialList) -> bool {
 fn is_pwsh_word(name: &str) -> bool {
     const KEYWORDS: &[&str] = &["foreach", "function", "param", "try", "switch", "filter"];
     // `[Type]::Member`, but not the bash tests `[` and `[[`.
-    if name.starts_with('[') && name.trim_start_matches('[') != ""
+    if name.starts_with('[') && !name.trim_start_matches('[').is_empty()
         || KEYWORDS.iter().any(|k| name.eq_ignore_ascii_case(k))
     {
         return true;
