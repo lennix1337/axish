@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::gitbash;
-use axish_builtins::{try_run_builtin, BuiltinOutcome};
+use axish_builtins::{msys_to_windows, text, try_run_builtin, BuiltinOutcome};
 use axish_core::config::{format_blocked_command_error, RuntimeConfig};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
@@ -47,6 +47,8 @@ struct ShellEnv {
     timed_out: bool,
     cancelled: bool,
     blocked: bool,
+    /// Another command, a variable or a file receives the output, not the agent.
+    captured: bool,
     /// Exit code of the last finished command, read by `$?`.
     last_exit: i32,
 }
@@ -84,6 +86,10 @@ impl ShellEnv {
     }
 }
 
+fn parse_line(command: &str) -> Result<SequentialList, impl std::fmt::Display> {
+    parser::parse(&gitbash::with_bash_quotes(command).unwrap_or(command.into()))
+}
+
 pub fn eval_posix_command(
     command: &str,
     cwd: &Path,
@@ -103,7 +109,7 @@ pub fn eval_posix_command(
     // `cd` leaves the allowed directories unchecked inside bash, so a restricted daemon delegates
     // only what it cannot evaluate at all.
     let restricted = !config.allowed_directories.is_empty();
-    let parsed = parser::parse(command);
+    let parsed = parse_line(command);
     let bash = match &parsed {
         Ok(list) => {
             !restricted && !invokes_unresolved_cmdlet(list) && gitbash::needs_bash(command, list)
@@ -154,6 +160,7 @@ pub fn eval_posix_command(
         timed_out: false,
         cancelled: false,
         blocked: false,
+        captured: false,
         last_exit: 0,
     };
 
@@ -428,7 +435,10 @@ fn eval_pipeline(
         } else {
             Some(cur_stdin.as_slice())
         };
+        let outer = ctx.captured;
+        ctx.captured |= !is_last || writes_to_file(cmd);
         let (code, out, err) = eval_command(cmd, ctx, stage_in);
+        ctx.captured = outer;
         last_code = code;
 
         if !is_last {
@@ -457,6 +467,12 @@ fn eval_pipeline(
     }
     ctx.last_exit = last_code;
     (last_code, cur_stdin, all_stderr)
+}
+
+fn writes_to_file(cmd: &Command) -> bool {
+    cmd.redirect.as_ref().is_some_and(|r| {
+        matches!(r.op, RedirectOp::Output(_)) && !matches!(r.maybe_fd, Some(RedirectFd::Fd(2)))
+    })
 }
 
 fn flatten_pipeline(inner: &PipelineInner) -> Vec<(&Command, Option<PipeSequenceOperator>)> {
@@ -519,6 +535,7 @@ fn eval_command(
                 timed_out: false,
                 cancelled: false,
                 blocked: false,
+                captured: ctx.captured,
                 last_exit: ctx.last_exit,
             };
             let res = eval_list(list, &mut sub_ctx, effective_stdin.as_deref());
@@ -609,15 +626,28 @@ fn eval_simple_command(
         return (0, Vec::new(), Vec::new());
     }
 
-    let mut words = Vec::new();
+    let mut words: Vec<String> = Vec::new();
     for w in &simple.args {
         let globbing = has_unquoted_glob(w.parts());
+        let as_typed = words.first().is_some_and(|cmd| takes_paths_as_typed(cmd));
         for word in expand_word(w, ctx) {
-            let word = msys_to_windows(&word);
+            let path = msys_to_windows(&word);
             if globbing {
-                words.extend(expand_glob(&ctx.cwd, &word));
+                // `/c/a/*.rs` expands as `C:/a/*.rs`; show the matches as typed.
+                let folder = word
+                    .find(['*', '?', '['])
+                    .and_then(|at| word[..at].rfind('/'))
+                    .map_or(0, |slash| slash + 1);
+                let (typed, name) = word.split_at(folder);
+                let full = path.strip_suffix(name).unwrap_or_default();
+                words.extend(expand_glob(&ctx.cwd, &path).into_iter().map(|found| {
+                    match found.strip_prefix(full) {
+                        Some(rest) if as_typed => format!("{typed}{rest}"),
+                        _ => found,
+                    }
+                }));
             } else {
-                words.push(word);
+                words.push(if as_typed { word } else { path });
             }
         }
     }
@@ -642,6 +672,15 @@ fn eval_simple_command(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(&lower);
+
+    // The `/` after a folder name helps an agent, but breaks `ls | grep 'name$'`.
+    let plain_ls: Vec<String> = if stem == "ls" && ctx.captured {
+        std::iter::once("-1".to_string())
+            .chain(args.iter().cloned())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Shell state builtins
     match stem {
@@ -730,7 +769,38 @@ fn eval_simple_command(
             ctx.fallback_used = true;
             run_external_with_job(cmd, args, &merged_env, stdin, ctx)
         }
-        _ => match try_run_builtin(cmd, args, &ctx.cwd, &merged_env, stdin.unwrap_or(&[])) {
+        _ if is_text_tool(cmd) => {
+            let cancel = ctx.cancel.clone();
+            let deadline = ctx.deadline;
+            let stop = move || {
+                Instant::now() >= deadline
+                    || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
+            };
+            match text::run(cmd, args, &ctx.cwd, stdin.unwrap_or(&[]), &stop) {
+                BuiltinOutcome::Handled {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    route,
+                } => {
+                    ctx.routes.push(route.to_string());
+                    if ctx.budget().is_none() {
+                        return (ctx.stop_code(), stdout, stderr);
+                    }
+                    (exit_code, stdout, stderr)
+                }
+                BuiltinOutcome::Fallback => {
+                    run_external_with_job(cmd, args, &merged_env, stdin, ctx)
+                }
+            }
+        }
+        _ => match try_run_builtin(
+            cmd,
+            if plain_ls.is_empty() { args } else { &plain_ls },
+            &ctx.cwd,
+            &merged_env,
+            stdin.unwrap_or(&[]),
+        ) {
             BuiltinOutcome::Handled {
                 exit_code,
                 stdout,
@@ -806,19 +876,19 @@ fn normalize_program_path(cmd: &str) -> String {
     }
 }
 
-/// Converts Git Bash (MSYS) paths to Windows paths, as Git Bash does for the arguments of
-/// Windows programs: `/dev/null` becomes `NUL` and `/c/Users` becomes `C:/Users`.
-fn msys_to_windows(word: &str) -> String {
-    if word == "/dev/null" {
-        return "NUL".to_string();
-    }
-    let b = word.as_bytes();
-    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
-    {
-        let drive = (b[1] as char).to_ascii_uppercase();
-        return format!("{drive}:{}", if b.len() == 2 { "/" } else { &word[2..] });
-    }
-    word.to_string()
+/// Commands whose arguments keep their Unix form. The builtins resolve and print paths as they were
+/// typed, and `/c/x` can be a pattern. The last group runs commands on another system.
+fn takes_paths_as_typed(cmd: &str) -> bool {
+    const COREUTILS: &[&str] = &[
+        "cat", "cp", "echo", "env", "head", "ls", "mkdir", "mv", "rm", "stat", "tail", "touch",
+        "wc", "which",
+    ];
+    const REMOTE: &[&str] = &["docker", "kubectl", "podman", "ssh", "wsl"];
+    is_text_tool(cmd) || COREUTILS.contains(&cmd) || REMOTE.contains(&cmd)
+}
+
+fn is_text_tool(cmd: &str) -> bool {
+    matches!(cmd, "grep" | "egrep" | "fgrep" | "sed" | "cut")
 }
 
 /// Bash expands only glob characters outside quotes: `ls *.md` globs, `rg 'a.*b'` does not.
@@ -842,7 +912,7 @@ fn expand_glob(cwd: &Path, pattern: &str) -> Vec<String> {
         )
     };
     let options = glob::MatchOptions {
-        case_sensitive: false,
+        case_sensitive: true,
         require_literal_separator: true,
         require_literal_leading_dot: true,
     };
@@ -916,7 +986,9 @@ fn expand_word_parts(parts: &[WordPart], ctx: &mut ShellEnv) -> Vec<String> {
                 vec![expand_word_parts(inner, ctx).join("")]
             }
             WordPart::Command(list) => {
+                let outer = std::mem::replace(&mut ctx.captured, true);
                 let (_, out, _) = eval_list(list, ctx, None);
+                ctx.captured = outer;
                 let text = String::from_utf8_lossy(&out)
                     .trim_end_matches(['\r', '\n'])
                     .to_string();
@@ -950,7 +1022,7 @@ pub struct BackgroundPlan {
 /// Returns the command without its trailing `&` when the whole line is one async item
 /// (`npm run dev &`), the shape agents use to ask for a background process.
 pub fn strip_single_async(command: &str) -> Option<String> {
-    let list = parser::parse(command).ok()?;
+    let list = parse_line(command).ok()?;
     let [item] = list.items.as_slice() else {
         return None;
     };
@@ -976,7 +1048,7 @@ pub fn plan_background(
     if let Some(plan) = plan_direct(command, cwd, vars.clone()) {
         return plan;
     }
-    let powershell = match parser::parse(command) {
+    let powershell = match parse_line(command) {
         Ok(list) => invokes_unresolved_cmdlet(&list),
         Err(_) => gitbash::looks_like_powershell(command),
     };
@@ -1017,7 +1089,7 @@ fn plan_direct(
     cwd: &Path,
     vars: BTreeMap<String, String>,
 ) -> Option<BackgroundPlan> {
-    let list = parser::parse(command).ok()?;
+    let list = parse_line(command).ok()?;
     let [item] = list.items.as_slice() else {
         return None;
     };
@@ -1055,6 +1127,7 @@ fn plan_direct(
         timed_out: false,
         cancelled: false,
         blocked: false,
+        captured: false,
         last_exit: 0,
     };
     let (last, prefix) = steps.split_last()?;
@@ -1128,7 +1201,7 @@ mod tests {
     /// Runs with the PATH of a process that Windows starts, not of a Git Bash session.
     fn run(command: &str, cwd: &Path) -> ShellExecOutput {
         let mut vars: BTreeMap<String, String> = std::env::vars().collect();
-        vars.retain(|k, _| k != "MSYSTEM");
+        vars.retain(|k, _| !matches!(k.as_str(), "MSYSTEM" | "LANG" | "LC_ALL" | "LC_CTYPE"));
         for (key, value) in &mut vars {
             if key.eq_ignore_ascii_case("PATH") {
                 *value = value
@@ -1194,6 +1267,16 @@ mod tests {
             ("find . -name '*.rs'", "./sub/b.rs\n"),
             ("cat $(echo a.txt sub/b.rs) | wc -l", "5\n"),
             ("tail -n +3 a.txt", "a|b\nfoo\n"),
+            (r#"echo "a\(b\)" "it\'s" "p\~q" "a\\b" "~/z""#, "a\\(b\\) it\\'s p\\~q a\\b ~/z\n"),
+            (r#"rg -c "main\(" sub/b.rs"#, "1\n"),
+            (r#"grep -c "\(foo\|bar\)$" a.txt"#, "3\n"),
+            ("echo *.TXT *.txt /c/x", "*.TXT a.txt /c/x\n"),
+            ("ls sub/b.rs . | head -3", "sub/b.rs\n\n.:\n"),
+            ("ls | grep '^sub$'; echo \"$(ls .)\" | tail -1; ls", "sub\nsub\na.txt\nsub/\n"),
+            ("echo título | grep -ci 'T.TULO'", "1\n"),
+            ("echo título | grep -i 'T.TULO' | sed 's/í/i/'", "titulo\n"),
+            ("grep -A0 -n foo a.txt", "1:foo\n--\n4:foo\n"),
+            ("echo t > /tmp/axish-tmp-test; cat /tmp/axish-tmp-test; grep -l t /tmp/axish-tmp-*; rm /tmp/axish-tmp-test", "t\n/tmp/axish-tmp-test\n"),
             ("echo -e 'a\\tb'", "a\tb\n"),
             ("printf '%s\\n' \"it's\" '$x'", "it's\n$x\n"),
         ] {

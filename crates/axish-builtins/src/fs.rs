@@ -8,10 +8,10 @@ use axish_win32::lock::describe_file_locks;
 use axish_win32::runner::resolve_real_binary;
 use ignore::{WalkBuilder, WalkState};
 
-use crate::BuiltinOutcome;
+use crate::{msys_to_windows, BuiltinOutcome};
 
 fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
-    let normalized = raw.replace('/', "\\");
+    let normalized = msys_to_windows(raw).replace('/', "\\");
     let p = Path::new(&normalized);
     if p.is_absolute() {
         p.to_path_buf()
@@ -333,8 +333,11 @@ fn format_wc_line(
     out.push(b'\n');
 }
 
+/// Marks folders with `/`, except with `-1`, which the evaluator adds when another program reads
+/// the names.
 fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
     let mut long = false;
+    let mut mark_folders = true;
     let mut all = false;
     let mut targets = Vec::new();
     for a in args {
@@ -343,7 +346,7 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
                 match ch {
                     b'l' => long = true,
                     b'a' | b'A' => all = true,
-                    b'1' => {}
+                    b'1' => mark_folders = false,
                     _ => return BuiltinOutcome::Fallback,
                 }
             }
@@ -359,7 +362,10 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
     let mut err = Vec::new();
     let mut code = 0;
 
-    for t in &targets {
+    // Like GNU ls: files first, then the folders.
+    let (files, folders): (Vec<_>, Vec<_>) =
+        targets.iter().partition(|t| resolve_path(cwd, t).is_file());
+    for t in files.into_iter().chain(folders) {
         let p = resolve_path(cwd, t);
         if p.is_file() {
             if long {
@@ -374,6 +380,9 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
         match fs::read_dir(&p) {
             Ok(rd) => {
                 if targets.len() > 1 {
+                    if !out.is_empty() {
+                        out.push(b'\n');
+                    }
                     let _ = writeln!(out, "{t}:");
                 }
                 let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
@@ -384,17 +393,13 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
                         continue;
                     }
                     let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                    let mark = if is_dir && mark_folders { "/" } else { "" };
                     if long {
                         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                         let kind = if is_dir { "DIR " } else { "FILE" };
-                        let _ = writeln!(
-                            out,
-                            "{kind}  {:>10}  {name}{}",
-                            size,
-                            if is_dir { "/" } else { "" }
-                        );
+                        let _ = writeln!(out, "{kind}  {:>10}  {name}{mark}", size,);
                     } else {
-                        let _ = writeln!(out, "{name}{}", if is_dir { "/" } else { "" });
+                        let _ = writeln!(out, "{name}{mark}");
                     }
                 }
             }

@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 axish-win32 = { path = "../axish-win32" }
+globset = "0.4"
 grep-matcher = "0.1"
 grep-printer = "0.3"
 grep-regex = "0.1"
