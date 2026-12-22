@@ -39,14 +39,14 @@ pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> io::Result<()> {
     spawn_detached_with_env(exe, args, None)
 }
 
-/// Like [`spawn_detached_no_inherit`], but gives the child `env_overrides` merged over the
-/// caller's environment through the process environment block (nothing is written to disk).
+/// Like [`spawn_detached_no_inherit`], but the child gets exactly `env`, through the process
+/// environment block (nothing is written to disk).
 pub fn spawn_detached_with_env(
     exe: &Path,
     args: &[&str],
-    env_overrides: Option<&BTreeMap<String, String>>,
+    env: Option<&BTreeMap<String, String>>,
 ) -> io::Result<()> {
-    let env_block = env_overrides.map(|e| build_unicode_env_block(Some(e)));
+    let env_block = env.map(|e| build_unicode_env_block(Some(e)));
     let env_ptr = env_block
         .as_ref()
         .map_or(ptr::null(), |b| b.as_ptr() as *const std::ffi::c_void);
@@ -346,6 +346,37 @@ pub fn resolve_real_binary(name: &str) -> Option<PathBuf> {
     resolve_real_binary_with_path(name, path_var.as_deref())
 }
 
+/// Finds the program that a command means: `name` on the PATH of its environment, or a path relative
+/// to its folder. The PATH and the folder of this process belong to another session.
+pub fn resolve_program(
+    name: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+) -> Option<PathBuf> {
+    if !name.contains(['/', '\\']) {
+        let path = env
+            .and_then(|vars| vars.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")))
+            .map(|(_, v)| OsString::from(v))
+            .or_else(|| env::var_os("PATH"));
+        return resolve_real_binary_with_path(name, path.as_deref());
+    }
+    let name = name.replace('/', "\\");
+    let full = cwd.map_or_else(|| PathBuf::from(&name), |dir| dir.join(&name));
+    let typed = full.to_string_lossy();
+    let with_extension = full.extension().is_none().then(|| {
+        let pathext = env::var("PATHEXT").unwrap_or_else(|_| DEFAULT_PATHEXT.to_string());
+        pathext
+            .split(';')
+            .map(|ext| format!("{typed}{}", ext.to_ascii_lowercase()))
+            .find(|file| Path::new(file).is_file())
+    });
+    resolve_real_binary(
+        &with_extension
+            .flatten()
+            .unwrap_or_else(|| typed.into_owned()),
+    )
+}
+
 pub fn resolve_real_binary_with_path(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let pathext_var = env::var("PATHEXT").unwrap_or_else(|_| DEFAULT_PATHEXT.to_string());
     resolve_real_binary_with_path_and_ext(name, path_var, &pathext_var)
@@ -634,10 +665,13 @@ fn is_batch_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
-fn build_unicode_env_block(env_overrides: Option<&BTreeMap<String, String>>) -> Vec<u16> {
+/// `env` is the whole environment of the child. Without it, the child gets the one of this process.
+fn build_unicode_env_block(env: Option<&BTreeMap<String, String>>) -> Vec<u16> {
     let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for (k, v) in env::vars() {
-        merged.insert(k.to_ascii_uppercase(), (k, v));
+    if env.is_none() {
+        for (k, v) in env::vars() {
+            merged.insert(k.to_ascii_uppercase(), (k, v));
+        }
     }
     let defaults = [
         ("NO_COLOR", "1"),
@@ -650,8 +684,8 @@ fn build_unicode_env_block(env_overrides: Option<&BTreeMap<String, String>>) -> 
     for (k, v) in defaults {
         merged.insert(k.to_string(), (k.to_string(), v.to_string()));
     }
-    if let Some(overrides) = env_overrides {
-        for (k, v) in overrides {
+    if let Some(env) = env {
+        for (k, v) in env {
             merged.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
         }
     }
@@ -718,12 +752,12 @@ pub fn spawn_piped_in_job(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
-    env_overrides: Option<&BTreeMap<String, String>>,
+    env: Option<&BTreeMap<String, String>>,
     pipe_stdin: bool,
     pipe_stderr: bool,
 ) -> io::Result<SpawnedProcess> {
     let job = Arc::new(JobGuard::new()?);
-    let resolved = resolve_real_binary(program);
+    let resolved = resolve_program(program, cwd, env);
     let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
 
     let (app_path, cmdline) = if is_batch_file(&target_path) {
@@ -740,7 +774,7 @@ pub fn spawn_piped_in_job(
         (resolved, full)
     };
 
-    let env_block = build_unicode_env_block(env_overrides);
+    let env_block = build_unicode_env_block(env);
     let mut wide_cmd: Vec<u16> = OsStr::new(&cmdline)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -924,11 +958,11 @@ pub fn run_command(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
-    env_overrides: Option<&BTreeMap<String, String>>,
+    env: Option<&BTreeMap<String, String>>,
     stdin_data: Option<&[u8]>,
     timeout: Duration,
 ) -> io::Result<ExecResult> {
-    run_command_with_cancel(program, args, cwd, env_overrides, stdin_data, timeout, None)
+    run_command_with_cancel(program, args, cwd, env, stdin_data, timeout, None)
 }
 
 /// Like [`run_command`], but kills the process tree as soon as `cancel` becomes true.
@@ -936,20 +970,23 @@ pub fn run_command_with_cancel(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
-    env_overrides: Option<&BTreeMap<String, String>>,
+    env: Option<&BTreeMap<String, String>>,
     stdin_data: Option<&[u8]>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<ExecResult> {
-    let mut spawned = spawn_piped_in_job(
-        program,
-        args,
-        cwd,
-        env_overrides,
-        stdin_data.is_some(),
-        true,
-    )?;
+    let spawned = spawn_piped_in_job(program, args, cwd, env, stdin_data.is_some(), true)?;
+    Ok(finish_process(spawned, stdin_data, timeout, cancel))
+}
 
+/// Feeds stdin to a running process, collects its output and waits for its exit. Kills the whole
+/// process tree on timeout, on cancel and after the exit of the main process.
+pub fn finish_process(
+    mut spawned: SpawnedProcess,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> ExecResult {
     let in_handle = spawned.stdin.take().map(|mut in_file| {
         let owned = stdin_data.unwrap_or(&[]).to_vec();
         thread::spawn(move || {
@@ -989,13 +1026,13 @@ pub fn run_command_with_cancel(
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
-    Ok(ExecResult {
+    ExecResult {
         exit_code,
         stdout,
         stderr,
         timed_out,
         cancelled,
-    })
+    }
 }
 
 #[cfg(test)]

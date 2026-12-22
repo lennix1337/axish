@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,14 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::gitbash;
-use axish_builtins::{msys_to_windows, text, try_run_builtin, BuiltinOutcome};
+use crate::heredoc;
+use axish_builtins::{command_name, msys_to_windows, text, try_run_builtin, BuiltinOutcome};
 use axish_core::config::{format_blocked_command_error, RuntimeConfig};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
-use axish_win32::runner::{resolve_real_binary, run_command_with_cancel, CANCELLED_EXIT_CODE};
+use axish_win32::runner::{resolve_program, run_command_with_cancel, CANCELLED_EXIT_CODE};
 use deno_task_shell::parser::{
-    self, BooleanListOperator, Command, CommandInner, IoFile, PipeSequenceOperator, Pipeline,
-    PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
+    self, BooleanListOperator, Command, CommandInner, EnvVar, IoFile, PipeSequenceOperator,
+    Pipeline, PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
     SequentialList, SimpleCommand, Word, WordPart,
 };
 
@@ -37,6 +39,10 @@ pub const BLOCKED_EXIT_CODE: i32 = 126;
 struct ShellEnv {
     cwd: PathBuf,
     vars: BTreeMap<String, String>,
+    /// Variables set without `export`: the commands of the line do not get them.
+    unexported: BTreeSet<String>,
+    /// Bodies of the heredocs of the line.
+    heredocs: Vec<String>,
     /// One deadline for the whole command line: `a && b && c` shares a single timeout budget.
     deadline: Instant,
     cancel: Option<CancelFlag>,
@@ -47,6 +53,10 @@ struct ShellEnv {
     timed_out: bool,
     cancelled: bool,
     blocked: bool,
+    /// Set by `exit`: nothing else of this shell runs.
+    exited: bool,
+    /// What the commands inside `$(..)` wrote to stderr.
+    substitution_stderr: Vec<u8>,
     /// Another command, a variable or a file receives the output, not the agent.
     captured: bool,
     /// Exit code of the last finished command, read by `$?`.
@@ -54,8 +64,84 @@ struct ShellEnv {
 }
 
 impl ShellEnv {
+    fn new(cwd: &Path, mut vars: BTreeMap<String, String>, timeout: Duration) -> Self {
+        // Programs that Windows starts have `Path`. Bash and its scripts say `PATH`.
+        if let Some(path) = vars.remove("Path") {
+            vars.entry("PATH".to_string()).or_insert(path);
+        }
+        // The caller's PWD can be another folder than the one of this command.
+        vars.insert("PWD".to_string(), with_slashes(cwd));
+        let mut unexported = BTreeSet::new();
+        if !vars.contains_key("HOME") {
+            if let Some(home) = vars.get("USERPROFILE") {
+                vars.insert("HOME".to_string(), home.replace('\\', "/"));
+                unexported.insert("HOME".to_string());
+            }
+        }
+        Self {
+            cwd: cwd.to_path_buf(),
+            vars,
+            unexported,
+            heredocs: Vec::new(),
+            deadline: Instant::now() + timeout,
+            cancel: None,
+            pypool: None,
+            config: RuntimeConfig::default(),
+            routes: Vec::new(),
+            fallback_used: false,
+            timed_out: false,
+            cancelled: false,
+            blocked: false,
+            exited: false,
+            substitution_stderr: Vec::new(),
+            captured: false,
+            last_exit: 0,
+        }
+    }
+
     fn stopped(&self) -> bool {
-        self.timed_out || self.cancelled || self.blocked
+        self.timed_out || self.cancelled || self.blocked || self.exited
+    }
+
+    /// Runs `body` as a subshell: its `cd`, variables and `exit` stay inside.
+    fn subshell<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        let state = (
+            self.cwd.clone(),
+            self.vars.clone(),
+            self.unexported.clone(),
+            self.exited,
+        );
+        let result = body(self);
+        (self.cwd, self.vars, self.unexported, self.exited) = state;
+        result
+    }
+
+    /// The environment of the commands that this shell starts.
+    fn exported(&self) -> BTreeMap<String, String> {
+        let mut vars = self.vars.clone();
+        for name in &self.unexported {
+            vars.remove(name);
+        }
+        vars
+    }
+
+    /// Runs `NAME=value`. Its exit code is the one of the last `$(..)` in the value.
+    fn assign(&mut self, var: &EnvVar) -> i32 {
+        fn runs_command(parts: &[WordPart]) -> bool {
+            parts.iter().any(|part| match part {
+                WordPart::Command(_) => true,
+                WordPart::Quoted(inner) => runs_command(inner),
+                _ => false,
+            })
+        }
+        let value = expand_text(var.value.parts(), self);
+        if self.vars.insert(var.name.clone(), value).is_none() {
+            self.unexported.insert(var.name.clone());
+        }
+        if !runs_command(var.value.parts()) {
+            self.last_exit = 0;
+        }
+        self.last_exit
     }
 
     fn cancel_flag(&self) -> Option<&AtomicBool> {
@@ -86,6 +172,10 @@ impl ShellEnv {
     }
 }
 
+fn with_slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn parse_line(command: &str) -> Result<SequentialList, impl std::fmt::Display> {
     parser::parse(&gitbash::with_bash_quotes(command).unwrap_or(command.into()))
 }
@@ -109,10 +199,16 @@ pub fn eval_posix_command(
     // `cd` leaves the allowed directories unchecked inside bash, so a restricted daemon delegates
     // only what it cannot evaluate at all.
     let restricted = !config.allowed_directories.is_empty();
-    let parsed = parse_line(command);
+    let (line, heredocs) = match heredoc::extract(command) {
+        Some(found) => (found.line.into(), found.bodies),
+        None => (Cow::Borrowed(command), Vec::new()),
+    };
+    let parsed = parse_line(&line);
     let bash = match &parsed {
         Ok(list) => {
-            !restricted && !invokes_unresolved_cmdlet(list) && gitbash::needs_bash(command, list)
+            !restricted
+                && !invokes_unresolved_cmdlet(list, cwd, &vars)
+                && gitbash::needs_bash(&line, list)
         }
         Err(_) => !gitbash::looks_like_powershell(command),
     };
@@ -136,7 +232,7 @@ pub fn eval_posix_command(
             );
         }
     };
-    if invokes_unresolved_cmdlet(&list) {
+    if invokes_unresolved_cmdlet(&list, cwd, &vars) {
         return run_pwsh_fallback(
             command,
             cwd,
@@ -149,19 +245,11 @@ pub fn eval_posix_command(
     }
 
     let mut ctx = ShellEnv {
-        cwd: cwd.to_path_buf(),
-        vars,
-        deadline: Instant::now() + timeout,
+        heredocs,
         cancel,
         pypool: pypool.cloned(),
         config: config.clone(),
-        routes: Vec::new(),
-        fallback_used: false,
-        timed_out: false,
-        cancelled: false,
-        blocked: false,
-        captured: false,
-        last_exit: 0,
+        ..ShellEnv::new(cwd, vars, timeout)
     };
 
     let (code, stdout, stderr) = eval_list(&list, &mut ctx, None);
@@ -252,7 +340,7 @@ fn run_pwsh_fallback(
     };
     let Some(program) = ["pwsh", "powershell"]
         .into_iter()
-        .find(|p| resolve_real_binary(p).is_some())
+        .find(|p| resolve_program(p, None, Some(vars)).is_some())
     else {
         return not_run(parse_error.unwrap_or_else(|| "[AXI: pwsh not found]\n".into()));
     };
@@ -295,26 +383,34 @@ fn run_pwsh_fallback(
 
 /// True when a command word is PowerShell-only (`Verb-Noun` cmdlet, `foreach`, `$x = ...`,
 /// `[Type]::Member`) and not an axish builtin or PATH executable, so POSIX-lite cannot run it.
-fn invokes_unresolved_cmdlet(list: &SequentialList) -> bool {
-    fn in_list(list: &SequentialList) -> bool {
-        list.items.iter().any(|i| in_seq(&i.sequence))
+fn invokes_unresolved_cmdlet(
+    list: &SequentialList,
+    cwd: &Path,
+    vars: &BTreeMap<String, String>,
+) -> bool {
+    let is_program = |name: &str| resolve_program(name, Some(cwd), Some(vars)).is_some();
+    type IsProgram<'a> = &'a dyn Fn(&str) -> bool;
+    fn in_list(list: &SequentialList, known: IsProgram) -> bool {
+        list.items.iter().any(|i| in_seq(&i.sequence, known))
     }
-    fn in_seq(seq: &Sequence) -> bool {
+    fn in_seq(seq: &Sequence, known: IsProgram) -> bool {
         match seq {
             Sequence::ShellVar(_) => false,
-            Sequence::Pipeline(p) => in_pipeline(&p.inner),
-            Sequence::BooleanList(b) => in_seq(&b.current) || in_seq(&b.next),
+            Sequence::Pipeline(p) => in_pipeline(&p.inner, known),
+            Sequence::BooleanList(b) => in_seq(&b.current, known) || in_seq(&b.next, known),
         }
     }
-    fn in_pipeline(inner: &PipelineInner) -> bool {
+    fn in_pipeline(inner: &PipelineInner, known: IsProgram) -> bool {
         match inner {
-            PipelineInner::Command(c) => in_cmd(c),
-            PipelineInner::PipeSequence(s) => in_cmd(&s.current) || in_pipeline(&s.next),
+            PipelineInner::Command(c) => in_cmd(c, known),
+            PipelineInner::PipeSequence(s) => {
+                in_cmd(&s.current, known) || in_pipeline(&s.next, known)
+            }
         }
     }
-    fn in_cmd(cmd: &Command) -> bool {
+    fn in_cmd(cmd: &Command, known: IsProgram) -> bool {
         match &cmd.inner {
-            CommandInner::Subshell(list) => in_list(list),
+            CommandInner::Subshell(list) => in_list(list, known),
             CommandInner::Simple(simple) => {
                 let second_is_assign = simple.args.get(1).is_some_and(
                     |w| matches!(w.parts().as_slice(), [WordPart::Text(t)] if t == "="),
@@ -322,16 +418,14 @@ fn invokes_unresolved_cmdlet(list: &SequentialList) -> bool {
                 match simple.args.first().map(|w| w.parts().as_slice()) {
                     // `$x = ...` is a PowerShell assignment, not a command.
                     Some([WordPart::Variable(_), ..]) => second_is_assign,
-                    Some([WordPart::Text(name)]) => {
-                        is_pwsh_word(name) && resolve_real_binary(name).is_none()
-                    }
+                    Some([WordPart::Text(name)]) => is_pwsh_word(name) && !known(name),
                     Some([WordPart::Text(name), ..]) => name.starts_with('['),
                     _ => false,
                 }
             }
         }
     }
-    in_list(list)
+    in_list(list, &is_program)
 }
 
 fn is_pwsh_word(name: &str) -> bool {
@@ -392,28 +486,38 @@ fn eval_sequence(
 ) -> (i32, Vec<u8>, Vec<u8>) {
     match seq {
         Sequence::ShellVar(var) => {
-            let val = expand_word_single(&var.value, ctx);
-            ctx.vars.insert(var.name.clone(), val);
-            (0, Vec::new(), Vec::new())
+            let code = ctx.assign(var);
+            (
+                code,
+                Vec::new(),
+                std::mem::take(&mut ctx.substitution_stderr),
+            )
         }
         Sequence::Pipeline(p) => eval_pipeline(p, ctx, stdin),
         Sequence::BooleanList(b) => {
-            let (code, mut out, mut err) = eval_sequence(&b.current, ctx, stdin);
-            if ctx.stopped() {
-                return (code, out, err);
+            // The tree leans to the right (`a && (b || c)`), but bash reads from left to right:
+            // each operator looks at the exit code of the last command that ran.
+            let (mut code, mut out, mut err) = eval_sequence(&b.current, ctx, stdin);
+            let mut list = b;
+            while !ctx.stopped() {
+                let (step, rest) = match &list.next {
+                    Sequence::BooleanList(next) => (&next.current, Some(next)),
+                    last => (last, None),
+                };
+                let runs = match list.op {
+                    BooleanListOperator::And => code == 0,
+                    BooleanListOperator::Or => code != 0,
+                };
+                if runs {
+                    let (step_code, step_out, step_err) = eval_sequence(step, ctx, stdin);
+                    code = step_code;
+                    out.extend_from_slice(&step_out);
+                    err.extend_from_slice(&step_err);
+                }
+                let Some(next) = rest else { break };
+                list = next;
             }
-            let should_run_next = match b.op {
-                BooleanListOperator::And => code == 0,
-                BooleanListOperator::Or => code != 0,
-            };
-            if should_run_next {
-                let (next_code, next_out, next_err) = eval_sequence(&b.next, ctx, stdin);
-                out.extend_from_slice(&next_out);
-                err.extend_from_slice(&next_err);
-                (next_code, out, err)
-            } else {
-                (code, out, err)
-            }
+            (code, out, err)
         }
     }
 }
@@ -437,7 +541,11 @@ fn eval_pipeline(
         };
         let outer = ctx.captured;
         ctx.captured |= !is_last || writes_to_file(cmd);
-        let (code, out, err) = eval_command(cmd, ctx, stage_in);
+        let (code, out, err) = if stages.len() == 1 {
+            eval_command(cmd, ctx, stage_in)
+        } else {
+            ctx.subshell(|sub| eval_command(cmd, sub, stage_in))
+        };
         ctx.captured = outer;
         last_code = code;
 
@@ -502,7 +610,7 @@ fn eval_command(
     if let Some(ref redir) = cmd.redirect {
         if let RedirectOp::Input(RedirectOpInput::Redirect) = redir.op {
             if let IoFile::Word(ref w) = redir.io_file {
-                let raw_path = expand_word_single(w, ctx);
+                let raw_path = expand_text(w.parts(), ctx);
                 let path = resolve_shell_path(&ctx.cwd, &raw_path);
                 match fs::read(&path) {
                     Ok(bytes) => effective_stdin = Some(bytes),
@@ -523,28 +631,7 @@ fn eval_command(
             eval_simple_command(simple, ctx, effective_stdin.as_deref())
         }
         CommandInner::Subshell(list) => {
-            let mut sub_ctx = ShellEnv {
-                cwd: ctx.cwd.clone(),
-                vars: ctx.vars.clone(),
-                deadline: ctx.deadline,
-                cancel: ctx.cancel.clone(),
-                pypool: ctx.pypool.clone(),
-                config: ctx.config.clone(),
-                routes: Vec::new(),
-                fallback_used: false,
-                timed_out: false,
-                cancelled: false,
-                blocked: false,
-                captured: ctx.captured,
-                last_exit: ctx.last_exit,
-            };
-            let res = eval_list(list, &mut sub_ctx, effective_stdin.as_deref());
-            ctx.routes.extend(sub_ctx.routes);
-            ctx.fallback_used |= sub_ctx.fallback_used;
-            ctx.timed_out |= sub_ctx.timed_out;
-            ctx.cancelled |= sub_ctx.cancelled;
-            ctx.blocked |= sub_ctx.blocked;
-            res
+            ctx.subshell(|sub| eval_list(list, sub, effective_stdin.as_deref()))
         }
     };
 
@@ -561,7 +648,7 @@ fn eval_command(
                     stdout.clear();
                 }
                 (fd, IoFile::Word(ref w)) => {
-                    let raw_path = expand_word_single(w, ctx);
+                    let raw_path = expand_text(w.parts(), ctx);
                     let path = resolve_shell_path(&ctx.cwd, &raw_path);
                     let data = match fd {
                         Some(RedirectFd::Fd(2)) => std::mem::take(&mut stderr),
@@ -590,6 +677,12 @@ fn eval_command(
             }
         }
     }
+    // Bash expands the words before it redirects the command.
+    if !ctx.substitution_stderr.is_empty() {
+        let mut all = std::mem::take(&mut ctx.substitution_stderr);
+        all.extend_from_slice(&stderr);
+        stderr = all;
+    }
 
     ctx.last_exit = code;
     (code, stdout, stderr)
@@ -615,27 +708,44 @@ fn eval_simple_command(
     if ctx.budget().is_none() {
         return (ctx.stop_code(), Vec::new(), Vec::new());
     }
-    let mut merged_env = ctx.vars.clone();
-    for ev in &simple.env_vars {
-        let val = expand_word_single(&ev.value, ctx);
-        merged_env.insert(ev.name.clone(), val);
-    }
-
     if simple.args.is_empty() {
-        ctx.vars = merged_env;
-        return (0, Vec::new(), Vec::new());
+        let mut code = 0;
+        for var in &simple.env_vars {
+            code = ctx.assign(var);
+        }
+        return (code, Vec::new(), Vec::new());
     }
+    let mut env = ctx.exported();
+    for var in &simple.env_vars {
+        let value = expand_text(var.value.parts(), ctx);
+        env.insert(var.name.clone(), value);
+    }
+    let words = expand_args(simple, ctx);
+    run_words(&words, &env, ctx, stdin)
+}
 
+/// The words of a command after the expansion of variables, globs and Unix paths.
+fn expand_args(simple: &SimpleCommand, ctx: &mut ShellEnv) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     for w in &simple.args {
-        let globbing = has_unquoted_glob(w.parts());
-        let as_typed = words.first().is_some_and(|cmd| takes_paths_as_typed(cmd));
-        for word in expand_word(w, ctx) {
+        // `timeout 5 ssh host cat /tmp/x`: the rules of `ssh` apply.
+        let tool = match words.first().map(String::as_str) {
+            Some("timeout") => words.get(2).or(words.first()),
+            _ => words.first(),
+        }
+        .cloned()
+        .unwrap_or_default();
+        let as_typed = takes_paths_as_typed(&tool);
+        for field in expand_fields(w, ctx) {
+            let word = field.text;
+            let switch = gitbash::windows_switch(&tool, &word);
             let path = msys_to_windows(&word);
-            if globbing {
+            if let Some(switch) = switch {
+                words.push(switch);
+            } else if field.globs {
                 // `/c/a/*.rs` expands as `C:/a/*.rs`; show the matches as typed.
                 let folder = word
-                    .find(['*', '?', '['])
+                    .find(GLOB_CHARS)
                     .and_then(|at| word[..at].rfind('/'))
                     .map_or(0, |slash| slash + 1);
                 let (typed, name) = word.split_at(folder);
@@ -651,12 +761,18 @@ fn eval_simple_command(
             }
         }
     }
-    if words.is_empty() {
-        return (0, Vec::new(), Vec::new());
-    }
+    words
+}
 
-    let cmd = &words[0];
-    let args = &words[1..];
+fn run_words(
+    words: &[String],
+    env: &BTreeMap<String, String>,
+    ctx: &mut ShellEnv,
+    stdin: Option<&[u8]>,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let Some((cmd, args)) = words.split_first() else {
+        return (0, Vec::new(), Vec::new());
+    };
     if let Some(matched) = ctx.config.find_blocked_in_invocation(cmd, args) {
         ctx.blocked = true;
         ctx.routes.push("blocked".to_string());
@@ -667,14 +783,9 @@ fn eval_simple_command(
         );
     }
 
-    let lower = cmd.to_ascii_lowercase();
-    let stem = Path::new(&lower)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&lower);
-
+    let name = command_name(cmd);
     // The `/` after a folder name helps an agent, but breaks `ls | grep 'name$'`.
-    let plain_ls: Vec<String> = if stem == "ls" && ctx.captured {
+    let plain_ls: Vec<String> = if name == "ls" && ctx.captured {
         std::iter::once("-1".to_string())
             .chain(args.iter().cloned())
             .collect()
@@ -683,16 +794,32 @@ fn eval_simple_command(
     };
 
     // Shell state builtins
-    match stem {
+    match name.as_str() {
+        ":" => (0, Vec::new(), Vec::new()),
+        heredoc::HEREDOC => {
+            let number = args.first().and_then(|n| n.parse::<usize>().ok());
+            let body = number.and_then(|n| ctx.heredocs.get(n)).cloned();
+            (0, body.unwrap_or_default().into_bytes(), Vec::new())
+        }
         "cd" => {
             ctx.routes.push("builtin".to_string());
-            let target = args
-                .first()
-                .map(|s| resolve_shell_path(&ctx.cwd, s))
-                .or_else(|| ctx.vars.get("USERPROFILE").map(PathBuf::from))
-                .or_else(|| ctx.vars.get("HOME").map(PathBuf::from));
-            let Some(dir) = target else {
-                return (1, Vec::new(), b"cd: missing target directory\n".to_vec());
+            let fail = |why: String| (1, Vec::new(), format!("cd: {why}\n").into_bytes());
+            let back = args.first().is_some_and(|dir| dir == "-");
+            let target = match args {
+                [] => ctx.vars.get("USERPROFILE").or_else(|| ctx.vars.get("HOME")),
+                [_] if back => ctx.vars.get("OLDPWD"),
+                [dir] => Some(dir),
+                _ => return fail("too many arguments".to_string()),
+            };
+            let Some(dir) = target.map(|dir| resolve_shell_path(&ctx.cwd, dir)) else {
+                return fail(
+                    if back {
+                        "OLDPWD not set"
+                    } else {
+                        "HOME not set"
+                    }
+                    .to_string(),
+                );
             };
             match fs::canonicalize(&dir) {
                 Ok(canon) if canon.is_dir() => {
@@ -702,27 +829,32 @@ fn eval_simple_command(
                         ctx.routes.push("blocked".to_string());
                         return (BLOCKED_EXIT_CODE, Vec::new(), msg.into_bytes());
                     }
+                    let old = with_slashes(&ctx.cwd);
+                    ctx.vars.insert("OLDPWD".to_string(), old);
+                    ctx.vars.insert("PWD".to_string(), with_slashes(&clean));
+                    let shown = if back {
+                        format!("{}\n", clean.display()).into_bytes()
+                    } else {
+                        Vec::new()
+                    };
                     ctx.cwd = clean;
-                    (0, Vec::new(), Vec::new())
+                    (0, shown, Vec::new())
                 }
-                Ok(_) => (
-                    1,
-                    Vec::new(),
-                    format!("cd: {}: Not a directory\n", dir.display()).into_bytes(),
-                ),
-                Err(e) => (
-                    1,
-                    Vec::new(),
-                    format!("cd: {}: {e}\n", dir.display()).into_bytes(),
-                ),
+                Ok(_) => fail(format!("{}: Not a directory", dir.display())),
+                Err(e) => fail(format!("{}: {e}", dir.display())),
             }
         }
         "export" => {
             ctx.routes.push("builtin".to_string());
             for a in args {
-                if let Some((k, v)) = a.split_once('=') {
-                    ctx.vars.insert(k.to_string(), v.to_string());
+                let (name, value) = match a.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (a.as_str(), None),
+                };
+                if let Some(value) = value {
+                    ctx.vars.insert(name.to_string(), value.to_string());
                 }
+                ctx.unexported.remove(name);
             }
             (0, Vec::new(), Vec::new())
         }
@@ -730,44 +862,72 @@ fn eval_simple_command(
             ctx.routes.push("builtin".to_string());
             for a in args {
                 ctx.vars.remove(a);
+                ctx.unexported.remove(a);
             }
             (0, Vec::new(), Vec::new())
         }
         "exit" => {
             ctx.routes.push("builtin".to_string());
-            let code = args
-                .first()
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(0);
+            ctx.exited = true;
+            let code = args.first().map_or(ctx.last_exit, |code| {
+                code.parse::<i32>().map_or(2, |code| code & 0xff)
+            });
             (code, Vec::new(), Vec::new())
         }
-        "python" | "python3" | "py" => {
+        "sleep" if gitbash::sleep_time(args).is_some() => {
+            ctx.routes.push("builtin".to_string());
+            let end = Instant::now() + gitbash::sleep_time(args).unwrap_or_default();
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return (0, Vec::new(), Vec::new());
+                }
+                let Some(budget) = ctx.budget() else {
+                    return (ctx.stop_code(), Vec::new(), Vec::new());
+                };
+                std::thread::sleep(left.min(budget).min(Duration::from_millis(50)));
+            }
+        }
+        "timeout" if gitbash::timeout_call(args).is_some() => {
+            let Some((limit, command)) = gitbash::timeout_call(args) else {
+                unreachable!("checked by the guard");
+            };
+            let outer = ctx.deadline;
+            ctx.deadline = outer.min(Instant::now() + limit);
+            let (code, out, err) = run_words(command, env, ctx, stdin);
+            let own_limit = ctx.deadline < outer;
+            ctx.deadline = outer;
+            if ctx.timed_out && own_limit {
+                ctx.timed_out = false;
+                return (124, out, err);
+            }
+            (code, out, err)
+        }
+        _ if is_python(&name) => {
+            // Windows Python has no `python3.exe`.
+            let known = |name: &str| resolve_program(name, Some(&ctx.cwd), Some(env)).is_some();
+            let python = if name == "python3" && !known(cmd) {
+                "python"
+            } else {
+                cmd
+            };
             if let Some(pool) = ctx.pypool.clone() {
-                if let Some(job_spec) = parse_python_fastpath(args) {
+                if let Some(job_spec) = parse_python_fastpath(python, args, stdin.is_some()) {
                     let Some(budget) = ctx.budget() else {
                         return (ctx.stop_code(), Vec::new(), Vec::new());
                     };
-                    if let Some(res) = pool.try_execute(
-                        &job_spec,
-                        &ctx.cwd,
-                        &merged_env,
-                        stdin,
-                        budget,
-                        ctx.cancel_flag(),
-                    ) {
+                    if let Some(res) =
+                        pool.try_execute(&job_spec, &ctx.cwd, env, stdin, budget, ctx.cancel_flag())
+                    {
                         ctx.routes.push("python-warm".to_string());
                         ctx.timed_out |= res.timed_out;
                         ctx.cancelled |= res.cancelled;
-                        return (
-                            res.exit_code,
-                            res.stdout.into_bytes(),
-                            res.stderr.into_bytes(),
-                        );
+                        return (res.exit_code, res.stdout, res.stderr);
                     }
                 }
             }
             ctx.fallback_used = true;
-            run_external_with_job(cmd, args, &merged_env, stdin, ctx)
+            run_external_with_job(python, args, env, stdin, ctx)
         }
         _ if is_text_tool(cmd) => {
             let cancel = ctx.cancel.clone();
@@ -789,17 +949,15 @@ fn eval_simple_command(
                     }
                     (exit_code, stdout, stderr)
                 }
-                BuiltinOutcome::Fallback => {
-                    run_external_with_job(cmd, args, &merged_env, stdin, ctx)
-                }
+                BuiltinOutcome::Fallback => run_external_with_job(cmd, args, env, stdin, ctx),
             }
         }
         _ => match try_run_builtin(
             cmd,
             if plain_ls.is_empty() { args } else { &plain_ls },
             &ctx.cwd,
-            &merged_env,
-            stdin.unwrap_or(&[]),
+            env,
+            stdin,
         ) {
             BuiltinOutcome::Handled {
                 exit_code,
@@ -811,10 +969,10 @@ fn eval_simple_command(
                 (exit_code, stdout, stderr)
             }
             BuiltinOutcome::Fallback => {
-                if stem == "rg" {
+                if name == "rg" {
                     ctx.fallback_used = true;
                 }
-                run_external_with_job(cmd, args, &merged_env, stdin, ctx)
+                run_external_with_job(cmd, args, env, stdin, ctx)
             }
         },
     }
@@ -830,9 +988,11 @@ fn run_external_with_job(
     let Some(budget) = ctx.budget() else {
         return (ctx.stop_code(), Vec::new(), Vec::new());
     };
-    // A GNU tool, or a builtin with a flag that only the real tool knows.
-    let git_tool = gitbash::git_root()
-        .filter(|root| gitbash::is_git_tool(root, cmd, args))
+    // A GNU tool, a builtin with a flag that only the real tool knows, or something that Windows
+    // cannot start: a script, or a program that only Git has.
+    let git_tool = (gitbash::is_git_tool(cmd, args) || !is_windows_program(cmd, &ctx.cwd, env))
+        .then(gitbash::git_root)
+        .flatten()
         .map(|root| gitbash::bash_call(&root, &gitbash::quote_command(cmd, args), env));
     let (program, args, env) = match &git_tool {
         Some(call) => (call.program.clone(), call.args.as_slice(), &call.env),
@@ -868,6 +1028,21 @@ fn run_external_with_job(
     }
 }
 
+fn is_python(name: &str) -> bool {
+    matches!(name.rsplit(['/', '\\']).next(), Some("python" | "python3"))
+}
+
+/// True when Windows itself can start what this command names.
+fn is_windows_program(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>) -> bool {
+    resolve_program(cmd, Some(cwd), Some(env)).is_some_and(|file| {
+        file.extension().is_some_and(|ext| {
+            ["exe", "cmd", "bat", "com"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+    })
+}
+
 fn normalize_program_path(cmd: &str) -> String {
     if cmd.contains('/') {
         cmd.replace('/', "\\")
@@ -891,12 +1066,7 @@ fn is_text_tool(cmd: &str) -> bool {
     matches!(cmd, "grep" | "egrep" | "fgrep" | "sed" | "cut")
 }
 
-/// Bash expands only glob characters outside quotes: `ls *.md` globs, `rg 'a.*b'` does not.
-fn has_unquoted_glob(parts: &[WordPart]) -> bool {
-    parts
-        .iter()
-        .any(|p| matches!(p, WordPart::Text(t) if t.contains(['*', '?', '['])))
-}
+const GLOB_CHARS: [char; 3] = ['*', '?', '['];
 
 /// Expands a glob like bash: sorted matches, paths relative to `cwd` when the pattern is,
 /// hidden files only when the pattern names the dot, and the literal word when nothing matches.
@@ -956,58 +1126,89 @@ fn resolve_shell_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn expand_word_single(word: &Word, ctx: &mut ShellEnv) -> String {
-    expand_word(word, ctx).join(" ")
+/// The text of a word where bash splits nothing: a value, a file name, a quoted string.
+fn expand_text(parts: &[WordPart], ctx: &mut ShellEnv) -> String {
+    parts.iter().map(|part| expand_part(part, ctx)).collect()
 }
 
-fn expand_word(word: &Word, ctx: &mut ShellEnv) -> Vec<String> {
-    expand_word_parts(word.parts(), ctx)
+fn expand_part(part: &WordPart, ctx: &mut ShellEnv) -> String {
+    match part {
+        WordPart::Text(text) => text.clone(),
+        WordPart::Variable(name) if name == "?" => ctx.last_exit.to_string(),
+        WordPart::Variable(name) => ctx.vars.get(name).cloned().unwrap_or_default(),
+        WordPart::Tilde => {
+            let home = ctx.vars.get("USERPROFILE").or_else(|| ctx.vars.get("HOME"));
+            home.cloned().unwrap_or_else(|| "~".to_string())
+        }
+        WordPart::Quoted(inner) => expand_text(inner, ctx),
+        WordPart::Command(list) => {
+            let outer = std::mem::replace(&mut ctx.captured, true);
+            let (code, out, err) = ctx.subshell(|sub| eval_list(list, sub, None));
+            ctx.captured = outer;
+            ctx.last_exit = code;
+            ctx.substitution_stderr.extend_from_slice(&err);
+            String::from_utf8_lossy(&out)
+                .trim_end_matches(['\r', '\n'])
+                .to_string()
+        }
+        WordPart::Brace(words) => {
+            let words: Vec<String> = words
+                .iter()
+                .map(|word| expand_text(word.parts(), ctx))
+                .collect();
+            words.join(" ")
+        }
+    }
 }
 
-fn expand_word_parts(parts: &[WordPart], ctx: &mut ShellEnv) -> Vec<String> {
-    let mut results = vec![String::new()];
-    for part in parts {
-        let pieces: Vec<String> = match part {
-            WordPart::Text(t) => vec![t.clone()],
-            WordPart::Variable(name) if name == "?" => vec![ctx.last_exit.to_string()],
-            WordPart::Variable(name) => {
-                vec![ctx.vars.get(name).cloned().unwrap_or_default()]
-            }
-            WordPart::Tilde => {
-                let home = ctx
-                    .vars
-                    .get("USERPROFILE")
-                    .or_else(|| ctx.vars.get("HOME"))
-                    .cloned()
-                    .unwrap_or_else(|| "~".to_string());
-                vec![home]
-            }
-            WordPart::Quoted(inner) => {
-                vec![expand_word_parts(inner, ctx).join("")]
-            }
-            WordPart::Command(list) => {
-                let outer = std::mem::replace(&mut ctx.captured, true);
-                let (_, out, _) = eval_list(list, ctx, None);
-                ctx.captured = outer;
-                let text = String::from_utf8_lossy(&out)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_string();
-                vec![text]
-            }
-            WordPart::Brace(alts) => alts.iter().flat_map(|w| expand_word(w, ctx)).collect(),
+/// One argument of a command.
+#[derive(Default)]
+struct Field {
+    text: String,
+    /// It has a `*`, `?` or `[` outside quotes: `ls *.md` globs, `rg 'a.*b'` does not.
+    globs: bool,
+}
+
+/// Expands one word to the arguments that bash makes of it: `{a,b}` gives two, and a variable
+/// outside quotes splits at blanks and disappears when it is empty.
+fn expand_fields(word: &Word, ctx: &mut ShellEnv) -> Vec<Field> {
+    let mut variants: Vec<Vec<&WordPart>> = vec![Vec::new()];
+    for part in word.parts() {
+        let choices: Vec<Vec<&WordPart>> = match part {
+            WordPart::Brace(words) => words.iter().map(|w| w.parts().iter().collect()).collect(),
+            other => vec![vec![other]],
         };
+        variants = variants
+            .iter()
+            .flat_map(|start| choices.iter().map(|end| [&start[..], &end[..]].concat()))
+            .collect();
+    }
 
-        let mut next = Vec::with_capacity(results.len() * pieces.len().max(1));
-        for prefix in &results {
-            for piece in &pieces {
-                let mut combined = prefix.clone();
-                combined.push_str(piece);
-                next.push(combined);
+    let mut fields = Vec::new();
+    for parts in variants {
+        let mut open: Option<Field> = None;
+        for part in parts {
+            let text = expand_part(part, ctx);
+            if !matches!(part, WordPart::Variable(_) | WordPart::Command(_)) {
+                let field = open.get_or_insert_default();
+                field.globs |= matches!(part, WordPart::Text(_)) && text.contains(GLOB_CHARS);
+                field.text.push_str(&text);
+                continue;
+            }
+            for (at, piece) in text.split([' ', '\t', '\n']).enumerate() {
+                if at > 0 {
+                    fields.extend(open.take());
+                }
+                if !piece.is_empty() {
+                    let field = open.get_or_insert_default();
+                    field.globs |= piece.contains(GLOB_CHARS);
+                    field.text.push_str(piece);
+                }
             }
         }
-        results = next;
+        fields.extend(open);
     }
-    results
+    fields
 }
 
 /// How a background job is launched: one external program with its own cwd and environment.
@@ -1049,7 +1250,7 @@ pub fn plan_background(
         return plan;
     }
     let powershell = match parse_line(command) {
-        Ok(list) => invokes_unresolved_cmdlet(&list),
+        Ok(list) => invokes_unresolved_cmdlet(&list, cwd, &vars),
         Err(_) => gitbash::looks_like_powershell(command),
     };
     if let Some(root) = (!powershell).then(gitbash::git_root).flatten() {
@@ -1065,7 +1266,7 @@ pub fn plan_background(
     }
     let program = ["pwsh", "powershell"]
         .into_iter()
-        .find(|p| resolve_real_binary(p).is_some())
+        .find(|p| resolve_program(p, None, Some(&vars)).is_some())
         .unwrap_or("pwsh");
     BackgroundPlan {
         program: program.to_string(),
@@ -1093,7 +1294,10 @@ fn plan_direct(
     let [item] = list.items.as_slice() else {
         return None;
     };
-    if item.is_async || invokes_unresolved_cmdlet(&list) {
+    if item.is_async
+        || invokes_unresolved_cmdlet(&list, cwd, &vars)
+        || gitbash::needs_bash(command, &list)
+    {
         return None;
     }
 
@@ -1115,21 +1319,7 @@ fn plan_direct(
         return None;
     }
 
-    let mut ctx = ShellEnv {
-        cwd: cwd.to_path_buf(),
-        vars,
-        deadline: Instant::now() + Duration::from_secs(5),
-        cancel: None,
-        pypool: None,
-        config: RuntimeConfig::default(),
-        routes: Vec::new(),
-        fallback_used: false,
-        timed_out: false,
-        cancelled: false,
-        blocked: false,
-        captured: false,
-        last_exit: 0,
-    };
+    let mut ctx = ShellEnv::new(cwd, vars, Duration::from_secs(5));
     let (last, prefix) = steps.split_last()?;
     for step in prefix {
         match step {
@@ -1141,7 +1331,7 @@ fn plan_direct(
                 let name = simple
                     .args
                     .first()
-                    .map(|w| expand_word_single(w, &mut ctx))?;
+                    .map(|w| expand_text(w.parts(), &mut ctx))?;
                 if !matches!(name.as_str(), "cd" | "export" | "unset") {
                     return None;
                 }
@@ -1158,18 +1348,17 @@ fn plan_direct(
         return None;
     };
     let simple = single_simple_command(p)?;
-    let mut env = ctx.vars.clone();
-    for ev in &simple.env_vars {
-        let val = expand_word_single(&ev.value, &mut ctx);
-        env.insert(ev.name.clone(), val);
+    let mut env = ctx.exported();
+    for var in &simple.env_vars {
+        let value = expand_text(var.value.parts(), &mut ctx);
+        env.insert(var.name.clone(), value);
     }
-    let mut words = Vec::new();
-    for w in &simple.args {
-        words.extend(expand_word(w, &mut ctx));
-    }
+    let words = expand_args(simple, &mut ctx);
     let (program, args) = words.split_first()?;
+    if !is_windows_program(program, &ctx.cwd, &env) {
+        return None;
+    }
     let program = normalize_program_path(program);
-    resolve_real_binary(&program)?;
     Some(BackgroundPlan {
         program,
         args: args.to_vec(),
@@ -1347,7 +1536,7 @@ mod tests {
     fn exit_status_is_readable_with_dollar_question() {
         let tmp = std::env::temp_dir();
         let out = run("ls axish-missing-file 2>NUL; echo \"st=$?\"", &tmp);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "st=1");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "st=2");
         let out = run("echo ok >NUL && echo \"st=$?\"", &tmp);
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "st=0");
     }
@@ -1381,6 +1570,111 @@ mod tests {
                 .to_string_lossy()
                 .trim_end_matches('\\')
                 .to_ascii_lowercase()
+        );
+    }
+
+    /// Each expected value is what Git Bash prints and returns.
+    #[test]
+    fn control_flow_and_variables_work_like_bash() {
+        let dir = std::env::temp_dir().join(format!("axish-flow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        fs::write(dir.join("sub/c.txt"), "two\n").unwrap();
+        fs::write(dir.join("s.sh"), "#!/bin/bash\necho \"sh $1\"\nexit 3\n").unwrap();
+        for (cmd, code, expected) in [
+            ("cd nope || exit 1; rm a.txt", 1, ""),
+            ("cat a.txt; exit 4; echo no", 4, "one\n"),
+            ("false; exit; echo no", 1, ""),
+            ("(exit 4; echo no); echo $?", 0, "4\n"),
+            ("exit 2 | cat; echo on", 0, "on\n"),
+            ("false && echo a || echo b", 0, "b\n"),
+            ("true || echo a && echo b", 0, "b\n"),
+            ("X=$(cat nope) || echo failed", 0, "failed\n"),
+            (
+                "X=\"$(cd sub && cat c.txt)\"; cat a.txt; echo $X",
+                0,
+                "one\ntwo\n",
+            ),
+            ("cd sub; echo ${PWD##*/}; cat c.txt", 0, "sub\ntwo\n"),
+            ("cd sub && cd - >/dev/null && cat a.txt", 0, "one\n"),
+            ("cd a b || echo many", 0, "many\n"),
+            ("A='x  y'; echo $A; echo \"$A\"", 0, "x y\nx  y\n"),
+            ("A='*.txt'; echo $A \"$A\"", 0, "a.txt *.txt\n"),
+            ("A=; echo $A x$A \"$A\"y", 0, "x y\n"),
+            (
+                "A=1; cmd //c 'echo %A%'; export A; cmd //c 'echo %A%'",
+                0,
+                "%A%\n1\n",
+            ),
+            ("A=2 cmd //c 'echo %A%'", 0, "2\n"),
+            (
+                "cat > l <<'E'\na\nb\nE\ncat l | rg b; cat l | rg -c .; rg a < l; rg -n b - < l",
+                0,
+                "b\n2\na\n2:b\n",
+            ),
+            ("rg one nope.txt a.txt; echo $?", 0, "a.txt:one\n2\n"),
+            ("./s.sh hi", 3, "sh hi\n"),
+            ("cd sub && ../s.sh up || echo $?", 0, "sh up\n3\n"),
+            (
+                "timeout 5 cat a.txt && sleep 0.01 && echo ok",
+                0,
+                "one\nok\n",
+            ),
+            ("timeout 0.2 sleep 5; echo $?", 0, "124\n"),
+            ("cat <<'E' | wc -l > n; cat n\n$x\n`y`\nE\n", 0, "2\n"),
+            (
+                "cat > h.txt <<'E'\na 'b' \"$c\"\nE\ncat h.txt",
+                0,
+                "a 'b' \"$c\"\n",
+            ),
+        ] {
+            let out = run(cmd, &dir);
+            assert_eq!(
+                (
+                    out.exit_code,
+                    String::from_utf8_lossy(&out.stdout).replace('\r', "")
+                ),
+                (code, expected.to_string()),
+                "{cmd:?} route={} err={}",
+                out.route,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_gets_the_environment_and_the_path_of_its_caller() {
+        let dir = std::env::temp_dir().join(format!("axish-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/axishlab.cmd"), "@echo found\r\n").unwrap();
+        // `cargo test` sets this for the process that plays the daemon here.
+        assert!(std::env::var("CARGO_MANIFEST_DIR").is_ok());
+        let mut vars: BTreeMap<String, String> = std::env::vars()
+            .filter(|(k, _)| k != "CARGO_MANIFEST_DIR" && !k.eq_ignore_ascii_case("PATH"))
+            .collect();
+        let path = std::env::var("PATH").unwrap();
+        vars.insert(
+            "Path".into(),
+            format!("{};{path}", dir.join("bin").display()),
+        );
+        let out = eval_posix_command(
+            "axishlab; cmd //c 'echo %CARGO_MANIFEST_DIR%'",
+            &dir,
+            vars,
+            Duration::from_secs(20),
+            None,
+            None,
+            &RuntimeConfig::default(),
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+            "found\n%CARGO_MANIFEST_DIR%\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

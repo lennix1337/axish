@@ -64,7 +64,6 @@ dependencies = [
 name = "axish-pypool"
 version = "0.3.0"
 dependencies = [
- "axish-core",
  "axish-win32",
  "serde",
  "serde_json",

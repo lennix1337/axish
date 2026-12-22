@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use axish_win32::lock::describe_file_locks;
-use axish_win32::runner::resolve_real_binary;
+use axish_win32::runner::resolve_program;
+use axish_win32::time::modified;
 use ignore::{WalkBuilder, WalkState};
 
 use crate::{msys_to_windows, BuiltinOutcome};
@@ -60,7 +61,7 @@ pub fn run_fs_builtin(
             }
             handled(0, out.into_bytes(), Vec::new())
         }
-        "which" | "where" => cmd_which(args),
+        "which" | "where" => cmd_which(args, cwd, env),
         "cat" => cmd_cat(args, cwd, stdin),
         "head" => cmd_head(args, cwd, stdin),
         "tail" => cmd_tail(args, cwd, stdin),
@@ -97,7 +98,7 @@ fn cmd_echo(args: &[String]) -> BuiltinOutcome {
     handled(0, out, Vec::new())
 }
 
-fn cmd_which(args: &[String]) -> BuiltinOutcome {
+fn cmd_which(args: &[String], cwd: &Path, env: &BTreeMap<String, String>) -> BuiltinOutcome {
     if args.is_empty() {
         return handled(1, Vec::new(), b"which: missing operand\n".to_vec());
     }
@@ -108,7 +109,7 @@ fn cmd_which(args: &[String]) -> BuiltinOutcome {
         if a.starts_with('-') {
             return BuiltinOutcome::Fallback;
         }
-        if let Some(p) = resolve_real_binary(a) {
+        if let Some(p) = resolve_program(a, Some(cwd), Some(env)) {
             out.extend_from_slice(p.to_string_lossy().as_bytes());
             out.push(b'\n');
         } else {
@@ -297,7 +298,7 @@ fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
             },
         );
     }
-    if items.len() > 1 {
+    if files.len() > 1 {
         format_wc_line(&mut out, flags, (tot_l, tot_w, tot_c), Some("total"));
     }
     handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
@@ -362,7 +363,8 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
     let mut err = Vec::new();
     let mut code = 0;
 
-    // Like GNU ls: files first, then the folders.
+    // Like GNU ls: files first, then the folders, each group sorted.
+    targets.sort();
     let (files, folders): (Vec<_>, Vec<_>) =
         targets.iter().partition(|t| resolve_path(cwd, t).is_file());
     for t in files.into_iter().chain(folders) {
@@ -370,7 +372,7 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
         if p.is_file() {
             if long {
                 if let Ok(meta) = p.metadata() {
-                    let _ = writeln!(out, "{:>10}  {}", meta.len(), t);
+                    let _ = writeln!(out, "{:>10}  {}  {t}", meta.len(), modified(&meta));
                 }
             } else {
                 let _ = writeln!(out, "{t}");
@@ -395,16 +397,19 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
                     let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
                     let mark = if is_dir && mark_folders { "/" } else { "" };
                     if long {
-                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        let (size, time) = entry
+                            .metadata()
+                            .map(|m| (m.len(), modified(&m)))
+                            .unwrap_or_default();
                         let kind = if is_dir { "DIR " } else { "FILE" };
-                        let _ = writeln!(out, "{kind}  {:>10}  {name}{mark}", size,);
+                        let _ = writeln!(out, "{kind}  {size:>10}  {time}  {name}{mark}");
                     } else {
                         let _ = writeln!(out, "{name}{mark}");
                     }
                 }
             }
             Err(e) => {
-                code = 1;
+                code = 2;
                 err.extend_from_slice(format!("ls: {t}: {e}\n").as_bytes());
             }
         }

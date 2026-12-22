@@ -8,7 +8,7 @@
 - `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain process runner, shim resolver, and Restart Manager (`RmGetList`).
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
-- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
+- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
 - `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`). `hook claude` is a retired no-op.
 
 ## How a Command Line Is Routed
@@ -39,9 +39,10 @@
    - Any fallback from an in-process builtin or shim (`rg.exe`, `python.exe`) to a real system binary MUST skip the shim directory and any copy/hardlink of `current_exe()`. Never risk recursive fork loops.
 
 4. **Strict Python worker isolation**
-   - Workers are strictly one-shot (execute once, terminate via `os._exit`, replenish asynchronously on checkout). Never reuse a Python interpreter across invocations.
-   - Pool keys must isolate by `(real_python_exe, VIRTUAL_ENV, PYTHONPATH)`.
-   - `worker.py` must write protocol responses to a duplicated dedicated FD (`os.dup`), never relying solely on `sys.stdout = io.StringIO()`, so subprocesses and C extensions cannot corrupt the JSON response.
+   - Workers are strictly one-shot: one program, then the normal shutdown of the interpreter, so threads finish and `atexit` runs. Never reuse a Python interpreter across invocations.
+   - Pool keys must isolate by interpreter, `VIRTUAL_ENV`, `PYTHONPATH` and flags. The interpreter is the one that the command names on its own PATH.
+   - A worker writes one byte (`S`) right before the program starts. Only a worker that ended without it may be replaced by a normal `python.exe`: a started program never runs twice.
+   - After that byte, stdout, stderr, stdin and the exit code belong to the program. `worker.py` writes nothing else, and a traceback must not show its frames.
 
 5. **Guaranteed process-tree cleanup and deadlock-free pipes**
    - External commands must run inside a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -52,6 +53,8 @@
    - Never send bash text to PowerShell: it can answer with wrong output and exit code 0. `gitbash.rs` decides; a new construct or tool that the evaluator gets wrong goes in its tables with a case in `bash_syntax_and_gnu_tools_give_the_same_result_as_git_bash`.
    - `text.rs` must print byte for byte what GNU grep 3.0, sed 4.9 and cut 8.32 of Git for Windows print. When a flag, a regex construct or a file has other rules, decline instead of guessing. Record new expected values from the real tool.
    - Check changes to the evaluator against Git Bash with `bench/git_bash_parity.py`, which also takes a file with real read-only commands: a wrong result with exit code 0 is the worst failure of this project.
+   - `exit`, `&&`, `||`, subshells, word splitting and unexported variables follow bash. `cd x || exit 1; rm -rf y` depends on it. Cases go in `control_flow_and_variables_work_like_bash`.
+   - Programs start with exactly the environment of the caller, and `resolve_program` finds them with the caller's PATH and folder. Never read PATH or the current folder of the daemon for a command.
    - Builtins (`rg`, coreutils, `pwsh`, `python`) are optimistic fast-paths. Any unsupported flag or edge case must delegate transparently to the real binary rather than failing or silently altering semantics.
 
 7. **Safe Windows binary upgrades**

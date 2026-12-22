@@ -8,7 +8,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use axish_builtins::command_name;
 use axish_builtins::text;
 use axish_win32::runner::resolve_real_binary;
 use deno_task_shell::parser::{
@@ -30,6 +32,7 @@ const BASH_COMMANDS: &[&str] = &[
     "alias",
     "awk",
     "base64",
+    "bash",
     "basename",
     "cksum",
     "column",
@@ -54,6 +57,7 @@ const BASH_COMMANDS: &[&str] = &[
     "gawk",
     "grep",
     "gunzip",
+    "getopts",
     "gzip",
     "id",
     "join",
@@ -62,6 +66,7 @@ const BASH_COMMANDS: &[&str] = &[
     "let",
     "ln",
     "local",
+    "mapfile",
     "md5sum",
     "mktemp",
     "nl",
@@ -72,14 +77,18 @@ const BASH_COMMANDS: &[&str] = &[
     "printf",
     "pushd",
     "read",
+    "readarray",
     "readlink",
+    "readonly",
     "realpath",
     "sed",
     "seq",
     "set",
     "sha1sum",
+    "sh",
     "sha256sum",
     "shift",
+    "shopt",
     "shuf",
     "sleep",
     "sort",
@@ -93,6 +102,9 @@ const BASH_COMMANDS: &[&str] = &[
     "tr",
     "trap",
     "type",
+    "typeset",
+    "umask",
+    "unalias",
     "uname",
     "uniq",
     "wait",
@@ -153,6 +165,57 @@ const CMDLET_VERBS: &[&str] = &[
     "where",
     "write",
 ];
+
+/// Windows tools that take `/x` switches.
+const SWITCH_TOOLS: &[&str] = &[
+    "attrib",
+    "certutil",
+    "chkdsk",
+    "cmd",
+    "cscript",
+    "dism",
+    "fc",
+    "find",
+    "findstr",
+    "forfiles",
+    "icacls",
+    "ipconfig",
+    "msiexec",
+    "net",
+    "netsh",
+    "powercfg",
+    "reg",
+    "regsvr32",
+    "robocopy",
+    "sc",
+    "schtasks",
+    "sfc",
+    "shutdown",
+    "sort",
+    "systeminfo",
+    "takeown",
+    "taskkill",
+    "tasklist",
+    "timeout",
+    "tree",
+    "wevtutil",
+    "where",
+    "whoami",
+    "wmic",
+    "wscript",
+    "xcopy",
+];
+
+/// The switch that a Windows tool gets for this word. `/F` is no path, and agents write `//F`,
+/// which Git Bash passes as `/F`.
+pub fn windows_switch(tool: &str, word: &str) -> Option<String> {
+    let body = word.strip_prefix("//").or_else(|| word.strip_prefix('/'))?;
+    let name = body.split(':').next().unwrap_or_default();
+    let is_switch = !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'?')
+        && !body.contains('/');
+    (is_switch && SWITCH_TOOLS.contains(&command_name(tool).as_str())).then(|| format!("/{body}"))
+}
 
 /// Folder of Git for Windows, found through `git` on PATH or in the default install locations.
 pub fn git_root() -> Option<PathBuf> {
@@ -217,6 +280,38 @@ pub fn bash_call(root: &Path, script: &str, vars: &BTreeMap<String, String>) -> 
     }
 }
 
+/// Reads the arguments of `sleep`: `5`, `0.5`, `2m`. `None` for anything else.
+pub fn sleep_time(args: &[String]) -> Option<Duration> {
+    let times: Option<Vec<Duration>> = args.iter().map(|a| duration(a)).collect();
+    times.filter(|t| !t.is_empty()).map(|t| t.iter().sum())
+}
+
+/// Reads `timeout 30 command args`. `None` with options, without a limit, or for a shell builtin.
+pub fn timeout_call(args: &[String]) -> Option<(Duration, &[String])> {
+    let (limit, command) = args.split_first()?;
+    let limit = duration(limit).filter(|d| !d.is_zero())?;
+    let name = command_name(command.first()?);
+    let runs = !["cd", "exit", "export", "unset", ":"].contains(&name.as_str());
+    runs.then_some((limit, command))
+}
+
+fn duration(text: &str) -> Option<Duration> {
+    let (number, unit) = match text.strip_suffix(['s', 'm', 'h', 'd']) {
+        Some(number) => (number, text.as_bytes()[text.len() - 1]),
+        None => (text, b's'),
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let factor = match unit {
+        b's' => 1.0,
+        b'm' => 60.0,
+        b'h' => 3_600.0,
+        _ => 86_400.0,
+    };
+    Duration::try_from_secs_f64(number.parse::<f64>().ok()? * factor).ok()
+}
+
 /// Quotes one already expanded command so that bash runs it word for word.
 pub fn quote_command(cmd: &str, args: &[String]) -> String {
     std::iter::once(cmd)
@@ -226,29 +321,16 @@ pub fn quote_command(cmd: &str, args: &[String]) -> String {
         .join(" ")
 }
 
-/// True when `cmd` must come from Git: a known GNU tool, or a program that only Git provides.
-pub fn is_git_tool(root: &Path, cmd: &str, args: &[String]) -> bool {
+/// True when `cmd` is a GNU tool that must come from Git.
+pub fn is_git_tool(cmd: &str, args: &[String]) -> bool {
     const BUILTIN_TOOLS: &[&str] = &[
         "cat", "cp", "echo", "env", "head", "ls", "mkdir", "mv", "rm", "stat", "tail", "touch",
         "wc", "which",
     ];
-    let name = tool_name(cmd);
-    if BASH_COMMANDS.contains(&name.as_str()) {
-        return !uses_windows_switches(args.iter().map(String::as_str));
-    }
+    let name = command_name(cmd);
     BUILTIN_TOOLS.contains(&name.as_str())
-        || (resolve_real_binary(cmd).is_none()
-            && root.join(r"usr\bin").join(format!("{name}.exe")).is_file())
-}
-
-/// `/usr/bin/Grep.exe` -> `grep`. Paths outside the Unix folders keep their own name.
-fn tool_name(cmd: &str) -> String {
-    let lower = cmd.to_ascii_lowercase();
-    let base = ["/usr/bin/", "/bin/"]
-        .iter()
-        .find_map(|dir| lower.strip_prefix(dir))
-        .unwrap_or(&lower);
-    base.strip_suffix(".exe").unwrap_or(base).to_string()
+        || (BASH_COMMANDS.contains(&name.as_str())
+            && !uses_windows_switches(args.iter().map(String::as_str)))
 }
 
 /// `timeout /t 5`, `sort /r`: the Windows program with the same name is meant.
@@ -273,6 +355,7 @@ pub fn needs_bash(command: &str, list: &SequentialList) -> bool {
         return false;
     }
     has_bash_expansion(command)
+        || uses_path_variable(command)
         || with_bash_quotes(command).is_none()
         || command.replace("/dev/null", "").contains("/dev/")
         || list.items.iter().any(|item| item.is_async)
@@ -295,11 +378,18 @@ fn is_bash_command(simple: &SimpleCommand, line: &str) -> bool {
         .iter()
         .any(|w| w.parts().iter().any(|p| matches!(p, WordPart::Command(_))));
     let in_process = || {
-        !has_bare_backslash(line)
-            && literal_args(simple).is_some_and(|args| text::supports(name, &args))
+        literal_args(simple).is_some_and(|args| match name.as_str() {
+            "sleep" => sleep_time(&args).is_some(),
+            "timeout" => timeout_call(&args).is_some(),
+            _ => !has_bare_backslash(line) && text::supports(name, &args),
+        })
     };
+    // `cd -P`, `export -n`: the evaluator knows only the plain forms.
+    let has_option = matches!(name.as_str(), "cd" | "export" | "unset")
+        && texts.clone().any(|t| t.starts_with('-') && t != "-");
     splits_output
-        || (BASH_COMMANDS.contains(&tool_name(name).as_str())
+        || has_option
+        || (BASH_COMMANDS.contains(&command_name(name).as_str())
             && !uses_windows_switches(texts)
             && !in_process())
 }
@@ -449,6 +539,16 @@ fn collect_commands<'a>(list: &'a SequentialList, out: &mut Vec<&'a SimpleComman
 
 /// Finds expansions that the parser accepts but leaves as text or reads as a command: `$((1+2))`,
 /// `${x%y}`, `$1`, `$@`, `$$` and `$'..'`.
+/// True when the line reads or sets PATH. Bash keeps it as a list of Unix folders.
+fn uses_path_variable(command: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    command.match_indices("PATH").any(|(at, word)| {
+        let (before, after) = (&command[..at], &command[at + word.len()..]);
+        (before.ends_with('$') && !after.starts_with(is_name))
+            || (after.starts_with('=') && !before.ends_with(is_name))
+    })
+}
+
 fn has_bash_expansion(command: &str) -> bool {
     let (mut single, mut double) = (false, false);
     let mut chars = command.char_indices().peekable();

@@ -1,4 +1,5 @@
 mod gitbash;
+mod heredoc;
 pub mod jobs;
 pub mod shell;
 
@@ -461,7 +462,7 @@ impl DaemonCore {
                     );
                 }
                 let env_empty = BTreeMap::new();
-                match try_run_builtin("rg", &args, &cwd_path, &env_empty, &[]) {
+                match try_run_builtin("rg", &args, &cwd_path, &env_empty, None) {
                     BuiltinOutcome::Handled {
                         exit_code,
                         stdout,
@@ -537,7 +538,9 @@ impl DaemonCore {
                 };
                 let timeout = Duration::from_millis(effective_timeout_ms.max(1));
                 if let Some(ref pool) = self.pypool {
-                    if let Some(job_spec) = parse_python_fastpath(&args) {
+                    if let Some(job_spec) =
+                        parse_python_fastpath("python", &args, stdin_data.is_some())
+                    {
                         if let Some(res) = pool.try_execute(
                             &job_spec,
                             &cwd_path,
@@ -548,8 +551,8 @@ impl DaemonCore {
                         ) {
                             return self.finalize_response(
                                 res.exit_code,
-                                res.stdout.as_bytes(),
-                                res.stderr.as_bytes(),
+                                &res.stdout,
+                                &res.stderr,
                                 res.timed_out,
                                 "python-warm",
                                 raw_output,

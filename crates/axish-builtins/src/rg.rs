@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use grep_printer::StandardBuilder;
-use grep_regex::RegexMatcherBuilder;
-use grep_searcher::{BinaryDetection, SearcherBuilder};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_searcher::sinks::UTF8;
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink};
 use ignore::overrides::OverrideBuilder;
 use ignore::types::TypesBuilder;
 use ignore::{WalkBuilder, WalkState};
@@ -245,17 +246,67 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
     }
 
     opts.explicit_dot = opts.paths.len() == 1 && opts.paths[0] == Path::new(".");
-    if opts.paths.is_empty() {
-        opts.paths.push(PathBuf::from("."));
-    }
 
     // Standard ripgrep default: `-n` is not forced when piped unless requested; we preserve explicit choice,
     // and default `with_filename` to true if searching multiple paths or a directory.
     Some(Ok(opts))
 }
 
-pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
-    let opts = match parse_rg_args(args) {
+/// What one search reads.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    File(&'a Path),
+    Text(&'a [u8]),
+}
+
+fn search<S: Sink>(searcher: &mut Searcher, matcher: &RegexMatcher, source: Source, sink: S) {
+    // Like rg without messages: a file that cannot be read has no matches.
+    let _ = match source {
+        Source::File(path) => searcher.search_path(matcher, path, sink),
+        Source::Text(text) => searcher.search_slice(matcher, text, sink),
+    };
+}
+
+/// Output and number of matches of one file, or `None` without a match. With `-c`, `-l` and `-q`
+/// the output is empty.
+fn search_one(
+    searcher: &mut Searcher,
+    matcher: &RegexMatcher,
+    opts: &RgOpts,
+    source: Source,
+    label: Option<&Path>,
+) -> Option<(Vec<u8>, u64)> {
+    let mut out = Vec::new();
+    let mut count = 0;
+    if opts.count || opts.files_with_matches || opts.quiet {
+        let limit = if opts.count { opts.max_count } else { Some(1) };
+        let sink = UTF8(|_, _| {
+            count += 1;
+            Ok(limit.is_none_or(|limit| count < limit))
+        });
+        search(searcher, matcher, source, sink);
+    } else {
+        let mut printer = StandardBuilder::new()
+            .path(label.is_some())
+            .build_no_color(&mut out);
+        match label {
+            Some(label) => {
+                let sink = printer.sink_with_path(matcher, label);
+                search(searcher, matcher, source, sink);
+            }
+            None => {
+                let sink = printer.sink(matcher);
+                search(searcher, matcher, source, sink);
+            }
+        }
+    }
+    (count > 0 || !out.is_empty()).then_some((out, count))
+}
+
+/// `stdin` is what a pipe or a file gives to the command. Like rg, it is what a search without
+/// paths reads.
+pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutcome {
+    let mut opts = match parse_rg_args(args) {
         None => return BuiltinOutcome::Fallback,
         Some(Err(msg)) => {
             return BuiltinOutcome::Handled {
@@ -267,6 +318,14 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
         }
         Some(Ok(o)) => o,
     };
+    let piped = match (opts.paths.as_slice(), stdin) {
+        ([], Some(text)) if !opts.files_only => Some(text),
+        ([dash], text) if dash == Path::new("-") => Some(text.unwrap_or_default()),
+        _ => None,
+    };
+    if opts.paths.is_empty() {
+        opts.paths.push(PathBuf::from("."));
+    }
 
     let resolved_paths: Vec<PathBuf> = opts
         .paths
@@ -280,20 +339,25 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
         })
         .collect();
 
-    for p in &resolved_paths {
-        if !p.exists() {
-            return BuiltinOutcome::Handled {
-                exit_code: 2,
-                stdout: Vec::new(),
-                stderr: format!("rg: {}: No such file or directory\n", p.display()).into_bytes(),
-                route: "rg-inproc",
-            };
-        }
+    // Like rg: report the missing paths and search the others.
+    let (resolved_paths, missing): (Vec<PathBuf>, Vec<PathBuf>) = resolved_paths
+        .into_iter()
+        .partition(|p| piped.is_some() || p.exists());
+    let errors: String = missing
+        .iter()
+        .map(|p| format!("rg: {}: No such file or directory\n", p.display()))
+        .collect();
+    if resolved_paths.is_empty() {
+        return BuiltinOutcome::Handled {
+            exit_code: 2,
+            stdout: Vec::new(),
+            stderr: errors.into_bytes(),
+            route: "rg-inproc",
+        };
     }
 
-    let multiple_targets = resolved_paths.len() > 1 || resolved_paths.iter().any(|p| p.is_dir());
+    let multiple_targets = opts.paths.len() > 1 || resolved_paths.iter().any(|p| p.is_dir());
     let show_path = opts.with_filename.unwrap_or(multiple_targets);
-    let show_line_number = opts.line_number.unwrap_or(false);
 
     let mut walk_builder = WalkBuilder::new(&resolved_paths[0]);
     for extra in &resolved_paths[1..] {
@@ -360,7 +424,7 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
     }
 
     if opts.files_only {
-        return run_files_only(walk_builder, cwd, opts.explicit_dot);
+        return run_files_only(walk_builder, cwd, opts.explicit_dot, errors);
     }
 
     let mut regex_builder = RegexMatcherBuilder::new();
@@ -382,26 +446,51 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
         }
     };
 
-    let (tx, rx) = mpsc::channel::<(PathBuf, Vec<u8>, u64)>();
+    let mut searcher_builder = SearcherBuilder::new();
+    searcher_builder
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        // The UTF8 sink used by -c/-l/-q errors out unless line numbers are enabled.
+        .line_number(
+            opts.line_number.unwrap_or(false)
+                || opts.before_context > 0
+                || opts.after_context > 0
+                || opts.count
+                || opts.files_with_matches
+                || opts.quiet,
+        )
+        .before_context(opts.before_context)
+        .after_context(opts.after_context)
+        .max_matches(opts.max_count);
 
+    if let Some(text) = piped {
+        let label = Path::new("<stdin>");
+        let shown = (opts.with_filename == Some(true)).then_some(label);
+        let mut searcher = searcher_builder.build();
+        let found = search_one(&mut searcher, &matcher, &opts, Source::Text(text), shown);
+        let stdout = match &found {
+            Some(_) if opts.quiet => Vec::new(),
+            Some(_) if opts.files_with_matches => b"<stdin>\n".to_vec(),
+            Some((_, count)) if opts.count => match shown {
+                Some(_) => format!("<stdin>:{count}\n").into_bytes(),
+                None => format!("{count}\n").into_bytes(),
+            },
+            Some((out, _)) => out.clone(),
+            None => Vec::new(),
+        };
+        return BuiltinOutcome::Handled {
+            exit_code: i32::from(found.is_none()),
+            stdout,
+            stderr: Vec::new(),
+            route: "rg-inproc",
+        };
+    }
+
+    let (tx, rx) = mpsc::channel::<(PathBuf, Vec<u8>, u64)>();
     walk_builder.build_parallel().run(|| {
         let tx = tx.clone();
         let matcher = matcher.clone();
-        let mut searcher = SearcherBuilder::new()
-            .binary_detection(BinaryDetection::quit(b'\x00'))
-            // The UTF8 sink used by -c/-l/-q errors out unless line numbers are enabled.
-            .line_number(
-                show_line_number
-                    || opts.before_context > 0
-                    || opts.after_context > 0
-                    || opts.count
-                    || opts.files_with_matches
-                    || opts.quiet,
-            )
-            .before_context(opts.before_context)
-            .after_context(opts.after_context)
-            .max_matches(opts.max_count)
-            .build();
+        let mut searcher = searcher_builder.build();
+        let opts = &opts;
 
         Box::new(move |entry| {
             let Ok(dent) = entry else {
@@ -411,63 +500,15 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
                 return WalkState::Continue;
             }
             let path = dent.path();
-
-            if opts.files_with_matches || opts.quiet {
-                let mut matched = false;
-                let _ = searcher.search_path(
-                    &matcher,
-                    path,
-                    grep_searcher::sinks::UTF8(|_, _| {
-                        matched = true;
-                        Ok(false)
-                    }),
-                );
-                if matched {
-                    let _ = tx.send((path.to_path_buf(), Vec::new(), 1));
-                    if opts.quiet {
-                        return WalkState::Quit;
-                    }
-                }
-                return WalkState::Continue;
-            }
-
-            if opts.count {
-                let mut count: u64 = 0;
-                let _ = searcher.search_path(
-                    &matcher,
-                    path,
-                    grep_searcher::sinks::UTF8(|_, _| {
-                        count += 1;
-                        if opts.max_count.is_some_and(|m| count >= m) {
-                            Ok(false)
-                        } else {
-                            Ok(true)
-                        }
-                    }),
-                );
-                if count > 0 {
-                    let _ = tx.send((path.to_path_buf(), Vec::new(), count));
-                }
-                return WalkState::Continue;
-            }
-
-            let mut out = Vec::new();
+            let label = show_path.then(|| display_path(path, cwd, opts.explicit_dot));
+            let source = Source::File(path);
+            if let Some((out, count)) =
+                search_one(&mut searcher, &matcher, opts, source, label.as_deref())
             {
-                let mut printer = StandardBuilder::new()
-                    .path(show_path)
-                    .build_no_color(&mut out);
-
-                let rel = display_path(path, cwd, opts.explicit_dot);
-                let sink = if show_path {
-                    printer.sink_with_path(&matcher, &rel)
-                } else {
-                    printer.sink(&matcher)
-                };
-                let _ = searcher.search_path(&matcher, path, sink);
-            }
-
-            if !out.is_empty() {
-                let _ = tx.send((path.to_path_buf(), out, 1));
+                let _ = tx.send((path.to_path_buf(), out, count));
+                if opts.quiet {
+                    return WalkState::Quit;
+                }
             }
             WalkState::Continue
         })
@@ -477,9 +518,9 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
     let mut results: Vec<(PathBuf, Vec<u8>, u64)> = rx.into_iter().collect();
     if results.is_empty() {
         return BuiltinOutcome::Handled {
-            exit_code: 1,
+            exit_code: if errors.is_empty() { 1 } else { 2 },
             stdout: Vec::new(),
-            stderr: Vec::new(),
+            stderr: errors.into_bytes(),
             route: "rg-inproc",
         };
     }
@@ -517,14 +558,19 @@ pub fn run_rg(args: &[String], cwd: &Path) -> BuiltinOutcome {
     }
 
     BuiltinOutcome::Handled {
-        exit_code: 0,
+        exit_code: if errors.is_empty() { 0 } else { 2 },
         stdout,
-        stderr: Vec::new(),
+        stderr: errors.into_bytes(),
         route: "rg-inproc",
     }
 }
 
-fn run_files_only(walk_builder: WalkBuilder, cwd: &Path, explicit_dot: bool) -> BuiltinOutcome {
+fn run_files_only(
+    walk_builder: WalkBuilder,
+    cwd: &Path,
+    explicit_dot: bool,
+    errors: String,
+) -> BuiltinOutcome {
     let (tx, rx) = mpsc::channel::<PathBuf>();
     walk_builder.build_parallel().run(|| {
         let tx = tx.clone();
@@ -549,9 +595,13 @@ fn run_files_only(walk_builder: WalkBuilder, cwd: &Path, explicit_dot: bool) -> 
     }
 
     BuiltinOutcome::Handled {
-        exit_code: if files.is_empty() { 1 } else { 0 },
+        exit_code: match (errors.is_empty(), files.is_empty()) {
+            (false, _) => 2,
+            (true, true) => 1,
+            (true, false) => 0,
+        },
         stdout,
-        stderr: Vec::new(),
+        stderr: errors.into_bytes(),
         route: "rg-inproc",
     }
 }
@@ -600,7 +650,7 @@ mod tests {
             exit_code: our_code,
             stdout: our_out,
             ..
-        } = run_rg(&args, &dir)
+        } = run_rg(&args, &dir, None)
         else {
             panic!("expected in-process rg to handle args");
         };
@@ -639,7 +689,7 @@ mod tests {
             exit_code: our_nm_code,
             stdout: our_nm_out,
             ..
-        } = run_rg(&nomatch_args, &dir)
+        } = run_rg(&nomatch_args, &dir, None)
         else {
             panic!("expected in-process rg");
         };
@@ -665,12 +715,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "hit\nmiss\nhit\n").unwrap();
 
-        let run = |flag: &str| match run_rg(&[flag.into(), "hit".into(), "a.txt".into()], &dir) {
-            BuiltinOutcome::Handled {
-                exit_code, stdout, ..
-            } => (exit_code, String::from_utf8(stdout).unwrap()),
-            BuiltinOutcome::Fallback => panic!("expected in-process rg for {flag}"),
-        };
+        let run =
+            |flag: &str| match run_rg(&[flag.into(), "hit".into(), "a.txt".into()], &dir, None) {
+                BuiltinOutcome::Handled {
+                    exit_code, stdout, ..
+                } => (exit_code, String::from_utf8(stdout).unwrap()),
+                BuiltinOutcome::Fallback => panic!("expected in-process rg for {flag}"),
+            };
         let results = [run("-c"), run("-l"), run("-q")];
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(

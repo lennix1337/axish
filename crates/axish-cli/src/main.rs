@@ -226,7 +226,7 @@ fn dispatch_rg_shim(args: &[String]) -> ExitCode {
     // Run rg directly in-process inside the shim client without even waiting for daemon IPC,
     // or route through daemon? Running `ignore::WalkParallel` directly in-process has 0 IPC hop!
     let env_empty = Default::default();
-    match try_run_builtin("rg", args, Path::new(&cwd), &env_empty, &[]) {
+    match try_run_builtin("rg", args, Path::new(&cwd), &env_empty, None) {
         BuiltinOutcome::Handled {
             exit_code,
             stdout,
