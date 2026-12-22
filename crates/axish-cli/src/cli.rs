@@ -181,7 +181,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "install",
         summary: "Install axish binary and optional integrations",
-        usage: "axish install [target_dir] [--mcp[=<clients>]] [--hooks] [--shims] [--all] [--dry-run]",
+        usage: "axish install [target_dir] [--mcp[=<clients>]] [--shims] [--all] [--dry-run]",
         args: &[ArgSpec {
             name: "[target_dir]",
             description: "Destination directory (default: %LOCALAPPDATA%\\axish\\bin)",
@@ -195,12 +195,6 @@ pub const COMMANDS: &[CommandSpec] = &[
             },
             FlagSpec {
                 short: None,
-                long: "--hooks",
-                value: None,
-                description: "Install Claude Code PreToolUse Bash hook",
-            },
-            FlagSpec {
-                short: None,
                 long: "--shims",
                 value: None,
                 description: "Install rg/python PATH shims",
@@ -209,7 +203,7 @@ pub const COMMANDS: &[CommandSpec] = &[
                 short: None,
                 long: "--all",
                 value: None,
-                description: "Install binary, MCP configs, Claude Code hook, and PATH shims",
+                description: "Install binary, MCP configs, and PATH shims",
             },
             FlagSpec {
                 short: None,
@@ -239,7 +233,7 @@ pub const COMMANDS: &[CommandSpec] = &[
                 short: None,
                 long: "--hooks",
                 value: None,
-                description: "Remove Claude Code PreToolUse Bash hook",
+                description: "Remove the retired Claude Code PreToolUse hook",
             },
             FlagSpec {
                 short: None,
@@ -280,12 +274,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hook",
-        summary: "Run or uninstall the Claude Code PreToolUse hook",
+        summary: "Uninstall the retired Claude Code PreToolUse hook",
         usage: "axish hook <claude | uninstall>",
         args: &[
             ArgSpec {
                 name: "claude",
-                description: "Read PreToolUse JSON on stdin and emit rewritten payload",
+                description: "Retired: prints {} so that the Bash call runs unchanged",
             },
             ArgSpec {
                 name: "uninstall",
@@ -478,7 +472,6 @@ pub struct LogCmd {
 pub struct InstallCmd {
     pub target_dir: Option<PathBuf>,
     pub mcp: Option<McpTarget>,
-    pub with_hooks: bool,
     pub with_shims: bool,
     pub dry_run: bool,
 }
@@ -1033,7 +1026,6 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
     }
     let usage = subcommand_usage("install");
     let mut explicit_mcp: Option<McpTarget> = None;
-    let mut with_hooks = false;
     let mut with_shims = false;
     let mut with_all = false;
     let mut dry_run = false;
@@ -1061,11 +1053,9 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
             continue;
         }
         match arg.as_str() {
-            "--hooks" => with_hooks = true,
             "--shims" => with_shims = true,
             "--all" => {
                 with_all = true;
-                with_hooks = true;
                 with_shims = true;
             }
             "--dry-run" => dry_run = true,
@@ -1092,7 +1082,6 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
     Ok(CliAction::Install(InstallCmd {
         target_dir,
         mcp,
-        with_hooks,
         with_shims,
         dry_run,
     }))
@@ -1744,7 +1733,6 @@ mod tests {
             Ok(CliAction::Install(InstallCmd {
                 target_dir: Some(PathBuf::from("/tmp/bin")),
                 mcp: Some(McpTarget::Auto),
-                with_hooks: true,
                 with_shims: true,
                 dry_run: false,
             }))
@@ -1754,7 +1742,6 @@ mod tests {
             Ok(CliAction::Install(InstallCmd {
                 target_dir: None,
                 mcp: Some(McpTarget::Auto),
-                with_hooks: false,
                 with_shims: false,
                 dry_run: true,
             }))
@@ -1767,7 +1754,6 @@ mod tests {
                     crate::mcp_setup::McpClient::Claude,
                     crate::mcp_setup::McpClient::Codex,
                 ])),
-                with_hooks: false,
                 with_shims: false,
                 dry_run: true,
             }))
@@ -1777,13 +1763,13 @@ mod tests {
             Ok(CliAction::Install(InstallCmd {
                 target_dir: None,
                 mcp: Some(McpTarget::All),
-                with_hooks: false,
                 with_shims: false,
                 dry_run: false,
             }))
         );
         for bad in [
             s(&["install", "--unknown"]),
+            s(&["install", "--hooks"]),
             s(&["install", "dir1", "dir2"]),
             s(&["install", "--mcp="]),
             s(&["install", "--mcp=bogus"]),

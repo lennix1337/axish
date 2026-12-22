@@ -254,18 +254,24 @@ fn install_mcp_dry_run_and_full_lifecycle_with_uninstall_all() {
     .unwrap();
 
     // 1. Dry-run install must make zero filesystem changes
-    let dry = sb.run(&["install", "--mcp=all", "--hooks", "--shims", "--dry-run"]);
+    let dry = sb.run(&["install", "--mcp=all", "--shims", "--dry-run"]);
     assert_eq!(dry.status.code(), Some(0));
     assert!(!sb.data.join("axish").join("bin").join("axish.exe").exists());
     assert!(!sb.home.join(".claude.json").exists());
     assert!(!sb.home.join(".gemini").exists());
     assert!(!sb.home.join(".claude").exists());
 
-    // 2. Real install across all four MCP clients + hooks + shims
+    // 2. Real install across all four MCP clients + shims removes the hook of older versions
+    let settings = sb.home.join(".claude").join("settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        r#"{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"\"C:/axish/bin/axish.exe\" hook claude"}]}]}}"#,
+    )
+    .unwrap();
     let inst = sb.run(&[
         "install",
         "--mcp=claude,codex,gemini,antigravity",
-        "--hooks",
         "--shims",
     ]);
     assert_eq!(
@@ -284,7 +290,9 @@ fn install_mcp_dry_run_and_full_lifecycle_with_uninstall_all() {
         .join("config")
         .join("mcp_config.json")
         .is_file());
-    assert!(sb.home.join(".claude").join("settings.json").is_file());
+    let kept: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(kept, serde_json::json!({ "model": "x" }));
     assert!(sb.data.join("axish").join("shims").join("rg.exe").is_file());
 
     let codex_after = std::fs::read_to_string(&codex_path).unwrap();
@@ -306,7 +314,7 @@ fn install_mcp_dry_run_and_full_lifecycle_with_uninstall_all() {
         .unwrap()
         .contains("[mcp_servers.axish]"));
 
-    // 5. Real uninstall --all removes axish entries, hooks, shims, and binary
+    // 5. Real uninstall --all removes axish entries, shims, and binary
     let uninst = sb.run(&["uninstall", "--all"]);
     assert_eq!(
         uninst.status.code(),

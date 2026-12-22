@@ -652,7 +652,6 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
 }
 
 fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
-    let with_hooks = cmd.with_hooks;
     let with_shims = cmd.with_shims;
     let dry_run = cmd.dry_run;
     let bin_dir = cmd
@@ -697,41 +696,33 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
         println!("{msg}");
     }
 
-    if cmd.mcp.is_some() || with_hooks {
-        let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) else {
+    let home = env::var_os("USERPROFILE").map(PathBuf::from);
+    if let Some(ref mcp_target) = cmd.mcp {
+        let Some(ref home) = home else {
             eprintln!(
                 "[AXI: install_error] USERPROFILE not set; cannot locate user config directory"
             );
             return ExitCode::from(1);
         };
-
-        if let Some(ref mcp_target) = cmd.mcp {
-            match mcp_setup::install_mcp_clients(&home, &dst_exe, mcp_target, dry_run) {
-                Ok(msgs) => {
-                    for m in msgs {
-                        println!("{m}");
-                    }
-                }
-                Err(e) => {
-                    eprintln!("[AXI: install_error] {e}");
-                    return ExitCode::from(1);
+        match mcp_setup::install_mcp_clients(home, &dst_exe, mcp_target, dry_run) {
+            Ok(msgs) => {
+                for m in msgs {
+                    println!("{m}");
                 }
             }
+            Err(e) => {
+                eprintln!("[AXI: install_error] {e}");
+                return ExitCode::from(1);
+            }
         }
+    }
 
-        if with_hooks {
-            let settings_path = home.join(".claude").join("settings.json");
-            let res = if dry_run {
-                hook::install_claude_hook_with_dry_run(&dst_exe, &settings_path, true)
-            } else {
-                hook::install_claude_hook(&dst_exe, &settings_path)
-            };
-            match res {
+    // Older versions registered a hook that now only slows Claude Code down.
+    if let Some(settings) = home.map(|h| h.join(".claude").join("settings.json")) {
+        if hook::has_claude_hook(&settings) {
+            match hook::uninstall_claude_hook_with_dry_run(&settings, dry_run) {
                 Ok(m) => println!("{m}"),
-                Err(e) => {
-                    eprintln!("[AXI: install_error] {e}");
-                    return ExitCode::from(1);
-                }
+                Err(e) => eprintln!("[AXI: install_warn] remove retired hook: {e}"),
             }
         }
     }
@@ -749,9 +740,9 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
         }
     }
 
-    if cmd.mcp.is_none() && !with_hooks && !with_shims {
+    if cmd.mcp.is_none() && !with_shims {
         println!(
-            "Optional integrations: 'axish install --mcp' (MCP clients) | 'axish install --hooks' (Claude Code PreToolUse) | 'axish install --shims' (rg/python PATH shims) | '--all'"
+            "Optional integrations: 'axish install --mcp' (MCP clients) | 'axish install --shims' (rg/python PATH shims) | '--all'"
         );
     }
 
