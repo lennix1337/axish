@@ -23,6 +23,7 @@ use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
     PyPoolDiagnostics, RuntimeConfig,
 };
+use axish_core::history::{ToolHistory, ToolHistoryFilter};
 use axish_core::ipc::{
     pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
     IpcEnvelope, BUILD_ID, REQUEST_STARTED,
@@ -52,6 +53,7 @@ pub struct DaemonCore {
     detected_shells: BTreeMap<String, Option<String>>,
     stats_path: PathBuf,
     stats: Mutex<TelemetryStats>,
+    history: Mutex<ToolHistory>,
     last_activity: Mutex<Instant>,
     /// Requests from before their `REQUEST_STARTED` byte until after their response is written.
     /// `None` once the daemon decided to exit: from then on no request starts.
@@ -101,8 +103,13 @@ impl DaemonCore {
         config_path: PathBuf,
         log_dir: PathBuf,
     ) -> Self {
-        let stats_path = TelemetryStats::default_path();
+        let data_dir = config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_data_dir);
+        let stats_path = data_dir.join("stats.json");
         let stats = TelemetryStats::load(&stats_path);
+        let history = ToolHistory::load(data_dir.join("tool-history.jsonl"));
         let (mut config, startup_config_error) = match RuntimeConfig::try_load(&config_path) {
             Ok(config) => (config, None),
             Err(err) => (RuntimeConfig::default(), Some(err)),
@@ -132,6 +139,7 @@ impl DaemonCore {
             detected_shells,
             stats_path,
             stats: Mutex::new(stats),
+            history: Mutex::new(history),
             last_activity: Mutex::new(Instant::now()),
             active_requests: Mutex::new(Some(0)),
             shutdown: AtomicBool::new(false),
@@ -328,6 +336,32 @@ impl DaemonCore {
                 let diag = self.diagnostics();
                 let json = serde_json::to_string_pretty(&diag).unwrap_or_default();
                 DaemonResponse::ok_msg("diagnostics", json)
+            }
+            DaemonRequest::GetToolHistory {
+                max_results,
+                tool_name,
+                since,
+            } => {
+                let filter = ToolHistoryFilter {
+                    max_results,
+                    tool_name,
+                    since,
+                };
+                match self.history.lock().unwrap().query(&filter) {
+                    Ok(resp) => {
+                        let json = serde_json::to_string_pretty(&resp).unwrap_or_default();
+                        DaemonResponse::ok_msg("history", json)
+                    }
+                    Err(err) => DaemonResponse::error_msg(
+                        "history",
+                        format!("[AXI: history_error] {err}\n"),
+                    ),
+                }
+            }
+            DaemonRequest::RecordToolCall { record } => {
+                // History write failures must never fail callers.
+                let _ = self.history.lock().unwrap().record(record);
+                DaemonResponse::ok_msg("history", "ok".to_string())
             }
             DaemonRequest::ExecShell {
                 command,
@@ -754,12 +788,37 @@ pub fn run_daemon_server_with_build_id(
     build_id: String,
     ready_tx: Option<std::sync::mpsc::Sender<()>>,
 ) -> io::Result<()> {
+    run_daemon_server_inner(pipe, idle_timeout, build_id, None, ready_tx)
+}
+
+pub fn run_daemon_server_with_data_dir(
+    pipe: &str,
+    idle_timeout: Duration,
+    build_id: String,
+    data_dir: PathBuf,
+    ready_tx: Option<std::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
+    run_daemon_server_inner(pipe, idle_timeout, build_id, Some(data_dir), ready_tx)
+}
+
+fn run_daemon_server_inner(
+    pipe: &str,
+    idle_timeout: Duration,
+    build_id: String,
+    data_dir: Option<PathBuf>,
+    ready_tx: Option<std::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
     let first_pipe = create_pipe_server(pipe, true)?;
     let mut spare_pipe = create_pipe_server(pipe, false)?;
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
-    let core = Arc::new(DaemonCore::with_build_id(build_id));
+    let core = Arc::new(match data_dir {
+        Some(dir) => {
+            DaemonCore::with_config_and_log_dir(build_id, dir.join("config.json"), dir.join("logs"))
+        }
+        None => DaemonCore::with_build_id(build_id),
+    });
 
     {
         let core = core.clone();
@@ -1341,5 +1400,117 @@ mod tests {
         let err = create_pipe_server(&test_pipe, true)
             .expect_err("duplicate first instance must fail with access denied");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn daemon_tool_history_records_filters_redacts_and_persists_across_restarts() {
+        use axish_core::history::{format_utc_timestamp_ms, ToolCallRecord, ToolHistoryResponse};
+
+        let dir = std::env::temp_dir().join(format!("axish-dhist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let log_dir = dir.join("logs");
+
+        let core = DaemonCore::with_config_and_log_dir(
+            BUILD_ID.to_string(),
+            cfg_path.clone(),
+            log_dir.clone(),
+        );
+
+        let rec1 = ToolCallRecord {
+            timestamp: format_utc_timestamp_ms(1_700_000_001_000),
+            timestamp_ms: 1_700_000_001_000,
+            tool_name: "exec".to_string(),
+            arguments: r#"{"command":"echo Bearer secret_token_12345"}"#.to_string(),
+            exit_code: Some(0),
+            is_error: false,
+            route: "builtin".to_string(),
+            duration_ms: 3,
+            output_preview: "ok\n".to_string(),
+        };
+        let rec2 = ToolCallRecord {
+            timestamp: format_utc_timestamp_ms(1_700_000_002_000),
+            timestamp_ms: 1_700_000_002_000,
+            tool_name: "read_log".to_string(),
+            arguments: r#"{"run_id":"r1"}"#.to_string(),
+            exit_code: None,
+            is_error: false,
+            route: "local".to_string(),
+            duration_ms: 1,
+            output_preview: "1: line one\n".to_string(),
+        };
+        let rec_self = ToolCallRecord {
+            timestamp: format_utc_timestamp_ms(1_700_000_003_000),
+            timestamp_ms: 1_700_000_003_000,
+            tool_name: "get_recent_tool_calls".to_string(),
+            arguments: "{}".to_string(),
+            exit_code: Some(0),
+            is_error: false,
+            route: "history".to_string(),
+            duration_ms: 1,
+            output_preview: "[]".to_string(),
+        };
+
+        assert_eq!(
+            core.handle_for(
+                DaemonRequest::RecordToolCall { record: rec1 },
+                CallerInterface::Mcp
+            )
+            .exit_code,
+            0
+        );
+        assert_eq!(
+            core.handle_for(
+                DaemonRequest::RecordToolCall { record: rec2 },
+                CallerInterface::Mcp
+            )
+            .exit_code,
+            0
+        );
+        assert_eq!(
+            core.handle_for(
+                DaemonRequest::RecordToolCall { record: rec_self },
+                CallerInterface::Mcp
+            )
+            .exit_code,
+            0
+        );
+
+        // Restart daemon against the same directory and verify persistence, redaction, and filtering.
+        drop(core);
+        let restarted =
+            DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
+
+        let all_resp = restarted.handle_for(
+            DaemonRequest::GetToolHistory {
+                max_results: None,
+                tool_name: None,
+                since: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(all_resp.exit_code, 0);
+        let parsed: ToolHistoryResponse = serde_json::from_str(&all_resp.stdout).unwrap();
+        assert_eq!(parsed.total_stored, 2);
+        assert_eq!(parsed.returned, 2);
+        assert_eq!(parsed.entries[0].tool_name, "exec");
+        assert!(!parsed.entries[0].arguments.contains("secret_token_12345"));
+        assert!(parsed.entries[0].arguments.contains("[REDACTED]"));
+        assert_eq!(parsed.entries[1].tool_name, "read_log");
+
+        let filtered = restarted.handle_for(
+            DaemonRequest::GetToolHistory {
+                max_results: Some(5),
+                tool_name: Some("read_log".to_string()),
+                since: Some(format_utc_timestamp_ms(1_700_000_002_000)),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(filtered.exit_code, 0);
+        let filtered_parsed: ToolHistoryResponse = serde_json::from_str(&filtered.stdout).unwrap();
+        assert_eq!(filtered_parsed.returned, 1);
+        assert_eq!(filtered_parsed.entries[0].tool_name, "read_log");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

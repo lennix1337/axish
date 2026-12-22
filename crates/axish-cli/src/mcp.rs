@@ -4,9 +4,14 @@ use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
+use std::time::Instant;
 
 use axish_core::axi::AxiPolicy;
+use axish_core::history::{
+    format_utc_timestamp_ms, now_ms, summarize_arguments, ToolCallRecord, EXCLUDED_HISTORY_TOOL,
+};
 use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
+use axish_core::stats::TelemetryStats;
 use axish_daemon::{
     current_cwd_string, current_env_map, send_or_autostart_as, send_rpc_on_conn_as, RpcError,
     DEFAULT_JOB_WAIT_MS,
@@ -26,7 +31,9 @@ Independent calls run in parallel. Long output is truncated with a run_id: read 
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
 add interactive=true for REPLs, prompts, or shells that read stdin, then use `job` to send input, \
 read output, or kill it. Use `get_config` to inspect active limits, safety guardrails, \
-PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting.";
+PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting. \
+Use `get_usage_stats` for live route telemetry and byte savings, or `get_recent_tool_calls` to \
+inspect recent tool history across restarts.";
 
 pub fn run_mcp_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -354,6 +361,43 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["key", "value"]
             }
+        },
+        {
+            "name": "get_usage_stats",
+            "title": "Get usage statistics",
+            "description": "Read live axishd telemetry: total calls, per-route fast-path and fallback counts, truncation count, raw vs. emitted bytes, computed bytes_saved, and estimated milliseconds saved.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            },
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "get_recent_tool_calls",
+            "title": "Get recent tool calls",
+            "description": "Inspect recent MCP tool calls persisted by axishd across MCP client and daemon restarts. Supports max_results, tool_name, and since (ISO-8601 UTC or epoch ms) filters. Returns matching entries ordered from oldest to newest with redacted arguments and capped output previews. Excludes calls to get_recent_tool_calls itself.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 1000,
+                        "description": "Maximum number of recent matching calls to return (default 50, max 1000)."
+                    },
+                    "tool_name": {
+                        "type": "string",
+                        "description": "Filter to calls for a specific MCP tool name, e.g. \"exec\", \"search\", \"job\", \"read_log\"."
+                    },
+                    "since": {
+                        "type": "string",
+                        "description": "Only return calls at or after this ISO-8601 UTC timestamp (e.g. \"2026-12-22T15:00:00Z\") or Unix epoch milliseconds."
+                    }
+                },
+                "required": []
+            },
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
         }
     ])
 }
@@ -382,6 +426,46 @@ fn u64_arg(args: &Value, key: &str) -> Option<u64> {
     args.get(key).and_then(Value::as_u64)
 }
 
+struct ToolOutcome {
+    value: Value,
+    route: String,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    skip_history: bool,
+}
+
+impl ToolOutcome {
+    fn daemon(value: Value, route: String, exit_code: Option<i32>, duration_ms: u64) -> Self {
+        Self {
+            value,
+            route,
+            exit_code,
+            duration_ms: Some(duration_ms),
+            skip_history: false,
+        }
+    }
+
+    fn local(value: Value, route: &str) -> Self {
+        Self {
+            value,
+            route: route.to_string(),
+            exit_code: None,
+            duration_ms: None,
+            skip_history: false,
+        }
+    }
+
+    fn ipc_error(msg: &str) -> Self {
+        Self {
+            value: tool_error(msg),
+            route: "ipc-error".to_string(),
+            exit_code: None,
+            duration_ms: None,
+            skip_history: true,
+        }
+    }
+}
+
 fn dispatch_tool(
     client: &PipeRpcClient,
     policy: &AxiPolicy,
@@ -389,20 +473,58 @@ fn dispatch_tool(
     args: &Value,
     request_key: &str,
 ) -> Value {
-    match name {
+    let started = Instant::now();
+    let outcome = match name {
         "exec" => exec_tool(client, args, request_key),
         "search" => search_tool(client, args),
         "read_log" => read_log_tool(policy, args),
-        "job" => job_tool(client, args),
+        "job" => job_tool_outcome(client, args),
         "get_config" => get_config_tool(client),
         "set_config" => set_config_tool(client, args),
-        _ => tool_error(&format!("unknown tool: {name}")),
+        "get_usage_stats" => get_usage_stats_tool(client),
+        "get_recent_tool_calls" => get_recent_tool_calls_tool(client, args),
+        _ => ToolOutcome::local(tool_error(&format!("unknown tool: {name}")), "unknown"),
+    };
+
+    if !outcome.skip_history && name != EXCLUDED_HISTORY_TOOL {
+        let ts_ms = now_ms();
+        let is_error = outcome
+            .value
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let output_preview = outcome
+            .value
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let record = ToolCallRecord {
+            timestamp: format_utc_timestamp_ms(ts_ms),
+            timestamp_ms: ts_ms,
+            tool_name: name.to_string(),
+            arguments: summarize_arguments(args),
+            exit_code: outcome.exit_code,
+            is_error,
+            route: outcome.route,
+            duration_ms: outcome
+                .duration_ms
+                .unwrap_or_else(|| started.elapsed().as_millis() as u64),
+            output_preview,
+        };
+        // History write failures or IPC errors must never fail the underlying tool call.
+        let _ = client.send(&DaemonRequest::RecordToolCall { record });
     }
+
+    outcome.value
 }
 
-fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
+fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> ToolOutcome {
     let Some(command) = str_arg(args, "command") else {
-        return tool_error("missing required argument: command");
+        return ToolOutcome::local(
+            tool_error("missing required argument: command"),
+            "validation",
+        );
     };
     let cwd = str_arg(args, "cwd")
         .map(str::to_string)
@@ -424,7 +546,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             owner_pid: session_owner(args),
             interactive: bool_arg(args, "interactive"),
         };
-        return daemon_text_result(client.send(&req));
+        return daemon_text_outcome(client.send(&req));
     }
 
     let resp = match client.send(&DaemonRequest::ExecShell {
@@ -439,14 +561,19 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         owner_pid: session_owner(args),
     }) {
         Ok(r) => r,
-        Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
+        Err(e) => return ToolOutcome::ipc_error(&format!("axishd IPC error: {e}")),
     };
 
     let text = render_exec_text(&resp);
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": resp.exit_code != 0
-    })
+    ToolOutcome::daemon(
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": resp.exit_code != 0
+        }),
+        resp.route,
+        Some(resp.exit_code),
+        resp.duration_ms,
+    )
 }
 
 /// Joins stdout and stderr and appends the status an agent needs: exit code, timeout, cancel.
@@ -480,9 +607,12 @@ fn render_exec_text(resp: &DaemonResponse) -> String {
     text
 }
 
-fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
+fn search_tool(client: &PipeRpcClient, args: &Value) -> ToolOutcome {
     let Some(pattern) = str_arg(args, "pattern") else {
-        return tool_error("missing required argument: pattern");
+        return ToolOutcome::local(
+            tool_error("missing required argument: pattern"),
+            "validation",
+        );
     };
     let mut rg_args = vec!["-n".to_string()];
     for (key, flag) in [
@@ -522,7 +652,7 @@ fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
         raw_output: false,
     }) {
         Ok(r) => r,
-        Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
+        Err(e) => return ToolOutcome::ipc_error(&format!("axishd IPC error: {e}")),
     };
     let text = if resp.stdout.is_empty() && resp.exit_code == 1 {
         "(no matches)".to_string()
@@ -531,22 +661,30 @@ fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
     } else {
         format!("{}{}", resp.stdout, resp.stderr)
     };
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": resp.exit_code > 1
-    })
+    ToolOutcome::daemon(
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": resp.exit_code > 1
+        }),
+        resp.route,
+        Some(resp.exit_code),
+        resp.duration_ms,
+    )
 }
 
-fn read_log_tool(policy: &AxiPolicy, args: &Value) -> Value {
+fn read_log_tool(policy: &AxiPolicy, args: &Value) -> ToolOutcome {
     let Some(run_id) = str_arg(args, "run_id") else {
-        return tool_error("missing required argument: run_id");
+        return ToolOutcome::local(
+            tool_error("missing required argument: run_id"),
+            "validation",
+        );
     };
     let start = u64_arg(args, "start_line").unwrap_or(1) as usize;
     let end = u64_arg(args, "end_line").map(|e| e as usize);
     let pattern = str_arg(args, "pattern");
     let ignore_case = bool_arg(args, "ignore_case");
 
-    match crate::log::read_log_filtered(
+    let value = match crate::log::read_log_filtered(
         &policy.log_dir,
         run_id,
         start,
@@ -563,16 +701,22 @@ fn read_log_tool(policy: &AxiPolicy, args: &Value) -> Value {
             tool_error(&format!("invalid pattern: {e}"))
         }
         Err(crate::log::ReadLogError::Io(e)) => tool_error(&format!("read_log failed: {e}")),
-    }
+    };
+    ToolOutcome::local(value, "local")
 }
 
+#[cfg(test)]
 fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    job_tool_outcome(client, args).value
+}
+
+fn job_tool_outcome(client: &PipeRpcClient, args: &Value) -> ToolOutcome {
     let id = || str_arg(args, "id").map(str::to_string);
     let req = match str_arg(args, "action") {
         Some("list") => DaemonRequest::JobList,
         Some("output") => {
             let Some(id) = id() else {
-                return tool_error("job output needs an id");
+                return ToolOutcome::local(tool_error("job output needs an id"), "validation");
             };
             DaemonRequest::JobOutput {
                 id,
@@ -582,12 +726,15 @@ fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
         }
         Some("input") => {
             let Some(id) = id() else {
-                return tool_error("job input needs an id");
+                return ToolOutcome::local(tool_error("job input needs an id"), "validation");
             };
             let input = str_arg(args, "input").map(str::to_string);
             let eof = bool_arg(args, "eof");
             if input.as_deref().unwrap_or("").is_empty() && !eof {
-                return tool_error("job input needs `input` text or `eof=true`");
+                return ToolOutcome::local(
+                    tool_error("job input needs `input` text or `eof=true`"),
+                    "validation",
+                );
             }
             DaemonRequest::JobInput {
                 id,
@@ -599,42 +746,119 @@ fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
         }
         Some("kill") => {
             let Some(id) = id() else {
-                return tool_error("job kill needs an id");
+                return ToolOutcome::local(tool_error("job kill needs an id"), "validation");
             };
             DaemonRequest::JobKill { id }
         }
-        _ => return tool_error("action must be one of: list, output, input, kill"),
+        _ => {
+            return ToolOutcome::local(
+                tool_error("action must be one of: list, output, input, kill"),
+                "validation",
+            )
+        }
     };
-    daemon_text_result(client.send(&req))
+    daemon_text_outcome(client.send(&req))
 }
 
-fn get_config_tool(client: &PipeRpcClient) -> Value {
-    daemon_text_result(client.send(&DaemonRequest::GetConfig))
+fn get_config_tool(client: &PipeRpcClient) -> ToolOutcome {
+    daemon_text_outcome(client.send(&DaemonRequest::GetConfig))
 }
 
-fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
+fn set_config_tool(client: &PipeRpcClient, args: &Value) -> ToolOutcome {
     let Some(key) = str_arg(args, "key") else {
-        return tool_error("missing required argument: key");
+        return ToolOutcome::local(tool_error("missing required argument: key"), "validation");
     };
     let Some(value) = args.get("value") else {
-        return tool_error("missing required argument: value");
+        return ToolOutcome::local(tool_error("missing required argument: value"), "validation");
     };
-    daemon_text_result(client.send(&DaemonRequest::SetConfig {
+    daemon_text_outcome(client.send(&DaemonRequest::SetConfig {
         key: key.to_string(),
         value: value.clone(),
     }))
 }
 
-fn daemon_text_result(resp: Result<DaemonResponse, RpcError>) -> Value {
+fn get_usage_stats_tool(client: &PipeRpcClient) -> ToolOutcome {
+    match client.send(&DaemonRequest::Stats) {
+        Ok(r) if r.exit_code == 0 => {
+            let stats: TelemetryStats = match serde_json::from_str(&r.stdout) {
+                Ok(s) => s,
+                Err(e) => {
+                    return ToolOutcome::daemon(
+                        tool_error(&format!("failed to parse daemon stats: {e}")),
+                        r.route,
+                        Some(1),
+                        r.duration_ms,
+                    );
+                }
+            };
+            let report = stats.to_usage_report();
+            let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+            ToolOutcome::daemon(
+                json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false
+                }),
+                r.route,
+                Some(0),
+                r.duration_ms,
+            )
+        }
+        Ok(r) => ToolOutcome::daemon(
+            json!({
+                "content": [{ "type": "text", "text": r.stderr }],
+                "isError": true
+            }),
+            r.route,
+            Some(r.exit_code),
+            r.duration_ms,
+        ),
+        Err(e) => ToolOutcome::ipc_error(&format!("axishd IPC error: {e}")),
+    }
+}
+
+fn get_recent_tool_calls_tool(client: &PipeRpcClient, args: &Value) -> ToolOutcome {
+    let max_results = match args.get("max_results") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(n as usize),
+            None => {
+                return ToolOutcome {
+                    value: tool_error("max_results must be a non-negative integer"),
+                    route: "history".to_string(),
+                    exit_code: None,
+                    duration_ms: None,
+                    skip_history: true,
+                };
+            }
+        },
+    };
+    let tool_name = str_arg(args, "tool_name").map(str::to_string);
+    let since = str_arg(args, "since").map(str::to_string);
+
+    let mut outcome = daemon_text_outcome(client.send(&DaemonRequest::GetToolHistory {
+        max_results,
+        tool_name,
+        since,
+    }));
+    outcome.skip_history = true;
+    outcome
+}
+
+fn daemon_text_outcome(resp: Result<DaemonResponse, RpcError>) -> ToolOutcome {
     match resp {
         Ok(r) => {
             let text = if r.exit_code == 0 { r.stdout } else { r.stderr };
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "isError": r.exit_code != 0
-            })
+            ToolOutcome::daemon(
+                json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": r.exit_code != 0
+                }),
+                r.route,
+                Some(r.exit_code),
+                r.duration_ms,
+            )
         }
-        Err(e) => tool_error(&format!("axishd IPC error: {e}")),
+        Err(e) => ToolOutcome::ipc_error(&format!("axishd IPC error: {e}")),
     }
 }
 
@@ -648,8 +872,9 @@ fn tool_error(msg: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axish_daemon::run_daemon_server_on;
+    use axish_daemon::{run_daemon_server_on, run_daemon_server_with_data_dir};
     use std::io::{Cursor, Read};
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -660,6 +885,24 @@ mod tests {
         let srv_pipe = pipe.clone();
         let srv = thread::spawn(move || {
             let _ = run_daemon_server_on(&srv_pipe, Duration::from_secs(30), Some(tx));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("daemon ready");
+        (pipe, srv)
+    }
+
+    fn start_test_daemon_in(tag: &str, data_dir: PathBuf) -> (String, JoinHandle<()>) {
+        let pipe = format!(r"\\.\pipe\axishd-mcp-{tag}-{}", std::process::id());
+        let (tx, rx) = mpsc::channel();
+        let srv_pipe = pipe.clone();
+        let srv = thread::spawn(move || {
+            let _ = run_daemon_server_with_data_dir(
+                &srv_pipe,
+                Duration::from_secs(30),
+                BUILD_ID.to_string(),
+                data_dir,
+                Some(tx),
+            );
         });
         rx.recv_timeout(Duration::from_secs(5))
             .expect("daemon ready");
@@ -739,7 +982,9 @@ mod tests {
                 "read_log",
                 "job",
                 "get_config",
-                "set_config"
+                "set_config",
+                "get_usage_stats",
+                "get_recent_tool_calls"
             ]
         );
         let tools = v2["result"]["tools"].as_array().unwrap();
@@ -754,10 +999,18 @@ mod tests {
         assert_eq!(job_props["eof"]["type"], "boolean");
         assert_eq!(job_props["wait_for"]["type"], "string");
         assert_eq!(job_props["wait_ms"]["type"], "integer");
-        assert!(v1["result"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("interactive=true"));
+        assert_eq!(tools[6]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[6]["annotations"]["openWorldHint"], false);
+        assert_eq!(tools[7]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[7]["annotations"]["openWorldHint"], false);
+        let hist_props = &tools[7]["inputSchema"]["properties"];
+        assert_eq!(hist_props["max_results"]["type"], "integer");
+        assert_eq!(hist_props["tool_name"]["type"], "string");
+        assert_eq!(hist_props["since"]["type"], "string");
+        let instructions = v1["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("interactive=true"));
+        assert!(instructions.contains("get_usage_stats"));
+        assert!(instructions.contains("get_recent_tool_calls"));
     }
 
     #[test]
@@ -776,6 +1029,14 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("eof=true"));
+
+        let bad_limit = get_recent_tool_calls_tool(&client, &json!({"max_results": -1}));
+        assert_eq!(bad_limit.value["isError"], true);
+        assert!(bad_limit.skip_history);
+        assert!(bad_limit.value["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("non-negative integer"));
     }
 
     #[test]
@@ -1075,5 +1336,90 @@ mod tests {
         );
 
         stop_test_daemon(&client, srv);
+    }
+
+    #[test]
+    fn usage_stats_and_recent_tool_calls_work_and_survive_restarts() {
+        let dir = std::env::temp_dir().join(format!("axish-mcp-obs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Session 1 on daemon instance 1
+        let (pipe1, srv1) = start_test_daemon_in("obs1", dir.clone());
+        let client1 = PipeRpcClient::new(pipe1, false);
+
+        let before_res = run_lines(&call(1, "get_usage_stats", json!({})), &client1);
+        assert_eq!(before_res[&1]["result"]["isError"], false);
+        let before_stats: Value = serde_json::from_str(&text(&before_res[&1])).unwrap();
+        let initial_calls = before_stats["total_calls"].as_u64().unwrap();
+        assert!(before_stats["bytes_saved"].is_u64());
+
+        // Run exec and search, plus a local read_log error call
+        let crate_dir = env!("CARGO_MANIFEST_DIR");
+        let run1 = call(2, "exec", json!({"command": "echo hello_history"}))
+            + &call(
+                3,
+                "search",
+                json!({"pattern": "get_usage_stats", "fixed_strings": true, "cwd": crate_dir, "path": "src/mcp.rs"}),
+            )
+            + &call(4, "read_log", json!({"run_id": "nonexistent_run_id"}));
+        let res1 = run_lines(&run1, &client1);
+        assert_eq!(res1[&2]["result"]["isError"], false);
+        assert_eq!(res1[&3]["result"]["isError"], false);
+        assert_eq!(res1[&4]["result"]["isError"], true);
+
+        // get_usage_stats increments after exec and search
+        let after_res = run_lines(&call(5, "get_usage_stats", json!({})), &client1);
+        assert_eq!(after_res[&5]["result"]["isError"], false);
+        let after_stats: Value = serde_json::from_str(&text(&after_res[&5])).unwrap();
+        assert!(
+            after_stats["total_calls"].as_u64().unwrap() >= initial_calls + 2,
+            "{after_stats}"
+        );
+        assert_eq!(
+            after_stats["bytes_saved"].as_u64().unwrap(),
+            after_stats["bytes_raw_total"]
+                .as_u64()
+                .unwrap()
+                .saturating_sub(after_stats["bytes_emitted_total"].as_u64().unwrap())
+        );
+
+        // Query history twice and verify get_recent_tool_calls itself is never recorded
+        let h1 = run_lines(
+            &call(
+                6,
+                "get_recent_tool_calls",
+                json!({"tool_name": "exec", "max_results": 5}),
+            ),
+            &client1,
+        );
+        assert_eq!(h1[&6]["result"]["isError"], false);
+        let h1_json: Value = serde_json::from_str(&text(&h1[&6])).unwrap();
+        assert_eq!(h1_json["returned"], 1);
+        assert_eq!(h1_json["entries"][0]["tool_name"], "exec");
+
+        stop_test_daemon(&client1, srv1);
+
+        // Session 2 on restarted daemon instance 2 using the same data_dir
+        let (pipe2, srv2) = start_test_daemon_in("obs2", dir.clone());
+        let client2 = PipeRpcClient::new(pipe2, false);
+
+        let h2 = run_lines(&call(7, "get_recent_tool_calls", json!({})), &client2);
+        assert_eq!(h2[&7]["result"]["isError"], false);
+        let h2_json: Value = serde_json::from_str(&text(&h2[&7])).unwrap();
+        let entries = h2_json["entries"].as_array().unwrap();
+        let tool_names: Vec<&str> = entries
+            .iter()
+            .map(|e| e["tool_name"].as_str().unwrap())
+            .collect();
+        assert!(tool_names.contains(&"exec"), "{tool_names:?}");
+        assert!(tool_names.contains(&"search"), "{tool_names:?}");
+        assert!(tool_names.contains(&"read_log"), "{tool_names:?}");
+        assert!(
+            !tool_names.contains(&"get_recent_tool_calls"),
+            "get_recent_tool_calls must not be recorded: {tool_names:?}"
+        );
+
+        stop_test_daemon(&client2, srv2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -78,4 +78,46 @@ impl TelemetryStats {
         self.bytes_raw_total
             .saturating_sub(self.bytes_emitted_total)
     }
+
+    pub fn to_usage_report(&self) -> UsageStatsReport {
+        UsageStatsReport {
+            stats: self.clone(),
+            bytes_saved: self.bytes_saved(),
+        }
+    }
+}
+
+/// Structured usage statistics report exposed over MCP (`get_usage_stats`),
+/// combining all `TelemetryStats` fields with computed `bytes_saved`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageStatsReport {
+    #[serde(flatten)]
+    pub stats: TelemetryStats,
+    pub bytes_saved: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_report_includes_all_telemetry_fields_and_bytes_saved() {
+        let mut stats = TelemetryStats::default();
+        stats.record("rg-inproc", 10_000, 2_500, true);
+        stats.record("fallback", 500, 500, false);
+
+        let report = stats.to_usage_report();
+        assert_eq!(report.bytes_saved, 7_500);
+        let val = serde_json::to_value(&report).unwrap();
+        assert_eq!(val["total_calls"], 2);
+        assert_eq!(val["fast_rg_calls"], 1);
+        assert_eq!(val["fallback_calls"], 1);
+        assert_eq!(val["truncations"], 1);
+        assert_eq!(val["bytes_raw_total"], 10_500);
+        assert_eq!(val["bytes_emitted_total"], 3_000);
+        assert_eq!(val["bytes_saved"], 7_500);
+        assert_eq!(val["estimated_ms_saved"], 25);
+        assert_eq!(val["routes"]["rg-inproc"], 1);
+        assert_eq!(val["routes"]["fallback"], 1);
+    }
 }

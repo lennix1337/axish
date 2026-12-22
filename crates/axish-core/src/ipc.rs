@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
+use crate::history::ToolCallRecord;
+
 pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
 
 /// Byte the daemon sends right before it executes a request. A client that never received it knows
@@ -128,6 +130,17 @@ pub enum DaemonRequest {
     },
     ResetConfig,
     Diagnostics,
+    GetToolHistory {
+        #[serde(default)]
+        max_results: Option<usize>,
+        #[serde(default)]
+        tool_name: Option<String>,
+        #[serde(default)]
+        since: Option<String>,
+    },
+    RecordToolCall {
+        record: ToolCallRecord,
+    },
     ExecShell {
         command: String,
         cwd: String,
@@ -418,6 +431,24 @@ mod tests {
             },
             DaemonRequest::ResetConfig,
             DaemonRequest::Diagnostics,
+            DaemonRequest::GetToolHistory {
+                max_results: Some(25),
+                tool_name: Some("exec".to_string()),
+                since: Some("2026-12-22T00:00:00Z".to_string()),
+            },
+            DaemonRequest::RecordToolCall {
+                record: ToolCallRecord {
+                    timestamp: "2026-12-22T00:00:00.000Z".to_string(),
+                    timestamp_ms: 1_797_897_600_000,
+                    tool_name: "read_log".to_string(),
+                    arguments: r#"{"run_id":"abc"}"#.to_string(),
+                    exit_code: None,
+                    is_error: false,
+                    route: "local".to_string(),
+                    duration_ms: 2,
+                    output_preview: "1: hello".to_string(),
+                },
+            },
         ];
         for req in reqs {
             let env = IpcEnvelope {

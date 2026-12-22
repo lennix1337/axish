@@ -222,6 +222,8 @@ args = ["--mcp"]
 | `job` | `list`, `output` (`since_line` for new lines, or `tail`), `input` (text and `eof` for a job started with `interactive=true`), `kill` (whole process tree). |
 | `get_config` | Active limits, timeouts and guardrails, plus daemon diagnostics (Python pool, jobs, shells). |
 | `set_config` | Change a runtime limit without a restart. Security keys are locked by default. |
+| `get_usage_stats` | Live daemon telemetry: total calls, per-route fast-path/fallback counts, truncations, bytes saved, and estimated milliseconds saved. |
+| `get_recent_tool_calls` | Bounded, persistent recent MCP tool call history (`tool-history.jsonl`) with `max_results`, `tool_name`, and `since` filters, secret redaction, and 4 KiB output previews. |
 
 The server negotiates MCP protocol `2025-06-18`, `2025-03-26` or `2024-11-05`, and sends usage `instructions` in `initialize`, so agents learn about `read_log` and background jobs without extra prompt text.
 

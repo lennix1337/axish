@@ -4,7 +4,7 @@
 
 ## Workspace Map
 
-- `crates/axish-core` — AXI sanitization, deterministic truncation, spill logs (`%LOCALAPPDATA%\axish\logs`), IPC framing, and `stats`.
+- `crates/axish-core` — AXI sanitization, deterministic truncation, spill logs (`%LOCALAPPDATA%\axish\logs`), IPC framing, `stats`, and persistent JSONL tool `history`.
 - `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain process runner, shim resolver, and Restart Manager (`RmGetList`).
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
