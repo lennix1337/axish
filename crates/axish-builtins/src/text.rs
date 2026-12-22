@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -138,40 +138,105 @@ fn parse_context(raw: &str) -> Option<usize> {
     parse_number(raw).filter(|&n| n > 0)
 }
 
-fn run_sed(ranges: &[LineRange], files: &[String], cwd: &Path, stdin: &[u8]) -> Option<Done> {
-    let mut stderr = String::new();
-    let mut inputs = Vec::new();
-    if files.is_empty() {
-        inputs.push(without_cr(stdin.to_vec()));
-    }
-    for file in files {
-        match read_bytes(&full_path(cwd, file)) {
-            Ok(bytes) => inputs.push(without_cr(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                stderr.push_str(&format!(
-                    "sed: can't read {file}: No such file or directory\n"
-                ));
+fn sed_emit_line(stdout: &mut Vec<u8>, ranges: &[LineRange], number: usize, line: &[u8]) {
+    for &(from, to) in ranges {
+        // `9,3p` prints only line 9.
+        if number >= from && (number <= to || number == from) {
+            if stdout.last().is_some_and(|&b| b != b'\n') {
+                stdout.push(b'\n');
             }
-            Err(_) => return None,
-        }
-    }
-    let mut stdout = Vec::new();
-    let mut number = 0;
-    for line in inputs
-        .iter()
-        .flat_map(|text| text.split_inclusive(|&b| b == b'\n'))
-    {
-        number += 1;
-        for &(from, to) in ranges {
-            // `9,3p` prints only line 9.
-            if number >= from && (number <= to || number == from) {
-                if stdout.last().is_some_and(|&b| b != b'\n') {
-                    stdout.push(b'\n');
-                }
+            if let Some(prefix) = line.strip_suffix(b"\r\n") {
+                stdout.extend_from_slice(prefix);
+                stdout.push(b'\n');
+            } else {
                 stdout.extend_from_slice(line);
             }
         }
     }
+}
+
+fn run_sed(ranges: &[LineRange], files: &[String], cwd: &Path, stdin: &[u8]) -> Option<Done> {
+    let max_line = if ranges.iter().any(|&(_, to)| to == usize::MAX) {
+        None
+    } else {
+        Some(
+            ranges
+                .iter()
+                .map(|&(from, to)| from.max(to))
+                .max()
+                .unwrap_or(0),
+        )
+    };
+
+    let mut stderr = String::new();
+    let mut stdout = Vec::new();
+    let mut number = 0usize;
+    let mut bytes_read = 0u64;
+    let mut stopped = max_line == Some(0);
+
+    if files.is_empty() {
+        if !stopped {
+            for line in stdin.split_inclusive(|&b| b == b'\n') {
+                bytes_read += line.len() as u64;
+                if bytes_read > MAX_FILE_BYTES {
+                    return None;
+                }
+                number += 1;
+                sed_emit_line(&mut stdout, ranges, number, line);
+                if max_line.is_some_and(|max| number >= max) {
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut line_buf = Vec::new();
+        for file in files {
+            let opened = match fs::File::open(full_path(cwd, file)) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    stderr.push_str(&format!(
+                        "sed: can't read {file}: No such file or directory\n"
+                    ));
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            let Ok(meta) = opened.metadata() else {
+                return None;
+            };
+            if meta.is_dir() {
+                return None;
+            }
+            if stopped {
+                continue;
+            }
+            let remaining = MAX_FILE_BYTES - bytes_read;
+            let mut reader = io::BufReader::new(opened.take(remaining + 1));
+            loop {
+                line_buf.clear();
+                let n = reader.read_until(b'\n', &mut line_buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                bytes_read += n as u64;
+                if bytes_read > MAX_FILE_BYTES {
+                    return None;
+                }
+                if line_buf.ends_with(b"\r\n") {
+                    let len = line_buf.len();
+                    line_buf[len - 2] = b'\n';
+                    line_buf.truncate(len - 1);
+                }
+                number += 1;
+                sed_emit_line(&mut stdout, ranges, number, &line_buf);
+                if max_line.is_some_and(|max| number >= max) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+    }
+
     Some(Done {
         code: if stderr.is_empty() { 0 } else { 2 },
         stdout,
@@ -1078,5 +1143,118 @@ mod tests {
             path: missing.join("f"),
         };
         assert!(search_files(&opts, &[file], false, &|| true).is_some());
+    }
+
+    #[test]
+    fn sed_streaming_handles_crlf_bare_cr_ranges_and_trailing_errors() {
+        let dir = std::env::temp_dir().join(format!("axish-sed-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+
+        // CRLF lines containing bare `\r` mid-line and at EOF without `\n`.
+        fs::write(dir.join("cr.txt"), b"a\rb\r\nc\rd\r\ne\r").unwrap();
+        // File without trailing newline for multi-file newline insertion check.
+        fs::write(dir.join("no_nl.txt"), b"first\nsecond").unwrap();
+        fs::write(dir.join("more.txt"), b"third\nfourth\nfifth\n").unwrap();
+
+        // Bare `\r` is preserved while trailing `\r\n` becomes `\n` (both file and stdin).
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "1,$p", "cr.txt"], ""),
+            Some((0, "a\rb\nc\rd\ne\r".to_string()))
+        );
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "1,2p"], "a\rb\r\nc\rd\r\ne\r"),
+            Some((0, "a\rb\nc\rd\n".to_string()))
+        );
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "3p"], "a\rb\r\nc\rd\r\ne\r"),
+            Some((0, "e\r".to_string()))
+        );
+
+        // Inverted range stops after line `from` and prints only that line.
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "4,2p", "no_nl.txt", "more.txt"], ""),
+            Some((0, "fourth\n".to_string()))
+        );
+
+        // Multi-file range inserts `\n` when a printed line lacks one before another printed line.
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "2,3p", "no_nl.txt", "more.txt"], ""),
+            Some((0, "second\nthird\n".to_string()))
+        );
+
+        // `$` range reads through all files to EOF.
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "4,$p", "no_nl.txt", "more.txt"], ""),
+            Some((0, "fourth\nfifth\n".to_string()))
+        );
+
+        // Trailing missing file after early exit still reports exit code 2 and stderr.
+        match run(
+            "sed",
+            &words(&["-n", "1p", "more.txt", "missing.txt"]),
+            &dir,
+            &[],
+            &|| false,
+        ) {
+            BuiltinOutcome::Handled {
+                exit_code,
+                stdout,
+                stderr,
+                ..
+            } => {
+                assert_eq!(exit_code, 2);
+                assert_eq!(stdout, b"third\n");
+                assert_eq!(
+                    String::from_utf8(stderr).unwrap(),
+                    "sed: can't read missing.txt: No such file or directory\n"
+                );
+            }
+            BuiltinOutcome::Fallback => panic!("expected Handled with exit code 2"),
+        }
+
+        // Trailing directory after early exit still falls back to external sed.
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "1p", "more.txt", "sub"], ""),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sed_streaming_respects_max_file_bytes_on_large_files() {
+        let dir = std::env::temp_dir().join(format!("axish-sed-large-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create a file larger than MAX_FILE_BYTES (32 MiB + ~64 KiB).
+        let path = dir.join("over_limit.txt");
+        {
+            use std::io::Write;
+            let mut f = io::BufWriter::new(fs::File::create(&path).unwrap());
+            let line = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n";
+            let lines = (MAX_FILE_BYTES as usize / line.len()) + 1024;
+            for _ in 0..lines {
+                f.write_all(line).unwrap();
+            }
+            f.flush().unwrap();
+        }
+        assert!(fs::metadata(&path).unwrap().len() > MAX_FILE_BYTES);
+
+        // Early line stop succeeds in-process without reading past MAX_FILE_BYTES.
+        let expected_line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "1,3p", "over_limit.txt"], ""),
+            Some((0, expected_line.repeat(3)))
+        );
+
+        // Unbounded `$` range exceeds MAX_FILE_BYTES and falls back to external sed.
+        assert_eq!(
+            run_in(&dir, "sed", &["-n", "1,$p", "over_limit.txt"], ""),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
