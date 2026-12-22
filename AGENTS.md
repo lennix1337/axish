@@ -6,10 +6,19 @@
 
 - `crates/axish-core` — AXI sanitization, deterministic truncation, spill logs (`%LOCALAPPDATA%\axish\logs`), IPC framing, and `stats`.
 - `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain process runner, shim resolver, and Restart Manager (`RmGetList`).
-- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), in-memory coreutils, and simple PowerShell translation.
+- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
-- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (one deadline per command line, cancel flag), and file-backed background jobs with per-job supervisors (`jobs.rs`).
-- `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `log`, `stats`, `bench`, `install`, `daemon stop`, `shim install`).
+- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
+- `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`). `hook claude` is a retired no-op.
+
+## How a Command Line Is Routed
+
+`eval_posix_command` in `shell.rs` decides once per line, in this order:
+
+1. Blocklist and `allowed_directories` checks.
+2. Git Bash, when the line parses but `gitbash::needs_bash` finds something that the evaluator runs differently, or when it does not parse and `gitbash::looks_like_powershell` is false.
+3. `pwsh`, for PowerShell only.
+4. The in-process evaluator. A builtin that declines (`BuiltinOutcome::Fallback`) runs the real tool: from Git Bash for GNU tools, else from PATH.
 
 ## Non-Negotiable Invariants
 
@@ -41,6 +50,8 @@
 
 6. **Transparent fallback over partial emulation**
    - Never send bash text to PowerShell: it can answer with wrong output and exit code 0. `gitbash.rs` decides; a new construct or tool that the evaluator gets wrong goes in its tables with a case in `bash_syntax_and_gnu_tools_give_the_same_result_as_git_bash`.
+   - `text.rs` must print byte for byte what GNU grep 3.0, sed 4.9 and cut 8.32 of Git for Windows print. When a flag, a regex construct or a file has other rules, decline instead of guessing. Record new expected values from the real tool.
+   - Check changes to the evaluator against Git Bash with `bench/git_bash_parity.py`, which also takes a file with real read-only commands: a wrong result with exit code 0 is the worst failure of this project.
    - Builtins (`rg`, coreutils, `pwsh`, `python`) are optimistic fast-paths. Any unsupported flag or edge case must delegate transparently to the real binary rather than failing or silently altering semantics.
 
 7. **Safe Windows binary upgrades**
@@ -62,8 +73,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release
 .\target\release\axish.exe bench
+python bench\git_bash_parity.py target\release\axish.exe   # after a change to the evaluator, a builtin or gitbash.rs
 ```
 
 - Always benchmark `--release` binaries (never `debug`).
 - Add regression tests for any bug fix touching Win32 pipes, Job Objects, `RmGetList`, `worker.py` FD isolation, shim fallback, or `rg` output/exit-code parity.
+- Keep `README.md` and this file current in the same pull request that changes behavior. The npm page uses `README.md`, copied at release time.
 - Never commit personal paths, `.bak` files, or local `logs/` artifacts.
