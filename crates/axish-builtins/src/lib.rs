@@ -22,22 +22,28 @@ pub fn try_run_builtin(
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
-    stdin: &[u8],
+    stdin: Option<&[u8]>,
 ) -> BuiltinOutcome {
-    let lower = cmd.to_ascii_lowercase();
-    let stem = Path::new(&lower)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&lower);
-
-    match stem {
-        "rg" => rg::run_rg(args, cwd),
+    let name = command_name(cmd);
+    match name.as_str() {
+        "rg" => rg::run_rg(args, cwd, stdin),
         "cat" | "head" | "tail" | "wc" | "ls" | "dir" | "fd" | "pwd" | "which" | "where"
         | "stat" | "mkdir" | "rm" | "cp" | "mv" | "touch" | "echo" | "true" | "false" | "env" => {
-            fs::run_fs_builtin(stem, args, cwd, env, stdin)
+            fs::run_fs_builtin(&name, args, cwd, env, stdin.unwrap_or_default())
         }
         _ => BuiltinOutcome::Fallback,
     }
+}
+
+/// `/usr/bin/Grep.exe` -> `grep`. A path outside the Unix folders is a program of its own
+/// (`./env.sh`, `venv/Scripts/python.exe`) and keeps its full name.
+pub fn command_name(cmd: &str) -> String {
+    let lower = cmd.to_ascii_lowercase();
+    let base = ["/usr/bin/", "/bin/"]
+        .iter()
+        .find_map(|dir| lower.strip_prefix(dir))
+        .unwrap_or(&lower);
+    base.strip_suffix(".exe").unwrap_or(base).to_string()
 }
 
 /// Converts Git Bash (MSYS) paths to Windows paths, as Git Bash does for the arguments of

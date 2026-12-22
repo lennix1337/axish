@@ -17,8 +17,8 @@ A native, agent-oriented Windows shell and MCP server written in Rust, built aro
 | :--- | :--- |
 | Slow shell cold starts (`pwsh` ~300 ms) | Single static ~3 MB Rust binary + resident daemon (`axishd`) over Win32 Named Pipes |
 | Repeated `CreateProcess` for `rg`, `grep`, `sed` & coreutils | In-process Ripgrep engine, `grep`, `sed -n` line ranges, `cut -c` and coreutils (`cat`, `head`, `tail`, `ls`, `fd`, `wc`, etc.) |
-| Agents write bash, and PowerShell answers with an error or a wrong result | Loops, heredocs, `$((..))`, `awk`, `find`, `sort` and the rest of bash run in Git Bash, chosen per command line. PowerShell runs only PowerShell |
-| Slow `python -c` / helper scripts | Warm one-shot Python worker pool isolated by `(python_exe, VIRTUAL_ENV, PYTHONPATH)` |
+| Agents write bash, and PowerShell answers with an error or a wrong result | Lists, pipelines, variables and heredocs run in-process with the rules of bash. Loops, `$((..))`, `awk`, `find`, `sort` and the rest run in Git Bash, chosen per command line. PowerShell runs only PowerShell |
+| Slow `python -c`, scripts and heredocs | One warm Python process (~10 MB) waits for the next call. It runs one program and exits like `python.exe`, with the same output, traceback and exit code |
 | A broken connection or an upgrade repeats a `git push` or a deploy | A command that may have started is never run twice: the daemon confirms each start, and the caller gets an error instead of a second run |
 | Upgrades cut running commands | Each build has its own daemon. The old one finishes its commands, and new commands go to the new one |
 | Zombie dev servers after timeouts | Native Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) terminate entire process trees |
@@ -48,7 +48,7 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
 | `axish -c "python -c ..."` (warm) | 20 | 13.63 | 19.03 | daemon IPC |
 | `axishd` IPC `python -c` (MCP-like) | 20 | **5.34** | 42.28* | `python-warm` |
 
-*\*Under zero-delay burst stress (~5 ms between calls), 4 of 20 calls outpaced CPython worker replenishment (default pool size: 5) and fell back cleanly to a cold process. Under normal agent turn cadence, all calls hit the warm pool.*
+*\*Under zero-delay burst stress (~5 ms between calls), some calls find no ready worker and run in a normal `python.exe`. Each miss lets the pool keep one more worker, up to `AXISH_PYPOOL_SIZE`.*
 
 ### Against Git Bash
 
@@ -81,7 +81,7 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
     │     ├─ rg             -> Ripgrep crates                      │
     │     ├─ grep, sed, cut -> Exact subset, else the real tool    │
     │     ├─ coreutils      -> In-memory fs/text builtins          │
-    │     ├─ python / py    -> Warm one-shot worker pool (os.dup)  │
+    │     ├─ python         -> Warm one-shot worker pool           │
     │     └─ external bins  -> CreateProcess + Win32 Job Object    │
     │  3. AXI Output Layer (ANSI strip, \r collapse, spill logs)   │
     └──────────────────────────────────────────────────────────────┘
@@ -92,7 +92,7 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
 - `crates/axish-core` — AXI formatting, ANSI/carriage-return sanitization, deterministic truncation, spill log reader, IPC framing, and telemetry (`stats`).
 - `crates/axish-win32` — Win32 Job Objects, Named Pipe client/server with `ERROR_PIPE_BUSY` retry, non-blocking pipe drain runner, shim anti-loop resolver, and `RmGetList` lock diagnostics.
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), in-memory coreutils (`cat`, `head`, `tail`, `wc`, `ls`, `fd`, `pwd`, `which`, `stat`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `echo`, `true`, `false`, `env`), `grep` / `sed -n` / `cut -c` with the exact output of Git for Windows (`text.rs`), and simple PowerShell cmdlet translation.
-- `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` with dedicated duplicated FD for JSON protocol so subprocesses/C extensions writing to FD 1 never corrupt output).
+- `crates/axish-pypool` — Warm one-shot Python worker pool. `worker.py` waits with the interpreter started and the common modules loaded, then gives its whole process to the program.
 - `crates/axish-daemon` — Concurrent Named Pipe server (one pipe per build), `deno_task_shell` command evaluator (`shell.rs`), Git Bash routing (`gitbash.rs`), and background jobs (`jobs.rs`).
 - `crates/axish-cli` — Single-binary entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`, `hook uninstall`).
 
@@ -297,8 +297,10 @@ axish reads each command line and picks the fastest engine that gives the same r
 | Lists, pipelines, redirects, `cd`, `export`, `$VAR`, `$?`, globs, `$(..)` in quotes | In-process |
 | `rg`, `cat`, `head`, `tail`, `ls`, `wc`, `fd`, `mkdir`, `rm`, `cp`, `mv` and other coreutils | In-process |
 | `grep` (`-n -i -v -c -l -o -w -r -E -F -A -B -C -m --include --exclude-dir` ...), `sed -n '10,20p'`, `cut -c1-120` | In-process, with the exact output of Git for Windows |
-| `python script.py`, `python -c "..."` | Warm Python worker |
-| Loops, `if`, functions, heredocs, `[[ ]]`, `$((..))`, `${..}`, `a & b`, unquoted `$(..)` | Git Bash |
+| `python script.py`, `python -c "..."`, `python - <<'E'`, also with `-I`, `-B`, `-u`, `-E`, `-s`, `-S` | Warm Python worker |
+| Heredocs without expansion (`cat > f <<'E'`), `sleep 5`, `timeout 30 command` | In-process |
+| `./script.sh`, `./node_modules/.bin/tool`, files with a `#!` line | The `.exe` or `.cmd` when there is one, else Git Bash |
+| Loops, `if`, functions, heredocs with `$x` in the text, `[[ ]]`, `$((..))`, `${..}`, `a & b`, unquoted `$(..)` | Git Bash |
 | `awk`, `find`, `sort`, `xargs`, `date`, other `sed` and `grep` forms, and the rest of the GNU tools | Git Bash |
 | Cmdlets, `$x = ...`, script blocks, `[Type]::Member` | PowerShell (`pwsh`) |
 | Everything else (`git`, `node`, `cargo`, ...) | The program, started directly |
@@ -306,7 +308,9 @@ axish reads each command line and picks the fastest engine that gives the same r
 - **Git Bash is optional.** Without Git for Windows, lines that need it go to PowerShell, as in older versions.
 - **Drive paths** work in both forms (`/c/Users` and `C:/Users`), and `/dev/null` is the null device.
 - **Restricted folders:** when `allowed_directories` is set, axish evaluates every line that it can parse in-process, because Git Bash does not check that list.
-- `ls` and `wc` use a compact layout: `ls` marks folders with `/` when its output goes to the agent and not to another command, and `ls -la` shows type, size and name.
+- `ls` and `wc` use a compact layout: `ls` marks folders with `/` when its output goes to the agent and not to another command, and `ls -la` shows type, size, date and name.
+- **Each command has the environment, the PATH and the folder of its caller.** The daemon serves many sessions, and nothing of one session reaches another.
+- **Switches of Windows tools** work in both forms: `taskkill /F` and `taskkill //F`.
 - `/tmp` is the temporary folder of the user, and `rm` refuses a drive root, an empty name, `.` and `..`.
 
 ### A command never runs twice
@@ -347,7 +351,7 @@ axish daemon status
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `AXISH_PYPOOL_SIZE` | `5` | Maximum warm one-shot Python workers kept ready per environment key |
+| `AXISH_PYPOOL_SIZE` | `5` | Most warm Python workers per interpreter. One is ready by default, and more only while calls overlap |
 | `AXISH_PYPOOL_PREWARM` | `0` | Set to `1` to pre-warm 1 Python worker at daemon startup instead of lazy start |
 | `AXISH_PYPOOL_IDLE_SECS` | `300` | Seconds of Python inactivity before elastic pool scales back down to 0 workers |
 | `AXISH_IDLE_SECS` | `1800` | Startup override for resident daemon inactivity timeout (`idle_secs`) in seconds |

@@ -1,46 +1,66 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use axish_core::axi::default_data_dir;
-use axish_win32::job::JobGuard;
-use axish_win32::runner::{resolve_real_binary, spawn_piped_in_job, ProcessHandle};
-use serde::{Deserialize, Serialize};
+use axish_win32::runner::{
+    finish_process, resolve_program, spawn_piped_in_job, ExecResult, SpawnedProcess,
+};
+use serde::Serialize;
 
 const WORKER_PY: &str = include_str!("../worker.py");
 const DEFAULT_POOL_SIZE: usize = 5;
 const DEFAULT_IDLE_SECS: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PythonJob {
-    Code { code: String, argv: Vec<String> },
-    File { path: String, argv: Vec<String> },
+pub enum PythonProgram {
+    /// `python -c "..."`
+    Code(String),
+    /// `python script.py`
+    File(String),
+    /// `python -`, or `python` with a script on stdin
+    Stdin,
 }
 
-/// Parses `python ...` CLI arguments into a fast-path job, or returns `None` to fall back
-/// to the real `python.exe` binary.
-pub fn parse_python_fastpath(args: &[String]) -> Option<PythonJob> {
-    if args.is_empty() {
-        return None;
-    }
-    let first = args[0].as_str();
-    if first == "-c" {
-        let code = args.get(1)?.clone();
-        let mut argv = vec!["-c".to_string()];
-        argv.extend(args[2..].iter().cloned());
-        return Some(PythonJob::Code { code, argv });
-    }
-    if first.starts_with('-') {
-        return None;
-    }
-    Some(PythonJob::File {
-        path: first.to_string(),
-        argv: args.to_vec(),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PythonJob {
+    /// The interpreter as typed: `python`, `venv/Scripts/python.exe`.
+    pub python: String,
+    /// Interpreter flags such as `-I`. A worker starts with them, so they mean what they mean in a
+    /// normal run.
+    pub flags: Vec<String>,
+    pub program: PythonProgram,
+    /// `sys.argv`
+    pub argv: Vec<String>,
+}
+
+/// Parses `python ...` arguments into a job for a warm worker, or returns `None` when the real
+/// `python.exe` must run.
+pub fn parse_python_fastpath(python: &str, args: &[String], has_stdin: bool) -> Option<PythonJob> {
+    let is_plain_flag = |a: &&String| {
+        a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b"IBuEsS".contains(&b))
+    };
+    let count = args.iter().take_while(is_plain_flag).count();
+    let (flags, rest) = args.split_at(count);
+    let (program, argv) = match rest {
+        [] if has_stdin => (PythonProgram::Stdin, vec![String::new()]),
+        [dash, ..] if dash == "-" && has_stdin => (PythonProgram::Stdin, rest.to_vec()),
+        [flag, code, extra @ ..] if flag == "-c" => {
+            let mut argv = vec![flag.clone()];
+            argv.extend_from_slice(extra);
+            (PythonProgram::Code(code.clone()), argv)
+        }
+        [file, ..] if !file.starts_with('-') => (PythonProgram::File(file.clone()), rest.to_vec()),
+        _ => return None,
+    };
+    Some(PythonJob {
+        python: python.to_string(),
+        flags: flags.to_vec(),
+        program,
+        argv,
     })
 }
 
@@ -49,45 +69,32 @@ pub struct EnvKey {
     pub python_exe: PathBuf,
     pub virtual_env: String,
     pub python_path: String,
+    pub flags: Vec<String>,
 }
 
 impl EnvKey {
-    pub fn resolve(env: &BTreeMap<String, String>) -> Option<Self> {
-        let venv = env.get("VIRTUAL_ENV").cloned().unwrap_or_default();
-        let python_path = env.get("PYTHONPATH").cloned().unwrap_or_default();
-        if !venv.is_empty() {
-            let candidate = Path::new(&venv).join("Scripts").join("python.exe");
-            if candidate.is_file() {
-                return Some(Self {
-                    python_exe: candidate,
-                    virtual_env: venv,
-                    python_path,
-                });
-            }
-        }
-        let exe = resolve_real_binary("python")?;
+    /// `python` is the program as typed. PATH decides, as for any other command: an activated
+    /// virtual environment is first in it.
+    pub fn resolve(
+        python: &str,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        flags: &[String],
+    ) -> Option<Self> {
         Some(Self {
-            python_exe: exe,
-            virtual_env: venv,
-            python_path,
+            python_exe: resolve_program(python, Some(cwd), Some(env))?,
+            virtual_env: env.get("VIRTUAL_ENV").cloned().unwrap_or_default(),
+            python_path: env.get("PYTHONPATH").cloned().unwrap_or_default(),
+            flags: flags.to_vec(),
         })
     }
 }
 
+/// A process that waits for its job. Dropping it closes its Job Object, which kills it.
 struct WarmWorker {
-    process: ProcessHandle,
-    job: Arc<JobGuard>,
-    stdin: File,
-    stdout: BufReader<File>,
+    process: SpawnedProcess,
     /// Uppercased key -> (original key, value) representing the worker's startup environment.
     base_env: BTreeMap<String, (String, String)>,
-}
-
-impl Drop for WarmWorker {
-    fn drop(&mut self) {
-        let _ = self.job.terminate_tree(0);
-        let _ = self.process.wait_ms(200);
-    }
 }
 
 #[derive(Serialize)]
@@ -96,33 +103,8 @@ struct WorkerRequest<'a> {
     target: &'a str,
     argv: &'a [String],
     cwd: &'a str,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     env_set: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     env_unset: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stdin_b64: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WorkerReady {
-    ready: bool,
-}
-
-#[derive(Deserialize)]
-struct WorkerResponse {
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct PyExecResult {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-    pub timed_out: bool,
-    pub cancelled: bool,
 }
 
 #[derive(Clone)]
@@ -133,8 +115,10 @@ pub struct PythonPool {
 struct PoolInner {
     pool_size: usize,
     idle_timeout: Duration,
-    worker_script: PathBuf,
     buckets: Mutex<HashMap<EnvKey, VecDeque<WarmWorker>>>,
+    /// Workers to keep ready per key. A call that finds none adds one, so a single agent keeps one
+    /// process and a burst grows the pool up to `pool_size`.
+    targets: Mutex<HashMap<EnvKey, usize>>,
     inflight_spawns: Mutex<HashMap<EnvKey, usize>>,
     last_used: Mutex<Instant>,
 }
@@ -161,10 +145,7 @@ pub fn compute_env_delta(
 
     let mut env_unset = Vec::new();
     for (upper, (orig_k, _)) in base_upper {
-        if !target_upper.contains_key(upper)
-            && upper != "PYTHONUTF8"
-            && upper != "PYTHONIOENCODING"
-            && upper != "PYTHONDONTWRITEBYTECODE"
+        if !target_upper.contains_key(upper) && upper != "PYTHONUTF8" && upper != "PYTHONIOENCODING"
         {
             env_unset.push(orig_k.clone());
         }
@@ -188,23 +169,12 @@ impl PythonPool {
         prewarm: bool,
         idle_timeout: Duration,
     ) -> std::io::Result<Self> {
-        let data_dir = default_data_dir();
-        fs::create_dir_all(&data_dir)?;
-        let worker_script = data_dir.join("worker.py");
-        let needs_write = match fs::read_to_string(&worker_script) {
-            Ok(existing) => existing != WORKER_PY,
-            Err(_) => true,
-        };
-        if needs_write {
-            fs::write(&worker_script, WORKER_PY)?;
-        }
-
         let pool = Self {
             inner: Arc::new(PoolInner {
                 pool_size: pool_size.max(1),
                 idle_timeout,
-                worker_script,
                 buckets: Mutex::new(HashMap::new()),
+                targets: Mutex::new(HashMap::new()),
                 inflight_spawns: Mutex::new(HashMap::new()),
                 last_used: Mutex::new(Instant::now()),
             }),
@@ -225,6 +195,7 @@ impl PythonPool {
                     if !buckets.is_empty() {
                         buckets.clear();
                     }
+                    inner.targets.lock().unwrap().clear();
                 }
             });
         }
@@ -234,7 +205,7 @@ impl PythonPool {
             let pool_bg = pool.clone();
             thread::spawn(move || {
                 let default_env: BTreeMap<String, String> = std::env::vars().collect();
-                if let Some(key) = EnvKey::resolve(&default_env) {
+                if let Some(key) = EnvKey::resolve("python", Path::new("."), &default_env, &[]) {
                     pool_bg.replenish_count(key, 1);
                 }
             });
@@ -271,10 +242,6 @@ impl PythonPool {
             .sum()
     }
 
-    pub fn ensure_replenished(&self, key: EnvKey) {
-        self.replenish_count(key, self.inner.pool_size);
-    }
-
     fn replenish_count(&self, key: EnvKey, target_size: usize) {
         let target = target_size.min(self.inner.pool_size);
         let missing = {
@@ -299,7 +266,7 @@ impl PythonPool {
             let pool = self.clone();
             let k = key.clone();
             thread::spawn(move || {
-                let worker = spawn_warm_worker(&k, &pool.inner.worker_script);
+                let worker = spawn_warm_worker(&k);
                 {
                     let mut inflight = pool.inner.inflight_spawns.lock().unwrap();
                     if let Some(c) = inflight.get_mut(&k) {
@@ -314,137 +281,78 @@ impl PythonPool {
         }
     }
 
+    /// Runs the job in a warm worker. `None` means that it did not start, so the caller may run
+    /// the real `python.exe`.
     pub fn try_execute(
         &self,
-        job_spec: &PythonJob,
+        job: &PythonJob,
         cwd: &Path,
         env: &BTreeMap<String, String>,
         stdin_data: Option<&[u8]>,
         timeout: Duration,
         cancel: Option<&AtomicBool>,
-    ) -> Option<PyExecResult> {
+    ) -> Option<ExecResult> {
+        let (mode, target) = match &job.program {
+            PythonProgram::Code(code) => ("code", code.as_str()),
+            // Python reports a missing script itself, and it also runs folders and zip files.
+            PythonProgram::File(path) if cwd.join(path).is_file() && !path.ends_with(".pyz") => {
+                ("file", path.as_str())
+            }
+            PythonProgram::File(_) => return None,
+            PythonProgram::Stdin => ("stdin", ""),
+        };
         *self.inner.last_used.lock().unwrap() = Instant::now();
-        let key = EnvKey::resolve(env)?;
-        let maybe_worker = {
+        let key = EnvKey::resolve(&job.python, cwd, env, &job.flags)?;
+        let worker = {
             let mut buckets = self.inner.buckets.lock().unwrap();
             buckets.get_mut(&key).and_then(VecDeque::pop_front)
         };
-
-        // Trigger async replacement at checkout time before running the script
-        self.ensure_replenished(key);
-
-        let mut worker = maybe_worker?;
-        let start = Instant::now();
-
-        let (mode, target, argv) = match job_spec {
-            PythonJob::Code { code, argv } => ("code", code.as_str(), argv.as_slice()),
-            PythonJob::File { path, argv } => ("file", path.as_str(), argv.as_slice()),
+        let target_count = {
+            let mut targets = self.inner.targets.lock().unwrap();
+            let count = targets.entry(key.clone()).or_insert(0);
+            if worker.is_none() {
+                *count = (*count + 1).min(self.inner.pool_size);
+            }
+            *count
         };
+        // Start the replacement before the program runs.
+        self.replenish_count(key, target_count);
+        let worker = worker?;
 
         let (env_set, env_unset) = compute_env_delta(&worker.base_env, env);
-        let cwd_str = cwd.to_string_lossy();
-        let req = WorkerRequest {
-            mode,
-            target,
-            argv,
-            cwd: &cwd_str,
-            env_set,
-            env_unset,
-            stdin_b64: stdin_data.map(base64_encode),
-        };
-
-        let Ok(mut payload) = serde_json::to_vec(&req) else {
-            return None;
-        };
-        payload.push(b'\n');
-
-        if worker.stdin.write_all(&payload).is_err() || worker.stdin.flush().is_err() {
+        // The interpreter reads these at start-up, so a waiting worker has missed them.
+        if env_set.keys().any(|k| is_startup_variable(k)) {
             return None;
         }
+        let request = serde_json::to_vec(&WorkerRequest {
+            mode,
+            target,
+            argv: &job.argv,
+            cwd: &cwd.to_string_lossy(),
+            env_set,
+            env_unset,
+        })
+        .ok()?;
+        let mut input = u32::try_from(request.len()).ok()?.to_le_bytes().to_vec();
+        input.extend_from_slice(&request);
+        input.extend_from_slice(stdin_data.unwrap_or(&[]));
 
-        let job_guard = worker.job.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut line = String::new();
-            let res = worker.stdout.read_line(&mut line);
-            drop(worker);
-            let _ = tx.send((res, line));
-        });
-
-        // Wait in short slices so a cancel request kills the worker tree promptly.
-        let deadline = start + timeout;
-        let received = loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break Err(std::sync::mpsc::RecvTimeoutError::Timeout);
-            }
-            let slice = (deadline - now).min(Duration::from_millis(20));
-            match rx.recv_timeout(slice) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                        let _ = job_guard.terminate_tree(130);
-                        return Some(PyExecResult {
-                            exit_code: 130,
-                            stdout: String::new(),
-                            stderr: String::new(),
-                            timed_out: false,
-                            cancelled: true,
-                        });
-                    }
-                }
-                other => break other,
-            }
-        };
-        let result = match received {
-            Ok((Ok(n), line)) if n > 0 => {
-                let parsed: WorkerResponse = serde_json::from_str(line.trim()).ok()?;
-                Some(PyExecResult {
-                    exit_code: parsed.exit_code,
-                    stdout: parsed.stdout,
-                    stderr: parsed.stderr,
-                    timed_out: false,
-                    cancelled: false,
-                })
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let _ = job_guard.terminate_tree(124);
-                Some(PyExecResult {
-                    exit_code: 124,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    timed_out: true,
-                    cancelled: false,
-                })
-            }
-            _ => None,
-        };
+        let mut result = finish_process(worker.process, Some(&input), timeout, cancel);
         *self.inner.last_used.lock().unwrap() = Instant::now();
-        result
+        // The first byte of stdout tells that the program started. A worker that died before that
+        // did nothing; any other outcome is the outcome of the program.
+        if result.stdout.first() == Some(&b'S') {
+            result.stdout.remove(0);
+        } else if !result.timed_out && !result.cancelled {
+            return None;
+        }
+        Some(result)
     }
 }
 
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+fn is_startup_variable(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("PYTHON") && name != "PYTHONUTF8" && name != "PYTHONIOENCODING"
 }
 
 fn capture_worker_base_env(key: &EnvKey) -> BTreeMap<String, (String, String)> {
@@ -459,10 +367,6 @@ fn capture_worker_base_env(key: &EnvKey) -> BTreeMap<String, (String, String)> {
     base.insert(
         "PYTHONIOENCODING".to_string(),
         ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
-    );
-    base.insert(
-        "PYTHONDONTWRITEBYTECODE".to_string(),
-        ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
     );
     if !key.virtual_env.is_empty() {
         base.insert(
@@ -479,86 +383,86 @@ fn capture_worker_base_env(key: &EnvKey) -> BTreeMap<String, (String, String)> {
     base
 }
 
-fn spawn_warm_worker(key: &EnvKey, worker_script: &Path) -> std::io::Result<WarmWorker> {
+fn spawn_warm_worker(key: &EnvKey) -> std::io::Result<WarmWorker> {
     let base_env = capture_worker_base_env(key);
-    let mut env_overrides = BTreeMap::new();
-    env_overrides.insert("PYTHONUTF8".to_string(), "1".to_string());
-    env_overrides.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
-    env_overrides.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
-    if !key.virtual_env.is_empty() {
-        env_overrides.insert("VIRTUAL_ENV".to_string(), key.virtual_env.clone());
-    }
-    if !key.python_path.is_empty() {
-        env_overrides.insert("PYTHONPATH".to_string(), key.python_path.clone());
-    }
+    let env = base_env.values().cloned().collect();
 
-    let args = vec![
-        "-u".to_string(),
-        worker_script.to_string_lossy().into_owned(),
-    ];
-    let mut spawned = spawn_piped_in_job(
+    let mut args = key.flags.clone();
+    // As an argument the code always matches this build. A shared file would not: another version
+    // of axish can run at the same time.
+    args.extend(["-c".to_string(), WORKER_PY.to_string()]);
+    let mut process = spawn_piped_in_job(
         &key.python_exe.to_string_lossy(),
         &args,
         None,
-        Some(&env_overrides),
+        Some(&env),
         true,
-        false,
+        true,
     )?;
-
-    let stdin = spawned.stdin.take().expect("stdin piped");
-    let mut stdout = BufReader::new(spawned.stdout);
-
-    let mut ready_line = String::new();
-    stdout.read_line(&mut ready_line)?;
-    let ready: WorkerReady = serde_json::from_str(ready_line.trim())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    if !ready.ready {
+    let mut ready = [0u8];
+    process.stdout.read_exact(&mut ready)?;
+    if ready != *b"R" {
         return Err(std::io::Error::other("worker did not report ready"));
     }
-
-    Ok(WarmWorker {
-        process: spawned.process,
-        job: spawned.job,
-        stdin,
-        stdout,
-        base_env,
-    })
+    Ok(WarmWorker { process, base_env })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
-    #[test]
-    fn fastpath_parser_accepts_code_and_script_and_rejects_flags() {
-        assert_eq!(
-            parse_python_fastpath(&["-c".into(), "print(1)".into(), "arg1".into()]),
-            Some(PythonJob::Code {
-                code: "print(1)".into(),
-                argv: vec!["-c".into(), "arg1".into()],
-            })
-        );
-        assert_eq!(
-            parse_python_fastpath(&["script.py".into(), "--flag".into()]),
-            Some(PythonJob::File {
-                path: "script.py".into(),
-                argv: vec!["script.py".into(), "--flag".into()],
-            })
-        );
-        assert_eq!(parse_python_fastpath(&["-m".into(), "pip".into()]), None);
-        assert_eq!(parse_python_fastpath(&["--version".into()]), None);
-        assert_eq!(parse_python_fastpath(&[]), None);
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
     }
 
     #[test]
-    fn env_key_isolates_pythonpath_and_virtual_env() {
-        let mut e1 = BTreeMap::new();
-        e1.insert("PYTHONPATH".into(), "C:\\projA".into());
-        let mut e2 = BTreeMap::new();
-        e2.insert("PYTHONPATH".into(), "C:\\projB".into());
-        let k1 = EnvKey::resolve(&e1).expect("python available");
-        let k2 = EnvKey::resolve(&e2).expect("python available");
-        assert_ne!(k1, k2);
+    fn fastpath_parser_accepts_code_script_and_stdin_with_plain_flags() {
+        let job = |flags: &[&str], program, argv: &[&str]| {
+            Some(PythonJob {
+                python: "python".into(),
+                flags: words(flags),
+                program,
+                argv: words(argv),
+            })
+        };
+        let parse = |args: &[&str], stdin| parse_python_fastpath("python", &words(args), stdin);
+        assert_eq!(
+            parse(&["-c", "print(1)", "a"], false),
+            job(&[], PythonProgram::Code("print(1)".into()), &["-c", "a"])
+        );
+        assert_eq!(
+            parse(&["-I", "-B", "x.py", "--flag"], false),
+            job(
+                &["-I", "-B"],
+                PythonProgram::File("x.py".into()),
+                &["x.py", "--flag"]
+            )
+        );
+        assert_eq!(
+            parse(&["-I", "-", "a"], true),
+            job(&["-I"], PythonProgram::Stdin, &["-", "a"])
+        );
+        assert_eq!(parse(&[], true), job(&[], PythonProgram::Stdin, &[""]));
+        for args in [
+            &["-m", "pip"][..],
+            &["--version"],
+            &["-X", "dev", "x.py"],
+            &[],
+            &["-"],
+        ] {
+            assert_eq!(parse(args, false), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn env_key_isolates_pythonpath_and_flags() {
+        let env = |path: &str| BTreeMap::from([("PYTHONPATH".to_string(), path.to_string())]);
+        let key = |path, flags| {
+            EnvKey::resolve("python", Path::new("."), &env(path), &words(flags)).expect("python")
+        };
+        assert_ne!(key("C:\\projA", &[]), key("C:\\projB", &[]));
+        assert_ne!(key("C:\\projA", &[]), key("C:\\projA", &["-I"]));
     }
 
     #[test]
@@ -579,76 +483,122 @@ mod tests {
         assert_eq!(unset, vec!["REMOVE_ME".to_string()]);
     }
 
-    /// Waits for the pool to warm one worker. On failure, spawns one directly so the panic shows
-    /// why: the pool drops spawn errors on purpose.
-    fn wait_warm(pool: &PythonPool, key: &EnvKey) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while pool.warm_count(key) == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+    /// Runs `args` in a warm worker of `pool`, started first when there is none.
+    fn run_warm(
+        pool: &PythonPool,
+        dir: &Path,
+        args: &[&str],
+        stdin: Option<&str>,
+        timeout: Duration,
+    ) -> ExecResult {
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let job = parse_python_fastpath("python", &words(args), stdin.is_some()).expect("warm job");
+        let key = EnvKey::resolve("python", dir, &env, &job.flags).expect("python");
+        if pool.warm_count(&key) == 0 {
+            let worker = spawn_warm_worker(&key).expect("worker starts");
+            let mut buckets = pool.inner.buckets.lock().unwrap();
+            buckets.entry(key).or_default().push_back(worker);
         }
-        if pool.warm_count(key) == 0 {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (k, script) = (key.clone(), pool.inner.worker_script.clone());
-            thread::spawn(move || {
-                let _ = tx.send(spawn_warm_worker(&k, &script).map(|_| ()));
-            });
-            let why = match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Ok(())) => "direct spawn worked".to_string(),
-                Ok(Err(e)) => format!("direct spawn failed: {e}"),
-                Err(_) => "direct spawn hung waiting for the ready line".to_string(),
-            };
-            panic!("worker did not warm up in time ({key:?}): {why}");
+        let stdin = stdin.map(str::as_bytes);
+        pool.try_execute(&job, dir, &env, stdin, timeout, None)
+            .expect("ran in the warm worker")
+    }
+
+    /// Each expected value is what `python.exe` itself prints and returns.
+    #[test]
+    fn warm_worker_behaves_like_a_normal_python_process() {
+        let dir = std::env::temp_dir().join(format!("axish-py-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("localmod.py"), "X = 41\n").unwrap();
+        fs::write(dir.join("sub/side.py"), "Z = 3\n").unwrap();
+        fs::write(
+            dir.join("sub/main.py"),
+            "import sys, side, os\nprint(side.Z, __name__, os.path.basename(__file__), sys.argv[1:])\n",
+        )
+        .unwrap();
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool");
+        let cases: &[(&[&str], Option<&str>, i32, &str)] = &[
+            (&["-c", "import localmod; print(localmod.X)"], None, 0, "41"),
+            (&["sub/main.py", "a"], None, 0, "3 __main__ main.py ['a']"),
+            (&["-"], Some("import sys\nprint(sys.argv, sys.stdin.read())"), 0, "['-']"),
+            (&["-I", "-c", "import sys; print(sys.flags.isolated, '' in sys.path)"], None, 0, "1 False"),
+            (&["-c", "print(input())"], Some("typed\n"), 0, "typed"),
+            (&["-c", "import threading as t, time\nt.Thread(target=lambda: (time.sleep(.2), print('late'))).start()"], None, 0, "late"),
+            (&["-c", "import atexit; atexit.register(print, 'bye'); print('hi')"], None, 0, "hi\nbye"),
+            (&["-c", "import subprocess; subprocess.run(['cmd', '/c', 'echo child'])"], None, 0, "child"),
+            (&["-c", "import sys; sys.exit(3)"], None, 3, ""),
+        ];
+        for (args, stdin, code, stdout) in cases {
+            let res = run_warm(&pool, &dir, args, *stdin, Duration::from_secs(10));
+            let out = String::from_utf8_lossy(&res.stdout).replace('\r', "");
+            let err = String::from_utf8_lossy(&res.stderr);
+            assert_eq!(
+                (res.exit_code, out.trim_end()),
+                (*code, *stdout),
+                "{args:?} {err}"
+            );
         }
+
+        let res = run_warm(&pool, &dir, &["-c", "1/0"], None, Duration::from_secs(10));
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.exit_code, 1);
+        assert!(
+            !err.contains("worker.py") && err.contains("ZeroDivisionError"),
+            "{err}"
+        );
+
+        // A program that skips the shutdown still ran once and keeps its exit code.
+        let once = "import os\nopen('ran.txt', 'a').write('x')\nos._exit(4)";
+        let res = run_warm(&pool, &dir, &["-c", once], None, Duration::from_secs(10));
+        assert_eq!(res.exit_code, 4);
+        assert_eq!(
+            fs::read_to_string(dir.join("ran.txt")).unwrap_or_default(),
+            "x"
+        );
+
+        let slow = "import time; print('partial', flush=True); time.sleep(30)";
+        let res = run_warm(
+            &pool,
+            &dir,
+            &["-c", slow],
+            None,
+            Duration::from_millis(1500),
+        );
+        assert!(res.timed_out);
+        assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "partial");
+        drop(pool);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn warm_worker_captures_fd1_subprocess_output_and_applies_env_delta() {
-        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool init");
+    fn pool_keeps_one_worker_grows_on_a_miss_and_shrinks_when_idle() {
+        let pool =
+            PythonPool::with_config(5, false, Duration::from_millis(900)).expect("pool init");
         assert_eq!(pool.total_warm_count(), 0, "pool must start lazy at 0");
-
-        let mut env: BTreeMap<String, String> = std::env::vars().collect();
-        env.insert("AXISH_DELTA_TEST".into(), "delta_ok".into());
-        let key = EnvKey::resolve(&env).expect("python resolved");
-        pool.ensure_replenished(key.clone());
-
-        wait_warm(&pool, &key);
-
-        let job = PythonJob::Code {
-            code: "import os, subprocess; print(os.environ.get('AXISH_DELTA_TEST'), flush=True); subprocess.run(['cmd', '/c', 'echo subproc_fd1'], check=True)".into(),
-            argv: vec!["-c".into()],
-        };
-        let res = pool
-            .try_execute(
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let job = parse_python_fastpath("python", &words(&["-c", "pass"]), false).unwrap();
+        let key = EnvKey::resolve("python", Path::new("."), &env, &[]).expect("python");
+        let miss = || {
+            let run = pool.try_execute(
                 &job,
                 Path::new("."),
                 &env,
                 None,
                 Duration::from_secs(5),
                 None,
-            )
-            .expect("executed in warm worker");
-        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
-        assert!(res.stdout.contains("delta_ok"), "stdout: {:?}", res.stdout);
-        assert!(
-            res.stdout.contains("subproc_fd1"),
-            "stdout: {:?}",
-            res.stdout
-        );
-    }
+            );
+            (run.is_none(), pool.inner.targets.lock().unwrap()[&key])
+        };
+        assert_eq!(miss(), (true, 1));
+        assert_eq!(miss(), (true, 2));
 
-    #[test]
-    fn elastic_pool_scales_down_to_zero_after_idle_timeout() {
-        let pool =
-            PythonPool::with_config(1, false, Duration::from_millis(600)).expect("pool init");
-        let env: BTreeMap<String, String> = std::env::vars().collect();
-        let key = EnvKey::resolve(&env).expect("python resolved");
-        pool.ensure_replenished(key.clone());
-
-        wait_warm(&pool, &key);
-        assert_eq!(pool.warm_count(&key), 1);
-
-        let shrink_deadline = Instant::now() + Duration::from_secs(3);
-        while pool.total_warm_count() > 0 && Instant::now() < shrink_deadline {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.warm_count(&key) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pool.warm_count(&key) > 0, "worker did not warm up in time");
+        while pool.total_warm_count() > 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(
