@@ -378,7 +378,8 @@ fn patch_json_install(
     if !dry_run && (action != PatchAction::Unchanged || !path.exists()) {
         let pretty = serde_json::to_string_pretty(&root)
             .map_err(|e| format!("serialize {}: {e}", path.display()))?;
-        write_atomic(path, &format!("{pretty}\n"))?;
+        axish_core::fs::write_atomic(path, format!("{pretty}\n"))
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
     }
     Ok(action)
 }
@@ -406,7 +407,8 @@ fn patch_json_uninstall(path: &Path, dry_run: bool) -> Result<bool, String> {
     if !dry_run {
         let pretty = serde_json::to_string_pretty(&root)
             .map_err(|e| format!("serialize {}: {e}", path.display()))?;
-        write_atomic(path, &format!("{pretty}\n"))?;
+        axish_core::fs::write_atomic(path, format!("{pretty}\n"))
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
     }
     Ok(true)
 }
@@ -472,7 +474,8 @@ fn patch_toml_install(path: &Path, bin_path: &Path, dry_run: bool) -> Result<Pat
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        write_atomic(path, &out)?;
+        axish_core::fs::write_atomic(path, &out)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
     }
     Ok(action)
 }
@@ -499,28 +502,10 @@ fn patch_toml_uninstall(path: &Path, dry_run: bool) -> Result<bool, String> {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        write_atomic(path, &out)?;
+        axish_core::fs::write_atomic(path, &out)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
     }
     Ok(true)
-}
-
-/// Writes atomically via a sibling temp file and rename so crashes never truncate user configs.
-fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| format!("invalid target path {}", path.display()))?;
-    let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp = path.with_file_name(tmp_name);
-    fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("replace {}: {e}", path.display()));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

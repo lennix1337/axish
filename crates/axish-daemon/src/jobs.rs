@@ -123,9 +123,8 @@ fn file(dir: &Path, id: &str, ext: &str) -> PathBuf {
 }
 
 fn write_record(dir: &Path, rec: &JobRecord) -> io::Result<()> {
-    let tmp = file(dir, &rec.id, "json.tmp");
-    fs::write(&tmp, serde_json::to_vec(rec).map_err(io::Error::other)?)?;
-    fs::rename(&tmp, file(dir, &rec.id, "json"))
+    let data = serde_json::to_vec(rec).map_err(io::Error::other)?;
+    axish_core::fs::write_atomic(&file(dir, &rec.id, "json"), data)
 }
 
 fn read_record(dir: &Path, id: &str) -> Option<JobRecord> {
@@ -410,6 +409,14 @@ impl JobRegistry {
     fn remove_files(&self, id: &str) {
         for ext in ["log", "kill", "lock", "spec.json", "json.tmp", "json"] {
             let _ = fs::remove_file(file(&self.dir, id, ext));
+        }
+        let tmp_prefix = format!("{id}.json.tmp.");
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&tmp_prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
         self.log_index.lock().unwrap().remove(id);
     }
@@ -1660,6 +1667,38 @@ mod tests {
             .expect("operations on j2 or remove_files blocked while j1 mutex was held");
         drop(_j1_guard);
         handle.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_files_cleans_up_legacy_and_unique_temp_files() {
+        let dir = temp_job_dir("rmtmp");
+        let reg = JobRegistry::with_dir(dir.clone());
+
+        seed_job(&dir, "j1", b"job1 output\n");
+        seed_job(&dir, "j10", b"job10 output\n");
+
+        // Legacy and crash-orphaned unique temp files for j1 and j10.
+        fs::write(dir.join("j1.json.tmp"), b"{}").unwrap();
+        fs::write(dir.join("j1.json.tmp.1234.1"), b"{}").unwrap();
+        fs::write(dir.join("j1.json.tmp.5678.2"), b"{}").unwrap();
+        fs::write(dir.join("j10.json.tmp"), b"{}").unwrap();
+        fs::write(dir.join("j10.json.tmp.1234.1"), b"{}").unwrap();
+
+        reg.remove_files("j1");
+
+        assert!(!dir.join("j1.json").exists());
+        assert!(!dir.join("j1.log").exists());
+        assert!(!dir.join("j1.json.tmp").exists());
+        assert!(!dir.join("j1.json.tmp.1234.1").exists());
+        assert!(!dir.join("j1.json.tmp.5678.2").exists());
+
+        // Unrelated job j10 artifacts must remain untouched.
+        assert!(dir.join("j10.json").exists());
+        assert!(dir.join("j10.log").exists());
+        assert!(dir.join("j10.json.tmp").exists());
+        assert!(dir.join("j10.json.tmp.1234.1").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

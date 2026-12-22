@@ -138,14 +138,10 @@ fn read_settings(settings_path: &Path) -> Result<Value, String> {
 
 /// Writes through a temp file and rename so a crash never leaves a truncated settings.json.
 fn write_settings(settings_path: &Path, root: &Value) -> Result<(), String> {
-    if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let tmp = settings_path.with_extension("json.tmp");
     let pretty =
         serde_json::to_string_pretty(root).map_err(|e| format!("serialize settings: {e}"))?;
-    fs::write(&tmp, format!("{pretty}\n")).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, settings_path).map_err(|e| format!("replace {}: {e}", settings_path.display()))
+    axish_core::fs::write_atomic(settings_path, format!("{pretty}\n"))
+        .map_err(|e| format!("write {}: {e}", settings_path.display()))
 }
 
 #[cfg(test)]

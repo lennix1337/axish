@@ -3,15 +3,12 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::axi::{default_data_dir, AxiPolicy};
 use crate::ipc::CallerInterface;
-
-static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_MAX_LINES: usize = 180;
 pub const DEFAULT_HEAD_LINES: usize = 60;
@@ -264,23 +261,9 @@ impl RuntimeConfig {
     pub fn save(&self, path: &Path) -> io::Result<()> {
         self.validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.json");
-        let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
         let data = serde_json::to_vec_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(&tmp, data)?;
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        crate::fs::write_atomic(path, data)
     }
 
     pub fn validate(&self) -> Result<(), String> {
