@@ -309,6 +309,7 @@ axish daemon status
 ```
 
 - **Default Windows blocklist**: `diskpart`, `format`, `bcdedit`, `reg`, `netsh`, `sc`, `shutdown`, `takeown`, `cipher` (advisory safety guardrail against accidental destructive commands across POSIX-lite, PowerShell fallback, and background jobs).
+- **Broken `config.json`**: a file that cannot be parsed or validated is ignored (defaults apply, including an empty `allowed_directories`). `axish daemon status` and `axish config get` report it, and `config set` refuses to overwrite it. A running daemon does not read the file again, so fix the file and run `axish daemon stop` (the next command starts a new daemon), or discard its settings with `axish config reset`.
 - **MCP security guardrails**: `set_config` over MCP cannot modify `blocked_commands`, `allowed_directories`, or `allow_mcp_security_edits` unless `allow_mcp_security_edits` is explicitly enabled locally.
 - **Startup environment overrides**:
 

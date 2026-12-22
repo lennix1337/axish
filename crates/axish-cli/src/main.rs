@@ -19,7 +19,8 @@ use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{default_data_dir, format_axi_output, AxiPolicy};
 use axish_core::config::{
-    format_blocked_command_error, ConfigSnapshot, DaemonDiagnostics, RuntimeConfig,
+    format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
+    RuntimeConfig,
 };
 use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_core::stats::TelemetryStats;
@@ -469,6 +470,12 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
                         if let Ok(diag) = serde_json::from_str::<DaemonDiagnostics>(&resp.stdout) {
                             println!("axishd running (pong, build {})", diag.build_id);
                             println!("config: {}", diag.config_path);
+                            if let Some(err) = &diag.config_error {
+                                print!(
+                                    "{}",
+                                    format_config_load_error(Path::new(&diag.config_path), err)
+                                );
+                            }
                             if let Some(err) = &diag.pypool.error {
                                 println!("pypool: {} ({err})", diag.pypool.status);
                             } else {
@@ -539,18 +546,23 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
     let path = RuntimeConfig::default_path();
     match cmd {
         ConfigCmd::Get { key } => {
-            let cfg = if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
-                match send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig) {
-                    Ok(resp) if resp.exit_code == 0 => {
-                        serde_json::from_str::<ConfigSnapshot>(&resp.stdout)
-                            .map(|s| s.config)
-                            .unwrap_or_else(|_| RuntimeConfig::load_with_env(&path))
-                    }
-                    _ => RuntimeConfig::load_with_env(&path),
-                }
-            } else {
-                RuntimeConfig::load_with_env(&path)
+            let snapshot = try_connect_pipe_once(&pipe_name(), 50)
+                .and_then(|mut conn| {
+                    send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig)
+                })
+                .ok()
+                .filter(|resp| resp.exit_code == 0)
+                .and_then(|resp| serde_json::from_str::<ConfigSnapshot>(&resp.stdout).ok());
+            let (cfg, load_error) = match snapshot {
+                Some(s) => (s.config, s.diagnostics.config_error),
+                None => (
+                    RuntimeConfig::load_with_env(&path),
+                    RuntimeConfig::try_load(&path).err(),
+                ),
             };
+            if let Some(err) = load_error {
+                eprint!("{}", format_config_load_error(&path, &err));
+            }
 
             if let Some(k) = key {
                 match cfg.get_key(&k) {
@@ -587,7 +599,13 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
                     }
                 }
             }
-            let mut cfg = RuntimeConfig::load(&path);
+            let mut cfg = match RuntimeConfig::try_load(&path) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprint!("{}", format_config_load_error(&path, &err));
+                    return ExitCode::from(1);
+                }
+            };
             if let Err(err) = cfg.set_key(&key, &parsed, CallerInterface::Cli) {
                 eprintln!("{}", err.format_axi());
                 return ExitCode::from(1);

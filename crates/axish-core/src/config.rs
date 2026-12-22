@@ -161,6 +161,10 @@ pub struct PyPoolDiagnostics {
 pub struct DaemonDiagnostics {
     pub build_id: String,
     pub config_path: String,
+    /// Why the daemon is not running on `config.json`: the file cannot be loaded now, or could not
+    /// be loaded at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
     pub pypool: PyPoolDiagnostics,
     pub active_jobs: usize,
     pub shells: BTreeMap<String, Option<String>>,
@@ -181,17 +185,21 @@ impl RuntimeConfig {
 
     /// Loads `config.json` from `path`, falling back to defaults if missing, malformed, or invalid.
     pub fn load(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        Self::try_load(path).unwrap_or_default()
+    }
+
+    /// Like `load`, but reports why an existing `config.json` cannot be used. A missing file is
+    /// not an error.
+    pub fn try_load(path: &Path) -> Result<Self, String> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.to_string()),
         };
-        let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) else {
-            return Self::default();
-        };
+        let mut cfg: Self = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         cfg.normalize_lists();
-        if cfg.validate().is_err() {
-            return Self::default();
-        }
-        cfg
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Loads `config.json` from `path` and applies `AXISH_TIMEOUT_MS` / `AXISH_IDLE_SECS`
@@ -584,6 +592,13 @@ pub fn format_blocked_directory_error(cwd: &Path) -> String {
     )
 }
 
+pub fn format_config_load_error(path: &Path, err: &str) -> String {
+    format!(
+        "[AXI: config_load_error] {} is not in effect: {err}. Fix the file and run axish daemon stop, or discard its settings with axish config reset\n",
+        path.display()
+    )
+}
+
 fn parse_usize_value(key: &str, value: &Value) -> Result<usize, ConfigError> {
     let raw = parse_u64_value(key, value)?;
     usize::try_from(raw)
@@ -951,6 +966,31 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["config.json".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_load_reports_unusable_files_while_load_falls_back_to_defaults() {
+        let dir = std::env::temp_dir().join(format!("axish-cfg-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        assert_eq!(
+            RuntimeConfig::try_load(&path),
+            Ok(RuntimeConfig::default()),
+            "a missing file is not an error"
+        );
+        for (body, reason) in [
+            ("{ not json", "line 1"),
+            (r#"{"max_lines": 0}"#, "max_lines"),
+        ] {
+            fs::write(&path, body).unwrap();
+            let err = RuntimeConfig::try_load(&path).unwrap_err();
+            assert!(err.contains(reason), "{body}: {err}");
+            assert_eq!(RuntimeConfig::load(&path), RuntimeConfig::default());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

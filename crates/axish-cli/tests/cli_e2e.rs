@@ -200,6 +200,43 @@ fn config_cli_persists_and_blocklist_rejects_before_spawn() {
     assert_eq!(reset_out.status.code(), Some(0));
     let key_after = sb.run(&["config", "get", "max_lines"]);
     assert_eq!(String::from_utf8_lossy(&key_after.stdout).trim(), "180");
+
+    // 4. A config.json that cannot be loaded is reported and never overwritten by config set
+    let cfg_path = sb.data.join("axish").join("config.json");
+    let broken = r#"{"max_lines": 250,}"#;
+    std::fs::write(&cfg_path, broken).unwrap();
+    let get_bad = sb.run(&["config", "get", "max_lines"]);
+    assert_eq!(String::from_utf8_lossy(&get_bad.stdout).trim(), "180");
+    let set_bad = sb.run(&["config", "set", "max_lines", "300"]);
+    assert_eq!(set_bad.status.code(), Some(1));
+    for out in [&get_bad, &set_bad] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("[AXI: config_load_error]"), "{stderr}");
+    }
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
+}
+
+#[test]
+fn config_file_fixed_under_a_running_daemon_is_still_reported_and_kept() {
+    let sb = Sandbox::new("cfgfix");
+    let cfg_path = sb.data.join("axish").join("config.json");
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, r#"{"allowed_directories": ["C:\\work"],}"#).unwrap();
+    assert_eq!(sb.run(&["daemon", "start"]).status.code(), Some(0));
+    let fixed = r#"{"allowed_directories": ["C:\\work"]}"#;
+    std::fs::write(&cfg_path, fixed).unwrap();
+
+    let status = sb.run(&["daemon", "status"]);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("[AXI: config_load_error]"), "{stdout}");
+    let get = sb.run(&["config", "get"]);
+    let set = sb.run(&["config", "set", "max_lines", "300"]);
+    assert_ne!(set.status.code(), Some(0));
+    for out in [&get, &set] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("[AXI: config_load_error]"), "{stderr}");
+    }
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), fixed);
 }
 
 #[test]
