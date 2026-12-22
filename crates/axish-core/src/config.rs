@@ -488,6 +488,9 @@ impl RuntimeConfig {
     /// Checks a parsed simple command (`program` + `args`) after word expansion, including common
     /// wrapper invocations such as `cmd /c "..."` or `pwsh -Command "..."`.
     pub fn find_blocked_in_invocation(&self, program: &str, args: &[String]) -> Option<String> {
+        if self.blocked_commands.is_empty() {
+            return None;
+        }
         if let Some(hit) = self.find_blocked_program(program) {
             return Some(hit);
         }
@@ -541,27 +544,85 @@ impl RuntimeConfig {
     }
 
     fn check_wrapper_args(&self, program: &str, args: &[String], depth: usize) -> Option<String> {
-        if depth > 6 {
+        if self.blocked_commands.is_empty() || depth > 6 {
             return None;
         }
         let stem = normalize_command_stem(program);
         match stem.as_str() {
             "cmd" => {
                 for (i, arg) in args.iter().enumerate() {
-                    let low = arg.to_ascii_lowercase();
-                    if low == "/c" || low == "/k" {
-                        let tail = args[i + 1..].join(" ");
+                    let bytes = arg.as_bytes();
+                    if bytes.len() >= 2
+                        && bytes[0] == b'/'
+                        && matches!(bytes[1].to_ascii_lowercase(), b'c' | b'k' | b'r')
+                    {
+                        let attached = strip_outer_quotes(&arg[2..]);
+                        let tail = join_inline_and_rest(attached, &args[i + 1..]);
                         return self.scan_command_line(&tail, depth + 1);
                     }
                 }
                 None
             }
-            "pwsh" | "powershell" | "axish" | "sh" | "bash" => {
+            "pwsh" | "powershell" => {
                 for (i, arg) in args.iter().enumerate() {
-                    let low = arg.to_ascii_lowercase();
-                    if low == "-c" || low == "/c" || low == "-command" {
-                        let tail = args[i + 1..].join(" ");
+                    if arg == "--" {
+                        break;
+                    }
+                    let Some((name, inline_val)) = parse_pwsh_flag(arg) else {
+                        continue;
+                    };
+                    if is_pwsh_command_flag(&name) {
+                        let first = inline_val.map(strip_outer_quotes).unwrap_or("");
+                        let tail = join_inline_and_rest(first, &args[i + 1..]);
                         return self.scan_command_line(&tail, depth + 1);
+                    }
+                    if is_pwsh_encoded_command_flag(&name) {
+                        let raw_payload = inline_val
+                            .filter(|v| !v.is_empty())
+                            .or_else(|| args.get(i + 1).map(|s| s.as_str()))
+                            .map(strip_outer_quotes);
+                        let Some(decoded) = raw_payload.and_then(decode_pwsh_encoded_command)
+                        else {
+                            return Some(format!("{stem} -EncodedCommand"));
+                        };
+                        return self.scan_command_line(&decoded, depth + 1);
+                    }
+                    if is_pwsh_file_flag(&name) {
+                        let raw_path = inline_val
+                            .filter(|v| !v.is_empty())
+                            .or_else(|| args.get(i + 1).map(|s| s.as_str()))
+                            .map(strip_outer_quotes);
+                        let Some(script) = raw_path.and_then(read_pwsh_script_file) else {
+                            return Some(format!("{stem} -File"));
+                        };
+                        return self.scan_command_line(&script, depth + 1);
+                    }
+                }
+                None
+            }
+            "axish" | "sh" | "bash" => {
+                for (i, arg) in args.iter().enumerate() {
+                    if arg == "--" {
+                        break;
+                    }
+                    let low = arg.to_ascii_lowercase();
+                    if let Some(val) = low.strip_prefix("--command=").map(|_| &arg[10..]) {
+                        let cmd = strip_outer_quotes(val);
+                        return self.scan_command_line(cmd, depth + 1);
+                    }
+                    let is_cmd_flag = low == "-c"
+                        || low == "--command"
+                        || (stem == "axish" && (low == "/c" || low == "-command"))
+                        || is_posix_short_c_flag(arg);
+                    if is_cmd_flag {
+                        if stem == "axish" {
+                            let tail = args[i + 1..].join(" ");
+                            return self.scan_command_line(&tail, depth + 1);
+                        }
+                        if let Some(next) = args.get(i + 1) {
+                            return self.scan_command_line(strip_outer_quotes(next), depth + 1);
+                        }
+                        return None;
                     }
                 }
                 None
@@ -569,16 +630,20 @@ impl RuntimeConfig {
             "start-process" | "saps" | "start" => {
                 let mut i = 0;
                 while i < args.len() {
-                    let low = args[i].to_ascii_lowercase();
-                    if low == "-filepath" {
-                        if let Some(target) = args.get(i + 1) {
+                    if let Some(inline_target) = parse_start_process_filepath_flag(&args[i]) {
+                        let target = inline_target
+                            .filter(|v| !v.is_empty())
+                            .or_else(|| args.get(i + 1).map(|s| s.as_str()));
+                        if let Some(target) = target {
                             return self.find_blocked_program(target);
                         }
+                        return None;
                     }
-                    if low.starts_with('-') {
+                    if args[i].starts_with('-') {
+                        let has_inline_value = args[i].contains(':');
                         // Skip flag and potential value if next arg isn't a flag
                         i += 1;
-                        if i < args.len() && !args[i].starts_with('-') {
+                        if !has_inline_value && i < args.len() && !args[i].starts_with('-') {
                             i += 1;
                         }
                         continue;
@@ -687,6 +752,172 @@ fn strip_outer_quotes(s: &str) -> &str {
     } else {
         s
     }
+}
+
+fn join_inline_and_rest(inline: &str, rest: &[String]) -> String {
+    if inline.is_empty() {
+        rest.join(" ")
+    } else if rest.is_empty() {
+        inline.to_string()
+    } else {
+        format!("{inline} {}", rest.join(" "))
+    }
+}
+
+/// Parses a PowerShell CLI flag accepting `-` or `/` prefixes and optional `:value` suffixes.
+fn parse_pwsh_flag(arg: &str) -> Option<(String, Option<&str>)> {
+    let rest = arg.strip_prefix('-').or_else(|| arg.strip_prefix('/'))?;
+    if rest.is_empty() || rest.starts_with('-') || rest.starts_with('/') {
+        return None;
+    }
+    if let Some((name, val)) = rest.split_once(':') {
+        if name.is_empty() {
+            return None;
+        }
+        Some((name.to_ascii_lowercase(), Some(val)))
+    } else {
+        Some((rest.to_ascii_lowercase(), None))
+    }
+}
+
+fn is_pwsh_command_flag(name: &str) -> bool {
+    (!name.is_empty() && "command".starts_with(name))
+        || name == "cwa"
+        || (name.len() >= 8 && "commandwithargs".starts_with(name))
+}
+
+fn is_pwsh_encoded_command_flag(name: &str) -> bool {
+    name == "e" || name == "ec" || (name.len() >= 2 && "encodedcommand".starts_with(name))
+}
+
+fn is_pwsh_file_flag(name: &str) -> bool {
+    !name.is_empty() && "file".starts_with(name)
+}
+
+/// Matches POSIX short flags ending in lowercase `c` (e.g., `-c`, `-lc`, `-xc`).
+fn is_posix_short_c_flag(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('-')
+        && rest.ends_with('c')
+        && rest.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Matches `Start-Process` `-FilePath` parameter prefixes (`-f`..`-filepath`) with optional `:target`.
+fn parse_start_process_filepath_flag(arg: &str) -> Option<Option<&str>> {
+    let rest = arg.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    let (name, val) = match rest.split_once(':') {
+        Some((n, v)) => (n, Some(v)),
+        None => (rest, None),
+    };
+    let low = name.to_ascii_lowercase();
+    if !low.is_empty() && "filepath".starts_with(&low) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Decodes a PowerShell `-EncodedCommand` payload (Base64-encoded UTF-16LE).
+fn decode_pwsh_encoded_command(encoded: &str) -> Option<String> {
+    let bytes = decode_base64(encoded)?;
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    if pairs.is_empty() || !rem.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+    let decoded = String::from_utf16(&units).ok()?;
+    Some(
+        decoded
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(&decoded)
+            .to_string(),
+    )
+}
+
+/// Standard Base64 decoder accepting ASCII whitespace and optional trailing `=` padding.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+
+    let pad = clean.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 || (pad > 0 && !clean.len().is_multiple_of(4)) {
+        return None;
+    }
+    let data = &clean[..clean.len() - pad];
+    if data.is_empty() || data.len() % 4 == 1 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let mut vals = Vec::with_capacity(data.len());
+    for &b in data {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+
+    let (chunks, rem) = vals.as_chunks::<4>();
+    for c in chunks {
+        out.push((c[0] << 2) | (c[1] >> 4));
+        out.push((c[1] << 4) | (c[2] >> 2));
+        out.push((c[2] << 6) | c[3]);
+    }
+    match rem.len() {
+        0 => {}
+        2 => {
+            out.push((rem[0] << 2) | (rem[1] >> 4));
+        }
+        3 => {
+            out.push((rem[0] << 2) | (rem[1] >> 4));
+            out.push((rem[1] << 4) | (rem[2] >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Reads a bounded regular PowerShell script file (UTF-8 or UTF-16 with BOM) for static scanning.
+fn read_pwsh_script_file(path: &str) -> Option<String> {
+    if path.is_empty() || path == "-" {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (pairs, rem) = rest.as_chunks::<2>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+        return String::from_utf16(&units).ok();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (pairs, rem) = rest.as_chunks::<2>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_be_bytes(pair)).collect();
+        return String::from_utf16(&units).ok();
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    Some(text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_string())
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -1181,6 +1412,211 @@ mod tests {
             None
         );
         assert_eq!(cfg.find_blocked_in_command_line("echo 'reg delete'"), None);
+    }
+
+    fn encode_pwsh_utf16le_base64(script: &str) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bytes = Vec::with_capacity(script.len() * 2);
+        for unit in script.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let (chunks, rem) = bytes.as_chunks::<3>();
+        for c in chunks {
+            out.push(TABLE[(c[0] >> 2) as usize] as char);
+            out.push(TABLE[(((c[0] & 0x03) << 4) | (c[1] >> 4)) as usize] as char);
+            out.push(TABLE[(((c[1] & 0x0F) << 2) | (c[2] >> 6)) as usize] as char);
+            out.push(TABLE[(c[2] & 0x3F) as usize] as char);
+        }
+        match rem.len() {
+            1 => {
+                out.push(TABLE[(rem[0] >> 2) as usize] as char);
+                out.push(TABLE[((rem[0] & 0x03) << 4) as usize] as char);
+                out.push_str("==");
+            }
+            2 => {
+                out.push(TABLE[(rem[0] >> 2) as usize] as char);
+                out.push(TABLE[(((rem[0] & 0x03) << 4) | (rem[1] >> 4)) as usize] as char);
+                out.push(TABLE[((rem[1] & 0x0F) << 2) as usize] as char);
+                out.push('=');
+            }
+            _ => {}
+        }
+        out
+    }
+
+    #[test]
+    fn blocklist_hardens_shell_wrapper_flags_and_encoded_commands() {
+        let cfg = RuntimeConfig::default();
+
+        // cmd attached and alternate switches (/c, /k, /r)
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"cmd /c"reg /?""#),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line("cmd /creg /?"),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"cmd /d /s /k"netsh advfirewall show all""#),
+            Some("netsh".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"cmd /r "format C:""#),
+            Some("format".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"cmd /c"echo hello""#),
+            None
+        );
+
+        // PowerShell abbreviated, slash-prefixed, and colon-delimited -Command
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"pwsh -Comm "reg /?""#),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"pwsh -NoProfile -co "reg query HKLM""#),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line("powershell /command:reg"),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"pwsh /c:"takeown /f C:\Windows""#),
+            Some("takeown".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(
+                r#"pwsh -ExecutionPolicy Bypass -Command "Write-Output ok""#
+            ),
+            None
+        );
+
+        // PowerShell -EncodedCommand (standard, unpadded, BOM-prefixed, benign, and fail-closed)
+        let reg_b64 = encode_pwsh_utf16le_base64("reg /?");
+        assert_eq!(
+            cfg.find_blocked_in_command_line(&format!("pwsh -ec {reg_b64}")),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(&format!("powershell /EncodedCommand:{reg_b64}")),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(&format!("pwsh -e {}", reg_b64.trim_end_matches('='))),
+            Some("reg".into())
+        );
+        let bom_reg_b64 = encode_pwsh_utf16le_base64("\u{FEFF}reg /?");
+        assert_eq!(
+            cfg.find_blocked_in_command_line(&format!("pwsh -enc {bom_reg_b64}")),
+            Some("reg".into())
+        );
+        let benign_b64 = encode_pwsh_utf16le_base64("Write-Output 'hello world'");
+        assert_eq!(
+            cfg.find_blocked_in_command_line(&format!("pwsh -ec {benign_b64}")),
+            None
+        );
+
+        // Fail closed on undecodable / malformed / odd-byte / invalid surrogate -EncodedCommand
+        assert!(cfg
+            .find_blocked_in_command_line("pwsh -ec !!!not-base64!!!")
+            .is_some());
+        assert!(cfg.find_blocked_in_command_line("pwsh -ec").is_some());
+        // Single byte ("A" -> "QQ==" -> [0x41], odd byte length for UTF-16LE)
+        assert!(cfg.find_blocked_in_command_line("pwsh -ec QQ==").is_some());
+        // Unpaired UTF-16 high surrogate 0xD800 (LE bytes [0x00, 0xD8] -> "ANg=")
+        assert!(cfg.find_blocked_in_command_line("pwsh -ec ANg=").is_some());
+
+        // PowerShell -File: scans readable script files and fails closed on unreadable/missing
+        let dir = std::env::temp_dir().join(format!("axish-ps1-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let safe_ps1 = dir.join("safe.ps1");
+        let evil_ps1 = dir.join("evil.ps1");
+        let missing_ps1 = dir.join("missing.ps1");
+        fs::write(&safe_ps1, "Write-Output 'ok'\n").unwrap();
+        fs::write(&evil_ps1, "reg query HKLM\n").unwrap();
+
+        assert_eq!(
+            cfg.find_blocked_in_command_line(&format!(r#"pwsh -File "{}""#, safe_ps1.display())),
+            None
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(&format!(r#"pwsh -f:"{}""#, evil_ps1.display())),
+            Some("reg".into())
+        );
+        assert!(cfg
+            .find_blocked_in_command_line(&format!(r#"pwsh -File "{}""#, missing_ps1.display()))
+            .is_some());
+        assert!(cfg.find_blocked_in_command_line("pwsh -f").is_some());
+        let _ = fs::remove_dir_all(&dir);
+
+        // POSIX combined short flags and --command
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"bash -lc "reg /?""#),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"sh -xc "diskpart""#),
+            Some("diskpart".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"bash --command "reg /?""#),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"bash --command="reg /?""#),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"bash -lc "echo ok" reg"#),
+            None
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"bash -lc "git status""#),
+            None
+        );
+
+        // Start-Process parameter prefixes and colon syntax
+        assert_eq!(
+            cfg.find_blocked_in_command_line("Start-Process -File:cipher.exe"),
+            Some("cipher".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line("Start-Process -f reg.exe"),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line(r#"saps -WorkingDirectory:C:\temp cipher.exe"#),
+            Some("cipher".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line("Start-Process -File:notepad.exe"),
+            None
+        );
+
+        // Empty blocklist must preserve non-blocked behavior even for opaque wrappers
+        let empty_cfg = RuntimeConfig {
+            blocked_commands: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            empty_cfg.find_blocked_in_command_line("pwsh -ec !!!not-base64!!!"),
+            None
+        );
+        assert_eq!(
+            empty_cfg.find_blocked_in_command_line("pwsh -File missing.ps1"),
+            None
+        );
+        assert_eq!(
+            empty_cfg
+                .find_blocked_in_invocation("pwsh", &["-ec".into(), "!!!not-base64!!!".into()]),
+            None
+        );
     }
 
     #[test]
