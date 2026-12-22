@@ -78,6 +78,12 @@ pub fn run_fs_builtin(
 }
 
 fn cmd_echo(args: &[String]) -> BuiltinOutcome {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-e" | "-E" | "-ne" | "-en")
+    ) {
+        return BuiltinOutcome::Fallback;
+    }
     let mut no_newline = false;
     let mut start = 0;
     if args.first().map(String::as_str) == Some("-n") {
@@ -165,6 +171,13 @@ fn cmd_cat(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     handled(code, out, errs.into_bytes())
 }
 
+/// Digits only: `tail -n +3` starts at line 3, which the real tool must handle.
+fn parse_count(raw: &str) -> Option<usize> {
+    raw.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| raw.parse().ok())?
+}
+
 fn parse_count_flag(args: &[String], default_n: usize) -> Option<(usize, Vec<String>)> {
     let mut n = default_n;
     let mut files = Vec::new();
@@ -173,9 +186,9 @@ fn parse_count_flag(args: &[String], default_n: usize) -> Option<(usize, Vec<Str
         let a = &args[i];
         if a == "-n" {
             i += 1;
-            n = args.get(i)?.parse().ok()?;
+            n = parse_count(args.get(i)?)?;
         } else if let Some(rest) = a.strip_prefix("-n") {
-            n = rest.parse().ok()?;
+            n = parse_count(rest)?;
         } else if a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|b| b.is_ascii_digit()) {
             n = a[1..].parse().ok()?;
         } else if a.starts_with('-') && a.len() > 1 {

@@ -1,3 +1,4 @@
+mod gitbash;
 pub mod jobs;
 pub mod shell;
 

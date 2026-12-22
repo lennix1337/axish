@@ -178,6 +178,37 @@ pub struct ConfigSnapshot {
     pub diagnostics: DaemonDiagnostics,
 }
 
+/// Words that can stand before the program name of a command.
+const SHELL_PREFIXES: &[&str] = &[
+    "&", ".", "!", "{", "(", "do", "then", "else", "elif", "if", "while", "until", "time",
+];
+
+/// Removes the bodies of heredocs: they are data, not commands.
+pub fn without_heredoc_bodies(command: &str) -> String {
+    let mut out = Vec::new();
+    let mut end_tag: Option<String> = None;
+    for line in command.lines() {
+        if let Some(tag) = &end_tag {
+            if line.trim() == tag {
+                end_tag = None;
+            }
+            continue;
+        }
+        out.push(line);
+        if let Some((_, rest)) = line.split_once("<<") {
+            let tag: String = rest
+                .trim_start_matches('-')
+                .trim_start()
+                .trim_start_matches(['\'', '"', '\\'])
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            end_tag = (!tag.is_empty() && !rest.starts_with('<')).then_some(tag);
+        }
+    }
+    out.join("\n")
+}
+
 impl RuntimeConfig {
     pub fn default_path() -> PathBuf {
         default_data_dir().join("config.json")
@@ -451,7 +482,7 @@ impl RuntimeConfig {
         if self.blocked_commands.is_empty() {
             return None;
         }
-        self.scan_command_line(command, 0)
+        self.scan_command_line(&without_heredoc_bodies(command), 0)
     }
 
     /// Checks a parsed simple command (`program` + `args`) after word expansion, including common
@@ -485,7 +516,7 @@ impl RuntimeConfig {
             let mut idx = 0;
             while idx < tokens.len() {
                 let raw = strip_outer_quotes(&tokens[idx]);
-                if is_env_assignment(raw) || raw == "&" || raw == "." || raw == "!" {
+                if is_env_assignment(raw) || SHELL_PREFIXES.contains(&raw) || raw.ends_with("()") {
                     idx += 1;
                     continue;
                 }

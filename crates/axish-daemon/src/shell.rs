@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::gitbash;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::config::{format_blocked_command_error, RuntimeConfig};
 use axish_pypool::{parse_python_fastpath, PythonPool};
@@ -99,10 +100,24 @@ pub fn eval_posix_command(
         return blocked_shell_output(format_blocked_command_error(&matched));
     }
 
-    let list = match parser::parse(command) {
+    // `cd` leaves the allowed directories unchecked inside bash, so a restricted daemon delegates
+    // only what it cannot evaluate at all.
+    let restricted = !config.allowed_directories.is_empty();
+    let parsed = parser::parse(command);
+    let bash = match &parsed {
+        Ok(list) => {
+            !restricted && !invokes_unresolved_cmdlet(list) && gitbash::needs_bash(command, list)
+        }
+        Err(_) => !gitbash::looks_like_powershell(command),
+    };
+    if let Some(root) = bash.then(gitbash::git_root).flatten() {
+        return run_git_bash(&root, command, cwd, &vars, timeout, cancel.as_deref());
+    }
+
+    let list = match parsed {
         Ok(ast) => ast,
         Err(err) => {
-            // Not POSIX-lite (PowerShell syntax, loops, script blocks): delegate to real pwsh.
+            // PowerShell syntax (script blocks, `$x = ..`), or no Git Bash: delegate to real pwsh.
             let parse_error = format!("[AXI: parse_error] {err}\n");
             return run_pwsh_fallback(
                 command,
@@ -162,6 +177,45 @@ fn blocked_shell_output(stderr: String) -> ShellExecOutput {
         timed_out: false,
         cancelled: false,
         route: "blocked".to_string(),
+    }
+}
+
+/// Runs a whole line in Git Bash. The caller has already applied the safety checks.
+fn run_git_bash(
+    root: &Path,
+    command: &str,
+    cwd: &Path,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> ShellExecOutput {
+    let call = gitbash::bash_call(root, command, vars);
+    let run = run_command_with_cancel(
+        &call.program,
+        &call.args,
+        Some(cwd),
+        Some(&call.env),
+        call.stdin.as_deref(),
+        timeout,
+        cancel,
+    );
+    match run {
+        Ok(res) => ShellExecOutput {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            timed_out: res.timed_out,
+            cancelled: res.cancelled,
+            route: "git-bash".to_string(),
+        },
+        Err(e) => ShellExecOutput {
+            exit_code: 127,
+            stdout: Vec::new(),
+            stderr: format!("[AXI: spawn_error] {}: {e}\n", call.program).into_bytes(),
+            timed_out: false,
+            cancelled: false,
+            route: "spawn-error".to_string(),
+        },
     }
 }
 
@@ -274,10 +328,11 @@ fn invokes_unresolved_cmdlet(list: &SequentialList) -> bool {
 }
 
 fn is_pwsh_word(name: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "foreach", "function", "param", "try", "switch", "trap", "filter",
-    ];
-    if name.starts_with('[') || KEYWORDS.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+    const KEYWORDS: &[&str] = &["foreach", "function", "param", "try", "switch", "filter"];
+    // `[Type]::Member`, but not the bash tests `[` and `[[`.
+    if name.starts_with('[') && name.trim_start_matches('[') != ""
+        || KEYWORDS.iter().any(|k| name.eq_ignore_ascii_case(k))
+    {
         return true;
     }
     name.split_once('-').is_some_and(|(verb, noun)| {
@@ -702,9 +757,16 @@ fn run_external_with_job(
     stdin: Option<&[u8]>,
     ctx: &mut ShellEnv,
 ) -> (i32, Vec<u8>, Vec<u8>) {
-    let program = normalize_program_path(cmd);
     let Some(budget) = ctx.budget() else {
         return (ctx.stop_code(), Vec::new(), Vec::new());
+    };
+    // A GNU tool, or a builtin with a flag that only the real tool knows.
+    let git_tool = gitbash::git_root()
+        .filter(|root| gitbash::is_git_tool(root, cmd, args))
+        .map(|root| gitbash::bash_call(&root, &gitbash::quote_command(cmd, args), env));
+    let (program, args, env) = match &git_tool {
+        Some(call) => (call.program.clone(), call.args.as_slice(), &call.env),
+        None => (normalize_program_path(cmd), args, env),
     };
     match run_command_with_cancel(
         &program,
@@ -904,7 +966,8 @@ pub fn strip_single_async(command: &str) -> Option<String> {
 }
 
 /// Plans a background launch. `cd dir && export K=V && K2=V2 program args` spawns `program`
-/// directly (so its output streams and its tree is killable); any other shape runs via pwsh.
+/// directly (so its output streams and its tree is killable); any other shape runs in Git Bash, or
+/// via pwsh when it is PowerShell.
 pub fn plan_background(
     command: &str,
     cwd: &Path,
@@ -912,6 +975,21 @@ pub fn plan_background(
 ) -> BackgroundPlan {
     if let Some(plan) = plan_direct(command, cwd, vars.clone()) {
         return plan;
+    }
+    let powershell = match parser::parse(command) {
+        Ok(list) => invokes_unresolved_cmdlet(&list),
+        Err(_) => gitbash::looks_like_powershell(command),
+    };
+    if let Some(root) = (!powershell).then(gitbash::git_root).flatten() {
+        let call = gitbash::bash_call(&root, command, &vars);
+        if call.stdin.is_none() {
+            return BackgroundPlan {
+                program: call.program,
+                args: call.args,
+                cwd: cwd.to_path_buf(),
+                env: call.env,
+            };
+        }
     }
     let program = ["pwsh", "powershell"]
         .into_iter()
@@ -1047,8 +1125,19 @@ fn single_simple_command(p: &Pipeline) -> Option<&SimpleCommand> {
 mod tests {
     use super::*;
 
+    /// Runs with the PATH of a process that Windows starts, not of a Git Bash session.
     fn run(command: &str, cwd: &Path) -> ShellExecOutput {
-        let vars: BTreeMap<String, String> = std::env::vars().collect();
+        let mut vars: BTreeMap<String, String> = std::env::vars().collect();
+        vars.retain(|k, _| k != "MSYSTEM");
+        for (key, value) in &mut vars {
+            if key.eq_ignore_ascii_case("PATH") {
+                *value = value
+                    .split(';')
+                    .filter(|dir| !dir.to_ascii_lowercase().contains(r"\usr\bin"))
+                    .collect::<Vec<_>>()
+                    .join(";");
+            }
+        }
         let cfg = RuntimeConfig::default();
         eval_posix_command(
             command,
@@ -1080,6 +1169,64 @@ mod tests {
                 "cmd={cmd} err={err}"
             );
         }
+    }
+
+    #[test]
+    fn bash_syntax_and_gnu_tools_give_the_same_result_as_git_bash() {
+        let dir = std::env::temp_dir().join(format!("axish-gitbash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), "foo\nbar\na|b\nfoo\n").unwrap();
+        fs::write(dir.join("sub/b.rs"), "fn main() {}\n").unwrap();
+        for (cmd, expected) in [
+            ("for i in 1 2; do echo $i; done", "1\n2\n"),
+            ("if [ -f a.txt ]; then echo y; else echo n; fi", "y\n"),
+            ("[ -d sub ] && echo dir", "dir\n"),
+            ("[[ a.txt == *.txt ]] && echo m", "m\n"),
+            ("echo $((1+2))", "3\n"),
+            ("x=abc; echo ${x%c} \"${#x}\"", "ab 3\n"),
+            ("cat <<EOF\nn=$((2*3))\nEOF", "n=6\n"),
+            ("grep -n \"a|b\\|bar\" a.txt", "2:bar\n3:a|b\n"),
+            (
+                "cat a.txt | sort | uniq -c | sort -rn | head -1",
+                "      2 foo\n",
+            ),
+            ("find . -name '*.rs'", "./sub/b.rs\n"),
+            ("cat $(echo a.txt sub/b.rs) | wc -l", "5\n"),
+            ("tail -n +3 a.txt", "a|b\nfoo\n"),
+            ("echo -e 'a\\tb'", "a\tb\n"),
+            ("printf '%s\\n' \"it's\" '$x'", "it's\n$x\n"),
+        ] {
+            let out = run(cmd, &dir);
+            assert_eq!(
+                (out.exit_code, String::from_utf8_lossy(&out.stdout).as_ref()),
+                (0, expected),
+                "cmd={cmd} route={} stderr={}",
+                out.route,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let long = format!("cat <<'EOF' | wc -c\n{}\nEOF", "x".repeat(60_000));
+        assert_eq!(run(&long, &dir).stdout, b"60001\n");
+        assert_eq!(run("exit 7 | true; (exit 3); exit $?", &dir).exit_code, 3);
+        let ps = run("$x = 2; Write-Output ($x * 3)", &dir);
+        assert_eq!(String::from_utf8_lossy(&ps.stdout).trim(), "6");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocklist_covers_loops_that_run_in_git_bash() {
+        let tmp = std::env::temp_dir();
+        for cmd in [
+            "for i in 1; do reg delete HKCU\\Foo; done",
+            "if true; then shutdown /s; fi",
+            "f() { diskpart; }; f",
+        ] {
+            assert_eq!(run(cmd, &tmp).exit_code, BLOCKED_EXIT_CODE, "cmd={cmd}");
+        }
+        let data = run("cat <<'EOF'\nreg = 1\nEOF", &tmp);
+        assert_eq!(data.stdout, b"reg = 1\n");
     }
 
     #[test]

@@ -1,0 +1,519 @@
+//! Runs in Git Bash what the in-process evaluator cannot run exactly like bash.
+//!
+//! The evaluator covers simple lists and pipelines. Loops, heredocs, `$((..))`, `${..}` and the GNU
+//! tools without a builtin go to the bash of Git for Windows. PowerShell reads such lines
+//! differently and can answer with wrong output and exit code 0, so it gets only PowerShell.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::path::{Path, PathBuf};
+
+use axish_win32::runner::resolve_real_binary;
+use deno_task_shell::parser::{
+    Command, CommandInner, PipelineInner, Sequence, SequentialList, SimpleCommand, WordPart,
+};
+
+/// Environment variable that carries the script. It avoids the argument quoting and glob expansion
+/// that MSYS programs apply to a Windows command line.
+const SCRIPT_VAR: &str = "AXISH_SCRIPT";
+/// Longest script that fits in one environment variable (the Windows limit is 32,767 characters).
+const MAX_SCRIPT_VAR: usize = 30_000;
+
+/// Bash builtins and GNU tools that have no in-process version. Git Bash runs the whole line,
+/// because Windows has no such program or has another one with the same name (`find`, `sort`).
+const BASH_COMMANDS: &[&str] = &[
+    ".",
+    "[",
+    "[[",
+    "alias",
+    "awk",
+    "base64",
+    "basename",
+    "cksum",
+    "column",
+    "comm",
+    "command",
+    "cut",
+    "date",
+    "dd",
+    "declare",
+    "df",
+    "diff",
+    "dirname",
+    "du",
+    "egrep",
+    "eval",
+    "exec",
+    "expr",
+    "fgrep",
+    "file",
+    "find",
+    "fold",
+    "gawk",
+    "grep",
+    "gunzip",
+    "gzip",
+    "id",
+    "join",
+    "kill",
+    "less",
+    "let",
+    "ln",
+    "local",
+    "md5sum",
+    "mktemp",
+    "nl",
+    "nproc",
+    "od",
+    "paste",
+    "popd",
+    "printf",
+    "pushd",
+    "read",
+    "readlink",
+    "realpath",
+    "sed",
+    "seq",
+    "set",
+    "sha1sum",
+    "sha256sum",
+    "shift",
+    "shuf",
+    "sleep",
+    "sort",
+    "source",
+    "split",
+    "tac",
+    "tee",
+    "test",
+    "time",
+    "timeout",
+    "tr",
+    "trap",
+    "type",
+    "uname",
+    "uniq",
+    "wait",
+    "xargs",
+    "xxd",
+    "yes",
+    "zcat",
+    "{",
+];
+
+/// Verbs that start a PowerShell cmdlet name (`Get-ChildItem`). Other words with a hyphen
+/// (`apt-get`, `docker-compose`) are programs.
+const CMDLET_VERBS: &[&str] = &[
+    "add",
+    "clear",
+    "compare",
+    "convert",
+    "convertfrom",
+    "convertto",
+    "copy",
+    "disable",
+    "enable",
+    "expand",
+    "export",
+    "find",
+    "foreach",
+    "format",
+    "get",
+    "group",
+    "import",
+    "install",
+    "invoke",
+    "join",
+    "measure",
+    "move",
+    "new",
+    "out",
+    "read",
+    "receive",
+    "register",
+    "remove",
+    "rename",
+    "resolve",
+    "restart",
+    "select",
+    "set",
+    "show",
+    "sort",
+    "split",
+    "start",
+    "stop",
+    "tee",
+    "test",
+    "uninstall",
+    "unregister",
+    "update",
+    "wait",
+    "where",
+    "write",
+];
+
+/// Folder of Git for Windows, found through `git` on PATH or in the default install locations.
+pub fn git_root() -> Option<PathBuf> {
+    let git = resolve_real_binary("git");
+    let near_git = git.iter().flat_map(|p| p.ancestors()).map(PathBuf::from);
+    let defaults = [("ProgramFiles", "Git"), ("LOCALAPPDATA", r"Programs\Git")]
+        .into_iter()
+        .filter_map(|(var, sub)| Some(PathBuf::from(env::var_os(var)?).join(sub)));
+    near_git
+        .chain(defaults)
+        .find(|root| bash_exe(root).is_file())
+}
+
+fn bash_exe(root: &Path) -> PathBuf {
+    root.join(r"usr\bin\bash.exe")
+}
+
+/// One Git Bash process that runs a script.
+pub struct BashCall {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Set when the script is too long for the environment and travels on stdin instead.
+    pub stdin: Option<Vec<u8>>,
+}
+
+pub fn bash_call(root: &Path, script: &str, vars: &BTreeMap<String, String>) -> BashCall {
+    let mut env = vars.clone();
+    let path_key = env
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(|| "PATH".to_string());
+    let path = env
+        .get(&path_key)
+        .cloned()
+        .or_else(|| env::var("PATH").ok())
+        .unwrap_or_default();
+    let git = root.display();
+    env.insert(path_key, format!(r"{git}\mingw64\bin;{git}\usr\bin;{path}"));
+    env.insert("MSYSTEM".to_string(), "MINGW64".to_string());
+
+    let long = script.len() > MAX_SCRIPT_VAR;
+    let runner = if long {
+        r#"eval "$(cat)""#.to_string()
+    } else {
+        env.insert(SCRIPT_VAR.to_string(), script.to_string());
+        format!(r#"eval "unset {SCRIPT_VAR}; ${SCRIPT_VAR}""#)
+    };
+    BashCall {
+        program: bash_exe(root).display().to_string(),
+        args: vec!["-c".to_string(), runner],
+        env,
+        stdin: long.then(|| script.as_bytes().to_vec()),
+    }
+}
+
+/// Quotes one already expanded command so that bash runs it word for word.
+pub fn quote_command(cmd: &str, args: &[String]) -> String {
+    std::iter::once(cmd)
+        .chain(args.iter().map(String::as_str))
+        .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// True when `cmd` must come from Git: a known GNU tool, or a program that only Git provides.
+pub fn is_git_tool(root: &Path, cmd: &str, args: &[String]) -> bool {
+    const BUILTIN_TOOLS: &[&str] = &[
+        "cat", "cp", "echo", "env", "head", "ls", "mkdir", "mv", "rm", "stat", "tail", "touch",
+        "wc", "which",
+    ];
+    let name = tool_name(cmd);
+    if BASH_COMMANDS.contains(&name.as_str()) {
+        return !uses_windows_switches(args.iter().map(String::as_str));
+    }
+    BUILTIN_TOOLS.contains(&name.as_str())
+        || (resolve_real_binary(cmd).is_none()
+            && root.join(r"usr\bin").join(format!("{name}.exe")).is_file())
+}
+
+/// `/usr/bin/Grep.exe` -> `grep`. Paths outside the Unix folders keep their own name.
+fn tool_name(cmd: &str) -> String {
+    let lower = cmd.to_ascii_lowercase();
+    let base = ["/usr/bin/", "/bin/"]
+        .iter()
+        .find_map(|dir| lower.strip_prefix(dir))
+        .unwrap_or(&lower);
+    base.strip_suffix(".exe").unwrap_or(base).to_string()
+}
+
+/// `timeout /t 5`, `sort /r`: the Windows program with the same name is meant.
+fn uses_windows_switches<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+    args.into_iter().any(|a| {
+        a.strip_prefix('/')
+            .is_some_and(|s| matches!(s.len(), 1 | 2) && s.bytes().all(|b| b.is_ascii_alphabetic()))
+    })
+}
+
+/// True when the evaluator would run this parsed line differently from bash.
+pub fn needs_bash(command: &str, list: &SequentialList) -> bool {
+    let mut commands = Vec::new();
+    collect_commands(list, &mut commands);
+    // The safety checks see a program name that comes from a variable only in-process.
+    if commands.iter().any(|c| {
+        !matches!(
+            c.args.first().map(|w| w.parts().as_slice()),
+            None | Some([WordPart::Text(_)])
+        )
+    }) {
+        return false;
+    }
+    has_bash_expansion(command)
+        || list.items.iter().any(|item| item.is_async)
+        || commands.iter().any(|c| is_bash_command(c))
+}
+
+fn is_bash_command(simple: &SimpleCommand) -> bool {
+    let Some([WordPart::Text(name)]) = simple.args.first().map(|w| w.parts().as_slice()) else {
+        return false;
+    };
+    let texts = simple.args[1..]
+        .iter()
+        .filter_map(|w| match w.parts().as_slice() {
+            [WordPart::Text(t)] => Some(t.as_str()),
+            _ => None,
+        });
+    // Bash splits the output of an unquoted `$(..)` into words; the evaluator keeps one word.
+    let splits_output = simple
+        .args
+        .iter()
+        .any(|w| w.parts().iter().any(|p| matches!(p, WordPart::Command(_))));
+    splits_output
+        || (BASH_COMMANDS.contains(&tool_name(name).as_str()) && !uses_windows_switches(texts))
+}
+
+/// Every simple command of a line, also inside subshells and `$(..)`.
+fn collect_commands<'a>(list: &'a SequentialList, out: &mut Vec<&'a SimpleCommand>) {
+    fn in_parts<'a>(parts: &'a [WordPart], out: &mut Vec<&'a SimpleCommand>) {
+        for part in parts {
+            match part {
+                WordPart::Command(list) => collect_commands(list, out),
+                WordPart::Quoted(inner) => in_parts(inner, out),
+                _ => {}
+            }
+        }
+    }
+    fn in_seq<'a>(seq: &'a Sequence, out: &mut Vec<&'a SimpleCommand>) {
+        match seq {
+            Sequence::ShellVar(var) => in_parts(var.value.parts(), out),
+            Sequence::Pipeline(p) => in_pipeline(&p.inner, out),
+            Sequence::BooleanList(b) => {
+                in_seq(&b.current, out);
+                in_seq(&b.next, out);
+            }
+        }
+    }
+    fn in_pipeline<'a>(inner: &'a PipelineInner, out: &mut Vec<&'a SimpleCommand>) {
+        match inner {
+            PipelineInner::Command(c) => in_command(c, out),
+            PipelineInner::PipeSequence(s) => {
+                in_command(&s.current, out);
+                in_pipeline(&s.next, out);
+            }
+        }
+    }
+    fn in_command<'a>(cmd: &'a Command, out: &mut Vec<&'a SimpleCommand>) {
+        match &cmd.inner {
+            CommandInner::Subshell(list) => collect_commands(list, out),
+            CommandInner::Simple(simple) => {
+                for word in &simple.args {
+                    in_parts(word.parts(), out);
+                }
+                out.push(simple);
+            }
+        }
+    }
+    for item in &list.items {
+        in_seq(&item.sequence, out);
+    }
+}
+
+/// Finds expansions that the parser accepts but leaves as text or reads as a command: `$((1+2))`,
+/// `${x%y}`, `$1`, `$@`, `$$` and `$'..'`.
+fn has_bash_expansion(command: &str) -> bool {
+    let (mut single, mut double) = (false, false);
+    let mut chars = command.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' if !single => {
+                chars.next();
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' if !single => {
+                let rest = &command[at + 1..];
+                if rest.starts_with("((")
+                    || (rest.starts_with('\'') && !double)
+                    || rest.starts_with(|n: char| "{@*#$!-".contains(n) || n.is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True for text that only PowerShell can run. Everything else that the evaluator cannot parse is
+/// bash.
+pub fn looks_like_powershell(command: &str) -> bool {
+    const SIGNS: &[&str] = &[
+        "$_",
+        "$env:",
+        "${env:",
+        "$null",
+        "$true",
+        "$false",
+        "$psscriptroot",
+        "$lastexitcode",
+        "$erroractionpreference",
+        "@{",
+        "@(",
+        "]::",
+        "@'",
+        "@\"",
+    ];
+    const PAREN_KEYWORDS: &[&str] = &["if", "elseif", "while", "for", "foreach", "switch"];
+
+    let bare = blank_quoted_text(command).to_ascii_lowercase();
+    if SIGNS.iter().any(|sign| bare.contains(sign)) {
+        return true;
+    }
+    bare.split([';', '|', '\n', '{', '(', '&', '='])
+        .any(|statement| {
+            let first = statement.split_whitespace().next().unwrap_or("");
+            first.split_once('-').is_some_and(|(verb, noun)| {
+                CMDLET_VERBS.contains(&verb)
+                    && !noun.is_empty()
+                    && noun.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        })
+        || bare.split([';', '\n', '{', '}']).any(|statement| {
+            let statement = statement.trim_start();
+            // `$x = 1`, `$x.Name = 1`, `& "C:\x.exe"`, `if ($x) ..` (bash writes `for ((`)
+            let assigns = statement.starts_with('$')
+                && statement
+                    .split_once('=')
+                    .is_some_and(|(left, _)| !left.trim_end().contains(char::is_whitespace));
+            let word_end = statement
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(statement.len());
+            let after = statement[word_end..].trim_start();
+            assigns
+                || statement.starts_with("& ")
+                || (PAREN_KEYWORDS.contains(&&statement[..word_end])
+                    && after.starts_with('(')
+                    && !after.starts_with("(("))
+        })
+}
+
+/// Replaces the text inside quotes and the bodies of heredocs with nothing, so that data does not
+/// look like code.
+fn blank_quoted_text(command: &str) -> String {
+    let command = axish_core::config::without_heredoc_bodies(command);
+    let mut out = String::with_capacity(command.len());
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+                out.push(c);
+            }
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    chars.next();
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deno_task_shell::parser;
+
+    #[test]
+    fn powershell_is_told_apart_from_bash() {
+        for ps in [
+            "Get-ChildItem | Where-Object { $_.Length -gt 1 }",
+            "$x = 5; Write-Output $x",
+            "foreach ($f in $files) { $f.Name }",
+            "if (Test-Path x) { 'y' }",
+            "& \"C:\\x y\\a.exe\" --v",
+            "[Math]::Round(2.5)",
+            "$env:PATH -split ';'",
+            "ls | % { $_.Name }",
+            "@{a=1} | ConvertTo-Json",
+            "$h = @'\ntext\n'@",
+        ] {
+            assert!(looks_like_powershell(ps), "{ps}");
+        }
+        for sh in [
+            "for i in 1 2; do echo $i; done",
+            "if [ -f x ]; then echo y; fi",
+            "while read -r l; do echo \"$l\"; done < f",
+            "for ((i=0;i<3;i++)); do echo $i; done",
+            "cat <<'EOF' > a.ps1\nGet-Item x | % { $_ }\nEOF",
+            "python - <<'EOF'\nif (x):\n  y = {1: 2}\nEOF",
+            "git commit -m 'Get-Item $_ fix'",
+            "case $x in a) echo 1;; esac",
+            "docker-compose up -d && for i in 1; do :; done",
+            "f() { echo hi; }; f",
+            "for i in 1; do x \"\\$o=@(\\$_)\"; done",
+        ] {
+            assert!(!looks_like_powershell(sh), "{sh}");
+        }
+    }
+
+    #[test]
+    fn only_lines_that_the_evaluator_gets_wrong_go_to_bash() {
+        let needs = |cmd: &str| needs_bash(cmd, &parser::parse(cmd).expect(cmd));
+        for cmd in [
+            "echo $((1+2))",
+            "x=5; echo ${x}",
+            "echo \"${x:-a}\"",
+            "cat a | sort | uniq -c",
+            "find . -name '*.rs'",
+            "wc -l $(git ls-files)",
+            "x=$(grep -c a b); echo $x",
+            "(cd sub && grep a b)",
+            "npm start & sleep 1; curl localhost",
+            "/usr/bin/find . -type f",
+        ] {
+            assert!(needs(cmd), "{cmd}");
+        }
+        for cmd in [
+            "cd src && rg -n 'a${b}' | head -5",
+            "git log --format=%H | head -3",
+            "python -c 'print(1)' && cargo build",
+            "cat a.txt > b.txt; echo \"st=$?\"",
+            "echo \"$(git rev-parse HEAD)\"",
+            "timeout /t 5",
+            "echo 'costs $5' \\$1",
+            "$TOOL find x | sort",
+        ] {
+            assert!(!needs(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn quoted_commands_survive_bash() {
+        let args = ["it's".to_string(), "$x".to_string()];
+        assert_eq!(quote_command("tail", &args), r"'tail' 'it'\''s' '$x'");
+    }
+}
