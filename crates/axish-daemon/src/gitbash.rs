@@ -4,10 +4,12 @@
 //! tools without a builtin go to the bash of Git for Windows. PowerShell reads such lines
 //! differently and can answer with wrong output and exit code 0, so it gets only PowerShell.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
+use axish_builtins::text;
 use axish_win32::runner::resolve_real_binary;
 use deno_task_shell::parser::{
     Command, CommandInner, PipelineInner, Sequence, SequentialList, SimpleCommand, WordPart,
@@ -192,6 +194,13 @@ pub fn bash_call(root: &Path, script: &str, vars: &BTreeMap<String, String>) -> 
     let git = root.display();
     env.insert(path_key, format!(r"{git}\mingw64\bin;{git}\usr\bin;{path}"));
     env.insert("MSYSTEM".to_string(), "MINGW64".to_string());
+    // Without a locale the GNU tools read bytes, and `t.tulo` does not find "título".
+    if !["LANG", "LC_ALL", "LC_CTYPE"]
+        .iter()
+        .any(|k| env.get(*k).is_some_and(|v| !v.is_empty()))
+    {
+        env.insert("LANG".to_string(), "C.UTF-8".to_string());
+    }
 
     let long = script.len() > MAX_SCRIPT_VAR;
     let runner = if long {
@@ -264,11 +273,13 @@ pub fn needs_bash(command: &str, list: &SequentialList) -> bool {
         return false;
     }
     has_bash_expansion(command)
+        || with_bash_quotes(command).is_none()
+        || command.replace("/dev/null", "").contains("/dev/")
         || list.items.iter().any(|item| item.is_async)
-        || commands.iter().any(|c| is_bash_command(c))
+        || commands.iter().any(|c| is_bash_command(c, command))
 }
 
-fn is_bash_command(simple: &SimpleCommand) -> bool {
+fn is_bash_command(simple: &SimpleCommand, line: &str) -> bool {
     let Some([WordPart::Text(name)]) = simple.args.first().map(|w| w.parts().as_slice()) else {
         return false;
     };
@@ -283,8 +294,111 @@ fn is_bash_command(simple: &SimpleCommand) -> bool {
         .args
         .iter()
         .any(|w| w.parts().iter().any(|p| matches!(p, WordPart::Command(_))));
+    let in_process = || {
+        !has_bare_backslash(line)
+            && literal_args(simple).is_some_and(|args| text::supports(name, &args))
+    };
     splits_output
-        || (BASH_COMMANDS.contains(&tool_name(name).as_str()) && !uses_windows_switches(texts))
+        || (BASH_COMMANDS.contains(&tool_name(name).as_str())
+            && !uses_windows_switches(texts)
+            && !in_process())
+}
+
+/// The arguments of a command that has no variables or substitutions.
+fn literal_args(simple: &SimpleCommand) -> Option<Vec<String>> {
+    fn literal(parts: &[WordPart], out: &mut String) -> Option<()> {
+        for part in parts {
+            match part {
+                WordPart::Text(text) => out.push_str(text),
+                WordPart::Quoted(inner) => literal(inner, out)?,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    simple.args[1..]
+        .iter()
+        .map(|word| {
+            let mut text = String::new();
+            literal(word.parts(), &mut text).map(|()| text)
+        })
+        .collect()
+}
+
+/// True when a backslash stands outside quotes. Bash removes it, but the parser keeps most of them
+/// because they can belong to a Windows path. A regular expression would change its meaning.
+fn has_bare_backslash(command: &str) -> bool {
+    let (mut single, mut double) = (false, false);
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !single => {
+                if !double {
+                    return true;
+                }
+                chars.next();
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Rewrites the double-quoted text that the parser reads differently from bash, so that it reads
+/// the same: `"fn \("` keeps its backslash, `"a\\b"` loses one, and `"~/x"` does not expand.
+/// Returns `None` when such text shares quotes with a `$(..)`, which only bash untangles.
+pub fn with_bash_quotes(command: &str) -> Option<Cow<'_, str>> {
+    let (mut single, mut double) = (false, false);
+    let mut substitution = false;
+    let mut changed = false;
+    let mut out = String::with_capacity(command.len() + 16);
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !single => {
+                let next = chars.next();
+                let literal = match next {
+                    Some('\\') if double => Some(r"'\'"),
+                    Some('(') if double => Some(r"'\('"),
+                    Some(')') if double => Some(r"'\)'"),
+                    Some('~') if double => Some(r"'\~'"),
+                    Some('\'') if double => Some(r#"'\'"'""#),
+                    _ => None,
+                };
+                if let Some(literal) = literal {
+                    changed = true;
+                    out.push('"');
+                    out.push_str(literal);
+                    out.push('"');
+                } else {
+                    out.push(c);
+                    out.extend(next);
+                }
+                continue;
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => {
+                double = !double;
+                if double && chars.peek() == Some(&'~') {
+                    chars.next();
+                    changed = true;
+                    out.push_str(r#"'~'""#);
+                    continue;
+                }
+            }
+            '`' if double => substitution = true,
+            '$' if double && chars.peek() == Some(&'(') => substitution = true,
+            _ => {}
+        }
+        out.push(c);
+    }
+    match (changed, substitution) {
+        (true, true) => None,
+        (true, false) => Some(Cow::Owned(out)),
+        _ => Some(Cow::Borrowed(command)),
+    }
 }
 
 /// Every simple command of a line, also inside subshells and `$(..)`.
@@ -488,10 +602,15 @@ mod tests {
             "x=5; echo ${x}",
             "echo \"${x:-a}\"",
             "cat a | sort | uniq -c",
+            "grep -P 'x' a",
+            "grep a\\.b c",
+            "echo \"$(echo x) \\( y\"",
+            "cat < /dev/stdin",
+            "sed 's/a/b/' c",
             "find . -name '*.rs'",
             "wc -l $(git ls-files)",
-            "x=$(grep -c a b); echo $x",
-            "(cd sub && grep a b)",
+            "x=$(sort a); echo $x",
+            "(cd sub && sort a)",
             "npm start & sleep 1; curl localhost",
             "/usr/bin/find . -type f",
         ] {
@@ -506,8 +625,22 @@ mod tests {
             "timeout /t 5",
             "echo 'costs $5' \\$1",
             "$TOOL find x | sort",
+            "cd src && grep -rn \"a\\|b\" --include=*.rs . | cut -c1-120 | head -5",
+            "sed -n '10,20p;30p' src/a.rs",
         ] {
             assert!(!needs(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn double_quotes_are_rewritten_to_what_bash_reads() {
+        for (line, rewritten) in [
+            (r#"rg "fn \(" src"#, r#"rg "fn "'\('"" src"#),
+            (r#"echo "a\\b" '\(' \("#, r#"echo "a"'\'"b" '\(' \("#),
+            (r#"echo "~/x""#, r#"echo '~'"/x""#),
+            (r#"grep "a\|b" c"#, r#"grep "a\|b" c"#),
+        ] {
+            assert_eq!(with_bash_quotes(line).as_deref(), Some(rewritten));
         }
     }
 

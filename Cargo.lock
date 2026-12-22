@@ -16,6 +16,7 @@ name = "axish-builtins"
 version = "0.3.0"
 dependencies = [
  "axish-win32",
+ "globset",
  "grep-matcher",
  "grep-printer",
  "grep-regex",

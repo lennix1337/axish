@@ -61,7 +61,7 @@ impl TelemetryStats {
                 self.fast_python_calls += 1;
                 self.estimated_ms_saved += 85;
             }
-            "builtin" | "pipeline-inproc" | "pwsh-inproc" => {
+            "builtin" | "text-inproc" | "pipeline-inproc" | "pwsh-inproc" => {
                 self.fast_builtin_calls += 1;
                 self.estimated_ms_saved += 40;
             }

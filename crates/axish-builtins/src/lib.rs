@@ -1,6 +1,7 @@
 pub mod fs;
 pub mod pwsh;
 pub mod rg;
+pub mod text;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -37,6 +38,28 @@ pub fn try_run_builtin(
         }
         _ => BuiltinOutcome::Fallback,
     }
+}
+
+/// Converts Git Bash (MSYS) paths to Windows paths, as Git Bash does for the arguments of
+/// Windows programs: `/dev/null` becomes `NUL`, `/c/Users` becomes `C:/Users`, and `/tmp` becomes
+/// the temporary folder of the user.
+pub fn msys_to_windows(word: &str) -> String {
+    if word == "/dev/null" {
+        return "NUL".to_string();
+    }
+    if let Some(rest) = word.strip_prefix("/tmp") {
+        if rest.is_empty() || rest.starts_with('/') {
+            let temp = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+            return format!("{}{rest}", temp.trim_end_matches('/'));
+        }
+    }
+    let b = word.as_bytes();
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
+    {
+        let drive = (b[1] as char).to_ascii_uppercase();
+        return format!("{drive}:{}", if b.len() == 2 { "/" } else { &word[2..] });
+    }
+    word.to_string()
 }
 
 /// Regex line filter shared by `read_log` and background-job readiness checks.
