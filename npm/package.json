@@ -17,7 +17,8 @@
     "axish": "bin/axish.js"
   },
   "scripts": {
-    "postinstall": "node scripts/postinstall.js"
+    "postinstall": "node scripts/postinstall.js",
+    "check": "node --check bin/axish.js && node --check scripts/postinstall.js && node -e \"const fs = require('node:fs'); const p = require('./package.json'); const post = (p.scripts && p.scripts.postinstall || '').trim().split(' ').filter(Boolean); const postFile = post[0] === 'node' ? post[1] : post[0]; const bins = Object.values(p.bin || {}); const files = p.files || []; if (!bins.length || !postFile || !files.length) { console.error('package.json missing bin, scripts.postinstall, or files'); process.exit(1); } for (const f of [...bins, postFile, ...files]) { if (!fs.existsSync(f) && !(f === 'README.md' && fs.existsSync('../README.md'))) { console.error('Missing path in package.json: ' + f); process.exit(1); } }\" && npm pack --dry-run"
   },
   "files": [
     "bin/",

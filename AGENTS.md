@@ -77,9 +77,11 @@ cargo test --workspace
 cargo build --release
 .\target\release\axish.exe bench
 python bench\git_bash_parity.py target\release\axish.exe   # after a change to the evaluator, a builtin or gitbash.rs
+npm --prefix npm run check                                 # after a change under npm/
 ```
 
 - Always benchmark `--release` binaries (never `debug`).
+- Run `npm --prefix npm run check` whenever changing files under `npm/`.
 - Add regression tests for any bug fix touching Win32 pipes, Job Objects, `RmGetList`, `worker.py` FD isolation, shim fallback, or `rg` output/exit-code parity.
 - Keep `README.md` and this file current in the same pull request that changes behavior. The npm page uses `README.md`, copied at release time.
 - Never commit personal paths, `.bak` files, or local `logs/` artifacts.
