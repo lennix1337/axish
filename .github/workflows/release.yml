@@ -102,6 +102,9 @@ jobs:
             fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
           '
 
+      - name: Use the repository README on the npm page
+        run: cp README.md npm/README.md
+
       - name: Publish @lennix1337/axish to npm via OIDC Trusted Publishing
         working-directory: npm
         run: npm publish --access public --provenance

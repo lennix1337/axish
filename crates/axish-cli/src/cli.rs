@@ -42,7 +42,7 @@ pub const SHELL_FLAGS: &[FlagSpec] = &[
         short: Some("-c"),
         long: "/c",
         value: Some("<command>"),
-        description: "Execute POSIX-lite shell command (remaining args pass through)",
+        description: "Run a bash or PowerShell command (remaining args pass through)",
     },
     FlagSpec {
         short: None,
