@@ -20,6 +20,9 @@ pub const DEFAULT_MAX_BYTES: usize = 16 * 1024;
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_IDLE_SECS: u64 = 30 * 60;
 
+/// Non-zero exit code returned when a command, directory, or target path is blocked by safety config.
+pub const BLOCKED_EXIT_CODE: i32 = 126;
+
 /// Default Windows destructive-command blocklist matching Desktop Commander's baseline.
 pub const DEFAULT_BLOCKED_COMMANDS: &[&str] = &[
     "diskpart", "format", "bcdedit", "reg", "netsh", "sc", "shutdown", "takeown", "cipher",
@@ -594,20 +597,36 @@ impl RuntimeConfig {
     /// Validates that `cwd` falls inside at least one configured `allowed_directories` entry.
     /// When `allowed_directories` is empty, all directories are permitted.
     pub fn check_allowed_directory(&self, cwd: &Path) -> Result<(), String> {
+        self.check_allowed_path(cwd)
+    }
+
+    /// Validates that `path` (which may be an existing file/directory or a not-yet-created target)
+    /// falls inside at least one configured `allowed_directories` entry.
+    ///
+    /// Canonicalizes the deepest existing ancestor (and resolves dangling symlinks) before
+    /// checking component-wise prefix containment so `..`, symlinks, and junctions cannot escape.
+    /// When `allowed_directories` is empty, all paths are permitted.
+    pub fn check_allowed_path(&self, path: &Path) -> Result<(), String> {
         if self.allowed_directories.is_empty() {
             return Ok(());
         }
-        let norm_cwd = normalize_dir_for_compare(cwd);
+        let norm_target = normalize_path_for_compare(path);
         let allowed = self.allowed_directories.iter().any(|entry| {
-            let norm_entry = normalize_dir_for_compare(Path::new(entry));
-            is_path_within(&norm_cwd, &norm_entry)
+            let norm_entry = normalize_path_for_compare(Path::new(entry));
+            is_path_within(&norm_target, &norm_entry)
         });
         if allowed {
             Ok(())
         } else {
-            Err(format_blocked_directory_error(cwd))
+            Err(format_blocked_directory_error(path))
         }
     }
+}
+
+/// Returns true when `raw` names the platform null device (`/dev/null`, `NUL`, or `\\.\NUL`),
+/// which neither reads nor writes any real filesystem entry.
+pub fn is_null_device(raw: &str) -> bool {
+    raw == "/dev/null" || raw.eq_ignore_ascii_case("NUL") || raw.eq_ignore_ascii_case(r"\\.\NUL")
 }
 
 pub fn format_blocked_command_error(matched: &str) -> String {
@@ -908,8 +927,59 @@ fn extract_substitutions(tok: &str) -> Vec<String> {
     out
 }
 
-fn normalize_dir_for_compare(path: &Path) -> Vec<String> {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn canonicalize_deepest_existing(path: &Path, depth: usize) -> PathBuf {
+    const MAX_SYMLINK_DEPTH: usize = 32;
+    if depth > MAX_SYMLINK_DEPTH {
+        return path.to_path_buf();
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+
+    let mut components: Vec<Component<'_>> = path.components().collect();
+    let mut tail: Vec<Component<'_>> = Vec::new();
+
+    while !components.is_empty() {
+        let prefix: PathBuf = components.iter().collect();
+        if let Ok(canon) = fs::canonicalize(&prefix) {
+            let mut resolved = canon;
+            for comp in tail.into_iter().rev() {
+                resolved.push(comp.as_os_str());
+            }
+            return resolved;
+        }
+        // If the last component is a dangling symlink, resolve its target and recurse so
+        // creating a file through a dangling symlink cannot escape allowed_directories.
+        if matches!(components.last(), Some(Component::Normal(_))) {
+            if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = fs::read_link(&prefix) {
+                        let mut resolved = if target.is_absolute() {
+                            target
+                        } else {
+                            prefix
+                                .parent()
+                                .map(|parent| parent.join(&target))
+                                .unwrap_or(target)
+                        };
+                        for comp in tail.into_iter().rev() {
+                            resolved.push(comp.as_os_str());
+                        }
+                        return canonicalize_deepest_existing(&resolved, depth + 1);
+                    }
+                }
+            }
+        }
+        if let Some(last) = components.pop() {
+            tail.push(last);
+        }
+    }
+
+    path.to_path_buf()
+}
+
+fn normalize_path_for_compare(path: &Path) -> Vec<String> {
+    let resolved = canonicalize_deepest_existing(path, 0);
     let s = resolved.to_string_lossy();
     let stripped = s
         .strip_prefix(r"\\?\")
@@ -1205,6 +1275,84 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&sibling);
+    }
+
+    #[test]
+    fn check_allowed_path_handles_traversal_nonexistent_and_symlinks() {
+        let root = std::env::temp_dir().join(format!("axish-allowpath-{}", std::process::id()));
+        let workspace = root.join("work");
+        let sub = workspace.join("sub");
+        let sibling = root.join("work-other");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("secret.txt"), "top-secret").unwrap();
+
+        let cfg = RuntimeConfig {
+            allowed_directories: vec![workspace.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+
+        // Existing and non-existent paths inside workspace are allowed.
+        assert!(cfg.check_allowed_path(&workspace).is_ok());
+        assert!(cfg.check_allowed_path(&sub.join("new.txt")).is_ok());
+        assert!(cfg.check_allowed_path(&sub.join("a/b/c.txt")).is_ok());
+        assert!(cfg.check_allowed_path(&sub.join("../new.txt")).is_ok());
+
+        // Relative parent traversal and sibling prefix collisions are blocked.
+        for escaped in [
+            sibling.clone(),
+            sibling.join("secret.txt"),
+            sibling.join("does-not-exist.txt"),
+            workspace.join("../work-other/secret.txt"),
+            sub.join("../../work-other/new.txt"),
+            workspace.join("nonexistent/../../work-other/new.txt"),
+        ] {
+            let err = cfg.check_allowed_path(&escaped).unwrap_err();
+            assert!(
+                err.contains("[AXI: blocked_directory]"),
+                "path={} err={err}",
+                escaped.display()
+            );
+        }
+
+        // Symlinks pointing outside workspace must be blocked for existing, nested non-existent,
+        // and dangling targets; symlinks pointing inside workspace remain allowed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escape_dir = workspace.join("escape-dir");
+            let escape_dangling = workspace.join("escape-dangling");
+            let inside_link = workspace.join("inside-link");
+            symlink(&sibling, &escape_dir).unwrap();
+            symlink(sibling.join("future.txt"), &escape_dangling).unwrap();
+            symlink(&sub, &inside_link).unwrap();
+
+            assert!(cfg.check_allowed_path(&escape_dir).is_err());
+            assert!(cfg
+                .check_allowed_path(&escape_dir.join("secret.txt"))
+                .is_err());
+            assert!(cfg
+                .check_allowed_path(&escape_dir.join("nested/new.txt"))
+                .is_err());
+            assert!(cfg.check_allowed_path(&escape_dangling).is_err());
+            assert!(cfg.check_allowed_path(&inside_link).is_ok());
+            assert!(cfg.check_allowed_path(&inside_link.join("new.txt")).is_ok());
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            let escape_dir = workspace.join("escape-dir");
+            if symlink_dir(&sibling, &escape_dir).is_ok() {
+                assert!(cfg.check_allowed_path(&escape_dir).is_err());
+                assert!(cfg
+                    .check_allowed_path(&escape_dir.join("nested/new.txt"))
+                    .is_err());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

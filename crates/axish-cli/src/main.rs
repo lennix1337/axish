@@ -222,11 +222,17 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
 }
 
 fn dispatch_rg_shim(args: &[String]) -> ExitCode {
+    let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
     let cwd = current_cwd_string();
+    let cwd_path = Path::new(&cwd);
+    if let Err(msg) = axish_builtins::rg::validate_rg_args_paths(args, cwd_path, &cfg) {
+        eprint!("{msg}");
+        return ExitCode::from(shell::BLOCKED_EXIT_CODE as u8);
+    }
     // Run rg directly in-process inside the shim client without even waiting for daemon IPC,
     // or route through daemon? Running `ignore::WalkParallel` directly in-process has 0 IPC hop!
     let env_empty = Default::default();
-    match try_run_builtin("rg", args, Path::new(&cwd), &env_empty, None) {
+    match try_run_builtin("rg", args, cwd_path, &env_empty, None, &cfg) {
         BuiltinOutcome::Handled {
             exit_code,
             stdout,

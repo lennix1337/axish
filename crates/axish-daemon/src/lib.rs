@@ -461,8 +461,12 @@ impl DaemonCore {
                         &self.build_id,
                     );
                 }
+                if let Err(msg) = axish_builtins::rg::validate_rg_args_paths(&args, &cwd_path, &cfg)
+                {
+                    return blocked_daemon_response(msg, &self.build_id);
+                }
                 let env_empty = BTreeMap::new();
-                match try_run_builtin("rg", &args, &cwd_path, &env_empty, None) {
+                match try_run_builtin("rg", &args, &cwd_path, &env_empty, None, &cfg) {
                     BuiltinOutcome::Handled {
                         exit_code,
                         stdout,
@@ -1243,6 +1247,81 @@ mod tests {
             "{}",
             job_blocked.stderr
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_exec_rg_enforces_allowed_directories_on_path_arguments() {
+        let dir = std::env::temp_dir().join(format!("axish-drg-allow-{}", std::process::id()));
+        let work = dir.join("work");
+        let sibling = dir.join("other");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(work.join("inside.txt"), "needle inside\n").unwrap();
+        std::fs::write(sibling.join("secret.txt"), "needle outside\n").unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let cfg = RuntimeConfig {
+            allowed_directories: vec![work.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        cfg.save(&cfg_path).unwrap();
+
+        let core =
+            DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, dir.join("logs"));
+
+        let cwd = work.to_string_lossy().into_owned();
+        let abs_sibling = sibling.to_string_lossy().into_owned();
+
+        // Searching inside allowed_directories succeeds.
+        let ok = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec!["-n".into(), "-e".into(), "needle".into()],
+                cwd: cwd.clone(),
+                raw_output: true,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(ok.exit_code, 0, "stderr={}", ok.stderr);
+        assert!(ok.stdout.contains("needle inside"), "stdout={}", ok.stdout);
+
+        // Relative traversal, absolute sibling path, and unsupported-flag fallback are blocked.
+        for args in [
+            vec![
+                "-n".into(),
+                "-e".into(),
+                "needle".into(),
+                "--".into(),
+                "../other".into(),
+            ],
+            vec![
+                "-n".into(),
+                "-e".into(),
+                "needle".into(),
+                "--".into(),
+                abs_sibling.clone(),
+            ],
+            vec!["--pcre2".into(), "needle".into(), "../other".into()],
+        ] {
+            let blocked = core.handle_for(
+                DaemonRequest::ExecRg {
+                    args: args.clone(),
+                    cwd: cwd.clone(),
+                    raw_output: true,
+                },
+                CallerInterface::Mcp,
+            );
+            assert_eq!(blocked.exit_code, BLOCKED_EXIT_CODE, "args={args:?}");
+            assert_eq!(blocked.route, "blocked", "args={args:?}");
+            assert!(blocked.stdout.is_empty(), "args={args:?}");
+            assert!(
+                blocked.stderr.contains("[AXI: blocked_directory]"),
+                "args={args:?} stderr={}",
+                blocked.stderr
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

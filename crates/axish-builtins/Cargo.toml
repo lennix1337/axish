@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+axish-core = { path = "../axish-core" }
 axish-win32 = { path = "../axish-win32" }
 globset = "0.4"
 grep-matcher = "0.1"

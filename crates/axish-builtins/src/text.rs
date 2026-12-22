@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use axish_core::config::{is_null_device, RuntimeConfig};
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 
-use crate::{msys_to_windows, BuiltinOutcome};
+use crate::{blocked_outcome, msys_to_windows, BuiltinOutcome};
 
 const ROUTE: &str = "text-inproc";
 
@@ -30,6 +31,36 @@ pub fn supports(cmd: &str, args: &[String]) -> bool {
     }
 }
 
+fn check_text_paths(files: &[String], cwd: &Path, config: &RuntimeConfig) -> Result<(), String> {
+    if config.allowed_directories.is_empty() {
+        return Ok(());
+    }
+    for file in files {
+        if file == "-" || is_null_device(file) {
+            continue;
+        }
+        config.check_allowed_path(&full_path(cwd, file))?;
+    }
+    Ok(())
+}
+
+fn check_fallback_text_args(
+    args: &[String],
+    cwd: &Path,
+    config: &RuntimeConfig,
+) -> Result<(), String> {
+    if config.allowed_directories.is_empty() {
+        return Ok(());
+    }
+    for arg in args {
+        if arg == "-" || arg.starts_with('-') || is_null_device(arg) {
+            continue;
+        }
+        config.check_allowed_path(&full_path(cwd, arg))?;
+    }
+    Ok(())
+}
+
 /// Runs the command. `stop` is asked before each file and ends a long search early; the caller
 /// then reports the timeout or the cancellation.
 pub fn run(
@@ -38,13 +69,36 @@ pub fn run(
     cwd: &Path,
     stdin: &[u8],
     stop: &(dyn Fn() -> bool + Sync),
+    config: &RuntimeConfig,
 ) -> BuiltinOutcome {
     let done = match cmd {
-        "grep" | "egrep" | "fgrep" => {
-            GrepOpts::parse(cmd, args).and_then(|opts| run_grep(&opts, cwd, stdin, stop))
-        }
-        "sed" => parse_sed(args).and_then(|(ranges, files)| run_sed(&ranges, &files, cwd, stdin)),
-        "cut" => parse_cut(args).and_then(|(range, files)| run_cut(range, &files, cwd, stdin)),
+        "grep" | "egrep" | "fgrep" => match GrepOpts::parse(cmd, args) {
+            Some(opts) => {
+                if let Err(msg) = check_text_paths(&opts.files, cwd, config) {
+                    return blocked_outcome(msg);
+                }
+                run_grep(&opts, cwd, stdin, stop)
+            }
+            None => None,
+        },
+        "sed" => match parse_sed(args) {
+            Some((ranges, files)) => {
+                if let Err(msg) = check_text_paths(&files, cwd, config) {
+                    return blocked_outcome(msg);
+                }
+                run_sed(&ranges, &files, cwd, stdin)
+            }
+            None => None,
+        },
+        "cut" => match parse_cut(args) {
+            Some((range, files)) => {
+                if let Err(msg) = check_text_paths(&files, cwd, config) {
+                    return blocked_outcome(msg);
+                }
+                run_cut(range, &files, cwd, stdin)
+            }
+            None => None,
+        },
         _ => None,
     };
     match done {
@@ -58,7 +112,12 @@ pub fn run(
             stderr: stderr.into_bytes(),
             route: ROUTE,
         },
-        None => BuiltinOutcome::Fallback,
+        None => {
+            if let Err(msg) = check_fallback_text_args(args, cwd, config) {
+                return blocked_outcome(msg);
+            }
+            BuiltinOutcome::Fallback
+        }
     }
 }
 
@@ -954,7 +1013,8 @@ mod tests {
 
     /// Exit code and stdout, or `None` when the real tool must run.
     fn run_in(dir: &Path, cmd: &str, args: &[&str], stdin: &str) -> Option<(i32, String)> {
-        match run(cmd, &words(args), dir, stdin.as_bytes(), &|| false) {
+        let cfg = RuntimeConfig::default();
+        match run(cmd, &words(args), dir, stdin.as_bytes(), &|| false, &cfg) {
             BuiltinOutcome::Handled {
                 exit_code, stdout, ..
             } => Some((exit_code, String::from_utf8(stdout).unwrap())),

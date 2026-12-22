@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+use axish_core::config::RuntimeConfig;
 use grep_printer::StandardBuilder;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::sinks::UTF8;
@@ -10,7 +11,7 @@ use ignore::overrides::OverrideBuilder;
 use ignore::types::TypesBuilder;
 use ignore::{WalkBuilder, WalkState};
 
-use crate::BuiltinOutcome;
+use crate::{blocked_outcome, msys_to_windows, BuiltinOutcome};
 
 #[derive(Debug, Default)]
 struct RgOpts {
@@ -303,9 +304,171 @@ fn search_one(
     (count > 0 || !out.is_empty()).then_some((out, count))
 }
 
+fn resolve_rg_path(cwd: &Path, raw: &Path) -> PathBuf {
+    let normalized = msys_to_windows(&raw.to_string_lossy());
+    let p = Path::new(&normalized);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+/// Validates that `cwd` and every target path referenced in `args` stay inside
+/// `config.allowed_directories`. Used by both `run_rg` and daemon/shim `ExecRg`
+/// before falling back to external `rg`.
+pub fn validate_rg_args_paths(
+    args: &[String],
+    cwd: &Path,
+    config: &RuntimeConfig,
+) -> Result<(), String> {
+    if config.allowed_directories.is_empty() {
+        return Ok(());
+    }
+    config.check_allowed_path(cwd)?;
+    match parse_rg_args(args) {
+        Some(Ok(opts)) => {
+            for p in &opts.paths {
+                if p == Path::new("-") {
+                    continue;
+                }
+                let resolved = resolve_rg_path(cwd, p);
+                config.check_allowed_path(&resolved)?;
+            }
+            Ok(())
+        }
+        Some(Err(_)) => Ok(()),
+        None => validate_rg_fallback_args_paths(args, cwd, config),
+    }
+}
+
+/// Conservative path validation for `rg` invocations containing flags not handled by the
+/// in-process parser, preventing fallback to external `rg` from escaping `allowed_directories`.
+fn validate_rg_fallback_args_paths(
+    args: &[String],
+    cwd: &Path,
+    config: &RuntimeConfig,
+) -> Result<(), String> {
+    let mut after_double_dash = false;
+    let mut has_explicit_pattern = false;
+    let mut seen_pattern = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let a = &args[i];
+        if !after_double_dash && a == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && a.starts_with('-') && a.len() > 1 {
+            if a.starts_with("--") {
+                let (flag, val) = match a.split_once('=') {
+                    Some((f, v)) => (f, Some(v)),
+                    None => (a.as_str(), None),
+                };
+                match flag {
+                    "--files" => has_explicit_pattern = true,
+                    "--regexp" => {
+                        has_explicit_pattern = true;
+                        if val.is_none() {
+                            i += 1;
+                        }
+                    }
+                    "--file" | "--ignore-file" => {
+                        if flag == "--file" {
+                            has_explicit_pattern = true;
+                        }
+                        let path_val = match val {
+                            Some(v) => Some(v),
+                            None => {
+                                i += 1;
+                                args.get(i).map(String::as_str)
+                            }
+                        };
+                        if let Some(p) = path_val {
+                            if p != "-" {
+                                config.check_allowed_path(&resolve_rg_path(cwd, Path::new(p)))?;
+                            }
+                        }
+                    }
+                    "--context" | "--after-context" | "--before-context" | "--max-count"
+                    | "--glob" | "--iglob" | "--type" | "--type-not" | "--type-add" | "--color"
+                    | "--colors" | "--encoding" | "--engine" | "--max-columns" | "--max-depth"
+                    | "--max-filesize" | "--replace" | "--threads" | "--path-separator"
+                    | "--sort" | "--sortr"
+                        if val.is_none() =>
+                    {
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            } else {
+                let bytes = a.as_bytes();
+                let mut j = 1;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'e' => {
+                            has_explicit_pattern = true;
+                            if j + 1 >= bytes.len() {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        b'f' => {
+                            has_explicit_pattern = true;
+                            let path_val = if j + 1 < bytes.len() {
+                                Some(&a[j + 1..])
+                            } else {
+                                i += 1;
+                                args.get(i).map(String::as_str)
+                            };
+                            if let Some(p) = path_val {
+                                if p != "-" {
+                                    config
+                                        .check_allowed_path(&resolve_rg_path(cwd, Path::new(p)))?;
+                                }
+                            }
+                            break;
+                        }
+                        b'C' | b'A' | b'B' | b'm' | b'g' | b't' | b'T' | b'E' | b'M' | b'r'
+                        | b'j' => {
+                            if j + 1 >= bytes.len() {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if !has_explicit_pattern && !seen_pattern {
+            seen_pattern = true;
+        } else if a != "-" {
+            config.check_allowed_path(&resolve_rg_path(cwd, Path::new(a)))?;
+        }
+        i += 1;
+    }
+
+    Ok(())
+}
+
 /// `stdin` is what a pipe or a file gives to the command. Like rg, it is what a search without
 /// paths reads.
-pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutcome {
+pub fn run_rg(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&[u8]>,
+    config: &RuntimeConfig,
+) -> BuiltinOutcome {
+    if let Err(msg) = validate_rg_args_paths(args, cwd, config) {
+        return blocked_outcome(msg);
+    }
     let mut opts = match parse_rg_args(args) {
         None => return BuiltinOutcome::Fallback,
         Some(Err(msg)) => {
@@ -327,17 +490,7 @@ pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutco
         opts.paths.push(PathBuf::from("."));
     }
 
-    let resolved_paths: Vec<PathBuf> = opts
-        .paths
-        .iter()
-        .map(|p| {
-            if p.is_absolute() {
-                p.clone()
-            } else {
-                cwd.join(p)
-            }
-        })
-        .collect();
+    let resolved_paths: Vec<PathBuf> = opts.paths.iter().map(|p| resolve_rg_path(cwd, p)).collect();
 
     // Like rg: report the missing paths and search the others.
     let (resolved_paths, missing): (Vec<PathBuf>, Vec<PathBuf>) = resolved_paths
@@ -646,11 +799,12 @@ mod tests {
 
         let args: Vec<String> = vec!["-n".into(), "ação|coração".into(), ".".into()];
 
+        let cfg = RuntimeConfig::default();
         let BuiltinOutcome::Handled {
             exit_code: our_code,
             stdout: our_out,
             ..
-        } = run_rg(&args, &dir, None)
+        } = run_rg(&args, &dir, None, &cfg)
         else {
             panic!("expected in-process rg to handle args");
         };
@@ -689,7 +843,7 @@ mod tests {
             exit_code: our_nm_code,
             stdout: our_nm_out,
             ..
-        } = run_rg(&nomatch_args, &dir, None)
+        } = run_rg(&nomatch_args, &dir, None, &cfg)
         else {
             panic!("expected in-process rg");
         };
@@ -715,13 +869,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "hit\nmiss\nhit\n").unwrap();
 
-        let run =
-            |flag: &str| match run_rg(&[flag.into(), "hit".into(), "a.txt".into()], &dir, None) {
-                BuiltinOutcome::Handled {
-                    exit_code, stdout, ..
-                } => (exit_code, String::from_utf8(stdout).unwrap()),
-                BuiltinOutcome::Fallback => panic!("expected in-process rg for {flag}"),
-            };
+        let cfg = RuntimeConfig::default();
+        let run = |flag: &str| match run_rg(
+            &[flag.into(), "hit".into(), "a.txt".into()],
+            &dir,
+            None,
+            &cfg,
+        ) {
+            BuiltinOutcome::Handled {
+                exit_code, stdout, ..
+            } => (exit_code, String::from_utf8(stdout).unwrap()),
+            BuiltinOutcome::Fallback => panic!("expected in-process rg for {flag}"),
+        };
         let results = [run("-c"), run("-l"), run("-q")];
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
@@ -732,5 +891,75 @@ mod tests {
                 (0, String::new())
             ]
         );
+    }
+
+    #[test]
+    fn run_rg_enforces_allowed_directories_on_target_paths() {
+        let root = std::env::temp_dir().join(format!("axish-rg-allow-{}", std::process::id()));
+        let work = root.join("work");
+        let sibling = root.join("other");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(work.join("ok.txt"), "needle inside\n").unwrap();
+        std::fs::write(sibling.join("secret.txt"), "needle outside\n").unwrap();
+
+        let cfg = RuntimeConfig {
+            allowed_directories: vec![work.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+
+        // Searching inside allowed workspace succeeds.
+        let BuiltinOutcome::Handled {
+            exit_code, stdout, ..
+        } = run_rg(
+            &["-n".into(), "needle".into(), ".".into()],
+            &work,
+            None,
+            &cfg,
+        )
+        else {
+            panic!("expected handled outcome");
+        };
+        assert_eq!(exit_code, 0);
+        assert!(String::from_utf8_lossy(&stdout).contains("needle inside"));
+
+        // Relative traversal, absolute sibling path, non-existent outside path, and
+        // unsupported-flag fallback paths must all be blocked with exit code 126.
+        for args in [
+            vec!["-n".into(), "needle".into(), "../other".into()],
+            vec![
+                "-n".into(),
+                "needle".into(),
+                sibling.to_string_lossy().into_owned(),
+            ],
+            vec![
+                "-n".into(),
+                "-e".into(),
+                "needle".into(),
+                "--".into(),
+                "../other/missing.txt".into(),
+            ],
+            vec!["--pcre2".into(), "needle".into(), "../other".into()],
+        ] {
+            let BuiltinOutcome::Handled {
+                exit_code,
+                stdout,
+                stderr,
+                route,
+            } = run_rg(&args, &work, None, &cfg)
+            else {
+                panic!("expected blocked handled outcome for {args:?}, not Fallback");
+            };
+            assert_eq!(exit_code, axish_core::config::BLOCKED_EXIT_CODE, "{args:?}");
+            assert_eq!(route, "blocked", "{args:?}");
+            assert!(stdout.is_empty(), "{args:?}");
+            assert!(
+                String::from_utf8_lossy(&stderr).contains("[AXI: blocked_directory]"),
+                "{args:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

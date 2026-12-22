@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use crate::gitbash;
 use crate::heredoc;
 use axish_builtins::{command_name, msys_to_windows, text, try_run_builtin, BuiltinOutcome};
-use axish_core::config::{format_blocked_command_error, RuntimeConfig};
+pub use axish_core::config::BLOCKED_EXIT_CODE;
+use axish_core::config::{format_blocked_command_error, is_null_device, RuntimeConfig};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
 use axish_win32::runner::{resolve_program, run_command_with_cancel, CANCELLED_EXIT_CODE};
@@ -32,9 +33,6 @@ pub struct ShellExecOutput {
 
 /// Shared flag a caller raises to stop a running command line and kill its process trees.
 pub type CancelFlag = Arc<AtomicBool>;
-
-/// Non-zero exit code returned when a command or working directory is blocked by safety config.
-pub const BLOCKED_EXIT_CODE: i32 = 126;
 
 struct ShellEnv {
     cwd: PathBuf,
@@ -607,20 +605,46 @@ fn eval_command(
     stdin: Option<&[u8]>,
 ) -> (i32, Vec<u8>, Vec<u8>) {
     let mut effective_stdin = stdin.map(|s| s.to_vec());
+    let mut output_redirect_path: Option<PathBuf> = None;
     if let Some(ref redir) = cmd.redirect {
-        if let RedirectOp::Input(RedirectOpInput::Redirect) = redir.op {
-            if let IoFile::Word(ref w) = redir.io_file {
-                let raw_path = expand_text(w.parts(), ctx);
-                let path = resolve_shell_path(&ctx.cwd, &raw_path);
-                match fs::read(&path) {
-                    Ok(bytes) => effective_stdin = Some(bytes),
-                    Err(e) => {
-                        return (
-                            1,
-                            Vec::new(),
-                            format!("axish: {}: {e}\n", path.display()).into_bytes(),
-                        );
+        match redir.op {
+            RedirectOp::Input(RedirectOpInput::Redirect) => {
+                if let IoFile::Word(ref w) = redir.io_file {
+                    let raw_path = expand_text(w.parts(), ctx);
+                    let path = resolve_shell_path(&ctx.cwd, &raw_path);
+                    if !is_null_device(&raw_path) {
+                        if let Err(msg) = ctx.config.check_allowed_path(&path) {
+                            ctx.blocked = true;
+                            ctx.routes.push("blocked".to_string());
+                            ctx.last_exit = BLOCKED_EXIT_CODE;
+                            return (BLOCKED_EXIT_CODE, Vec::new(), msg.into_bytes());
+                        }
                     }
+                    match fs::read(&path) {
+                        Ok(bytes) => effective_stdin = Some(bytes),
+                        Err(e) => {
+                            return (
+                                1,
+                                Vec::new(),
+                                format!("axish: {}: {e}\n", path.display()).into_bytes(),
+                            );
+                        }
+                    }
+                }
+            }
+            RedirectOp::Output(_) => {
+                if let IoFile::Word(ref w) = redir.io_file {
+                    let raw_path = expand_text(w.parts(), ctx);
+                    let path = resolve_shell_path(&ctx.cwd, &raw_path);
+                    if !is_null_device(&raw_path) {
+                        if let Err(msg) = ctx.config.check_allowed_path(&path) {
+                            ctx.blocked = true;
+                            ctx.routes.push("blocked".to_string());
+                            ctx.last_exit = BLOCKED_EXIT_CODE;
+                            return (BLOCKED_EXIT_CODE, Vec::new(), msg.into_bytes());
+                        }
+                    }
+                    output_redirect_path = Some(path);
                 }
             }
         }
@@ -635,45 +659,47 @@ fn eval_command(
         }
     };
 
-    if let Some(ref redir) = cmd.redirect {
-        if let RedirectOp::Output(ref out_op) = redir.op {
-            let append = matches!(out_op, RedirectOpOutput::Append);
-            match (&redir.maybe_fd, &redir.io_file) {
-                (Some(RedirectFd::Fd(2)), IoFile::Fd(1)) => {
-                    stdout.extend_from_slice(&stderr);
-                    stderr.clear();
-                }
-                (Some(RedirectFd::Fd(1)) | None, IoFile::Fd(2)) => {
-                    stderr.extend_from_slice(&stdout);
-                    stdout.clear();
-                }
-                (fd, IoFile::Word(ref w)) => {
-                    let raw_path = expand_text(w.parts(), ctx);
-                    let path = resolve_shell_path(&ctx.cwd, &raw_path);
-                    let data = match fd {
-                        Some(RedirectFd::Fd(2)) => std::mem::take(&mut stderr),
-                        Some(RedirectFd::StdoutStderr) => {
-                            let mut both = std::mem::take(&mut stdout);
-                            both.extend_from_slice(&std::mem::take(&mut stderr));
-                            both
-                        }
-                        _ => std::mem::take(&mut stdout),
-                    };
-                    if let Err(e) = write_redirect_file(&path, &data, append) {
-                        let hint = if e.raw_os_error() == Some(32) {
-                            describe_file_locks(&path)
-                                .map(|l| format!(" [locked by: {l}]"))
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        stderr.extend_from_slice(
-                            format!("axish: {}: {e}{hint}\n", path.display()).as_bytes(),
-                        );
-                        return (1, stdout, stderr);
+    if !ctx.blocked {
+        if let Some(ref redir) = cmd.redirect {
+            if let RedirectOp::Output(ref out_op) = redir.op {
+                let append = matches!(out_op, RedirectOpOutput::Append);
+                match (&redir.maybe_fd, &redir.io_file) {
+                    (Some(RedirectFd::Fd(2)), IoFile::Fd(1)) => {
+                        stdout.extend_from_slice(&stderr);
+                        stderr.clear();
                     }
+                    (Some(RedirectFd::Fd(1)) | None, IoFile::Fd(2)) => {
+                        stderr.extend_from_slice(&stdout);
+                        stdout.clear();
+                    }
+                    (fd, IoFile::Word(_)) => {
+                        if let Some(path) = output_redirect_path {
+                            let data = match fd {
+                                Some(RedirectFd::Fd(2)) => std::mem::take(&mut stderr),
+                                Some(RedirectFd::StdoutStderr) => {
+                                    let mut both = std::mem::take(&mut stdout);
+                                    both.extend_from_slice(&std::mem::take(&mut stderr));
+                                    both
+                                }
+                                _ => std::mem::take(&mut stdout),
+                            };
+                            if let Err(e) = write_redirect_file(&path, &data, append) {
+                                let hint = if e.raw_os_error() == Some(32) {
+                                    describe_file_locks(&path)
+                                        .map(|l| format!(" [locked by: {l}]"))
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                stderr.extend_from_slice(
+                                    format!("axish: {}: {e}{hint}\n", path.display()).as_bytes(),
+                                );
+                                return (1, stdout, stderr);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -720,12 +746,19 @@ fn eval_simple_command(
         let value = expand_text(var.value.parts(), ctx);
         env.insert(var.name.clone(), value);
     }
-    let words = expand_args(simple, ctx);
+    let words = match expand_args(simple, ctx) {
+        Ok(words) => words,
+        Err(msg) => {
+            ctx.blocked = true;
+            ctx.routes.push("blocked".to_string());
+            return (BLOCKED_EXIT_CODE, Vec::new(), msg.into_bytes());
+        }
+    };
     run_words(&words, &env, ctx, stdin)
 }
 
 /// The words of a command after the expansion of variables, globs and Unix paths.
-fn expand_args(simple: &SimpleCommand, ctx: &mut ShellEnv) -> Vec<String> {
+fn expand_args(simple: &SimpleCommand, ctx: &mut ShellEnv) -> Result<Vec<String>, String> {
     let mut words: Vec<String> = Vec::new();
     for w in &simple.args {
         // `timeout 5 ssh host cat /tmp/x`: the rules of `ssh` apply.
@@ -750,18 +783,21 @@ fn expand_args(simple: &SimpleCommand, ctx: &mut ShellEnv) -> Vec<String> {
                     .map_or(0, |slash| slash + 1);
                 let (typed, name) = word.split_at(folder);
                 let full = path.strip_suffix(name).unwrap_or_default();
-                words.extend(expand_glob(&ctx.cwd, &path).into_iter().map(|found| {
-                    match found.strip_prefix(full) {
-                        Some(rest) if as_typed => format!("{typed}{rest}"),
-                        _ => found,
-                    }
-                }));
+                let expanded = expand_glob(&ctx.cwd, &path, &ctx.config)?;
+                words.extend(
+                    expanded
+                        .into_iter()
+                        .map(|found| match found.strip_prefix(full) {
+                            Some(rest) if as_typed => format!("{typed}{rest}"),
+                            _ => found,
+                        }),
+                );
             } else {
                 words.push(if as_typed { word } else { path });
             }
         }
     }
-    words
+    Ok(words)
 }
 
 fn run_words(
@@ -936,13 +972,23 @@ fn run_words(
                 Instant::now() >= deadline
                     || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
             };
-            match text::run(cmd, args, &ctx.cwd, stdin.unwrap_or(&[]), &stop) {
+            match text::run(
+                cmd,
+                args,
+                &ctx.cwd,
+                stdin.unwrap_or(&[]),
+                &stop,
+                &ctx.config,
+            ) {
                 BuiltinOutcome::Handled {
                     exit_code,
                     stdout,
                     stderr,
                     route,
                 } => {
+                    if route == "blocked" {
+                        ctx.blocked = true;
+                    }
                     ctx.routes.push(route.to_string());
                     if ctx.budget().is_none() {
                         return (ctx.stop_code(), stdout, stderr);
@@ -958,6 +1004,7 @@ fn run_words(
             &ctx.cwd,
             env,
             stdin,
+            &ctx.config,
         ) {
             BuiltinOutcome::Handled {
                 exit_code,
@@ -965,11 +1012,21 @@ fn run_words(
                 stderr,
                 route,
             } => {
+                if route == "blocked" {
+                    ctx.blocked = true;
+                }
                 ctx.routes.push(route.to_string());
                 (exit_code, stdout, stderr)
             }
             BuiltinOutcome::Fallback => {
                 if name == "rg" {
+                    if let Err(msg) =
+                        axish_builtins::rg::validate_rg_args_paths(args, &ctx.cwd, &ctx.config)
+                    {
+                        ctx.blocked = true;
+                        ctx.routes.push("blocked".to_string());
+                        return (BLOCKED_EXIT_CODE, Vec::new(), msg.into_bytes());
+                    }
                     ctx.fallback_used = true;
                 }
                 run_external_with_job(cmd, args, env, stdin, ctx)
@@ -1070,7 +1127,24 @@ const GLOB_CHARS: [char; 3] = ['*', '?', '['];
 
 /// Expands a glob like bash: sorted matches, paths relative to `cwd` when the pattern is,
 /// hidden files only when the pattern names the dot, and the literal word when nothing matches.
-fn expand_glob(cwd: &Path, pattern: &str) -> Vec<String> {
+/// When `config.allowed_directories` is non-empty, rejects glob base paths and matches outside
+/// `allowed_directories`.
+fn expand_glob(cwd: &Path, pattern: &str, config: &RuntimeConfig) -> Result<Vec<String>, String> {
+    if !config.allowed_directories.is_empty() {
+        let first_glob = pattern.find(GLOB_CHARS).unwrap_or(pattern.len());
+        let prefix_before_glob = &pattern[..first_glob];
+        let base_str = match prefix_before_glob.rfind(['/', '\\']) {
+            Some(sep) => &prefix_before_glob[..=sep],
+            None => "",
+        };
+        let base_path = if base_str.is_empty() {
+            cwd.to_path_buf()
+        } else {
+            resolve_shell_path(cwd, base_str)
+        };
+        config.check_allowed_path(&base_path)?;
+    }
+
     let absolute = Path::new(pattern).is_absolute();
     let full = if absolute {
         pattern.to_string()
@@ -1087,25 +1161,29 @@ fn expand_glob(cwd: &Path, pattern: &str) -> Vec<String> {
         require_literal_leading_dot: true,
     };
     let Ok(paths) = glob::glob_with(&full, options) else {
-        return vec![pattern.to_string()];
+        return Ok(vec![pattern.to_string()]);
     };
     let prefix = if pattern.starts_with("./") { "./" } else { "" };
-    let mut matches: Vec<String> = paths
-        .filter_map(Result::ok)
-        .map(|p| {
-            let shown = if absolute {
-                p
-            } else {
-                p.strip_prefix(cwd).map(Path::to_path_buf).unwrap_or(p)
-            };
-            format!("{prefix}{}", shown.to_string_lossy().replace('\\', "/"))
-        })
-        .collect();
+    let mut matches = Vec::new();
+    for p in paths.filter_map(Result::ok) {
+        if !config.allowed_directories.is_empty() {
+            config.check_allowed_path(&p)?;
+        }
+        let shown = if absolute {
+            p
+        } else {
+            p.strip_prefix(cwd).map(Path::to_path_buf).unwrap_or(p)
+        };
+        matches.push(format!(
+            "{prefix}{}",
+            shown.to_string_lossy().replace('\\', "/")
+        ));
+    }
     if matches.is_empty() {
-        return vec![pattern.to_string()];
+        return Ok(vec![pattern.to_string()]);
     }
     matches.sort();
-    matches
+    Ok(matches)
 }
 
 /// `fs::canonicalize` returns verbatim paths (`\\?\C:\x`); keep the plain form for `pwd`.
@@ -1353,7 +1431,7 @@ fn plan_direct(
         let value = expand_text(var.value.parts(), &mut ctx);
         env.insert(var.name.clone(), value);
     }
-    let words = expand_args(simple, &mut ctx);
+    let words = expand_args(simple, &mut ctx).ok()?;
     let (program, args) = words.split_first()?;
     if !is_windows_program(program, &ctx.cwd, &env) {
         return None;
@@ -1410,6 +1488,89 @@ mod tests {
             None,
             &cfg,
         )
+    }
+
+    #[test]
+    fn allowed_directories_blocks_redirections_globs_and_builtins_outside_workspace() {
+        let root = std::env::temp_dir().join(format!("axish-shell-allow-{}", std::process::id()));
+        let work = root.join("work");
+        let sub = work.join("sub");
+        let sibling = root.join("other");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(work.join("inside.txt"), "ok\n").unwrap();
+        fs::write(sibling.join("secret.txt"), "top-secret\n").unwrap();
+
+        let cfg = RuntimeConfig {
+            allowed_directories: vec![work.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let run_restricted = |cmd: &str| {
+            eval_posix_command(
+                cmd,
+                &work,
+                BTreeMap::new(),
+                Duration::from_secs(10),
+                None,
+                None,
+                &cfg,
+            )
+        };
+
+        let abs_other = sibling.to_string_lossy().replace('\\', "/");
+        for cmd in [
+            "cat < ../other/secret.txt",
+            "echo leaked > ../other/new.txt",
+            "echo leaked >> ../other/secret.txt",
+            &format!("echo leaked > {abs_other}/abs.txt"),
+            "echo ../*",
+            "echo ../other/*.txt",
+            &format!("echo {abs_other}/*.txt"),
+            "echo sub/../../*",
+            "cat ../other/secret.txt",
+            "ls ../other",
+            "mkdir ../other/dir",
+            "touch ../other/touched.txt",
+            "rm ../other/secret.txt",
+            "cp inside.txt ../other/copied.txt",
+            "mv inside.txt ../other/moved.txt",
+            "rg secret ../other",
+            "grep secret ../other/secret.txt",
+        ] {
+            let out = run_restricted(cmd);
+            assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "cmd={cmd}");
+            assert_eq!(out.route, "blocked", "cmd={cmd}");
+            assert!(out.stdout.is_empty(), "cmd={cmd}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("[AXI: blocked_directory]"),
+                "cmd={cmd} err={err}"
+            );
+        }
+
+        // Blocked commands must not create or mutate outside targets.
+        assert_eq!(
+            fs::read_to_string(sibling.join("secret.txt")).unwrap(),
+            "top-secret\n"
+        );
+        assert!(!sibling.join("new.txt").exists());
+        assert!(!sibling.join("abs.txt").exists());
+        assert!(!sibling.join("dir").exists());
+        assert!(!sibling.join("touched.txt").exists());
+        assert!(!sibling.join("copied.txt").exists());
+        assert!(!sibling.join("moved.txt").exists());
+
+        // Allowed operations inside workspace (including /dev/null and creating new files) succeed.
+        let out = run_restricted("echo hello > sub/out.txt && cat < sub/out.txt");
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"hello\n");
+
+        let out = run_restricted("echo ok > /dev/null && echo *.txt");
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"inside.txt\n");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

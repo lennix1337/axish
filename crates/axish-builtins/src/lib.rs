@@ -6,6 +6,8 @@ pub mod text;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use axish_core::config::{RuntimeConfig, BLOCKED_EXIT_CODE};
+
 #[derive(Debug, Clone)]
 pub enum BuiltinOutcome {
     Handled {
@@ -17,19 +19,29 @@ pub enum BuiltinOutcome {
     Fallback,
 }
 
+pub(crate) fn blocked_outcome(msg: String) -> BuiltinOutcome {
+    BuiltinOutcome::Handled {
+        exit_code: BLOCKED_EXIT_CODE,
+        stdout: Vec::new(),
+        stderr: msg.into_bytes(),
+        route: "blocked",
+    }
+}
+
 pub fn try_run_builtin(
     cmd: &str,
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
     stdin: Option<&[u8]>,
+    config: &RuntimeConfig,
 ) -> BuiltinOutcome {
     let name = command_name(cmd);
     match name.as_str() {
-        "rg" => rg::run_rg(args, cwd, stdin),
+        "rg" => rg::run_rg(args, cwd, stdin, config),
         "cat" | "head" | "tail" | "wc" | "ls" | "dir" | "fd" | "pwd" | "which" | "where"
         | "stat" | "mkdir" | "rm" | "cp" | "mv" | "touch" | "echo" | "true" | "false" | "env" => {
-            fs::run_fs_builtin(&name, args, cwd, env, stdin.unwrap_or_default())
+            fs::run_fs_builtin(&name, args, cwd, env, stdin.unwrap_or_default(), config)
         }
         _ => BuiltinOutcome::Fallback,
     }

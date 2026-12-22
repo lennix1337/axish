@@ -4,12 +4,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+use axish_core::config::{is_null_device, RuntimeConfig};
 use axish_win32::lock::describe_file_locks;
 use axish_win32::runner::resolve_program;
 use axish_win32::time::modified;
 use ignore::{WalkBuilder, WalkState};
 
-use crate::{msys_to_windows, BuiltinOutcome};
+use crate::{blocked_outcome, msys_to_windows, BuiltinOutcome};
 
 fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     let normalized = msys_to_windows(raw).replace('/', "\\");
@@ -39,14 +40,45 @@ fn err_with_lock_hint(op: &str, path: &Path, err: &std::io::Error) -> String {
     format!("{op}: {}: {err}\n", path.display())
 }
 
+fn check_allowed_fs_path(raw: &str, path: &Path, config: &RuntimeConfig) -> Result<(), String> {
+    if is_null_device(raw) {
+        return Ok(());
+    }
+    config.check_allowed_path(path)
+}
+
+fn check_fallback_fs_args(
+    args: &[String],
+    cwd: &Path,
+    config: &RuntimeConfig,
+) -> Result<(), String> {
+    if config.allowed_directories.is_empty() {
+        return Ok(());
+    }
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && (arg == "-" || arg.starts_with('-')) {
+            continue;
+        }
+        let resolved = resolve_path(cwd, arg);
+        check_allowed_fs_path(arg, &resolved, config)?;
+    }
+    Ok(())
+}
+
 pub fn run_fs_builtin(
     cmd: &str,
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
     stdin: &[u8],
+    config: &RuntimeConfig,
 ) -> BuiltinOutcome {
-    match cmd {
+    let outcome = match cmd {
         "true" => handled(0, Vec::new(), Vec::new()),
         "false" => handled(1, Vec::new(), Vec::new()),
         "pwd" => handled(0, format!("{}\n", cwd.display()).into_bytes(), Vec::new()),
@@ -62,20 +94,43 @@ pub fn run_fs_builtin(
             handled(0, out.into_bytes(), Vec::new())
         }
         "which" | "where" => cmd_which(args, cwd, env),
-        "cat" => cmd_cat(args, cwd, stdin),
-        "head" => cmd_head(args, cwd, stdin),
-        "tail" => cmd_tail(args, cwd, stdin),
-        "wc" => cmd_wc(args, cwd, stdin),
-        "ls" | "dir" => cmd_ls(args, cwd),
-        "fd" => cmd_fd(args, cwd),
-        "stat" => cmd_stat(args, cwd),
-        "mkdir" => cmd_mkdir(args, cwd),
-        "touch" => cmd_touch(args, cwd),
-        "rm" => cmd_rm(args, cwd),
-        "cp" => cmd_cp(args, cwd),
-        "mv" => cmd_mv(args, cwd),
+        "cat" => cmd_cat(args, cwd, stdin, config),
+        "head" => cmd_head(args, cwd, stdin, config),
+        "tail" => cmd_tail(args, cwd, stdin, config),
+        "wc" => cmd_wc(args, cwd, stdin, config),
+        "ls" | "dir" => cmd_ls(args, cwd, config),
+        "fd" => cmd_fd(args, cwd, config),
+        "stat" => cmd_stat(args, cwd, config),
+        "mkdir" => cmd_mkdir(args, cwd, config),
+        "touch" => cmd_touch(args, cwd, config),
+        "rm" => cmd_rm(args, cwd, config),
+        "cp" => cmd_cp(args, cwd, config),
+        "mv" => cmd_mv(args, cwd, config),
         _ => BuiltinOutcome::Fallback,
+    };
+    if matches!(outcome, BuiltinOutcome::Fallback)
+        && matches!(
+            cmd,
+            "cat"
+                | "head"
+                | "tail"
+                | "wc"
+                | "ls"
+                | "dir"
+                | "fd"
+                | "stat"
+                | "mkdir"
+                | "touch"
+                | "rm"
+                | "cp"
+                | "mv"
+        )
+    {
+        if let Err(msg) = check_fallback_fs_args(args, cwd, config) {
+            return blocked_outcome(msg);
+        }
     }
+    outcome
 }
 
 fn cmd_echo(args: &[String]) -> BuiltinOutcome {
@@ -122,27 +177,42 @@ fn cmd_which(args: &[String], cwd: &Path, env: &BTreeMap<String, String>) -> Bui
 
 type NamedInputs = Vec<(String, Vec<u8>)>;
 
-fn read_inputs(files: &[String], cwd: &Path, stdin: &[u8], cmd: &str) -> (NamedInputs, String) {
+fn read_inputs(
+    files: &[String],
+    cwd: &Path,
+    stdin: &[u8],
+    cmd: &str,
+    config: &RuntimeConfig,
+) -> Result<(NamedInputs, String), String> {
     if files.is_empty() || (files.len() == 1 && files[0] == "-") {
-        return (vec![("-".to_string(), stdin.to_vec())], String::new());
+        return Ok((vec![("-".to_string(), stdin.to_vec())], String::new()));
     }
-    let mut items = Vec::new();
-    let mut errs = String::new();
+    let mut resolved = Vec::with_capacity(files.len());
     for f in files {
         if f == "-" {
-            items.push(("-".to_string(), stdin.to_vec()));
+            resolved.push(None);
             continue;
         }
         let p = resolve_path(cwd, f);
+        check_allowed_fs_path(f, &p, config)?;
+        resolved.push(Some(p));
+    }
+    let mut items = Vec::new();
+    let mut errs = String::new();
+    for (f, p) in files.iter().zip(resolved) {
+        let Some(p) = p else {
+            items.push(("-".to_string(), stdin.to_vec()));
+            continue;
+        };
         match fs::read(&p) {
             Ok(bytes) => items.push((f.clone(), bytes)),
             Err(e) => errs.push_str(&err_with_lock_hint(cmd, &p, &e)),
         }
     }
-    (items, errs)
+    Ok((items, errs))
 }
 
-fn cmd_cat(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
+fn cmd_cat(args: &[String], cwd: &Path, stdin: &[u8], config: &RuntimeConfig) -> BuiltinOutcome {
     let mut number = false;
     let mut files = Vec::new();
     for a in args {
@@ -153,7 +223,10 @@ fn cmd_cat(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
         }
     }
 
-    let (items, errs) = read_inputs(&files, cwd, stdin, "cat");
+    let (items, errs) = match read_inputs(&files, cwd, stdin, "cat", config) {
+        Ok(res) => res,
+        Err(msg) => return blocked_outcome(msg),
+    };
 
     let mut out = Vec::new();
     let mut line_no = 1usize;
@@ -202,11 +275,14 @@ fn parse_count_flag(args: &[String], default_n: usize) -> Option<(usize, Vec<Str
     Some((n, files))
 }
 
-fn cmd_head(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
+fn cmd_head(args: &[String], cwd: &Path, stdin: &[u8], config: &RuntimeConfig) -> BuiltinOutcome {
     let Some((n, files)) = parse_count_flag(args, 10) else {
         return BuiltinOutcome::Fallback;
     };
-    let (items, errs) = read_inputs(&files, cwd, stdin, "head");
+    let (items, errs) = match read_inputs(&files, cwd, stdin, "head", config) {
+        Ok(res) => res,
+        Err(msg) => return blocked_outcome(msg),
+    };
     let multi = items.len() > 1;
     let mut out = Vec::new();
     for (idx, (name, bytes)) in items.iter().enumerate() {
@@ -223,11 +299,14 @@ fn cmd_head(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
 }
 
-fn cmd_tail(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
+fn cmd_tail(args: &[String], cwd: &Path, stdin: &[u8], config: &RuntimeConfig) -> BuiltinOutcome {
     let Some((n, files)) = parse_count_flag(args, 10) else {
         return BuiltinOutcome::Fallback;
     };
-    let (items, errs) = read_inputs(&files, cwd, stdin, "tail");
+    let (items, errs) = match read_inputs(&files, cwd, stdin, "tail", config) {
+        Ok(res) => res,
+        Err(msg) => return blocked_outcome(msg),
+    };
     let multi = items.len() > 1;
     let mut out = Vec::new();
     for (idx, (name, bytes)) in items.iter().enumerate() {
@@ -246,7 +325,7 @@ fn cmd_tail(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
 }
 
-fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
+fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8], config: &RuntimeConfig) -> BuiltinOutcome {
     let mut show_l = false;
     let mut show_w = false;
     let mut show_c = false;
@@ -271,7 +350,10 @@ fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
         show_c = true;
     }
 
-    let (items, errs) = read_inputs(&files, cwd, stdin, "wc");
+    let (items, errs) = match read_inputs(&files, cwd, stdin, "wc", config) {
+        Ok(res) => res,
+        Err(msg) => return blocked_outcome(msg),
+    };
 
     let flags = WcFlags {
         lines: show_l,
@@ -336,7 +418,7 @@ fn format_wc_line(
 
 /// Marks folders with `/`, except with `-1`, which the evaluator adds when another program reads
 /// the names.
-fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_ls(args: &[String], cwd: &Path, config: &RuntimeConfig) -> BuiltinOutcome {
     let mut long = false;
     let mut mark_folders = true;
     let mut all = false;
@@ -357,6 +439,13 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
     }
     if targets.is_empty() {
         targets.push(".".to_string());
+    }
+
+    for t in &targets {
+        let p = resolve_path(cwd, t);
+        if let Err(msg) = check_allowed_fs_path(t, &p, config) {
+            return blocked_outcome(msg);
+        }
     }
 
     let mut out = Vec::new();
@@ -418,7 +507,7 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
     handled(code, out, err)
 }
 
-fn cmd_fd(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_fd(args: &[String], cwd: &Path, config: &RuntimeConfig) -> BuiltinOutcome {
     let mut hidden = false;
     let mut no_ignore = false;
     let mut ext_filter: Option<String> = None;
@@ -458,6 +547,10 @@ fn cmd_fd(args: &[String], cwd: &Path) -> BuiltinOutcome {
         .get(1)
         .map(|p| resolve_path(cwd, p))
         .unwrap_or_else(|| cwd.to_path_buf());
+
+    if let Err(msg) = config.check_allowed_path(&root) {
+        return blocked_outcome(msg);
+    }
 
     if !root.exists() {
         return handled(
@@ -529,15 +622,21 @@ fn cmd_fd(args: &[String], cwd: &Path) -> BuiltinOutcome {
     handled(0, out, Vec::new())
 }
 
-fn cmd_stat(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_stat(args: &[String], cwd: &Path, config: &RuntimeConfig) -> BuiltinOutcome {
     if args.is_empty() || args.iter().any(|a| a.starts_with('-')) {
         return BuiltinOutcome::Fallback;
+    }
+    let resolved: Vec<(&String, PathBuf)> =
+        args.iter().map(|a| (a, resolve_path(cwd, a))).collect();
+    for (a, p) in &resolved {
+        if let Err(msg) = check_allowed_fs_path(a, p, config) {
+            return blocked_outcome(msg);
+        }
     }
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut code = 0;
-    for a in args {
-        let p = resolve_path(cwd, a);
+    for (a, p) in resolved {
         match fs::metadata(&p) {
             Ok(meta) => {
                 let kind = if meta.is_dir() {
@@ -564,7 +663,7 @@ fn cmd_stat(args: &[String], cwd: &Path) -> BuiltinOutcome {
     handled(code, out, err)
 }
 
-fn cmd_mkdir(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_mkdir(args: &[String], cwd: &Path, config: &RuntimeConfig) -> BuiltinOutcome {
     let mut parents = false;
     let mut dirs = Vec::new();
     for a in args {
@@ -577,10 +676,21 @@ fn cmd_mkdir(args: &[String], cwd: &Path) -> BuiltinOutcome {
     if dirs.is_empty() {
         return handled(1, Vec::new(), b"mkdir: missing operand\n".to_vec());
     }
+    let resolved: Vec<(String, PathBuf)> = dirs
+        .into_iter()
+        .map(|d| {
+            let p = resolve_path(cwd, &d);
+            (d, p)
+        })
+        .collect();
+    for (d, p) in &resolved {
+        if let Err(msg) = check_allowed_fs_path(d, p, config) {
+            return blocked_outcome(msg);
+        }
+    }
     let mut err = Vec::new();
     let mut code = 0;
-    for d in dirs {
-        let p = resolve_path(cwd, &d);
+    for (d, p) in resolved {
         let res = if parents {
             fs::create_dir_all(&p)
         } else {
@@ -594,14 +704,20 @@ fn cmd_mkdir(args: &[String], cwd: &Path) -> BuiltinOutcome {
     handled(code, Vec::new(), err)
 }
 
-fn cmd_touch(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_touch(args: &[String], cwd: &Path, config: &RuntimeConfig) -> BuiltinOutcome {
     if args.is_empty() || args.iter().any(|a| a.starts_with('-')) {
         return BuiltinOutcome::Fallback;
     }
+    let resolved: Vec<(&String, PathBuf)> =
+        args.iter().map(|f| (f, resolve_path(cwd, f))).collect();
+    for (f, p) in &resolved {
+        if let Err(msg) = check_allowed_fs_path(f, p, config) {
+            return blocked_outcome(msg);
+        }
+    }
     let mut err = Vec::new();
     let mut code = 0;
-    for f in args {
-        let p = resolve_path(cwd, f);
+    for (f, p) in resolved {
         if p.exists() {
             if let Ok(file) = fs::OpenOptions::new().write(true).open(&p) {
                 let _ = file.set_modified(std::time::SystemTime::now());
@@ -634,7 +750,7 @@ fn rm_refusal(raw: &str, path: &Path) -> Option<&'static str> {
     }
 }
 
-fn cmd_rm(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_rm(args: &[String], cwd: &Path, config: &RuntimeConfig) -> BuiltinOutcome {
     let mut recursive = false;
     let mut force = false;
     let mut targets = Vec::new();
@@ -654,10 +770,21 @@ fn cmd_rm(args: &[String], cwd: &Path) -> BuiltinOutcome {
     if targets.is_empty() {
         return handled(1, Vec::new(), b"rm: missing operand\n".to_vec());
     }
+    let resolved: Vec<(String, PathBuf)> = targets
+        .into_iter()
+        .map(|t| {
+            let p = resolve_path(cwd, &t);
+            (t, p)
+        })
+        .collect();
+    for (t, p) in &resolved {
+        if let Err(msg) = check_allowed_fs_path(t, p, config) {
+            return blocked_outcome(msg);
+        }
+    }
     let mut err = Vec::new();
     let mut code = 0;
-    for t in targets {
-        let p = resolve_path(cwd, &t);
+    for (t, p) in resolved {
         if let Some(reason) = rm_refusal(&t, &p) {
             code = 1;
             err.extend_from_slice(format!("rm: {reason}\n").as_bytes());
@@ -687,22 +814,36 @@ fn cmd_rm(args: &[String], cwd: &Path) -> BuiltinOutcome {
     handled(code, Vec::new(), err)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
+fn copy_dir_recursive(src: &Path, dst: &Path, config: &RuntimeConfig) -> Result<(), CopyError> {
+    config.check_allowed_path(src).map_err(CopyError::Blocked)?;
+    config.check_allowed_path(dst).map_err(CopyError::Blocked)?;
+    fs::create_dir_all(dst).map_err(CopyError::Io)?;
+    for entry in fs::read_dir(src).map_err(CopyError::Io)? {
+        let entry = entry.map_err(CopyError::Io)?;
+        let entry_path = entry.path();
+        config
+            .check_allowed_path(&entry_path)
+            .map_err(CopyError::Blocked)?;
+        let ty = entry.file_type().map_err(CopyError::Io)?;
         let dst_path = dst.join(entry.file_name());
+        config
+            .check_allowed_path(&dst_path)
+            .map_err(CopyError::Blocked)?;
         if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
+            copy_dir_recursive(&entry_path, &dst_path, config)?;
         } else {
-            fs::copy(entry.path(), &dst_path)?;
+            fs::copy(&entry_path, &dst_path).map_err(CopyError::Io)?;
         }
     }
     Ok(())
 }
 
-fn cmd_cp(args: &[String], cwd: &Path) -> BuiltinOutcome {
+enum CopyError {
+    Blocked(String),
+    Io(std::io::Error),
+}
+
+fn cmd_cp(args: &[String], cwd: &Path, config: &RuntimeConfig) -> BuiltinOutcome {
     let mut recursive = false;
     let mut paths = Vec::new();
     for a in args {
@@ -722,14 +863,23 @@ fn cmd_cp(args: &[String], cwd: &Path) -> BuiltinOutcome {
     }
     let src = resolve_path(cwd, &paths[0]);
     let mut dst = resolve_path(cwd, &paths[1]);
+    if let Err(msg) = check_allowed_fs_path(&paths[0], &src, config) {
+        return blocked_outcome(msg);
+    }
+    if let Err(msg) = check_allowed_fs_path(&paths[1], &dst, config) {
+        return blocked_outcome(msg);
+    }
     if dst.is_dir() {
         if let Some(name) = src.file_name() {
             dst = dst.join(name);
+            if let Err(msg) = config.check_allowed_path(&dst) {
+                return blocked_outcome(msg);
+            }
         }
     }
     let res = if src.is_dir() {
         if recursive {
-            copy_dir_recursive(&src, &dst)
+            copy_dir_recursive(&src, &dst, config)
         } else {
             return handled(
                 1,
@@ -742,11 +892,12 @@ fn cmd_cp(args: &[String], cwd: &Path) -> BuiltinOutcome {
             );
         }
     } else {
-        fs::copy(&src, &dst).map(|_| ())
+        fs::copy(&src, &dst).map(|_| ()).map_err(CopyError::Io)
     };
     match res {
         Ok(()) => handled(0, Vec::new(), Vec::new()),
-        Err(e) => handled(
+        Err(CopyError::Blocked(msg)) => blocked_outcome(msg),
+        Err(CopyError::Io(e)) => handled(
             1,
             Vec::new(),
             err_with_lock_hint("cp", &src, &e).into_bytes(),
@@ -754,7 +905,7 @@ fn cmd_cp(args: &[String], cwd: &Path) -> BuiltinOutcome {
     }
 }
 
-fn cmd_mv(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_mv(args: &[String], cwd: &Path, config: &RuntimeConfig) -> BuiltinOutcome {
     let mut paths = Vec::new();
     for a in args {
         if a == "-f" {
@@ -770,9 +921,18 @@ fn cmd_mv(args: &[String], cwd: &Path) -> BuiltinOutcome {
     }
     let src = resolve_path(cwd, &paths[0]);
     let mut dst = resolve_path(cwd, &paths[1]);
+    if let Err(msg) = check_allowed_fs_path(&paths[0], &src, config) {
+        return blocked_outcome(msg);
+    }
+    if let Err(msg) = check_allowed_fs_path(&paths[1], &dst, config) {
+        return blocked_outcome(msg);
+    }
     if dst.is_dir() {
         if let Some(name) = src.file_name() {
             dst = dst.join(name);
+            if let Err(msg) = config.check_allowed_path(&dst) {
+                return blocked_outcome(msg);
+            }
         }
     }
     match fs::rename(&src, &dst) {
@@ -806,6 +966,7 @@ mod tests {
             .open(&path)
             .unwrap();
 
+        let cfg = RuntimeConfig::default();
         let BuiltinOutcome::Handled {
             exit_code, stderr, ..
         } = run_fs_builtin(
@@ -814,6 +975,7 @@ mod tests {
             &dir,
             &BTreeMap::new(),
             &[],
+            &cfg,
         )
         else {
             panic!("expected cat builtin to handle path");
@@ -853,5 +1015,111 @@ mod tests {
         ] {
             assert_eq!(rm_refusal(raw, &resolve_path(cwd, raw)), None, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn fs_builtins_enforce_allowed_directories_for_all_operations() {
+        let root = std::env::temp_dir().join(format!("axish-fsallow-{}", std::process::id()));
+        let work = root.join("work");
+        let sibling = root.join("other");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(work.join("inside.txt"), "hello\n").unwrap();
+        let secret = sibling.join("secret.txt");
+        fs::write(&secret, "top-secret\n").unwrap();
+
+        let cfg = RuntimeConfig {
+            allowed_directories: vec![work.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let env = BTreeMap::new();
+        let abs_secret = secret.to_string_lossy().into_owned();
+        let abs_new = sibling.join("created.txt").to_string_lossy().into_owned();
+
+        let cases: &[(&str, Vec<String>)] = &[
+            ("cat", vec!["../other/secret.txt".into()]),
+            ("cat", vec![abs_secret.clone()]),
+            ("cat", vec!["-A".into(), "../other/secret.txt".into()]),
+            (
+                "head",
+                vec!["-n".into(), "1".into(), "../other/secret.txt".into()],
+            ),
+            (
+                "tail",
+                vec!["-n".into(), "1".into(), "../other/secret.txt".into()],
+            ),
+            ("wc", vec!["-l".into(), "../other/secret.txt".into()]),
+            ("ls", vec!["../other".into()]),
+            ("fd", vec!["secret".into(), "../other".into()]),
+            ("stat", vec!["../other/secret.txt".into()]),
+            ("mkdir", vec!["../other/newdir".into()]),
+            ("touch", vec![abs_new.clone()]),
+            ("rm", vec!["../other/secret.txt".into()]),
+            (
+                "cp",
+                vec!["inside.txt".into(), "../other/copied.txt".into()],
+            ),
+            (
+                "cp",
+                vec!["../other/secret.txt".into(), "stolen.txt".into()],
+            ),
+            ("mv", vec!["inside.txt".into(), "../other/moved.txt".into()]),
+            (
+                "mv",
+                vec!["../other/secret.txt".into(), "stolen.txt".into()],
+            ),
+        ];
+
+        for (cmd, args) in cases {
+            let BuiltinOutcome::Handled {
+                exit_code,
+                stdout,
+                stderr,
+                route,
+            } = run_fs_builtin(cmd, args, &work, &env, &[], &cfg)
+            else {
+                panic!("expected blocked outcome for {cmd} {args:?}, got Fallback");
+            };
+            assert_eq!(
+                exit_code,
+                axish_core::config::BLOCKED_EXIT_CODE,
+                "{cmd} {args:?}"
+            );
+            assert_eq!(route, "blocked", "{cmd} {args:?}");
+            assert!(stdout.is_empty(), "{cmd} {args:?}");
+            assert!(
+                String::from_utf8_lossy(&stderr).contains("[AXI: blocked_directory]"),
+                "{cmd} {args:?}"
+            );
+        }
+
+        // Verify none of the blocked operations modified or created files outside work.
+        assert!(secret.exists());
+        assert!(!sibling.join("newdir").exists());
+        assert!(!sibling.join("created.txt").exists());
+        assert!(!sibling.join("copied.txt").exists());
+        assert!(!sibling.join("moved.txt").exists());
+        assert!(!work.join("stolen.txt").exists());
+
+        // Operations inside allowed_directories still succeed, including creating new files/dirs.
+        for (cmd, args) in [
+            ("mkdir", vec!["-p".into(), "sub/nested".into()]),
+            ("touch", vec!["sub/nested/new.txt".into()]),
+            (
+                "cp",
+                vec!["inside.txt".into(), "sub/nested/copy.txt".into()],
+            ),
+            ("cat", vec!["sub/nested/copy.txt".into()]),
+        ] {
+            let BuiltinOutcome::Handled { exit_code, .. } =
+                run_fs_builtin(cmd, &args, &work, &env, &[], &cfg)
+            else {
+                panic!("expected handled outcome for allowed {cmd} {args:?}");
+            };
+            assert_eq!(exit_code, 0, "{cmd} {args:?}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
