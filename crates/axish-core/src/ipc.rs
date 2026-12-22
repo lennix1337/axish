@@ -218,14 +218,6 @@ pub enum DaemonRequest {
         key: String,
         value: serde_json::Value,
     },
-    AddConfigItem {
-        key: String,
-        value: String,
-    },
-    RemoveConfigItem {
-        key: String,
-        value: String,
-    },
     ResetConfig,
     Diagnostics,
     ExecShell {
@@ -512,14 +504,6 @@ mod tests {
             DaemonRequest::SetConfig {
                 key: "max_lines".to_string(),
                 value: serde_json::json!(250),
-            },
-            DaemonRequest::AddConfigItem {
-                key: "allowed_directories".to_string(),
-                value: r"C:\work".to_string(),
-            },
-            DaemonRequest::RemoveConfigItem {
-                key: "blocked_commands".to_string(),
-                value: "reg".to_string(),
             },
             DaemonRequest::ResetConfig,
             DaemonRequest::Diagnostics,

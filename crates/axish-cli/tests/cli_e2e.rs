@@ -200,6 +200,20 @@ fn config_cli_persists_and_blocklist_rejects_before_spawn() {
     assert_eq!(reset_out.status.code(), Some(0));
     let key_after = sb.run(&["config", "get", "max_lines"]);
     assert_eq!(String::from_utf8_lossy(&key_after.stdout).trim(), "180");
+
+    // 4. A config.json that cannot be loaded is reported and never overwritten by config set
+    let cfg_path = sb.data.join("axish").join("config.json");
+    let broken = r#"{"max_lines": 250,}"#;
+    std::fs::write(&cfg_path, broken).unwrap();
+    let get_bad = sb.run(&["config", "get", "max_lines"]);
+    assert_eq!(String::from_utf8_lossy(&get_bad.stdout).trim(), "180");
+    let set_bad = sb.run(&["config", "set", "max_lines", "300"]);
+    assert_eq!(set_bad.status.code(), Some(1));
+    for out in [&get_bad, &set_bad] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("[AXI: config_load_error]"), "{stderr}");
+    }
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
 }
 
 #[test]
@@ -298,87 +312,4 @@ fn invalid_mcp_config_causes_nonzero_exit_and_leaves_file_untouched() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(".claude.json"), "stderr: {stderr}");
     assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), broken);
-}
-
-#[test]
-fn malformed_config_warns_and_blocks_offline_set_without_force() {
-    let sb = Sandbox::new("cfgcorrupt");
-    let cfg_dir = sb.data.join("axish");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let cfg_path = cfg_dir.join("config.json");
-    let broken = "{ invalid json";
-    std::fs::write(&cfg_path, broken).unwrap();
-
-    // 1. config get warns on stderr while emitting default JSON on stdout
-    let get_out = sb.run(&["config", "get"]);
-    assert_eq!(get_out.status.code(), Some(0));
-    let get_stderr = String::from_utf8_lossy(&get_out.stderr);
-    assert!(
-        get_stderr.contains("[AXI: config_warning]") && get_stderr.contains("parse_error"),
-        "stderr: {get_stderr}"
-    );
-    let get_json: serde_json::Value =
-        serde_json::from_slice(&get_out.stdout).expect("valid config json");
-    assert_eq!(get_json["max_lines"], 180);
-
-    // 2. --no-daemon warns on stderr while still executing with defaults
-    let shell_out = sb.run(&["--no-daemon", "-c", "echo ok"]);
-    assert_eq!(shell_out.status.code(), Some(0));
-    let shell_stderr = String::from_utf8_lossy(&shell_out.stderr);
-    assert!(
-        shell_stderr.contains("[AXI: config_warning]"),
-        "stderr: {shell_stderr}"
-    );
-
-    // 3. Offline config set without --force refuses and leaves config.json untouched
-    let set_refused = sb.run(&["config", "set", "max_lines", "300"]);
-    assert_ne!(set_refused.status.code(), Some(0));
-    let set_stderr = String::from_utf8_lossy(&set_refused.stderr);
-    assert!(
-        set_stderr.contains("[AXI: config_load_error]") && set_stderr.contains("--force"),
-        "stderr: {set_stderr}"
-    );
-    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
-
-    // 4. Offline config set with --force overwrites with updated defaults
-    let set_forced = sb.run(&["config", "set", "--force", "max_lines", "300"]);
-    assert_eq!(
-        set_forced.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&set_forced.stderr)
-    );
-    let after: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
-    assert_eq!(after["max_lines"], 300);
-}
-
-#[test]
-fn config_add_and_remove_update_safety_lists_incrementally() {
-    let sb = Sandbox::new("cfglist");
-
-    // Remove only 'reg' from default blocked_commands (preserves other 8 entries)
-    let rm_out = sb.run(&["config", "remove", "blocked_commands", "reg"]);
-    assert_eq!(
-        rm_out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&rm_out.stderr)
-    );
-    let after_rm: serde_json::Value = serde_json::from_slice(&rm_out.stdout).unwrap();
-    let blocked = after_rm["blocked_commands"].as_array().unwrap();
-    assert_eq!(blocked.len(), 8);
-    assert!(!blocked.iter().any(|v| v == "reg"));
-    assert!(blocked.iter().any(|v| v == "diskpart"));
-
-    // Add two allowed_directories entries incrementally without erasing the first
-    let add1 = sb.run(&["config", "add", "allowed_directories", r"C:\existing"]);
-    assert_eq!(add1.status.code(), Some(0));
-    let add2 = sb.run(&["config", "add", "allowed_directories", r"C:\work"]);
-    assert_eq!(add2.status.code(), Some(0));
-    let after_add: serde_json::Value = serde_json::from_slice(&add2.stdout).unwrap();
-    assert_eq!(
-        after_add["allowed_directories"],
-        serde_json::json!([r"C:\existing", r"C:\work"])
-    );
 }

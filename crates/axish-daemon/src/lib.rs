@@ -17,7 +17,7 @@ use axish_core::axi::{
     DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
 };
 use axish_core::config::{
-    format_blocked_command_error, ConfigLoadStatus, ConfigSnapshot, DaemonDiagnostics,
+    format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
     PyPoolDiagnostics, RuntimeConfig,
 };
 use axish_core::ipc::{
@@ -35,16 +35,10 @@ use jobs::JobRegistry;
 pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
 use shell::{CancelFlag, BLOCKED_EXIT_CODE};
 
-struct ConfigState {
-    config: RuntimeConfig,
-    status: ConfigLoadStatus,
-    error: Option<String>,
-}
-
 pub struct DaemonCore {
     build_id: String,
     config_path: PathBuf,
-    config: RwLock<ConfigState>,
+    config: RwLock<RuntimeConfig>,
     idle_secs_override: AtomicBool,
     log_dir: PathBuf,
     pypool: Option<PythonPool>,
@@ -100,12 +94,7 @@ impl DaemonCore {
     ) -> Self {
         let stats_path = TelemetryStats::default_path();
         let stats = TelemetryStats::load(&stats_path);
-        let load_outcome = RuntimeConfig::load_with_env(&config_path);
-        let config_state = ConfigState {
-            config: load_outcome.config,
-            status: load_outcome.status,
-            error: load_outcome.error,
-        };
+        let config = RuntimeConfig::load_with_env(&config_path);
         let (pypool, pypool_error) = match PythonPool::with_default_size() {
             Ok(pool) => (Some(pool), None),
             Err(err) => (None, Some(err.to_string())),
@@ -121,7 +110,7 @@ impl DaemonCore {
         Self {
             build_id,
             config_path,
-            config: RwLock::new(config_state),
+            config: RwLock::new(config),
             idle_secs_override: AtomicBool::new(false),
             log_dir,
             pypool,
@@ -141,15 +130,10 @@ impl DaemonCore {
         self.config
             .read()
             .unwrap()
-            .config
             .to_axi_policy_with_log_dir(self.log_dir.clone())
     }
 
-    fn build_diagnostics(
-        &self,
-        config_status: ConfigLoadStatus,
-        config_error: Option<String>,
-    ) -> DaemonDiagnostics {
+    pub fn diagnostics(&self) -> DaemonDiagnostics {
         let pypool = match &self.pypool {
             Some(pool) => PyPoolDiagnostics {
                 status: "ready".to_string(),
@@ -165,25 +149,16 @@ impl DaemonCore {
         DaemonDiagnostics {
             build_id: self.build_id.clone(),
             config_path: self.config_path.display().to_string(),
-            config_status: Some(config_status),
-            config_error,
+            config_error: RuntimeConfig::try_load(&self.config_path).err(),
             pypool,
             active_jobs: self.jobs.live_count(),
             shells: self.detected_shells.clone(),
         }
     }
 
-    pub fn diagnostics(&self) -> DaemonDiagnostics {
-        let (status, error) = {
-            let guard = self.config.read().unwrap();
-            (guard.status, guard.error.clone())
-        };
-        self.build_diagnostics(status, error)
-    }
-
     fn effective_idle_timeout(&self, initial: Duration) -> Duration {
         if self.idle_secs_override.load(Ordering::SeqCst) {
-            Duration::from_secs(self.config.read().unwrap().config.idle_secs)
+            Duration::from_secs(self.config.read().unwrap().idle_secs)
         } else {
             initial
         }
@@ -234,26 +209,27 @@ impl DaemonCore {
                 DaemonResponse::ok_msg("stats", json)
             }
             DaemonRequest::GetConfig => {
-                let (config, status, error) = {
-                    let guard = self.config.read().unwrap();
-                    (guard.config.clone(), guard.status, guard.error.clone())
-                };
-                let diagnostics = self.build_diagnostics(status, error.clone());
+                let config = self.config.read().unwrap().clone();
                 let snapshot = ConfigSnapshot {
                     config_path: self.config_path.display().to_string(),
-                    config_status: Some(status),
-                    config_error: error,
                     config,
-                    diagnostics,
+                    diagnostics: self.diagnostics(),
                 };
                 let json = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
                 DaemonResponse::ok_msg("config", json)
             }
             DaemonRequest::SetConfig { key, value } => {
                 let mut guard = self.config.write().unwrap();
-                let mut candidate = guard.config.clone();
+                let mut candidate = guard.clone();
                 if let Err(err) = candidate.set_key(&key, &value, caller) {
                     return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
+                }
+                // Saving would replace settings the user wrote but this daemon could not read.
+                if let Err(err) = RuntimeConfig::try_load(&self.config_path) {
+                    return DaemonResponse::error_msg(
+                        "config",
+                        format_config_load_error(&self.config_path, &err),
+                    );
                 }
                 if let Err(err) = candidate.save(&self.config_path) {
                     return DaemonResponse::error_msg(
@@ -267,57 +243,13 @@ impl DaemonCore {
                 if key == "idle_secs" {
                     self.idle_secs_override.store(true, Ordering::SeqCst);
                 }
-                guard.config = candidate;
-                guard.status = ConfigLoadStatus::Loaded;
-                guard.error = None;
-                let json = serde_json::to_string_pretty(&guard.config).unwrap_or_default();
-                DaemonResponse::ok_msg("config", json)
-            }
-            DaemonRequest::AddConfigItem { key, value } => {
-                let mut guard = self.config.write().unwrap();
-                let mut candidate = guard.config.clone();
-                if let Err(err) = candidate.add_list_item(&key, &value, caller) {
-                    return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
-                }
-                if let Err(err) = candidate.save(&self.config_path) {
-                    return DaemonResponse::error_msg(
-                        "config",
-                        format!(
-                            "[AXI: config_save_error] {}: {err}\n",
-                            self.config_path.display()
-                        ),
-                    );
-                }
-                guard.config = candidate;
-                guard.status = ConfigLoadStatus::Loaded;
-                guard.error = None;
-                let json = serde_json::to_string_pretty(&guard.config).unwrap_or_default();
-                DaemonResponse::ok_msg("config", json)
-            }
-            DaemonRequest::RemoveConfigItem { key, value } => {
-                let mut guard = self.config.write().unwrap();
-                let mut candidate = guard.config.clone();
-                if let Err(err) = candidate.remove_list_item(&key, &value, caller) {
-                    return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
-                }
-                if let Err(err) = candidate.save(&self.config_path) {
-                    return DaemonResponse::error_msg(
-                        "config",
-                        format!(
-                            "[AXI: config_save_error] {}: {err}\n",
-                            self.config_path.display()
-                        ),
-                    );
-                }
-                guard.config = candidate;
-                guard.status = ConfigLoadStatus::Loaded;
-                guard.error = None;
-                let json = serde_json::to_string_pretty(&guard.config).unwrap_or_default();
+                *guard = candidate;
+                let json = serde_json::to_string_pretty(&*guard).unwrap_or_default();
                 DaemonResponse::ok_msg("config", json)
             }
             DaemonRequest::ResetConfig => {
                 let mut guard = self.config.write().unwrap();
-                if caller == CallerInterface::Mcp && !guard.config.allow_mcp_security_edits {
+                if caller == CallerInterface::Mcp && !guard.allow_mcp_security_edits {
                     return DaemonResponse::error_msg(
                         "config",
                         "[AXI: permission_denied] MCP cannot reset config while allow_mcp_security_edits is false; run 'axish config reset' locally\n".to_string(),
@@ -333,10 +265,8 @@ impl DaemonCore {
                         ),
                     );
                 }
-                guard.config = fresh;
-                guard.status = ConfigLoadStatus::Loaded;
-                guard.error = None;
-                let json = serde_json::to_string_pretty(&guard.config).unwrap_or_default();
+                *guard = fresh;
+                let json = serde_json::to_string_pretty(&*guard).unwrap_or_default();
                 DaemonResponse::ok_msg("config", json)
             }
             DaemonRequest::Diagnostics => {
@@ -366,7 +296,7 @@ impl DaemonCore {
                         caller,
                     );
                 }
-                let cfg = self.config.read().unwrap().config.clone();
+                let cfg = self.config.read().unwrap().clone();
                 let effective_timeout_ms = if timeout_ms == 0 {
                     cfg.default_timeout_ms
                 } else {
@@ -466,7 +396,7 @@ impl DaemonCore {
                 raw_output,
             } => {
                 let cwd_path = PathBuf::from(&cwd);
-                let cfg = self.config.read().unwrap().config.clone();
+                let cfg = self.config.read().unwrap().clone();
                 if let Err(msg) = cfg.check_allowed_directory(&cwd_path) {
                     return blocked_daemon_response(msg, &self.build_id);
                 }
@@ -536,7 +466,7 @@ impl DaemonCore {
                 raw_output,
             } => {
                 let cwd_path = PathBuf::from(&cwd);
-                let cfg = self.config.read().unwrap().config.clone();
+                let cfg = self.config.read().unwrap().clone();
                 if let Err(msg) = cfg.check_allowed_directory(&cwd_path) {
                     return blocked_daemon_response(msg, &self.build_id);
                 }
@@ -622,7 +552,7 @@ impl DaemonCore {
         interactive: bool,
         caller: CallerInterface,
     ) -> DaemonResponse {
-        let cfg = self.config.read().unwrap().config.clone();
+        let cfg = self.config.read().unwrap().clone();
         if let Err(msg) = cfg.check_allowed_directory(Path::new(cwd)) {
             return blocked_daemon_response(msg, &self.build_id);
         }
@@ -1153,7 +1083,7 @@ mod tests {
         );
         assert_eq!(ok.exit_code, 0, "{}", ok.stderr);
         assert_eq!(core.active_policy().max_lines, 320);
-        assert_eq!(RuntimeConfig::load(&cfg_path).config.max_lines, 320);
+        assert_eq!(RuntimeConfig::load(&cfg_path).max_lines, 320);
 
         // CLI can update blocked_commands
         let cli_ok = core.handle_for(
@@ -1190,85 +1120,40 @@ mod tests {
     }
 
     #[test]
-    fn daemon_surfaces_malformed_config_error_and_clears_after_save() {
-        let dir = std::env::temp_dir().join(format!("axish-dcfg-err-{}", std::process::id()));
+    fn set_config_never_overwrites_a_config_file_it_cannot_load() {
+        let dir = std::env::temp_dir().join(format!("axish-dcfg-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
-        let log_dir = dir.join("logs");
-        std::fs::write(&cfg_path, "{ malformed json").unwrap();
-
-        let core =
-            DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path.clone(), log_dir);
-
-        let diag_resp = core.handle(DaemonRequest::Diagnostics);
-        assert_eq!(diag_resp.exit_code, 0);
-        let diag: DaemonDiagnostics = serde_json::from_str(&diag_resp.stdout).unwrap();
-        assert_eq!(diag.config_status, Some(ConfigLoadStatus::ParseError));
-        assert!(diag.config_error.as_deref().is_some_and(|e| !e.is_empty()));
-
-        let get_resp = core.handle(DaemonRequest::GetConfig);
-        assert_eq!(get_resp.exit_code, 0);
-        let snap: ConfigSnapshot = serde_json::from_str(&get_resp.stdout).unwrap();
-        assert_eq!(snap.config_status, Some(ConfigLoadStatus::ParseError));
-        assert!(snap.config_error.as_deref().is_some_and(|e| !e.is_empty()));
-        assert_eq!(
-            snap.diagnostics.config_status,
-            Some(ConfigLoadStatus::ParseError)
+        let broken = r#"{"allowed_directories": ["C:\\work"],}"#;
+        std::fs::write(&cfg_path, broken).unwrap();
+        let core = DaemonCore::with_config_and_log_dir(
+            BUILD_ID.to_string(),
+            cfg_path.clone(),
+            dir.join("logs"),
         );
+        let set = || {
+            core.handle(DaemonRequest::SetConfig {
+                key: "max_lines".to_string(),
+                value: serde_json::json!(320),
+            })
+        };
 
-        // Incremental remove via CLI removes only 'reg' and clears config_error
-        let rm_resp = core.handle_for(
-            DaemonRequest::RemoveConfigItem {
-                key: "blocked_commands".to_string(),
-                value: "reg".to_string(),
-            },
-            CallerInterface::Cli,
+        let refused = set();
+        assert_ne!(refused.exit_code, 0);
+        assert!(
+            refused.stderr.contains("[AXI: config_load_error]"),
+            "{}",
+            refused.stderr
         );
-        assert_eq!(rm_resp.exit_code, 0, "{}", rm_resp.stderr);
-        let after_rm: DaemonDiagnostics =
-            serde_json::from_str(&core.handle(DaemonRequest::Diagnostics).stdout).unwrap();
-        assert_eq!(after_rm.config_status, Some(ConfigLoadStatus::Loaded));
-        assert_eq!(after_rm.config_error, None);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
+        assert!(core.diagnostics().config_error.is_some());
 
-        // Incremental add via CLI appends allowed_directories without erasing existing entries
-        let add1 = core.handle_for(
-            DaemonRequest::AddConfigItem {
-                key: "allowed_directories".to_string(),
-                value: r"C:\existing".to_string(),
-            },
-            CallerInterface::Cli,
-        );
-        assert_eq!(add1.exit_code, 0, "{}", add1.stderr);
-        let add2 = core.handle_for(
-            DaemonRequest::AddConfigItem {
-                key: "allowed_directories".to_string(),
-                value: r"C:\work".to_string(),
-            },
-            CallerInterface::Cli,
-        );
-        assert_eq!(add2.exit_code, 0, "{}", add2.stderr);
-        let persisted = RuntimeConfig::load(&cfg_path);
-        assert_eq!(persisted.status, ConfigLoadStatus::Loaded);
-        assert_eq!(
-            persisted.config.allowed_directories,
-            vec![r"C:\existing", r"C:\work"]
-        );
-        assert!(!persisted
-            .config
-            .blocked_commands
-            .contains(&"reg".to_string()));
-
-        // MCP is denied on AddConfigItem / RemoveConfigItem for security keys by default
-        let mcp_deny = core.handle_for(
-            DaemonRequest::AddConfigItem {
-                key: "allowed_directories".to_string(),
-                value: r"C:\evil".to_string(),
-            },
-            CallerInterface::Mcp,
-        );
-        assert_ne!(mcp_deny.exit_code, 0);
-        assert!(mcp_deny.stderr.contains("[AXI: permission_denied]"));
+        // An explicit reset replaces the file and unblocks later edits.
+        assert_eq!(core.handle(DaemonRequest::ResetConfig).exit_code, 0);
+        assert_eq!(core.diagnostics().config_error, None);
+        assert_eq!(set().exit_code, 0);
+        assert_eq!(RuntimeConfig::load(&cfg_path).max_lines, 320);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -45,9 +45,6 @@ pub const ALL_CONFIG_KEYS: &[&str] = &[
     "allow_mcp_security_edits",
 ];
 
-/// Configuration keys that store lists and support incremental `add` / `remove` edits.
-pub const LIST_CONFIG_KEYS: &[&str] = &["blocked_commands", "allowed_directories"];
-
 fn default_max_lines() -> usize {
     DEFAULT_MAX_LINES
 }
@@ -150,67 +147,6 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Result status of attempting to load `config.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigLoadStatus {
-    Loaded,
-    Missing,
-    ReadError,
-    ParseError,
-    ValidationError,
-}
-
-impl ConfigLoadStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ConfigLoadStatus::Loaded => "loaded",
-            ConfigLoadStatus::Missing => "missing",
-            ConfigLoadStatus::ReadError => "read_error",
-            ConfigLoadStatus::ParseError => "parse_error",
-            ConfigLoadStatus::ValidationError => "validation_error",
-        }
-    }
-
-    pub fn is_error(&self) -> bool {
-        matches!(
-            self,
-            ConfigLoadStatus::ReadError
-                | ConfigLoadStatus::ParseError
-                | ConfigLoadStatus::ValidationError
-        )
-    }
-}
-
-impl fmt::Display for ConfigLoadStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Outcome of loading `config.json`, preserving soft fallback to defaults alongside load status.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigLoadOutcome {
-    pub config: RuntimeConfig,
-    pub status: ConfigLoadStatus,
-    pub error: Option<String>,
-}
-
-impl ConfigLoadOutcome {
-    pub fn has_error(&self) -> bool {
-        self.status.is_error()
-    }
-
-    pub fn warning_message(&self, path: &Path) -> Option<String> {
-        let err = self.error.as_deref()?;
-        Some(format!(
-            "[AXI: config_warning] failed to load {} ({}): {err}; using built-in defaults",
-            path.display(),
-            self.status.as_str()
-        ))
-    }
-}
-
 /// Live `PythonPool` health reported in daemon diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PyPoolDiagnostics {
@@ -225,8 +161,7 @@ pub struct PyPoolDiagnostics {
 pub struct DaemonDiagnostics {
     pub build_id: String,
     pub config_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_status: Option<ConfigLoadStatus>,
+    /// Why `config.json` cannot be loaded; its settings are being ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
     pub pypool: PyPoolDiagnostics,
@@ -238,10 +173,6 @@ pub struct DaemonDiagnostics {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     pub config_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_status: Option<ConfigLoadStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_error: Option<String>,
     pub config: RuntimeConfig,
     pub diagnostics: DaemonDiagnostics,
 }
@@ -251,59 +182,31 @@ impl RuntimeConfig {
         default_data_dir().join("config.json")
     }
 
-    /// Loads `config.json` from `path`, falling back to defaults if missing, malformed, or invalid,
-    /// while reporting the load status and any error message.
-    pub fn load(path: &Path) -> ConfigLoadOutcome {
+    /// Loads `config.json` from `path`, falling back to defaults if missing, malformed, or invalid.
+    pub fn load(path: &Path) -> Self {
+        Self::try_load(path).unwrap_or_default()
+    }
+
+    /// Like `load`, but reports why an existing `config.json` cannot be used. A missing file is
+    /// not an error.
+    pub fn try_load(path: &Path) -> Result<Self, String> {
         let raw = match fs::read_to_string(path) {
             Ok(raw) => raw,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return ConfigLoadOutcome {
-                    config: Self::default(),
-                    status: ConfigLoadStatus::Missing,
-                    error: None,
-                };
-            }
-            Err(err) => {
-                return ConfigLoadOutcome {
-                    config: Self::default(),
-                    status: ConfigLoadStatus::ReadError,
-                    error: Some(err.to_string()),
-                };
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.to_string()),
         };
-        let mut cfg = match serde_json::from_str::<Self>(&raw) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                return ConfigLoadOutcome {
-                    config: Self::default(),
-                    status: ConfigLoadStatus::ParseError,
-                    error: Some(err.to_string()),
-                };
-            }
-        };
+        let mut cfg: Self = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         cfg.normalize_lists();
-        if let Err(err) = cfg.validate() {
-            return ConfigLoadOutcome {
-                config: Self::default(),
-                status: ConfigLoadStatus::ValidationError,
-                error: Some(err),
-            };
-        }
-        ConfigLoadOutcome {
-            config: cfg,
-            status: ConfigLoadStatus::Loaded,
-            error: None,
-        }
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Loads `config.json` from `path` and applies `AXISH_TIMEOUT_MS` / `AXISH_IDLE_SECS`
     /// startup overrides when present and valid in the process environment.
-    pub fn load_with_env(path: &Path) -> ConfigLoadOutcome {
-        let mut outcome = Self::load(path);
-        outcome
-            .config
-            .apply_env_overrides(|k| std::env::var(k).ok());
-        outcome
+    pub fn load_with_env(path: &Path) -> Self {
+        let mut cfg = Self::load(path);
+        cfg.apply_env_overrides(|k| std::env::var(k).ok());
+        cfg
     }
 
     /// Applies `AXISH_TIMEOUT_MS` and `AXISH_IDLE_SECS` overrides from a lookup closure.
@@ -505,118 +408,6 @@ impl RuntimeConfig {
         Ok(())
     }
 
-    fn check_list_key_access(
-        &self,
-        key: &str,
-        caller: CallerInterface,
-        action: &str,
-    ) -> Result<(), ConfigError> {
-        if !ALL_CONFIG_KEYS.contains(&key) {
-            return Err(ConfigError::UnknownKey(format!(
-                "unknown config key '{key}'; valid keys: {}",
-                ALL_CONFIG_KEYS.join(", ")
-            )));
-        }
-        if !LIST_CONFIG_KEYS.contains(&key) {
-            return Err(ConfigError::Invalid(format!(
-                "'{key}' is not a list config key; supported list keys: {}",
-                LIST_CONFIG_KEYS.join(", ")
-            )));
-        }
-        if caller == CallerInterface::Mcp
-            && Self::is_security_key(key)
-            && !self.allow_mcp_security_edits
-        {
-            return Err(ConfigError::PermissionDenied(format!(
-                "MCP cannot modify security key '{key}' while allow_mcp_security_edits is false; edit it locally with 'axish config {action} {key} <value>'"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Appends a single normalized entry to a list config key (`blocked_commands` or
-    /// `allowed_directories`) without overwriting existing entries.
-    pub fn add_list_item(
-        &mut self,
-        key: &str,
-        item: &str,
-        caller: CallerInterface,
-    ) -> Result<(), ConfigError> {
-        self.check_list_key_access(key, caller, "add")?;
-
-        let mut candidate = self.clone();
-        match key {
-            "blocked_commands" => {
-                if normalize_command_stem(item).is_empty() {
-                    return Err(ConfigError::Invalid(
-                        "blocked_commands item cannot be empty".to_string(),
-                    ));
-                }
-                candidate.blocked_commands.push(item.to_string());
-            }
-            "allowed_directories" => {
-                if item.trim().is_empty() {
-                    return Err(ConfigError::Invalid(
-                        "allowed_directories item cannot be empty".to_string(),
-                    ));
-                }
-                candidate.allowed_directories.push(item.to_string());
-            }
-            _ => unreachable!(),
-        }
-
-        candidate.normalize_lists();
-        candidate.validate().map_err(ConfigError::Invalid)?;
-        *self = candidate;
-        Ok(())
-    }
-
-    /// Removes a single entry from a list config key (`blocked_commands` or
-    /// `allowed_directories`) while preserving all other entries.
-    pub fn remove_list_item(
-        &mut self,
-        key: &str,
-        item: &str,
-        caller: CallerInterface,
-    ) -> Result<(), ConfigError> {
-        self.check_list_key_access(key, caller, "remove")?;
-
-        let mut candidate = self.clone();
-        candidate.normalize_lists();
-        match key {
-            "blocked_commands" => {
-                let target = normalize_command_stem(item);
-                if target.is_empty() {
-                    return Err(ConfigError::Invalid(
-                        "blocked_commands item cannot be empty".to_string(),
-                    ));
-                }
-                candidate
-                    .blocked_commands
-                    .retain(|entry| normalize_command_stem(entry) != target);
-            }
-            "allowed_directories" => {
-                let target = item.trim();
-                if target.is_empty() {
-                    return Err(ConfigError::Invalid(
-                        "allowed_directories item cannot be empty".to_string(),
-                    ));
-                }
-                let norm_target = normalize_dir_for_compare(Path::new(target));
-                candidate.allowed_directories.retain(|entry| {
-                    entry.trim() != target
-                        && normalize_dir_for_compare(Path::new(entry)) != norm_target
-                });
-            }
-            _ => unreachable!(),
-        }
-
-        candidate.normalize_lists();
-        candidate.validate().map_err(ConfigError::Invalid)?;
-        *self = candidate;
-        Ok(())
-    }
-
     fn normalize_lists(&mut self) {
         let mut seen = Vec::with_capacity(self.blocked_commands.len());
         for item in &self.blocked_commands {
@@ -789,19 +580,21 @@ impl RuntimeConfig {
 
 pub fn format_blocked_command_error(matched: &str) -> String {
     format!(
-        "[AXI: blocked_command] '{matched}' is blocked by axish safety config. To allow it, run locally: axish config remove blocked_commands {matched}\n"
+        "[AXI: blocked_command] '{matched}' is blocked by axish safety config. To allow it, update blocked_commands locally via: axish config set blocked_commands <list>\n"
     )
 }
 
 pub fn format_blocked_directory_error(cwd: &Path) -> String {
-    let dir = cwd.display().to_string();
-    let arg = if dir.chars().any(char::is_whitespace) {
-        format!("\"{dir}\"")
-    } else {
-        dir.clone()
-    };
     format!(
-        "[AXI: blocked_directory] '{dir}' is outside allowed_directories. To allow it, run locally: axish config add allowed_directories {arg}\n"
+        "[AXI: blocked_directory] '{}' is outside allowed_directories. To allow it, update allowed_directories locally via: axish config set allowed_directories <list>\n",
+        cwd.display()
+    )
+}
+
+pub fn format_config_load_error(path: &Path, err: &str) -> String {
+    format!(
+        "[AXI: config_load_error] {} cannot be loaded, its settings are ignored: {err}. Fix the file or run: axish config reset\n",
+        path.display()
     )
 }
 
@@ -1163,9 +956,7 @@ mod tests {
         cfg.save(&path).unwrap();
 
         let loaded = RuntimeConfig::load(&path);
-        assert_eq!(loaded.status, ConfigLoadStatus::Loaded);
-        assert_eq!(loaded.error, None);
-        assert_eq!(loaded.config, cfg);
+        assert_eq!(loaded, cfg);
 
         // No leftover temp files in directory
         let entries: Vec<_> = fs::read_dir(&dir)
@@ -1174,6 +965,31 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["config.json".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_load_reports_unusable_files_while_load_falls_back_to_defaults() {
+        let dir = std::env::temp_dir().join(format!("axish-cfg-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        assert_eq!(
+            RuntimeConfig::try_load(&path),
+            Ok(RuntimeConfig::default()),
+            "a missing file is not an error"
+        );
+        for (body, reason) in [
+            ("{ not json", "line 1"),
+            (r#"{"max_lines": 0}"#, "max_lines"),
+        ] {
+            fs::write(&path, body).unwrap();
+            let err = RuntimeConfig::try_load(&path).unwrap_err();
+            assert!(err.contains(reason), "{body}: {err}");
+            assert_eq!(RuntimeConfig::load(&path), RuntimeConfig::default());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1380,167 +1196,6 @@ mod tests {
         assert_eq!(
             RuntimeConfig::parse_cli_value("blocked_commands", "").unwrap(),
             json!([])
-        );
-    }
-
-    #[test]
-    fn load_reports_missing_read_parse_and_validation_errors_with_default_fallback() {
-        let dir = std::env::temp_dir().join(format!("axish-cfg-load-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        // Missing file -> Missing status, no error
-        let missing = RuntimeConfig::load(&dir.join("missing.json"));
-        assert_eq!(missing.status, ConfigLoadStatus::Missing);
-        assert_eq!(missing.error, None);
-        assert!(!missing.has_error());
-        assert_eq!(missing.config, RuntimeConfig::default());
-
-        // Directory path -> ReadError
-        let read_err = RuntimeConfig::load(&dir);
-        assert_eq!(read_err.status, ConfigLoadStatus::ReadError);
-        assert!(read_err.has_error());
-        assert!(read_err.error.is_some());
-        assert_eq!(read_err.config, RuntimeConfig::default());
-
-        // Malformed JSON -> ParseError
-        let bad_json_path = dir.join("bad.json");
-        fs::write(&bad_json_path, "{ not valid json").unwrap();
-        let parse_err = RuntimeConfig::load(&bad_json_path);
-        assert_eq!(parse_err.status, ConfigLoadStatus::ParseError);
-        assert!(parse_err.has_error());
-        assert!(parse_err.error.as_deref().is_some_and(|e| !e.is_empty()));
-        assert!(parse_err
-            .warning_message(&bad_json_path)
-            .is_some_and(|w| w.contains("parse_error") && w.contains("using built-in defaults")));
-        assert_eq!(parse_err.config, RuntimeConfig::default());
-
-        // Semantically invalid config -> ValidationError
-        let invalid_path = dir.join("invalid.json");
-        fs::write(&invalid_path, r#"{"max_lines": 0}"#).unwrap();
-        let val_err = RuntimeConfig::load(&invalid_path);
-        assert_eq!(val_err.status, ConfigLoadStatus::ValidationError);
-        assert!(val_err.has_error());
-        assert!(val_err
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("max_lines")));
-        assert_eq!(val_err.config, RuntimeConfig::default());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn diagnostics_and_snapshot_serde_are_backwards_compatible() {
-        let legacy_diag = r#"{
-            "build_id": "b1",
-            "config_path": "C:\\axish\\config.json",
-            "pypool": {"status": "ready", "warm_workers": 2},
-            "active_jobs": 0,
-            "shells": {}
-        }"#;
-        let diag: DaemonDiagnostics = serde_json::from_str(legacy_diag).unwrap();
-        assert_eq!(diag.config_status, None);
-        assert_eq!(diag.config_error, None);
-
-        let serialized = serde_json::to_value(&diag).unwrap();
-        assert!(serialized.get("config_status").is_none());
-        assert!(serialized.get("config_error").is_none());
-
-        let with_err = DaemonDiagnostics {
-            config_status: Some(ConfigLoadStatus::ParseError),
-            config_error: Some("expected value at line 1 column 2".to_string()),
-            ..diag
-        };
-        let snap = ConfigSnapshot {
-            config_path: with_err.config_path.clone(),
-            config_status: with_err.config_status,
-            config_error: with_err.config_error.clone(),
-            config: RuntimeConfig::default(),
-            diagnostics: with_err,
-        };
-        let snap_json = serde_json::to_value(&snap).unwrap();
-        assert_eq!(snap_json["config_status"], "parse_error");
-        assert_eq!(
-            snap_json["config_error"],
-            "expected value at line 1 column 2"
-        );
-        assert_eq!(snap_json["diagnostics"]["config_status"], "parse_error");
-    }
-
-    #[test]
-    fn incremental_list_edits_preserve_other_entries_and_enforce_security_permissions() {
-        let mut cfg = RuntimeConfig::default();
-        assert_eq!(cfg.blocked_commands.len(), DEFAULT_BLOCKED_COMMANDS.len());
-
-        // Remove single blocked command -> preserves the other 8 defaults
-        cfg.remove_list_item("blocked_commands", "reg", CallerInterface::Cli)
-            .unwrap();
-        assert_eq!(
-            cfg.blocked_commands.len(),
-            DEFAULT_BLOCKED_COMMANDS.len() - 1
-        );
-        assert!(!cfg.blocked_commands.contains(&"reg".to_string()));
-        assert!(cfg.blocked_commands.contains(&"diskpart".to_string()));
-        assert!(cfg.blocked_commands.contains(&"cipher".to_string()));
-
-        // Add blocked command normalizes stem and deduplicates
-        cfg.add_list_item("blocked_commands", "REG.EXE", CallerInterface::Cli)
-            .unwrap();
-        cfg.add_list_item("blocked_commands", "reg", CallerInterface::Cli)
-            .unwrap();
-        assert_eq!(
-            cfg.blocked_commands.iter().filter(|c| *c == "reg").count(),
-            1
-        );
-
-        // Add allowed directories appends without erasing existing entries
-        cfg.add_list_item("allowed_directories", r"C:\existing", CallerInterface::Cli)
-            .unwrap();
-        cfg.add_list_item("allowed_directories", r"C:\work", CallerInterface::Cli)
-            .unwrap();
-        assert_eq!(cfg.allowed_directories, vec![r"C:\existing", r"C:\work"]);
-
-        // Remove allowed directory removes only target
-        cfg.remove_list_item("allowed_directories", r"C:\existing", CallerInterface::Cli)
-            .unwrap();
-        assert_eq!(cfg.allowed_directories, vec![r"C:\work"]);
-
-        // MCP is denied by default on list security keys
-        assert!(matches!(
-            cfg.add_list_item("allowed_directories", r"C:\tmp", CallerInterface::Mcp),
-            Err(ConfigError::PermissionDenied(_))
-        ));
-        assert!(matches!(
-            cfg.remove_list_item("blocked_commands", "diskpart", CallerInterface::Mcp),
-            Err(ConfigError::PermissionDenied(_))
-        ));
-
-        // Non-list keys are rejected
-        assert!(matches!(
-            cfg.add_list_item("max_lines", "300", CallerInterface::Cli),
-            Err(ConfigError::Invalid(_))
-        ));
-        assert!(matches!(
-            cfg.remove_list_item("unknown_key", "x", CallerInterface::Cli),
-            Err(ConfigError::UnknownKey(_))
-        ));
-    }
-
-    #[test]
-    fn blocked_error_formatters_recommend_incremental_cli_commands() {
-        let cmd_err = format_blocked_command_error("reg");
-        assert!(cmd_err.contains("[AXI: blocked_command]"), "{cmd_err}");
-        assert!(
-            cmd_err.contains("axish config remove blocked_commands reg"),
-            "{cmd_err}"
-        );
-
-        let dir_err = format_blocked_directory_error(Path::new(r"C:\work"));
-        assert!(dir_err.contains("[AXI: blocked_directory]"), "{dir_err}");
-        assert!(
-            dir_err.contains(r"axish config add allowed_directories C:\work"),
-            "{dir_err}"
         );
     }
 }

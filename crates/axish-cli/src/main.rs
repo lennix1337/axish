@@ -19,7 +19,8 @@ use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{default_data_dir, format_axi_output, AxiPolicy};
 use axish_core::config::{
-    format_blocked_command_error, ConfigSnapshot, DaemonDiagnostics, RuntimeConfig,
+    format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
+    RuntimeConfig,
 };
 use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_core::stats::TelemetryStats;
@@ -64,12 +65,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::DaemonServe => {
-            let config_path = RuntimeConfig::default_path();
-            let outcome = RuntimeConfig::load_with_env(&config_path);
-            if let Some(warn) = outcome.warning_message(&config_path) {
-                eprintln!("{warn}");
-            }
-            let cfg = outcome.config;
+            let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
             if let Err(e) = run_daemon_server(Duration::from_secs(cfg.idle_secs)) {
                 // Another daemon instance already holds the pipe -> exit quietly
                 if e.raw_os_error() != Some(5) {
@@ -149,12 +145,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
     }
 
     // Direct in-process fallback (used if --no-daemon or pipe unavailable)
-    let config_path = RuntimeConfig::default_path();
-    let outcome = RuntimeConfig::load_with_env(&config_path);
-    if let Some(warn) = outcome.warning_message(&config_path) {
-        eprintln!("{warn}");
-    }
-    let cfg = outcome.config;
+    let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
     let timeout_ms = env_timeout_ms.unwrap_or(cfg.default_timeout_ms);
     let out = shell::eval_posix_command(
         cmd_line,
@@ -176,12 +167,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
 }
 
 fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
-    let config_path = RuntimeConfig::default_path();
-    let outcome = RuntimeConfig::load_with_env(&config_path);
-    if let Some(warn) = outcome.warning_message(&config_path) {
-        eprintln!("{warn}");
-    }
-    let cfg = outcome.config;
+    let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
     let cwd = current_cwd_string();
     if let Err(msg) = cfg.check_allowed_directory(Path::new(&cwd)) {
         eprint!("{msg}");
@@ -485,10 +471,9 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
                             println!("axishd running (pong, build {})", diag.build_id);
                             println!("config: {}", diag.config_path);
                             if let Some(err) = &diag.config_error {
-                                let status =
-                                    diag.config_status.map(|s| s.as_str()).unwrap_or("error");
-                                println!(
-                                    "config_warning: {status}: {err} (using built-in defaults)"
+                                print!(
+                                    "{}",
+                                    format_config_load_error(Path::new(&diag.config_path), err)
                                 );
                             }
                             if let Some(err) = &diag.pypool.error {
@@ -557,72 +542,24 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
     }
 }
 
-fn emit_version_mismatch_error(daemon_build_id: &str, config_path: &Path) -> ExitCode {
-    eprintln!(
-        "[AXI: version_mismatch] running axishd build '{}' does not match CLI build '{}'; run 'axish daemon stop' before retrying (left {} untouched)",
-        daemon_build_id,
-        BUILD_ID,
-        config_path.display()
-    );
-    ExitCode::from(1)
-}
-
-fn load_config_for_offline_write(path: &Path, force: bool) -> Result<RuntimeConfig, ExitCode> {
-    let outcome = RuntimeConfig::load(path);
-    if outcome.has_error() && !force {
-        let err = outcome.error.as_deref().unwrap_or("unknown error");
-        eprintln!(
-            "[AXI: config_load_error] refusing to overwrite {} ({}): {err}\nFix the file manually, run 'axish config reset', or retry with '--force' to overwrite with defaults.",
-            path.display(),
-            outcome.status.as_str()
-        );
-        return Err(ExitCode::from(1));
-    }
-    Ok(outcome.config)
-}
-
-fn emit_snapshot_config_warning(snapshot: &ConfigSnapshot) {
-    let err = snapshot
-        .config_error
-        .as_deref()
-        .or(snapshot.diagnostics.config_error.as_deref());
-    if let Some(err) = err {
-        let status = snapshot
-            .config_status
-            .or(snapshot.diagnostics.config_status)
-            .map(|s| s.as_str())
-            .unwrap_or("error");
-        eprintln!(
-            "[AXI: config_warning] failed to load {} ({status}): {err}; using built-in defaults",
-            snapshot.config_path
-        );
-    }
-}
-
 fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
     let path = RuntimeConfig::default_path();
     match cmd {
         ConfigCmd::Get { key } => {
-            let mut from_daemon = None;
-            if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
-                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig) {
-                    if resp.exit_code == 0 {
-                        if let Ok(snapshot) = serde_json::from_str::<ConfigSnapshot>(&resp.stdout) {
-                            emit_snapshot_config_warning(&snapshot);
-                            from_daemon = Some(snapshot.config);
-                        }
-                    }
-                }
+            if let Err(err) = RuntimeConfig::try_load(&path) {
+                eprint!("{}", format_config_load_error(&path, &err));
             }
-            let cfg = match from_daemon {
-                Some(cfg) => cfg,
-                None => {
-                    let outcome = RuntimeConfig::load_with_env(&path);
-                    if let Some(warn) = outcome.warning_message(&path) {
-                        eprintln!("{warn}");
+            let cfg = if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
+                match send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig) {
+                    Ok(resp) if resp.exit_code == 0 => {
+                        serde_json::from_str::<ConfigSnapshot>(&resp.stdout)
+                            .map(|s| s.config)
+                            .unwrap_or_else(|_| RuntimeConfig::load_with_env(&path))
                     }
-                    outcome.config
+                    _ => RuntimeConfig::load_with_env(&path),
                 }
+            } else {
+                RuntimeConfig::load_with_env(&path)
             };
 
             if let Some(k) = key {
@@ -641,7 +578,7 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        ConfigCmd::Set { key, value, force } => {
+        ConfigCmd::Set { key, value } => {
             let parsed = match RuntimeConfig::parse_cli_value(&key, &value) {
                 Ok(v) => v,
                 Err(err) => {
@@ -655,73 +592,19 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
                     value: parsed.clone(),
                 };
                 if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &req) {
-                    if resp.route == "version-mismatch" {
-                        return emit_version_mismatch_error(&resp.build_id, &path);
+                    if resp.route != "version-mismatch" {
+                        return emit_daemon_response(resp);
                     }
-                    return emit_daemon_response(resp);
                 }
             }
-            let mut cfg = match load_config_for_offline_write(&path, force) {
+            let mut cfg = match RuntimeConfig::try_load(&path) {
                 Ok(cfg) => cfg,
-                Err(code) => return code,
+                Err(err) => {
+                    eprint!("{}", format_config_load_error(&path, &err));
+                    return ExitCode::from(1);
+                }
             };
             if let Err(err) = cfg.set_key(&key, &parsed, CallerInterface::Cli) {
-                eprintln!("{}", err.format_axi());
-                return ExitCode::from(1);
-            }
-            if let Err(err) = cfg.save(&path) {
-                eprintln!("[AXI: config_save_error] {}: {err}", path.display());
-                return ExitCode::from(1);
-            }
-            println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
-            ExitCode::SUCCESS
-        }
-        ConfigCmd::Add { key, value, force } => {
-            if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
-                let req = DaemonRequest::AddConfigItem {
-                    key: key.clone(),
-                    value: value.clone(),
-                };
-                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &req) {
-                    if resp.route == "version-mismatch" {
-                        return emit_version_mismatch_error(&resp.build_id, &path);
-                    }
-                    return emit_daemon_response(resp);
-                }
-            }
-            let mut cfg = match load_config_for_offline_write(&path, force) {
-                Ok(cfg) => cfg,
-                Err(code) => return code,
-            };
-            if let Err(err) = cfg.add_list_item(&key, &value, CallerInterface::Cli) {
-                eprintln!("{}", err.format_axi());
-                return ExitCode::from(1);
-            }
-            if let Err(err) = cfg.save(&path) {
-                eprintln!("[AXI: config_save_error] {}: {err}", path.display());
-                return ExitCode::from(1);
-            }
-            println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
-            ExitCode::SUCCESS
-        }
-        ConfigCmd::Remove { key, value, force } => {
-            if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
-                let req = DaemonRequest::RemoveConfigItem {
-                    key: key.clone(),
-                    value: value.clone(),
-                };
-                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &req) {
-                    if resp.route == "version-mismatch" {
-                        return emit_version_mismatch_error(&resp.build_id, &path);
-                    }
-                    return emit_daemon_response(resp);
-                }
-            }
-            let mut cfg = match load_config_for_offline_write(&path, force) {
-                Ok(cfg) => cfg,
-                Err(code) => return code,
-            };
-            if let Err(err) = cfg.remove_list_item(&key, &value, CallerInterface::Cli) {
                 eprintln!("{}", err.format_axi());
                 return ExitCode::from(1);
             }
@@ -736,10 +619,9 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
             if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
                 if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::ResetConfig)
                 {
-                    if resp.route == "version-mismatch" {
-                        return emit_version_mismatch_error(&resp.build_id, &path);
+                    if resp.route != "version-mismatch" {
+                        return emit_daemon_response(resp);
                     }
-                    return emit_daemon_response(resp);
                 }
             }
             let fresh = RuntimeConfig::default();
