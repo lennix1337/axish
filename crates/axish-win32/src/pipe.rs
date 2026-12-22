@@ -369,47 +369,15 @@ pub fn wait_for_client(pipe: &File) -> io::Result<()> {
     }
 }
 
-/// Attempts a single immediate connection (retrying only `ERROR_PIPE_BUSY`), returning
-/// `ERROR_FILE_NOT_FOUND` right away if no daemon pipe exists yet.
-pub fn try_connect_pipe_once(name: &str, busy_wait_ms: u32) -> io::Result<File> {
+fn connect_pipe_with_policy(
+    name: &str,
+    timeout_ms: u32,
+    busy_wait_cap_ms: u32,
+    retry_not_found: bool,
+) -> io::Result<File> {
     let wide = to_wide_null(name);
     let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(busy_wait_ms as u64);
-    unsafe {
-        loop {
-            let handle = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                CLIENT_PIPE_OPEN_FLAGS,
-                ptr::null_mut(),
-            );
-            if handle != INVALID_HANDLE_VALUE {
-                let file = File::from_raw_handle(handle as _);
-                verify_pipe_server_identity(&file)?;
-                return Ok(file);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
-                && std::time::Instant::now() < deadline
-            {
-                let remaining = deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_millis()
-                    .max(1) as u32;
-                let _ = WaitNamedPipeW(wide.as_ptr(), remaining.min(20));
-                continue;
-            }
-            return Err(err);
-        }
-    }
-}
-
-pub fn connect_pipe_client(name: &str, timeout_ms: u32) -> io::Result<File> {
-    let wide = to_wide_null(name);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
     let mut backoff_ms: u64 = 1;
     unsafe {
         loop {
@@ -437,11 +405,11 @@ pub fn connect_pipe_client(name: &str, timeout_ms: u32) -> io::Result<File> {
                     .saturating_duration_since(std::time::Instant::now())
                     .as_millis()
                     .max(1) as u32;
-                let _ = WaitNamedPipeW(wide.as_ptr(), remaining.min(50));
+                let _ = WaitNamedPipeW(wide.as_ptr(), remaining.min(busy_wait_cap_ms));
                 continue;
             }
             // Retry with short backoff (1 -> 2 -> 4 -> 8 -> 10 ms) while daemon starts up
-            if raw == Some(ERROR_FILE_NOT_FOUND as i32) {
+            if retry_not_found && raw == Some(ERROR_FILE_NOT_FOUND as i32) {
                 std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 backoff_ms = (backoff_ms * 2).min(10);
                 continue;
@@ -449,6 +417,16 @@ pub fn connect_pipe_client(name: &str, timeout_ms: u32) -> io::Result<File> {
             return Err(err);
         }
     }
+}
+
+/// Attempts a single immediate connection (retrying only `ERROR_PIPE_BUSY`), returning
+/// `ERROR_FILE_NOT_FOUND` right away if no daemon pipe exists yet.
+pub fn try_connect_pipe_once(name: &str, busy_wait_ms: u32) -> io::Result<File> {
+    connect_pipe_with_policy(name, busy_wait_ms, 20, false)
+}
+
+pub fn connect_pipe_client(name: &str, timeout_ms: u32) -> io::Result<File> {
+    connect_pipe_with_policy(name, timeout_ms, 50, true)
 }
 
 #[cfg(test)]
@@ -663,17 +641,66 @@ mod tests {
             "default-level client should be impersonable: {control:?}"
         );
 
-        // The production client path must not leak its identity to the server.
-        let anonymous = impersonation_probe(
-            format!(r"\\.\pipe\axish-anon-test-{}", std::process::id()),
-            |name| try_connect_pipe_once(name, 500),
-        );
-        let err = anonymous.expect_err("server read the identity of an anonymous pipe client");
+        // Both production client paths must not leak their identity to the server.
+        for (label, suffix, connect) in [
+            (
+                "try_connect_pipe_once",
+                "anon-once",
+                (|name| try_connect_pipe_once(name, 500)) as fn(&str) -> io::Result<File>,
+            ),
+            (
+                "connect_pipe_client",
+                "anon-client",
+                (|name| connect_pipe_client(name, 500)) as fn(&str) -> io::Result<File>,
+            ),
+        ] {
+            let anonymous = impersonation_probe(
+                format!(r"\\.\pipe\axish-{suffix}-test-{}", std::process::id()),
+                connect,
+            );
+            let Err(err) = anonymous else {
+                panic!("server read the identity of an anonymous pipe client via {label}");
+            };
+            assert_eq!(
+                err.raw_os_error(),
+                Some(ERROR_CANT_OPEN_ANONYMOUS as i32),
+                "{label}: expected ERROR_CANT_OPEN_ANONYMOUS (1347), got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn try_connect_pipe_once_returns_not_found_immediately_for_missing_pipe() {
+        let pipe_name = format!(r"\\.\pipe\axish-missing-once-test-{}", std::process::id());
+        let start = std::time::Instant::now();
+        let err = try_connect_pipe_once(&pipe_name, 1_000)
+            .expect_err("connecting to a missing pipe should fail");
         assert_eq!(
             err.raw_os_error(),
-            Some(ERROR_CANT_OPEN_ANONYMOUS as i32),
-            "expected ERROR_CANT_OPEN_ANONYMOUS (1347), got {err:?}"
+            Some(ERROR_FILE_NOT_FOUND as i32),
+            "expected ERROR_FILE_NOT_FOUND, got {err:?}"
         );
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "try_connect_pipe_once should not wait for busy_wait_ms on missing pipe (elapsed={:?})",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn connect_pipe_client_retries_until_delayed_pipe_appears() {
+        let pipe_name = format!(r"\\.\pipe\axish-delayed-client-test-{}", std::process::id());
+        let server_pipe_name = pipe_name.clone();
+        let server_handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let server = create_pipe_server(&server_pipe_name, true).expect("create delayed pipe");
+            wait_for_client(&server).expect("server accepted delayed client");
+            verify_pipe_client_identity(&server).expect("same-user same-IL client accepted");
+        });
+
+        let _client = connect_pipe_client(&pipe_name, 2_000)
+            .expect("connect_pipe_client should retry until delayed pipe appears");
+        server_handle.join().expect("server thread finished");
     }
 
     #[test]
