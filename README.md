@@ -123,7 +123,7 @@ cargo build --release
 .\target\release\axish.exe install --all    # binary + MCP + hooks + shims
 ```
 
-`axish install` copies the release binary to `%LOCALAPPDATA%\axish\bin\axish.exe` using a Windows-safe rename-on-lock swap (`.old`) so you can upgrade even while MCP clients are running, without locking `target\release\axish.exe`.
+`axish install` copies the release binary to `%LOCALAPPDATA%\axish\bin\axish.exe` using a Windows-safe rename-on-lock swap (`.old`) so you can upgrade even while MCP clients are running, without locking `target\release\axish.exe`. Each build has its own daemon: commands that are running during an upgrade finish in the old one, which exits after its idle timeout, and new commands go to the new one.
 
 ---
 
@@ -248,7 +248,7 @@ axish bench
 axish job list
 axish job kill all
 
-# Stop resident daemon cleanly
+# Stop resident daemon cleanly (running commands finish first)
 axish daemon stop
 
 # Register MCP server for detected clients (or --mcp=claude,codex / --dry-run)

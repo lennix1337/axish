@@ -23,6 +23,8 @@
    - The daemon must create and listen on the Named Pipe before background warm-up tasks run.
    - Always pre-create the next pipe instance (`spare_pipe`) before dispatching a connection handler, and never call `DisconnectNamedPipe` before the client finishes draining the response.
    - Client connections must retry `ERROR_PIPE_BUSY` with short backoff and fail fast on `ERROR_FILE_NOT_FOUND` to trigger auto-start.
+   - Never run a request twice. The daemon sends `REQUEST_STARTED` right before it executes a request; only a request without that byte (`RpcError::NotStarted`) may be sent again or run in-process. `RpcError::MaybeStarted` is reported to the caller.
+   - The pipe name contains the build id, so each build has its own daemon and an upgrade stops none. A daemon exits (`Shutdown` or idle timeout) only when no request is running.
 
 3. **Shim anti-loop protection**
    - Any fallback from an in-process builtin or shim (`rg.exe`, `python.exe`) to a real system binary MUST skip the shim directory and any copy/hardlink of `current_exe()`. Never risk recursive fork loops.

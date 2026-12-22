@@ -4,6 +4,10 @@ use std::io::{self, Read, Write};
 
 pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
 
+/// Byte the daemon sends right before it executes a request. A client that never received it knows
+/// that the request did not run, so only then may it send the request again.
+pub const REQUEST_STARTED: u8 = 1;
+
 fn sanitized_user() -> String {
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -25,16 +29,17 @@ fn sanitize_pipe_component(s: &str) -> String {
         .collect()
 }
 
-fn format_pipe_name(sid_and_il: Option<(&str, u32)>, user: &str) -> String {
+fn format_pipe_name(sid_and_il: Option<(&str, u32)>, user: &str, build_id: &str) -> String {
     let sanitized_user: String = user
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
+    let build = sanitize_pipe_component(build_id);
     if let Some((sid, il)) = sid_and_il {
         let sanitized_sid = sanitize_pipe_component(sid);
-        format!(r"\\.\pipe\axishd-{sanitized_sid}-il{il:x}-{sanitized_user}")
+        format!(r"\\.\pipe\axishd-{sanitized_sid}-il{il:x}-{sanitized_user}-{build}")
     } else {
-        format!(r"\\.\pipe\axishd-{sanitized_user}")
+        format!(r"\\.\pipe\axishd-{sanitized_user}-{build}")
     }
 }
 
@@ -50,6 +55,8 @@ fn current_process_sid_and_il() -> Option<(String, u32)> {
     None
 }
 
+/// Pipe of the daemon for this user, integrity level and build. Each build has its own daemon, so an
+/// upgrade never stops a daemon that still runs commands for the previous build.
 pub fn pipe_name() -> String {
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -58,6 +65,7 @@ pub fn pipe_name() -> String {
     format_pipe_name(
         sid_and_il.as_ref().map(|(sid, il)| (sid.as_str(), *il)),
         &user,
+        BUILD_ID,
     )
 }
 
@@ -291,21 +299,24 @@ mod tests {
     }
 
     #[test]
-    fn format_pipe_name_scopes_by_sid_and_integrity_level() {
-        let med = format_pipe_name(Some(("S-1-5-21-100-200-300-1001", 0x2000)), "alice");
-        let high = format_pipe_name(Some(("S-1-5-21-100-200-300-1001", 0x3000)), "alice");
-        let other = format_pipe_name(Some(("S-1-5-21-100-200-300-1002", 0x2000)), "alice");
+    fn format_pipe_name_scopes_by_sid_integrity_level_and_build() {
+        let name = |sid, il, build| format_pipe_name(Some((sid, il)), "alice", build);
+        let med = name("S-1-5-21-100-200-300-1001", 0x2000, "0.3.0-6a");
+        let high = name("S-1-5-21-100-200-300-1001", 0x3000, "0.3.0-6a");
+        let other = name("S-1-5-21-100-200-300-1002", 0x2000, "0.3.0-6a");
+        let upgraded = name("S-1-5-21-100-200-300-1001", 0x2000, "0.3.1-6b");
 
         assert_eq!(
             med,
-            r"\\.\pipe\axishd-S-1-5-21-100-200-300-1001-il2000-alice"
+            r"\\.\pipe\axishd-S-1-5-21-100-200-300-1001-il2000-alice-0_3_0-6a"
         );
         assert_eq!(
             high,
-            r"\\.\pipe\axishd-S-1-5-21-100-200-300-1001-il3000-alice"
+            r"\\.\pipe\axishd-S-1-5-21-100-200-300-1001-il3000-alice-0_3_0-6a"
         );
         assert_ne!(med, high);
         assert_ne!(med, other);
+        assert_ne!(med, upgraded);
     }
 
     #[test]

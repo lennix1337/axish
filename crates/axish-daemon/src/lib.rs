@@ -3,10 +3,11 @@ pub mod shell;
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::fmt;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use axish_core::config::{
 };
 use axish_core::ipc::{
     pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
-    IpcEnvelope, BUILD_ID,
+    IpcEnvelope, BUILD_ID, REQUEST_STARTED,
 };
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
@@ -50,7 +51,10 @@ pub struct DaemonCore {
     stats_path: PathBuf,
     stats: Mutex<TelemetryStats>,
     last_activity: Mutex<Instant>,
-    active_requests: AtomicUsize,
+    /// Requests from before their `REQUEST_STARTED` byte until after their response is written.
+    /// `None` once the daemon decided to exit: from then on no request starts.
+    active_requests: Mutex<Option<usize>>,
+    /// A client asked the daemon to stop. It exits when `active_requests` reaches zero.
     shutdown: AtomicBool,
     /// Cancel flags by request key. `Cancel` may arrive before its `ExecShell` (they travel on
     /// different connections), so it inserts a raised flag that the command then picks up.
@@ -127,7 +131,7 @@ impl DaemonCore {
             stats_path,
             stats: Mutex::new(stats),
             last_activity: Mutex::new(Instant::now()),
-            active_requests: AtomicUsize::new(0),
+            active_requests: Mutex::new(Some(0)),
             shutdown: AtomicBool::new(false),
             inflight: Mutex::new(HashMap::new()),
             jobs: JobRegistry::new(),
@@ -189,6 +193,37 @@ impl DaemonCore {
         let _ = guard.save(&self.stats_path);
     }
 
+    /// Registers a request that is about to run. Returns false when the daemon is exiting.
+    fn begin_request(&self) -> bool {
+        let mut active = self.active_requests.lock().unwrap();
+        *active = active.map(|n| n + 1);
+        active.is_some()
+    }
+
+    /// Unregisters a finished request. Returns true when it was the last one before a requested
+    /// shutdown, so the daemon is now closed and must exit.
+    fn end_request(&self) -> bool {
+        {
+            let mut active = self.active_requests.lock().unwrap();
+            *active = active.map(|n| n - 1);
+        }
+        self.shutdown.load(Ordering::SeqCst) && self.try_close()
+    }
+
+    /// Closes the daemon to new requests, unless one is running.
+    fn try_close(&self) -> bool {
+        let mut active = self.active_requests.lock().unwrap();
+        let idle = *active == Some(0);
+        if idle {
+            *active = None;
+        }
+        idle
+    }
+
+    fn is_closed(&self) -> bool {
+        self.active_requests.lock().unwrap().is_none()
+    }
+
     pub fn handle_envelope(&self, env: IpcEnvelope) -> DaemonResponse {
         if !env.build_id.is_empty()
             && env.build_id != self.build_id
@@ -207,9 +242,7 @@ impl DaemonCore {
 
     pub fn handle_for(&self, req: DaemonRequest, caller: CallerInterface) -> DaemonResponse {
         *self.last_activity.lock().unwrap() = Instant::now();
-        self.active_requests.fetch_add(1, Ordering::SeqCst);
         let res = self.handle_inner(req, caller);
-        self.active_requests.fetch_sub(1, Ordering::SeqCst);
         *self.last_activity.lock().unwrap() = Instant::now();
         res
     }
@@ -737,9 +770,7 @@ pub fn run_daemon_server_with_build_id(
             let idle = core.last_activity.lock().unwrap().elapsed();
             let current_idle_limit = core.effective_idle_timeout(idle_timeout);
             // Background jobs run under their own supervisors, so they do not keep the daemon up.
-            if idle >= current_idle_limit && core.active_requests.load(Ordering::SeqCst) == 0 {
-                core.save_stats();
-                core.shutdown.store(true, Ordering::SeqCst);
+            if idle >= current_idle_limit && core.try_close() {
                 let _ = connect_pipe_client(&pipe_wake, 50);
                 break;
             }
@@ -749,7 +780,7 @@ pub fn run_daemon_server_with_build_id(
     let mut current_pipe = first_pipe;
     loop {
         if wait_for_client(&current_pipe).is_err() {
-            if core.shutdown.load(Ordering::SeqCst) {
+            if core.is_closed() {
                 break;
             }
             current_pipe = spare_pipe;
@@ -757,7 +788,7 @@ pub fn run_daemon_server_with_build_id(
             continue;
         }
 
-        if core.shutdown.load(Ordering::SeqCst) {
+        if core.is_closed() {
             break;
         }
 
@@ -773,32 +804,55 @@ pub fn run_daemon_server_with_build_id(
                 return;
             }
             while let Ok(env) = read_frame::<_, IpcEnvelope>(&mut reader) {
-                let is_shutdown = matches!(env.request, DaemonRequest::Shutdown);
-                let resp = core_ref.handle_envelope(env);
-                if write_frame(&mut reader, &resp).is_err() {
+                // Hanging up without `REQUEST_STARTED` tells the client to go to another daemon.
+                if !core_ref.begin_request() {
                     break;
                 }
-                if is_shutdown {
+                let answered = reader.write_all(&[REQUEST_STARTED]).is_ok()
+                    && write_frame(&mut reader, &core_ref.handle_envelope(env)).is_ok();
+                if core_ref.end_request() {
+                    // Wake the accept loop so that it sees the closed daemon and exits.
                     let _ = connect_pipe_client(&pipe_wake, 50);
+                    break;
+                }
+                if !answered {
                     break;
                 }
             }
         });
-
-        if core.shutdown.load(Ordering::SeqCst) {
-            break;
-        }
     }
 
     core.save_stats();
     Ok(())
 }
 
+/// A request without a response, split by the only question that matters for a retry.
+#[derive(Debug)]
+pub enum RpcError {
+    /// The daemon did not execute the request, so it is safe to send or run it again.
+    NotStarted(io::Error),
+    /// The connection broke after the daemon started the request. Never repeat it.
+    MaybeStarted(io::Error),
+}
+
+impl fmt::Display for RpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotStarted(e) => write!(f, "request not started: {e}"),
+            Self::MaybeStarted(e) => write!(
+                f,
+                "lost the connection to axishd after the request started ({e}). It may have run \
+                 completely or in part and was not run again; check its effects before repeating it"
+            ),
+        }
+    }
+}
+
 pub fn send_rpc_on_conn(
     conn: &mut File,
     build_id: &str,
     req: &DaemonRequest,
-) -> io::Result<DaemonResponse> {
+) -> Result<DaemonResponse, RpcError> {
     send_rpc_on_conn_as(conn, build_id, CallerInterface::Cli, req)
 }
 
@@ -807,64 +861,81 @@ pub fn send_rpc_on_conn_as(
     build_id: &str,
     caller: CallerInterface,
     req: &DaemonRequest,
-) -> io::Result<DaemonResponse> {
+) -> Result<DaemonResponse, RpcError> {
     let env = IpcEnvelope {
         build_id: build_id.to_string(),
         caller,
         request: req.clone(),
     };
-    write_frame(conn, &env)?;
-    read_frame(conn)
+    write_frame(conn, &env)
+        .and_then(|()| conn.read_exact(&mut [0u8; 1]))
+        .map_err(RpcError::NotStarted)?;
+    let resp: DaemonResponse = read_frame(conn).map_err(RpcError::MaybeStarted)?;
+    if resp.route == "version-mismatch" {
+        return Err(RpcError::NotStarted(io::Error::other(format!(
+            "axishd runs another build ({})",
+            resp.build_id
+        ))));
+    }
+    Ok(resp)
 }
 
-pub fn shutdown_pipe_daemon(pipe: &str) {
+/// Asks the daemon on `pipe` to stop, which it does after its running requests finish. Waits up to
+/// 2 s and returns whether it is gone.
+pub fn shutdown_pipe_daemon(pipe: &str) -> bool {
     if let Ok(mut conn) = try_connect_pipe_once(pipe, 50) {
-        if send_rpc_on_conn(&mut conn, "", &DaemonRequest::Shutdown).is_err() {
-            // Compatibility fallback for pre-envelope daemons
-            if let Ok(mut legacy) = try_connect_pipe_once(pipe, 50) {
-                let _ = write_frame(&mut legacy, &DaemonRequest::Shutdown);
-                let _: io::Result<DaemonResponse> = read_frame(&mut legacy);
-            }
-        }
+        let _ = send_rpc_on_conn(&mut conn, "", &DaemonRequest::Shutdown);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
-    while try_connect_pipe_once(pipe, 5).is_ok() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
+    loop {
+        match try_connect_pipe_once(pipe, 5) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+            _ if Instant::now() >= deadline => return false,
+            _ => thread::sleep(Duration::from_millis(5)),
+        }
     }
 }
 
-pub fn send_or_autostart(req: &DaemonRequest) -> io::Result<DaemonResponse> {
+pub fn send_or_autostart(req: &DaemonRequest) -> Result<DaemonResponse, RpcError> {
     send_or_autostart_as(CallerInterface::Cli, req)
 }
 
+/// Sends `req` to the daemon of this build and starts that daemon when there is none. Sends the
+/// request again only when the previous attempt certainly did not start it.
 pub fn send_or_autostart_as(
     caller: CallerInterface,
     req: &DaemonRequest,
-) -> io::Result<DaemonResponse> {
+) -> Result<DaemonResponse, RpcError> {
     let pipe = pipe_name();
-    match try_connect_pipe_once(&pipe, 50) {
-        Ok(mut conn) => match send_rpc_on_conn_as(&mut conn, BUILD_ID, caller, req) {
-            Ok(resp) if resp.route != "version-mismatch" && resp.build_id == BUILD_ID => Ok(resp),
-            Ok(_) | Err(_) if !matches!(req, DaemonRequest::Shutdown) => {
-                drop(conn);
-                shutdown_pipe_daemon(&pipe);
-                spawn_daemon_detached()?;
-                let mut new_conn = connect_pipe_client(&pipe, 1500)?;
-                send_rpc_on_conn_as(&mut new_conn, BUILD_ID, caller, req)
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match try_connect_pipe_once(&pipe, 50) {
+            Ok(mut conn) => match send_rpc_on_conn_as(&mut conn, BUILD_ID, caller, req) {
+                // The daemon is exiting: its pipe disappears within a few milliseconds.
+                Err(RpcError::NotStarted(_)) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                res => return res,
+            },
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(RpcError::NotStarted(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing to connect to daemon pipe {pipe}: {e}"),
+                )));
             }
-            Err(e) => Err(e),
-            Ok(resp) => Ok(resp),
-        },
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to connect to daemon pipe {pipe}: {e}"),
-        )),
-        Err(_) => {
-            spawn_daemon_detached()?;
-            let mut conn = connect_pipe_client(&pipe, 1500)?;
-            send_rpc_on_conn_as(&mut conn, BUILD_ID, caller, req)
+            Err(_) => break,
         }
     }
+    spawn_daemon_detached().map_err(RpcError::NotStarted)?;
+    let mut conn = connect_pipe_client(&pipe, 1500).map_err(|e| {
+        RpcError::NotStarted(io::Error::new(
+            e.kind(),
+            format!(
+                "axishd {BUILD_ID} is not available ({e}); if axish was upgraded, restart this session"
+            ),
+        ))
+    })?;
+    send_rpc_on_conn_as(&mut conn, BUILD_ID, caller, req)
 }
 
 fn spawn_daemon_detached() -> io::Result<()> {
@@ -1032,13 +1103,46 @@ mod tests {
             .expect("server ready");
 
         let mut conn = connect_pipe_client(&test_pipe, 1000).unwrap();
-        let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping).unwrap();
-        assert_eq!(resp.route, "version-mismatch");
-        assert_eq!(resp.build_id, "0.0.0-stale");
+        match send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping) {
+            Err(RpcError::NotStarted(e)) => assert!(e.to_string().contains("0.0.0-stale"), "{e}"),
+            other => panic!("a mismatched daemon must refuse the request: {other:?}"),
+        }
 
         drop(conn);
-        shutdown_pipe_daemon(&test_pipe);
+        assert!(shutdown_pipe_daemon(&test_pipe));
         srv_handle.join().expect("stale daemon exited");
+    }
+
+    #[test]
+    fn broken_connection_is_retryable_only_before_the_request_started() {
+        for started in [false, true] {
+            let pipe = format!(r"\\.\pipe\axishd-ack-{started}-{}", std::process::id());
+            let mut server = create_pipe_server(&pipe, true).unwrap();
+            let srv = thread::spawn(move || {
+                wait_for_client(&server).unwrap();
+                let _: IpcEnvelope = read_frame(&mut server).unwrap();
+                if started {
+                    server.write_all(&[REQUEST_STARTED]).unwrap();
+                }
+            });
+            let mut conn = connect_pipe_client(&pipe, 1000).unwrap();
+            let err = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping).unwrap_err();
+            assert_eq!(matches!(err, RpcError::MaybeStarted(_)), started, "{err:?}");
+            srv.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn daemon_closes_only_when_idle_and_then_refuses_requests() {
+        let core = DaemonCore::new();
+        assert!(core.begin_request());
+        assert!(!core.try_close(), "closed with a request running");
+        core.shutdown.store(true, Ordering::SeqCst);
+        assert!(core.begin_request(), "a stopping daemon still serves");
+        assert!(!core.end_request());
+        assert!(core.end_request(), "the last request closes the daemon");
+        assert!(core.is_closed());
+        assert!(!core.begin_request(), "a closed daemon started a request");
     }
 
     #[test]

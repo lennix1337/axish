@@ -8,7 +8,7 @@ use std::thread;
 use axish_core::axi::AxiPolicy;
 use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_daemon::{
-    current_cwd_string, current_env_map, send_or_autostart_as, send_rpc_on_conn_as,
+    current_cwd_string, current_env_map, send_or_autostart_as, send_rpc_on_conn_as, RpcError,
     DEFAULT_JOB_WAIT_MS,
 };
 use axish_win32::pipe::connect_pipe_client;
@@ -51,18 +51,20 @@ impl PipeRpcClient {
         }
     }
 
-    pub fn send(&self, req: &DaemonRequest) -> io::Result<DaemonResponse> {
+    pub fn send(&self, req: &DaemonRequest) -> Result<DaemonResponse, RpcError> {
         loop {
             let Some(mut conn) = self.idle.lock().unwrap().pop() else {
                 break;
             };
-            if let Ok(resp) = send_rpc_on_conn_as(&mut conn, BUILD_ID, CallerInterface::Mcp, req) {
-                if resp.route != "version-mismatch" && resp.build_id == BUILD_ID {
+            match send_rpc_on_conn_as(&mut conn, BUILD_ID, CallerInterface::Mcp, req) {
+                Ok(resp) => {
                     self.idle.lock().unwrap().push(conn);
                     return Ok(resp);
                 }
+                // The daemon behind this connection is gone: drop it and try the next one.
+                Err(RpcError::NotStarted(_)) => {}
+                Err(e) => return Err(e),
             }
-            // Broken or stale-daemon connection: drop it and try the next one.
         }
 
         if self.allow_autostart {
@@ -73,7 +75,7 @@ impl PipeRpcClient {
             return Ok(resp);
         }
 
-        let mut conn = connect_pipe_client(&self.pipe, 1000)?;
+        let mut conn = connect_pipe_client(&self.pipe, 1000).map_err(RpcError::NotStarted)?;
         let resp = send_rpc_on_conn_as(&mut conn, BUILD_ID, CallerInterface::Mcp, req)?;
         self.idle.lock().unwrap().push(conn);
         Ok(resp)
@@ -623,7 +625,7 @@ fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
     }))
 }
 
-fn daemon_text_result(resp: io::Result<DaemonResponse>) -> Value {
+fn daemon_text_result(resp: Result<DaemonResponse, RpcError>) -> Value {
     match resp {
         Ok(r) => {
             let text = if r.exit_code == 0 { r.stdout } else { r.stderr };
