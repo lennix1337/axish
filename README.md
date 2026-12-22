@@ -118,9 +118,8 @@ cd axish
 cargo build --release
 .\target\release\axish.exe install          # binary only
 .\target\release\axish.exe install --mcp    # binary + auto-detected MCP clients
-.\target\release\axish.exe install --hooks  # + Claude Code PreToolUse Bash interception
 .\target\release\axish.exe install --shims  # + rg.exe / python.exe PATH shims
-.\target\release\axish.exe install --all    # binary + MCP + hooks + shims
+.\target\release\axish.exe install --all    # binary + MCP + shims
 ```
 
 `axish install` copies the release binary to `%LOCALAPPDATA%\axish\bin\axish.exe` using a Windows-safe rename-on-lock swap (`.old`) so you can upgrade even while MCP clients are running, without locking `target\release\axish.exe`. Each build has its own daemon: commands that are running during an upgrade finish in the old one, which exits after its idle timeout, and new commands go to the new one.
@@ -262,26 +261,17 @@ axish uninstall --all
 # (Use only inside isolated agent environments; avoid prepending to global Windows PATH)
 axish install --shims   # or: axish shim install
 
-# Optional: install Claude Code PreToolUse hook (routes Bash tool calls through axish -c)
-axish install --hooks
-
-# Remove only the Claude Code hook (keeps every other hook and setting)
+# Remove the retired Claude Code hook ('axish install' also does it)
 axish hook uninstall
 ```
 
-### Claude Code hook: what it routes
+### Claude Code hook (retired)
 
-The hook rewrites a `Bash` tool call to `axish -c` only when axish runs it like Git Bash and gains time:
+Versions up to 0.3 could install a `PreToolUse` hook that rewrote simple `Bash` calls to `axish -c`. Claude Code 2.1.333 and later runs read-only commands inside its own process on Windows, so the hook made them slower. `axish install` removes it and keeps every other setting.
 
-- Every segment (`&&`, `||`, `|`, `;`) starts with `rg`, `cat`, `head`, `tail`, `ls`, `wc`, `fd`, `echo`, `python`, `python3` or `py`.
-- No construct that only Git Bash runs correctly: `cd`, `VAR=x cmd`, loops, heredocs, `[[ ]]`, `$((..))`, `$$`, `$!`, `$#`, `$@`, `$*`, `/tmp/`, `/dev/` other than `/dev/null`, unquoted `**`, `--opt=/c/x`.
-- Not a background command (`run_in_background`).
-
-Everything else runs in Git Bash unchanged. The `cd` rule also keeps the Bash tool's working directory between calls.
+### Git Bash habits
 
 The evaluator handles the Git Bash habits that agents write: `$?`, `2>/dev/null` (also in the pwsh fallback), MSYS drive paths (`/c/Users` → `C:/Users`), and unquoted globs (`*.md`, `src/?.rs`, `[ab].txt`, with bash order and no-match behavior). `cd` and `pwd` print plain paths, without the `\\?\` prefix.
-
-`install --hooks` and `hook uninstall` keep the key order of `~/.claude/settings.json` and write it atomically.
 
 ---
 
