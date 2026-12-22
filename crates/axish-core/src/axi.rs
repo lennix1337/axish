@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -51,36 +52,47 @@ pub struct AxiFormatted {
     pub emitted_bytes: usize,
 }
 
-/// Remove códigos ANSI e colapsa sobrescritas de progresso feitas com '\r'.
-pub fn clean_output(raw: &[u8]) -> String {
-    let mut lines_out = Vec::new();
-    let mut i = 0;
-    let mut current_line = Vec::new();
-
-    while i < raw.len() {
-        if raw[i] == b'\r' && i + 1 < raw.len() && raw[i + 1] == b'\n' {
-            lines_out.push(collapse_cr_and_strip(&current_line));
-            current_line.clear();
-            i += 2;
-        } else if raw[i] == b'\n' {
-            lines_out.push(collapse_cr_and_strip(&current_line));
-            current_line.clear();
-            i += 1;
-        } else {
-            current_line.push(raw[i]);
-            i += 1;
-        }
-    }
-    if !current_line.is_empty() || raw.ends_with(b"\n") {
-        lines_out.push(collapse_cr_and_strip(&current_line));
-    }
-
-    lines_out.join("\n")
+#[inline]
+fn is_plain_text_bytes(bytes: &[u8]) -> bool {
+    !bytes
+        .iter()
+        .any(|&b| (b < 0x20 && b != b'\n') || b == 0x7f || b == 0xc2)
 }
 
-fn decode_utf8_or_win1252(bytes: &[u8]) -> String {
+#[inline]
+fn is_plain_line_bytes(line: &[u8]) -> bool {
+    !line.iter().any(|&b| b < 0x20 || b == 0x7f || b == 0xc2)
+}
+
+/// Remove códigos ANSI e colapsa sobrescritas de progresso feitas com '\r'.
+pub fn clean_output(raw: &[u8]) -> String {
+    if is_plain_text_bytes(raw) {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            return s.to_owned();
+        }
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+        let mut line = &rest[..nl];
+        if let Some(stripped) = line.strip_suffix(b"\r") {
+            line = stripped;
+        }
+        collapse_cr_and_strip(line, &mut out);
+        out.push('\n');
+        rest = &rest[nl + 1..];
+    }
+    if !rest.is_empty() {
+        collapse_cr_and_strip(rest, &mut out);
+    }
+
+    out
+}
+
+fn decode_utf8_or_win1252(bytes: &[u8]) -> Cow<'_, str> {
     if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     const CP1252_80_9F: [char; 32] = [
         '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
@@ -96,26 +108,42 @@ fn decode_utf8_or_win1252(bytes: &[u8]) -> String {
             0x80..=0x9F => out.push(CP1252_80_9F[(b - 0x80) as usize]),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-fn collapse_cr_and_strip(line: &[u8]) -> String {
-    if !line.contains(&b'\r') {
-        // Decode legacy CP1252 before ANSI stripping so `vte` does not replace 0x80..0xFF with U+FFFD
-        let decoded = decode_utf8_or_win1252(line);
-        let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
-        return String::from_utf8_lossy(&stripped).into_owned();
+fn append_stripped(bytes: &[u8], out: &mut String) {
+    if bytes.is_empty() {
+        return;
     }
-    let mut chosen = String::new();
-    for seg in line.split(|&b| b == b'\r') {
-        let decoded = decode_utf8_or_win1252(seg);
-        let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
-        let text = String::from_utf8_lossy(&stripped);
-        if !text.is_empty() {
-            chosen = text.into_owned();
+    if is_plain_line_bytes(bytes) {
+        out.push_str(&decode_utf8_or_win1252(bytes));
+        return;
+    }
+    // Decode legacy CP1252 before ANSI stripping so `vte` does not replace 0x80..0xFF with U+FFFD
+    let decoded = decode_utf8_or_win1252(bytes);
+    let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
+    out.push_str(&String::from_utf8_lossy(&stripped));
+}
+
+fn collapse_cr_and_strip(line: &[u8], out: &mut String) {
+    if line.is_empty() {
+        return;
+    }
+    if is_plain_line_bytes(line) {
+        out.push_str(&decode_utf8_or_win1252(line));
+        return;
+    }
+    if !line.contains(&b'\r') {
+        append_stripped(line, out);
+        return;
+    }
+    for seg in line.rsplit(|&b| b == b'\r') {
+        let before = out.len();
+        append_stripped(seg, out);
+        if out.len() > before {
+            break;
         }
     }
-    chosen
 }
 
 fn write_spill_log(log_dir: &Path, cleaned: &str) -> io::Result<(String, PathBuf)> {
@@ -557,6 +585,133 @@ mod tests {
         let cleaned = clean_output(raw);
         assert_eq!(cleaned, "Configuração: ação & café €\n");
         assert!(!cleaned.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn clean_output_handles_empty_newlines_crlf_utf8_ansi_cr_and_cp1252() {
+        // Empty input and newline-only edge cases
+        assert_eq!(clean_output(b""), "");
+        assert_eq!(clean_output(b"\n"), "\n");
+        assert_eq!(clean_output(b"\r\n"), "\n");
+        assert_eq!(clean_output(b"\n\r\n\n"), "\n\n\n");
+
+        // Plain UTF-8 fast path (ASCII + multibyte UTF-8, with and without trailing LF)
+        let utf8_lf = "hello world\nConfiguração: ação & café € 🚀\n";
+        assert_eq!(clean_output(utf8_lf.as_bytes()), utf8_lf);
+        let utf8_no_lf = "line 1\nline 2 without newline";
+        assert_eq!(clean_output(utf8_no_lf.as_bytes()), utf8_no_lf);
+
+        // CRLF normalization and double-CR before LF
+        assert_eq!(clean_output(b"one\r\ntwo\r\nthree"), "one\ntwo\nthree");
+        assert_eq!(clean_output(b"one\r\ntwo\r\n"), "one\ntwo\n");
+        assert_eq!(clean_output(b"keep\r\r\nnext"), "keep\nnext");
+
+        // Mixed plain UTF-8 lines and ANSI lines
+        let mixed = b"plain line 1\n\x1b[32mgreen line\x1b[0m\nplain UTF-8 caf\xc3\xa9\n\x1b[31m\x1b[0m\nend";
+        assert_eq!(
+            clean_output(mixed),
+            "plain line 1\ngreen line\nplain UTF-8 café\n\nend"
+        );
+
+        // Inline bare CR overwrites, trailing CR, ANSI-only trailing CR segment, and only-CR
+        assert_eq!(
+            clean_output(b"step 1\rstep 2\rstep 3\nprog 10%\rprog 90%\r\npartial 1\rpartial 2"),
+            "step 3\nprog 90%\npartial 2"
+        );
+        assert_eq!(clean_output(b"keep\r\x1b[0m\r\n"), "keep\n");
+        assert_eq!(clean_output(b"line1\n\r\r\r"), "line1\n");
+        assert_eq!(clean_output(b"\r\r"), "");
+        assert_eq!(clean_output(b"\x1b[32m\x1b[0m"), "");
+
+        // CP1252 without ANSI codes and with inline CR + ANSI codes
+        assert_eq!(
+            clean_output(b"caf\xe9\n\x80100\n\x93quoted\x94"),
+            "café\n€100\n\u{201C}quoted\u{201D}"
+        );
+        assert_eq!(
+            clean_output(b"caf\xe9\r\n\x80100\n\x93quoted\x94"),
+            "café\n€100\n\u{201C}quoted\u{201D}"
+        );
+        assert_eq!(
+            clean_output(b"\x1b[32ma\xe7\xe3o 10%\r\x1b[33ma\xe7\xe3o 100%\x1b[0m\r\n"),
+            "ação 100%\n"
+        );
+    }
+
+    #[test]
+    fn clean_output_matches_reference_implementation_across_all_edge_cases() {
+        fn reference_clean_output(raw: &[u8]) -> String {
+            fn ref_collapse(line: &[u8]) -> String {
+                if !line.contains(&b'\r') {
+                    let decoded = decode_utf8_or_win1252(line);
+                    let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
+                    return String::from_utf8_lossy(&stripped).into_owned();
+                }
+                let mut chosen = String::new();
+                for seg in line.split(|&b| b == b'\r') {
+                    let decoded = decode_utf8_or_win1252(seg);
+                    let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
+                    let text = String::from_utf8_lossy(&stripped);
+                    if !text.is_empty() {
+                        chosen = text.into_owned();
+                    }
+                }
+                chosen
+            }
+
+            let mut lines_out = Vec::new();
+            let mut i = 0;
+            let mut current_line = Vec::new();
+            while i < raw.len() {
+                if raw[i] == b'\r' && i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                    lines_out.push(ref_collapse(&current_line));
+                    current_line.clear();
+                    i += 2;
+                } else if raw[i] == b'\n' {
+                    lines_out.push(ref_collapse(&current_line));
+                    current_line.clear();
+                    i += 1;
+                } else {
+                    current_line.push(raw[i]);
+                    i += 1;
+                }
+            }
+            if !current_line.is_empty() || raw.ends_with(b"\n") {
+                lines_out.push(ref_collapse(&current_line));
+            }
+            lines_out.join("\n")
+        }
+
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\r\n",
+            b"\n\r\n\n",
+            b"plain ascii\nsecond line\n",
+            b"plain ascii no newline",
+            "UTF-8 café 🚀\nsegunda linha".as_bytes(),
+            b"one\ntwo\r\nthree\nfour",
+            b"a\r\r\nb\r",
+            b"\r\r",
+            b"step 1\rstep 2\rstep 3\nprog 10%\rprog 90%\r\npartial 1\rpartial 2",
+            b"line1\n\r\r\r",
+            b"\x1b[32mgreen\x1b[0m\n\x1b[31m\n\x1b[1mbold tail\x1b[0m",
+            b"visible\n\x1b[32m\x1b[0m",
+            b"\x1b[32m\x1b[0m",
+            b"plain\n\x1b[33mcolored\x1b[0m\nplain again\n",
+            b"caf\xe9\r\n\x80100\n\x93quoted\x94",
+            b"\x1b[33mConfigura\xe7\xe3o: a\xe7\xe3o & caf\xe9 \x80\x1b[0m\r\n",
+            b"col1\tcol2\nwith\x07bell\x7fdel\n",
+            b"utf8-c1: \xc2\x9b32mnot-csi\n",
+        ];
+
+        for case in cases {
+            assert_eq!(
+                clean_output(case),
+                reference_clean_output(case),
+                "mismatch for input: {case:?}"
+            );
+        }
     }
 
     #[test]
