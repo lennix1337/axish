@@ -475,26 +475,57 @@ impl RuntimeConfig {
             .cloned()
     }
 
+    /// Returns whether `caller` is prevented from mutating config via `axish config set`/`reset`.
+    fn blocks_mcp_config_edits(&self, caller: CallerInterface) -> bool {
+        caller == CallerInterface::Mcp && !self.allow_mcp_security_edits
+    }
+
     /// Inspects a raw POSIX-lite or PowerShell command line and returns the first blocked command
     /// found in command position (including pipelines, boolean chains, subshells, and common
     /// shell wrappers such as `cmd /c`, `pwsh -Command`, `powershell -Command`, `Start-Process`).
     pub fn find_blocked_in_command_line(&self, command: &str) -> Option<String> {
-        if self.blocked_commands.is_empty() {
+        self.find_blocked_in_command_line_for(command, CallerInterface::Cli)
+    }
+
+    /// Caller-aware variant of [`Self::find_blocked_in_command_line`]. When `caller` is
+    /// [`CallerInterface::Mcp`] and `allow_mcp_security_edits` is `false`, also blocks
+    /// `axish config set` and `axish config reset` (including through shell wrappers).
+    pub fn find_blocked_in_command_line_for(
+        &self,
+        command: &str,
+        caller: CallerInterface,
+    ) -> Option<String> {
+        if self.blocked_commands.is_empty() && !self.blocks_mcp_config_edits(caller) {
             return None;
         }
-        self.scan_command_line(&without_heredoc_bodies(command), 0)
+        self.scan_command_line(&without_heredoc_bodies(command), 0, caller)
     }
 
     /// Checks a parsed simple command (`program` + `args`) after word expansion, including common
     /// wrapper invocations such as `cmd /c "..."` or `pwsh -Command "..."`.
     pub fn find_blocked_in_invocation(&self, program: &str, args: &[String]) -> Option<String> {
+        self.find_blocked_in_invocation_for(program, args, CallerInterface::Cli)
+    }
+
+    /// Caller-aware variant of [`Self::find_blocked_in_invocation`].
+    pub fn find_blocked_in_invocation_for(
+        &self,
+        program: &str,
+        args: &[String],
+        caller: CallerInterface,
+    ) -> Option<String> {
         if let Some(hit) = self.find_blocked_program(program) {
             return Some(hit);
         }
-        self.check_wrapper_args(program, args, 0)
+        self.check_wrapper_args(program, args, 0, caller)
     }
 
-    fn scan_command_line(&self, command: &str, depth: usize) -> Option<String> {
+    fn scan_command_line(
+        &self,
+        command: &str,
+        depth: usize,
+        caller: CallerInterface,
+    ) -> Option<String> {
         if depth > 6 {
             return None;
         }
@@ -507,7 +538,7 @@ impl RuntimeConfig {
             // Also inspect any nested command substitutions inside tokens: $(...) or `...`
             for tok in &tokens {
                 for nested in extract_substitutions(tok) {
-                    if let Some(hit) = self.scan_command_line(&nested, depth + 1) {
+                    if let Some(hit) = self.scan_command_line(&nested, depth + 1, caller) {
                         return Some(hit);
                     }
                 }
@@ -533,14 +564,20 @@ impl RuntimeConfig {
                 .iter()
                 .map(|t| strip_outer_quotes(t).to_string())
                 .collect();
-            if let Some(hit) = self.check_wrapper_args(cmd_tok, &rest, depth) {
+            if let Some(hit) = self.check_wrapper_args(cmd_tok, &rest, depth, caller) {
                 return Some(hit);
             }
         }
         None
     }
 
-    fn check_wrapper_args(&self, program: &str, args: &[String], depth: usize) -> Option<String> {
+    fn check_wrapper_args(
+        &self,
+        program: &str,
+        args: &[String],
+        depth: usize,
+        caller: CallerInterface,
+    ) -> Option<String> {
         if depth > 6 {
             return None;
         }
@@ -551,29 +588,51 @@ impl RuntimeConfig {
                     let low = arg.to_ascii_lowercase();
                     if low == "/c" || low == "/k" {
                         let tail = args[i + 1..].join(" ");
-                        return self.scan_command_line(&tail, depth + 1);
+                        return self.scan_command_line(&tail, depth + 1, caller);
                     }
                 }
                 None
             }
             "pwsh" | "powershell" | "axish" | "sh" | "bash" => {
+                if stem == "axish" && self.blocks_mcp_config_edits(caller) {
+                    if let Some(hit) = detect_axish_config_mutation(args) {
+                        return Some(hit);
+                    }
+                }
                 for (i, arg) in args.iter().enumerate() {
                     let low = arg.to_ascii_lowercase();
                     if low == "-c" || low == "/c" || low == "-command" {
                         let tail = args[i + 1..].join(" ");
-                        return self.scan_command_line(&tail, depth + 1);
+                        return self.scan_command_line(&tail, depth + 1, caller);
                     }
                 }
                 None
             }
             "start-process" | "saps" | "start" => {
+                let mut target: Option<&str> = None;
+                let mut target_args: Vec<String> = Vec::new();
                 let mut i = 0;
                 while i < args.len() {
                     let low = args[i].to_ascii_lowercase();
                     if low == "-filepath" {
-                        if let Some(target) = args.get(i + 1) {
-                            return self.find_blocked_program(target);
+                        if let Some(t) = args.get(i + 1) {
+                            target = Some(t.as_str());
+                            i += 2;
+                            continue;
                         }
+                    }
+                    if low == "-argumentlist" || low == "-args" {
+                        i += 1;
+                        while i < args.len() && !args[i].starts_with('-') {
+                            for piece in args[i].split([',', ' ', '\t']) {
+                                let cleaned = piece.trim().trim_matches('"').trim_matches('\'');
+                                if !cleaned.is_empty() {
+                                    target_args.push(cleaned.to_string());
+                                }
+                            }
+                            i += 1;
+                        }
+                        continue;
                     }
                     if low.starts_with('-') {
                         // Skip flag and potential value if next arg isn't a flag
@@ -583,7 +642,18 @@ impl RuntimeConfig {
                         }
                         continue;
                     }
-                    return self.find_blocked_program(&args[i]);
+                    if target.is_none() {
+                        target = Some(args[i].as_str());
+                    }
+                    i += 1;
+                }
+                if let Some(t) = target {
+                    if let Some(hit) = self.find_blocked_program(t) {
+                        return Some(hit);
+                    }
+                    if !target_args.is_empty() {
+                        return self.check_wrapper_args(t, &target_args, depth + 1, caller);
+                    }
                 }
                 None
             }
@@ -675,6 +745,45 @@ pub fn normalize_command_stem(raw: &str) -> String {
         }
     }
     base
+}
+
+fn detect_axish_config_mutation(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = strip_outer_quotes(args[i].trim());
+        let low = tok.to_ascii_lowercase();
+        if low == "-c" || low == "/c" || low == "-command" {
+            return None;
+        }
+        if low == "-executionpolicy" || low == "--executionpolicy" {
+            i += 2;
+            continue;
+        }
+        if low.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if low != "config" {
+            return None;
+        }
+        let mut j = i + 1;
+        while j < args.len() {
+            let sub = strip_outer_quotes(args[j].trim());
+            if sub.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            if sub.eq_ignore_ascii_case("set") {
+                return Some("axish config set".to_string());
+            }
+            if sub.eq_ignore_ascii_case("reset") {
+                return Some("axish config reset".to_string());
+            }
+            return None;
+        }
+        return None;
+    }
+    None
 }
 
 fn strip_outer_quotes(s: &str) -> &str {
@@ -1228,6 +1337,103 @@ mod tests {
         assert_eq!(
             RuntimeConfig::parse_cli_value("blocked_commands", "").unwrap(),
             json!([])
+        );
+    }
+
+    #[test]
+    fn mcp_exec_blocks_axish_config_set_and_reset_when_security_edits_disabled() {
+        let cfg = RuntimeConfig::default();
+
+        // Direct, path-qualified, flagged, and wrapped invocations are blocked for MCP.
+        for (cmd, expected) in [
+            (
+                "axish config set allow_mcp_security_edits true",
+                "axish config set",
+            ),
+            (
+                r#"C:\Users\dev\AppData\Local\axish\bin\axish.exe config set blocked_commands []"#,
+                "axish config set",
+            ),
+            (
+                "axish --no-daemon config set allowed_directories []",
+                "axish config set",
+            ),
+            ("axish config reset", "axish config reset"),
+            (
+                r#"pwsh -NoProfile -Command "axish config set allow_mcp_security_edits true""#,
+                "axish config set",
+            ),
+            (r#"cmd /c "axish config reset""#, "axish config reset"),
+            (
+                r#"bash -c "axish config set blocked_commands []""#,
+                "axish config set",
+            ),
+            (
+                r#"axish -c "axish config set allow_mcp_security_edits true""#,
+                "axish config set",
+            ),
+            (
+                r#"Start-Process -FilePath axish.exe -ArgumentList "config","set","blocked_commands","[]""#,
+                "axish config set",
+            ),
+            ("echo ok && $(axish config reset)", "axish config reset"),
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line_for(cmd, CallerInterface::Mcp),
+                Some(expected.to_string()),
+                "MCP should block: {cmd}"
+            );
+            // Direct local CLI is unaffected.
+            assert_eq!(
+                cfg.find_blocked_in_command_line_for(cmd, CallerInterface::Cli),
+                None,
+                "CLI should allow: {cmd}"
+            );
+        }
+
+        // Read-only `axish config get` and non-config subcommands remain allowed for MCP.
+        for allowed in [
+            "axish config get",
+            "axish config get max_lines",
+            "axish config",
+            "axish stats",
+            "echo axish config set allow_mcp_security_edits true",
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line_for(allowed, CallerInterface::Mcp),
+                None,
+                "MCP should allow: {allowed}"
+            );
+        }
+
+        // Even if blocked_commands is emptied, MCP config mutations stay blocked while
+        // allow_mcp_security_edits is false.
+        let mut empty_blocklist = RuntimeConfig::default();
+        empty_blocklist.blocked_commands.clear();
+        assert_eq!(
+            empty_blocklist.find_blocked_in_command_line_for(
+                "axish config set allow_mcp_security_edits true",
+                CallerInterface::Mcp
+            ),
+            Some("axish config set".to_string())
+        );
+
+        // Once allow_mcp_security_edits is enabled, MCP config mutations are permitted.
+        let allowed_cfg = RuntimeConfig {
+            allow_mcp_security_edits: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            allowed_cfg.find_blocked_in_command_line_for(
+                "axish config set max_lines 200",
+                CallerInterface::Mcp
+            ),
+            None
+        );
+        assert_eq!(
+            allowed_cfg
+                .find_blocked_in_command_line_for("axish config reset", CallerInterface::Mcp),
+            None
         );
     }
 }

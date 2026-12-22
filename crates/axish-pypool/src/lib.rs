@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_win32::runner::{
-    finish_process, resolve_program, spawn_piped_in_job, ExecResult, SpawnedProcess,
+    finish_process, resolve_program, spawn_piped_in_job, ExecResult, JobHook, SpawnedProcess,
 };
 use serde::Serialize;
 
@@ -292,6 +292,22 @@ impl PythonPool {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Option<ExecResult> {
+        self.try_execute_with_job_hook(job, cwd, env, stdin_data, timeout, cancel, None)
+    }
+
+    /// Like [`Self::try_execute`], invoking `on_job` with the worker's `JobGuard` right before
+    /// the request is sent to the worker's stdin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_execute_with_job_hook(
+        &self,
+        job: &PythonJob,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        stdin_data: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        on_job: Option<JobHook<'_>>,
+    ) -> Option<ExecResult> {
         let (mode, target) = match &job.program {
             PythonProgram::Code(code) => ("code", code.as_str()),
             // Python reports a missing script itself, and it also runs folders and zip files.
@@ -336,6 +352,10 @@ impl PythonPool {
         let mut input = u32::try_from(request.len()).ok()?.to_le_bytes().to_vec();
         input.extend_from_slice(&request);
         input.extend_from_slice(stdin_data.unwrap_or(&[]));
+
+        if let Some(hook) = on_job {
+            hook(&worker.process.job);
+        }
 
         let mut result = finish_process(worker.process, Some(&input), timeout, cancel);
         *self.inner.last_used.lock().unwrap() = Instant::now();

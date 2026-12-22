@@ -33,6 +33,10 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::job::JobGuard;
 
+/// Callback invoked right after a newly spawned child is assigned to its Job Object and before
+/// its main thread is resumed.
+pub type JobHook<'a> = &'a dyn Fn(&Arc<JobGuard>);
+
 /// Spawns a detached background process with `bInheritHandles = FALSE` so it never holds the
 /// caller's stdout/stderr pipes open, attempting `CREATE_BREAKAWAY_FROM_JOB` when permitted.
 pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> io::Result<()> {
@@ -46,6 +50,18 @@ pub fn spawn_detached_with_env(
     args: &[&str],
     env: Option<&BTreeMap<String, String>>,
 ) -> io::Result<()> {
+    spawn_detached_with_env_in_job(exe, args, env, None, None).map(|_| ())
+}
+
+/// Like [`spawn_detached_with_env`], optionally assigning the detached child to `job` while
+/// suspended and invoking `on_job` before resuming the child thread. Returns the spawned PID.
+pub fn spawn_detached_with_env_in_job(
+    exe: &Path,
+    args: &[&str],
+    env: Option<&BTreeMap<String, String>>,
+    job: Option<&Arc<JobGuard>>,
+    on_job: Option<JobHook<'_>>,
+) -> io::Result<u32> {
     let env_block = env.map(|e| build_unicode_env_block(Some(e)));
     let env_ptr = env_block
         .as_ref()
@@ -76,7 +92,8 @@ pub fn spawn_detached_with_env(
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
 
-        let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | env_flag;
+        let suspend_flag = if job.is_some() { CREATE_SUSPENDED } else { 0 };
+        let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | env_flag | suspend_flag;
         let ok = CreateProcessW(
             wide_exe.as_ptr(),
             wide_cmd.as_mut_ptr(),
@@ -110,9 +127,22 @@ pub fn spawn_detached_with_env(
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+        if let Some(j) = job {
+            if let Err(err) = j.assign_raw_handle(pi.hProcess) {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return Err(err);
+            }
+            if let Some(hook) = on_job {
+                hook(j);
+            }
+            ResumeThread(pi.hThread);
+        }
+        let pid = pi.dwProcessId;
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        Ok(())
+        Ok(pid)
     }
 }
 
@@ -756,6 +786,20 @@ pub fn spawn_piped_in_job(
     pipe_stdin: bool,
     pipe_stderr: bool,
 ) -> io::Result<SpawnedProcess> {
+    spawn_piped_in_job_with_hook(program, args, cwd, env, pipe_stdin, pipe_stderr, None)
+}
+
+/// Like [`spawn_piped_in_job`], invoking `on_job` after the child is assigned to its `JobGuard`
+/// and before its main thread is resumed.
+pub fn spawn_piped_in_job_with_hook(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    pipe_stdin: bool,
+    pipe_stderr: bool,
+    on_job: Option<JobHook<'_>>,
+) -> io::Result<SpawnedProcess> {
     let job = Arc::new(JobGuard::new()?);
     let resolved = resolve_program(program, cwd, env);
     let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
@@ -941,6 +985,10 @@ pub fn spawn_piped_in_job(
             return Err(err);
         }
 
+        if let Some(hook) = on_job {
+            hook(&job);
+        }
+
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
 
@@ -975,7 +1023,24 @@ pub fn run_command_with_cancel(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<ExecResult> {
-    let spawned = spawn_piped_in_job(program, args, cwd, env, stdin_data.is_some(), true)?;
+    run_command_with_cancel_and_hook(program, args, cwd, env, stdin_data, timeout, cancel, None)
+}
+
+/// Like [`run_command_with_cancel`], invoking `on_job` after the child is assigned to its
+/// `JobGuard` and before its main thread is resumed.
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_with_cancel_and_hook(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    on_job: Option<JobHook<'_>>,
+) -> io::Result<ExecResult> {
+    let spawned =
+        spawn_piped_in_job_with_hook(program, args, cwd, env, stdin_data.is_some(), true, on_job)?;
     Ok(finish_process(spawned, stdin_data, timeout, cancel))
 }
 

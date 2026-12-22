@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,11 +29,15 @@ use axish_core::ipc::{
 };
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
+use axish_win32::job::JobGuard;
 use axish_win32::pipe::{
-    connect_pipe_client, create_pipe_server, try_connect_pipe_once, verify_pipe_client_identity,
-    wait_for_client,
+    connect_pipe_client, create_pipe_server, is_pid_descendant_of_any, try_connect_pipe_once,
+    verify_pipe_client_identity, wait_for_client,
 };
-use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
+use axish_win32::runner::{
+    resolve_real_binary, run_command_with_cancel_and_hook, spawn_detached_no_inherit, JobHook,
+    ProcessHandle,
+};
 use jobs::JobRegistry;
 pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
 use shell::{CancelFlag, BLOCKED_EXIT_CODE};
@@ -62,6 +66,16 @@ pub struct DaemonCore {
     /// different connections), so it inserts a raised flag that the command then picks up.
     inflight: Mutex<HashMap<String, (CancelFlag, Instant)>>,
     jobs: JobRegistry,
+    /// Connected `axish --mcp` PIDs kept open via `ProcessHandle` so Windows cannot reuse the PID
+    /// while tracked; pruned once the process exits.
+    mcp_pids: Mutex<HashMap<u32, ProcessHandle>>,
+    /// Active synchronous MCP command Job Objects (`ExecShell`, `ExecPython`, `ExecRg`).
+    /// Stored as `Weak` so dropping the command's `JobGuard` immediately terminates the tree and
+    /// expires the entry.
+    mcp_active_jobs: Arc<Mutex<Vec<Weak<JobGuard>>>>,
+    /// Tracking-only Job Objects (no `KILL_ON_JOB_CLOSE`) for MCP-started background jobs,
+    /// retained until all processes in the job exit (including `persist=true` jobs).
+    mcp_tracking_jobs: Mutex<Vec<Arc<JobGuard>>>,
 }
 
 /// Binaries probed at daemon startup for live diagnostics.
@@ -137,6 +151,9 @@ impl DaemonCore {
             shutdown: AtomicBool::new(false),
             inflight: Mutex::new(HashMap::new()),
             jobs: JobRegistry::new(),
+            mcp_pids: Mutex::new(HashMap::new()),
+            mcp_active_jobs: Arc::new(Mutex::new(Vec::new())),
+            mcp_tracking_jobs: Mutex::new(Vec::new()),
         }
     }
 
@@ -224,6 +241,124 @@ impl DaemonCore {
 
     fn is_closed(&self) -> bool {
         self.active_requests.lock().unwrap().is_none()
+    }
+
+    fn record_mcp_pid(&self, pid: u32) {
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let mut pids = self.mcp_pids.lock().unwrap();
+        pids.retain(|_, handle| !handle.wait_ms(0));
+        if pids.contains_key(&pid) {
+            return;
+        }
+        if let Some(handle) = ProcessHandle::open_for_wait(pid) {
+            pids.insert(pid, handle);
+        }
+    }
+
+    fn mcp_job_hook(&self, caller: CallerInterface) -> Option<shell::JobHookHandle> {
+        if caller != CallerInterface::Mcp {
+            return None;
+        }
+        let active = Arc::clone(&self.mcp_active_jobs);
+        Some(Arc::new(move |job: &Arc<JobGuard>| {
+            let mut guard = active.lock().unwrap();
+            guard.retain(|w| w.strong_count() > 0);
+            guard.push(Arc::downgrade(job));
+        }))
+    }
+
+    fn register_mcp_tracking_job(&self, job: &Arc<JobGuard>) {
+        let mut guard = self.mcp_tracking_jobs.lock().unwrap();
+        guard.retain(|j| !matches!(j.active_process_count(), Ok(0)));
+        guard.push(Arc::clone(job));
+    }
+
+    /// Classifies the effective [`CallerInterface`] of a named-pipe client using OS Job Object
+    /// membership and process ancestry rather than trusting `claimed_caller` alone.
+    ///
+    /// Fails closed to [`CallerInterface::Mcp`] if OS inspection fails on a config mutation.
+    pub(crate) fn classify_caller(
+        &self,
+        client_pid: u32,
+        claimed_caller: CallerInterface,
+        req: &DaemonRequest,
+    ) -> CallerInterface {
+        if claimed_caller == CallerInterface::Mcp {
+            self.record_mcp_pid(client_pid);
+            match req {
+                DaemonRequest::ExecShell {
+                    owner_pid: Some(opid),
+                    ..
+                }
+                | DaemonRequest::JobStart {
+                    owner_pid: Some(opid),
+                    ..
+                } => self.record_mcp_pid(*opid),
+                _ => {}
+            }
+            return CallerInterface::Mcp;
+        }
+
+        let mut inspection_failed = false;
+
+        let active_jobs: Vec<Arc<JobGuard>> = {
+            let mut guard = self.mcp_active_jobs.lock().unwrap();
+            let mut live = Vec::with_capacity(guard.len());
+            guard.retain(|w| match w.upgrade() {
+                Some(arc) => {
+                    live.push(arc);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for job in &active_jobs {
+            match job.contains_pid(client_pid) {
+                Ok(true) => return CallerInterface::Mcp,
+                Ok(false) => {}
+                Err(_) => inspection_failed = true,
+            }
+        }
+
+        let tracking_jobs: Vec<Arc<JobGuard>> = {
+            let mut guard = self.mcp_tracking_jobs.lock().unwrap();
+            guard.retain(|j| !matches!(j.active_process_count(), Ok(0)));
+            guard.clone()
+        };
+        for job in &tracking_jobs {
+            match job.contains_pid(client_pid) {
+                Ok(true) => return CallerInterface::Mcp,
+                Ok(false) => {}
+                Err(_) => inspection_failed = true,
+            }
+        }
+
+        let mcp_pids: Vec<u32> = {
+            let mut guard = self.mcp_pids.lock().unwrap();
+            guard.retain(|_, handle| !handle.wait_ms(0));
+            guard.keys().copied().collect()
+        };
+        if !mcp_pids.is_empty() {
+            match is_pid_descendant_of_any(client_pid, &mcp_pids) {
+                Ok(true) => return CallerInterface::Mcp,
+                Ok(false) => {}
+                Err(_) => inspection_failed = true,
+            }
+        }
+
+        if inspection_failed
+            && matches!(
+                req,
+                DaemonRequest::SetConfig { .. } | DaemonRequest::ResetConfig
+            )
+        {
+            return CallerInterface::Mcp;
+        }
+
+        CallerInterface::Cli
     }
 
     pub fn handle_envelope(&self, env: IpcEnvelope) -> DaemonResponse {
@@ -369,7 +504,7 @@ impl DaemonCore {
                         .clone(),
                     None => Arc::new(AtomicBool::new(false)),
                 };
-                let out = shell::eval_posix_command(
+                let out = shell::eval_posix_command_for(
                     &command,
                     &cwd_path,
                     env,
@@ -377,6 +512,8 @@ impl DaemonCore {
                     self.pypool.as_ref(),
                     Some(cancel),
                     &cfg,
+                    caller,
+                    self.mcp_job_hook(caller),
                 );
                 if let Some(ref key) = request_key {
                     self.inflight.lock().unwrap().remove(key);
@@ -479,13 +616,17 @@ impl DaemonCore {
                         caller,
                     ),
                     BuiltinOutcome::Fallback => {
-                        match run_command(
+                        let hook_handle = self.mcp_job_hook(caller);
+                        let job_hook = hook_handle.as_deref().map(|f| f as JobHook<'_>);
+                        match run_command_with_cancel_and_hook(
                             "rg",
                             &args,
                             Some(&cwd_path),
                             None,
                             None,
                             Duration::from_secs(120),
+                            None,
+                            job_hook,
                         ) {
                             Ok(r) => self.finalize_response(
                                 r.exit_code,
@@ -537,17 +678,20 @@ impl DaemonCore {
                     timeout_ms
                 };
                 let timeout = Duration::from_millis(effective_timeout_ms.max(1));
+                let hook_handle = self.mcp_job_hook(caller);
+                let job_hook = hook_handle.as_deref().map(|f| f as JobHook<'_>);
                 if let Some(ref pool) = self.pypool {
                     if let Some(job_spec) =
                         parse_python_fastpath("python", &args, stdin_data.is_some())
                     {
-                        if let Some(res) = pool.try_execute(
+                        if let Some(res) = pool.try_execute_with_job_hook(
                             &job_spec,
                             &cwd_path,
                             &env,
                             stdin_data.as_deref(),
                             timeout,
                             None,
+                            job_hook,
                         ) {
                             return self.finalize_response(
                                 res.exit_code,
@@ -563,13 +707,15 @@ impl DaemonCore {
                     }
                 }
 
-                match run_command(
+                match run_command_with_cancel_and_hook(
                     "python",
                     &args,
                     Some(&cwd_path),
                     Some(&env),
                     stdin_data.as_deref(),
                     timeout,
+                    None,
+                    job_hook,
                 ) {
                     Ok(r) => self.finalize_response(
                         r.exit_code,
@@ -613,15 +759,38 @@ impl DaemonCore {
         if let Err(msg) = cfg.check_allowed_directory(Path::new(cwd)) {
             return blocked_daemon_response(msg, &self.build_id);
         }
-        if let Some(matched) = cfg.find_blocked_in_command_line(command) {
+        if let Some(matched) = cfg.find_blocked_in_command_line_for(command, caller) {
             return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
         }
         let plan = shell::plan_background(command, Path::new(cwd), env);
         if let Err(msg) = cfg.check_allowed_directory(&plan.cwd) {
             return blocked_daemon_response(msg, &self.build_id);
         }
-        if let Some(matched) = cfg.find_blocked_in_invocation(&plan.program, &plan.args) {
+        if let Some(matched) = cfg.find_blocked_in_invocation_for(&plan.program, &plan.args, caller)
+        {
             return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
+        }
+        if caller == CallerInterface::Mcp {
+            let tracking_job = match JobGuard::new_tracking() {
+                Ok(j) => Arc::new(j),
+                Err(e) => {
+                    return DaemonResponse::error_msg(
+                        "job",
+                        format!("[AXI: job_error] create MCP tracking job: {e}\n"),
+                    );
+                }
+            };
+            let register = |job: &Arc<JobGuard>| self.register_mcp_tracking_job(job);
+            return job_response(self.jobs.start_with_tracking_job(
+                command,
+                &plan,
+                wait_for,
+                Duration::from_millis(wait_ms),
+                owner_pid,
+                interactive,
+                caller,
+                Some((&tracking_job, &register)),
+            ));
         }
         job_response(self.jobs.start(
             command,
@@ -755,12 +924,36 @@ pub fn run_daemon_server_with_build_id(
     ready_tx: Option<std::sync::mpsc::Sender<()>>,
 ) -> io::Result<()> {
     let first_pipe = create_pipe_server(pipe, true)?;
-    let mut spare_pipe = create_pipe_server(pipe, false)?;
+    let spare_pipe = create_pipe_server(pipe, false)?;
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
     let core = Arc::new(DaemonCore::with_build_id(build_id));
+    run_daemon_server_with_pipes(pipe, idle_timeout, core, first_pipe, spare_pipe)
+}
 
+#[cfg(test)]
+fn run_daemon_server_with_core(
+    pipe: &str,
+    idle_timeout: Duration,
+    core: Arc<DaemonCore>,
+    ready_tx: Option<std::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
+    let first_pipe = create_pipe_server(pipe, true)?;
+    let spare_pipe = create_pipe_server(pipe, false)?;
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(());
+    }
+    run_daemon_server_with_pipes(pipe, idle_timeout, core, first_pipe, spare_pipe)
+}
+
+fn run_daemon_server_with_pipes(
+    pipe: &str,
+    idle_timeout: Duration,
+    core: Arc<DaemonCore>,
+    first_pipe: File,
+    mut spare_pipe: File,
+) -> io::Result<()> {
     {
         let core = core.clone();
         let pipe_wake = pipe.to_string();
@@ -804,14 +997,15 @@ pub fn run_daemon_server_with_build_id(
         let pipe_wake = pipe.to_string();
         thread::spawn(move || {
             let mut reader = connected;
-            if verify_pipe_client_identity(&reader).is_err() {
+            let Ok(client_pid) = verify_pipe_client_identity(&reader) else {
                 return;
-            }
-            while let Ok(env) = read_frame::<_, IpcEnvelope>(&mut reader) {
+            };
+            while let Ok(mut env) = read_frame::<_, IpcEnvelope>(&mut reader) {
                 // Hanging up without `REQUEST_STARTED` tells the client to go to another daemon.
                 if !core_ref.begin_request() {
                     break;
                 }
+                env.caller = core_ref.classify_caller(client_pid, env.caller, &env.request);
                 let answered = reader.write_all(&[REQUEST_STARTED]).is_ok()
                     && write_frame(&mut reader, &core_ref.handle_envelope(env)).is_ok();
                 if core_ref.end_request() {
@@ -961,6 +1155,7 @@ pub fn current_cwd_string() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axish_win32::runner::run_command;
 
     #[test]
     fn named_pipe_handles_8_concurrent_requests() {
@@ -1341,5 +1536,186 @@ mod tests {
         let err = create_pipe_server(&test_pipe, true)
             .expect_err("duplicate first instance must fail with access denied");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn mcp_exec_blocks_axish_config_mutations_when_security_edits_disabled() {
+        let dir = std::env::temp_dir().join(format!("axish-mcp-cfg-blk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let core = DaemonCore::with_config_and_log_dir(
+            BUILD_ID.to_string(),
+            cfg_path.clone(),
+            dir.join("logs"),
+        );
+
+        for cmd in [
+            "axish config set allow_mcp_security_edits true",
+            "axish config reset",
+            r#"pwsh -NoProfile -Command "axish config set blocked_commands []""#,
+            r#"cmd /c "axish config reset""#,
+        ] {
+            let resp = core.handle_for(
+                DaemonRequest::ExecShell {
+                    command: cmd.to_string(),
+                    cwd: current_cwd_string(),
+                    env: current_env_map(),
+                    timeout_ms: 5000,
+                    raw_output: true,
+                    request_key: None,
+                    owner_pid: None,
+                },
+                CallerInterface::Mcp,
+            );
+            assert_eq!(resp.exit_code, BLOCKED_EXIT_CODE, "cmd={cmd}");
+            assert_eq!(resp.route, "blocked", "cmd={cmd}");
+            assert!(
+                resp.stderr.contains("[AXI: blocked_command]"),
+                "cmd={cmd} stderr={}",
+                resp.stderr
+            );
+        }
+
+        // Background job start from MCP also blocks `axish config set` / `reset`.
+        let job_resp = core.handle_for(
+            DaemonRequest::JobStart {
+                command: "axish config set allow_mcp_security_edits true".to_string(),
+                cwd: current_cwd_string(),
+                env: BTreeMap::new(),
+                wait_for: None,
+                wait_ms: 100,
+                owner_pid: None,
+                interactive: false,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(job_resp.exit_code, BLOCKED_EXIT_CODE);
+        assert_eq!(job_resp.route, "blocked");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipe_client_in_mcp_job_object_is_forced_to_mcp_caller_while_direct_cli_succeeds() {
+        let dir = std::env::temp_dir().join(format!("axish-pipe-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let core = Arc::new(DaemonCore::with_config_and_log_dir(
+            BUILD_ID.to_string(),
+            cfg_path.clone(),
+            dir.join("logs"),
+        ));
+
+        let test_pipe = format!(r"\\.\pipe\axishd-auth-test-{}", std::process::id());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pipe_srv = test_pipe.clone();
+        let core_srv = Arc::clone(&core);
+        let srv_handle = thread::spawn(move || {
+            let _ =
+                run_daemon_server_with_core(&pipe_srv, Duration::from_secs(30), core_srv, Some(tx));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("server ready");
+
+        // 1. Direct local CLI `SetConfig` on a security key succeeds over the named pipe.
+        {
+            let mut conn = connect_pipe_client(&test_pipe, 2000).expect("cli client connected");
+            let resp = send_rpc_on_conn(
+                &mut conn,
+                BUILD_ID,
+                &DaemonRequest::SetConfig {
+                    key: "blocked_commands".to_string(),
+                    value: serde_json::json!(["diskpart", "format"]),
+                },
+            )
+            .expect("cli set_config rpc");
+            assert_eq!(
+                resp.exit_code, 0,
+                "direct CLI set_config failed: {}",
+                resp.stderr
+            );
+            assert_eq!(
+                RuntimeConfig::load(&cfg_path).blocked_commands,
+                vec!["diskpart".to_string(), "format".to_string()]
+            );
+        }
+
+        // 2. A child process inside a registered MCP Job Object is classified as MCP even when
+        //    claiming `CallerInterface::Cli`.
+        let mcp_job = Arc::new(JobGuard::new().expect("create mcp job"));
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        mcp_job.assign(&child).expect("assign child to mcp job");
+        core.mcp_active_jobs
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&mcp_job));
+
+        let set_security_req = DaemonRequest::SetConfig {
+            key: "allow_mcp_security_edits".to_string(),
+            value: serde_json::json!(true),
+        };
+        assert_eq!(
+            core.classify_caller(child.id(), CallerInterface::Cli, &set_security_req),
+            CallerInterface::Mcp
+        );
+        assert_eq!(
+            core.classify_caller(
+                child.id(),
+                CallerInterface::Cli,
+                &DaemonRequest::ResetConfig
+            ),
+            CallerInterface::Mcp
+        );
+        drop(mcp_job);
+        let _ = child.wait();
+
+        // 3. End-to-end named pipe check: register a tracking Job Object containing the current
+        //    process and confirm a spoofed `CallerInterface::Cli` request is forced to `Mcp`.
+        let tracking_job = Arc::new(JobGuard::new_tracking().expect("create tracking job"));
+        tracking_job
+            .assign_current_process()
+            .expect("assign current process to tracking job");
+        core.register_mcp_tracking_job(&tracking_job);
+
+        {
+            let mut conn = connect_pipe_client(&test_pipe, 2000).expect("spoofed client connected");
+            let deny_set = send_rpc_on_conn(&mut conn, BUILD_ID, &set_security_req)
+                .expect("spoofed set_config rpc");
+            assert_ne!(
+                deny_set.exit_code, 0,
+                "spoofed CLI set_config must be denied"
+            );
+            assert!(
+                deny_set.stderr.contains("[AXI: permission_denied]"),
+                "{}",
+                deny_set.stderr
+            );
+
+            let deny_reset = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::ResetConfig)
+                .expect("spoofed reset_config rpc");
+            assert_ne!(
+                deny_reset.exit_code, 0,
+                "spoofed CLI reset_config must be denied"
+            );
+            assert!(
+                deny_reset.stderr.contains("[AXI: permission_denied]"),
+                "{}",
+                deny_reset.stderr
+            );
+        }
+
+        core.mcp_tracking_jobs.lock().unwrap().clear();
+        drop(tracking_job);
+
+        let mut shutdown_conn = connect_pipe_client(&test_pipe, 1000).unwrap();
+        let _ = send_rpc_on_conn(&mut shutdown_conn, BUILD_ID, &DaemonRequest::Shutdown).unwrap();
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

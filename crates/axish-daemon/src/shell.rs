@@ -11,9 +11,13 @@ use crate::gitbash;
 use crate::heredoc;
 use axish_builtins::{command_name, msys_to_windows, text, try_run_builtin, BuiltinOutcome};
 use axish_core::config::{format_blocked_command_error, RuntimeConfig};
+use axish_core::ipc::CallerInterface;
 use axish_pypool::{parse_python_fastpath, PythonPool};
+use axish_win32::job::JobGuard;
 use axish_win32::lock::describe_file_locks;
-use axish_win32::runner::{resolve_program, run_command_with_cancel, CANCELLED_EXIT_CODE};
+use axish_win32::runner::{
+    resolve_program, run_command_with_cancel_and_hook, JobHook, CANCELLED_EXIT_CODE,
+};
 use deno_task_shell::parser::{
     self, BooleanListOperator, Command, CommandInner, EnvVar, IoFile, PipeSequenceOperator,
     Pipeline, PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
@@ -33,6 +37,9 @@ pub struct ShellExecOutput {
 /// Shared flag a caller raises to stop a running command line and kill its process trees.
 pub type CancelFlag = Arc<AtomicBool>;
 
+/// Shared hook invoked with each child's `JobGuard` right before execution starts.
+pub type JobHookHandle = Arc<dyn Fn(&Arc<JobGuard>) + Send + Sync>;
+
 /// Non-zero exit code returned when a command or working directory is blocked by safety config.
 pub const BLOCKED_EXIT_CODE: i32 = 126;
 
@@ -48,6 +55,8 @@ struct ShellEnv {
     cancel: Option<CancelFlag>,
     pypool: Option<PythonPool>,
     config: RuntimeConfig,
+    caller: CallerInterface,
+    on_job: Option<JobHookHandle>,
     routes: Vec<String>,
     fallback_used: bool,
     timed_out: bool,
@@ -87,6 +96,8 @@ impl ShellEnv {
             cancel: None,
             pypool: None,
             config: RuntimeConfig::default(),
+            caller: CallerInterface::Cli,
+            on_job: None,
             routes: Vec::new(),
             fallback_used: false,
             timed_out: false,
@@ -189,12 +200,39 @@ pub fn eval_posix_command(
     cancel: Option<CancelFlag>,
     config: &RuntimeConfig,
 ) -> ShellExecOutput {
+    eval_posix_command_for(
+        command,
+        cwd,
+        vars,
+        timeout,
+        pypool,
+        cancel,
+        config,
+        CallerInterface::Cli,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_posix_command_for(
+    command: &str,
+    cwd: &Path,
+    vars: BTreeMap<String, String>,
+    timeout: Duration,
+    pypool: Option<&PythonPool>,
+    cancel: Option<CancelFlag>,
+    config: &RuntimeConfig,
+    caller: CallerInterface,
+    on_job: Option<JobHookHandle>,
+) -> ShellExecOutput {
     if let Err(msg) = config.check_allowed_directory(cwd) {
         return blocked_shell_output(msg);
     }
-    if let Some(matched) = config.find_blocked_in_command_line(command) {
+    if let Some(matched) = config.find_blocked_in_command_line_for(command, caller) {
         return blocked_shell_output(format_blocked_command_error(&matched));
     }
+
+    let job_hook = on_job.as_deref().map(|f| f as JobHook<'_>);
 
     // `cd` leaves the allowed directories unchecked inside bash, so a restricted daemon delegates
     // only what it cannot evaluate at all.
@@ -213,7 +251,15 @@ pub fn eval_posix_command(
         Err(_) => !gitbash::looks_like_powershell(command),
     };
     if let Some(root) = bash.then(gitbash::git_root).flatten() {
-        return run_git_bash(&root, command, cwd, &vars, timeout, cancel.as_deref());
+        return run_git_bash(
+            &root,
+            command,
+            cwd,
+            &vars,
+            timeout,
+            cancel.as_deref(),
+            job_hook,
+        );
     }
 
     let list = match parsed {
@@ -229,6 +275,8 @@ pub fn eval_posix_command(
                 cancel.as_deref(),
                 Some(parse_error),
                 config,
+                caller,
+                job_hook,
             );
         }
     };
@@ -241,6 +289,8 @@ pub fn eval_posix_command(
             cancel.as_deref(),
             None,
             config,
+            caller,
+            job_hook,
         );
     }
 
@@ -249,6 +299,8 @@ pub fn eval_posix_command(
         cancel,
         pypool: pypool.cloned(),
         config: config.clone(),
+        caller,
+        on_job,
         ..ShellEnv::new(cwd, vars, timeout)
     };
 
@@ -283,9 +335,10 @@ fn run_git_bash(
     vars: &BTreeMap<String, String>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
+    on_job: Option<JobHook<'_>>,
 ) -> ShellExecOutput {
     let call = gitbash::bash_call(root, command, vars);
-    let run = run_command_with_cancel(
+    let run = run_command_with_cancel_and_hook(
         &call.program,
         &call.args,
         Some(cwd),
@@ -293,6 +346,7 @@ fn run_git_bash(
         call.stdin.as_deref(),
         timeout,
         cancel,
+        on_job,
     );
     match run {
         Ok(res) => ShellExecOutput {
@@ -314,6 +368,7 @@ fn run_git_bash(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pwsh_fallback(
     command: &str,
     cwd: &Path,
@@ -322,11 +377,13 @@ fn run_pwsh_fallback(
     cancel: Option<&AtomicBool>,
     parse_error: Option<String>,
     config: &RuntimeConfig,
+    caller: CallerInterface,
+    on_job: Option<JobHook<'_>>,
 ) -> ShellExecOutput {
     if let Err(msg) = config.check_allowed_directory(cwd) {
         return blocked_shell_output(msg);
     }
-    if let Some(matched) = config.find_blocked_in_command_line(command) {
+    if let Some(matched) = config.find_blocked_in_command_line_for(command, caller) {
         return blocked_shell_output(format_blocked_command_error(&matched));
     }
 
@@ -359,7 +416,16 @@ fn run_pwsh_fallback(
     .into_iter()
     .map(str::to_string)
     .collect();
-    match run_command_with_cancel(program, &args, Some(cwd), Some(vars), None, timeout, cancel) {
+    match run_command_with_cancel_and_hook(
+        program,
+        &args,
+        Some(cwd),
+        Some(vars),
+        None,
+        timeout,
+        cancel,
+        on_job,
+    ) {
         Ok(res) => {
             let mut stderr = res.stderr;
             if res.exit_code != 0 {
@@ -773,7 +839,10 @@ fn run_words(
     let Some((cmd, args)) = words.split_first() else {
         return (0, Vec::new(), Vec::new());
     };
-    if let Some(matched) = ctx.config.find_blocked_in_invocation(cmd, args) {
+    if let Some(matched) = ctx
+        .config
+        .find_blocked_in_invocation_for(cmd, args, ctx.caller)
+    {
         ctx.blocked = true;
         ctx.routes.push("blocked".to_string());
         return (
@@ -916,9 +985,16 @@ fn run_words(
                     let Some(budget) = ctx.budget() else {
                         return (ctx.stop_code(), Vec::new(), Vec::new());
                     };
-                    if let Some(res) =
-                        pool.try_execute(&job_spec, &ctx.cwd, env, stdin, budget, ctx.cancel_flag())
-                    {
+                    let job_hook = ctx.on_job.as_deref().map(|f| f as JobHook<'_>);
+                    if let Some(res) = pool.try_execute_with_job_hook(
+                        &job_spec,
+                        &ctx.cwd,
+                        env,
+                        stdin,
+                        budget,
+                        ctx.cancel_flag(),
+                        job_hook,
+                    ) {
                         ctx.routes.push("python-warm".to_string());
                         ctx.timed_out |= res.timed_out;
                         ctx.cancelled |= res.cancelled;
@@ -998,7 +1074,8 @@ fn run_external_with_job(
         Some(call) => (call.program.clone(), call.args.as_slice(), &call.env),
         None => (normalize_program_path(cmd), args, env),
     };
-    match run_command_with_cancel(
+    let job_hook = ctx.on_job.as_deref().map(|f| f as JobHook<'_>);
+    match run_command_with_cancel_and_hook(
         &program,
         args,
         Some(&ctx.cwd),
@@ -1006,6 +1083,7 @@ fn run_external_with_job(
         stdin,
         budget,
         ctx.cancel_flag(),
+        job_hook,
     ) {
         Ok(res) => {
             ctx.routes.push(if ctx.fallback_used {

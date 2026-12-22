@@ -6,9 +6,14 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 pub struct JobGuard {
@@ -46,8 +51,25 @@ impl JobGuard {
         }
     }
 
+    /// Creates a Job Object without `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, used only to track
+    /// membership of detached background job trees without terminating them if the daemon exits.
+    pub fn new_tracking() -> io::Result<Self> {
+        unsafe {
+            let handle = CreateJobObjectW(ptr::null(), ptr::null());
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { handle })
+        }
+    }
+
     pub fn assign(&self, child: &Child) -> io::Result<()> {
         unsafe { self.assign_raw_handle(child.as_raw_handle() as HANDLE) }
+    }
+
+    /// Assigns the current process to this Job Object.
+    pub fn assign_current_process(&self) -> io::Result<()> {
+        unsafe { self.assign_raw_handle(GetCurrentProcess()) }
     }
 
     /// Assigns an existing process handle (e.g. from `CreateProcessW(..., CREATE_SUSPENDED)`)
@@ -62,6 +84,42 @@ impl JobGuard {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Returns whether the process identified by `pid` belongs to this Job Object.
+    pub fn contains_pid(&self, pid: u32) -> io::Result<bool> {
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut in_job: i32 = 0;
+            let ok = IsProcessInJob(proc_handle, self.handle, &mut in_job);
+            let err = io::Error::last_os_error();
+            CloseHandle(proc_handle);
+            if ok == 0 {
+                return Err(err);
+            }
+            Ok(in_job != 0)
+        }
+    }
+
+    /// Returns the number of active processes currently associated with this Job Object.
+    pub fn active_process_count(&self) -> io::Result<u32> {
+        unsafe {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+            let ok = QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut _,
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                ptr::null_mut(),
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.ActiveProcesses)
+        }
     }
 
     pub fn terminate_tree(&self, exit_code: u32) -> io::Result<()> {

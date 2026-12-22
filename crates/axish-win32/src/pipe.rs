@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsStr};
 use std::fs::File;
 use std::io;
@@ -20,6 +21,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
@@ -215,8 +219,8 @@ fn is_client_identity_allowed(server: &ProcessIdentity, client: &ProcessIdentity
 }
 
 /// Verifies that the connected named pipe client process belongs to the same user SID
-/// and exact integrity level as the current daemon process.
-pub fn verify_pipe_client_identity(pipe: &File) -> io::Result<()> {
+/// and exact integrity level as the current daemon process, returning the client PID.
+pub fn verify_pipe_client_identity(pipe: &File) -> io::Result<u32> {
     let mut client_pid: u32 = 0;
     unsafe {
         if GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut client_pid) == 0 {
@@ -230,7 +234,7 @@ pub fn verify_pipe_client_identity(pipe: &File) -> io::Result<()> {
         }
     }
     if client_pid == std::process::id() {
-        return Ok(());
+        return Ok(client_pid);
     }
 
     let server_id = ProcessIdentity::current().map_err(|e| {
@@ -258,7 +262,56 @@ pub fn verify_pipe_client_identity(pipe: &File) -> io::Result<()> {
             ),
         ));
     }
-    Ok(())
+    Ok(client_pid)
+}
+
+/// Returns whether `pid` equals or descends from any PID in `ancestors` by walking the current
+/// Windows process table snapshot.
+pub fn is_pid_descendant_of_any(pid: u32, ancestors: &[u32]) -> io::Result<bool> {
+    if ancestors.is_empty() {
+        return Ok(false);
+    }
+    if ancestors.contains(&pid) {
+        return Ok(true);
+    }
+
+    let mut parent_by_pid: HashMap<u32, u32> = HashMap::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = OwnedHandle(snapshot);
+
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        loop {
+            parent_by_pid.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            if Process32NextW(snapshot, &mut entry) == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut cur = pid;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    for _ in 0..64 {
+        let Some(&ppid) = parent_by_pid.get(&cur) else {
+            break;
+        };
+        if ppid == 0 || !visited.insert(ppid) {
+            break;
+        }
+        if ancestors.contains(&ppid) {
+            return Ok(true);
+        }
+        cur = ppid;
+    }
+    Ok(false)
 }
 
 /// Verifies that the named pipe server process belongs to the same user SID and at least
@@ -582,7 +635,9 @@ mod tests {
         });
 
         wait_for_client(&server).expect("server accepted client");
-        verify_pipe_client_identity(&server).expect("same-user same-IL client accepted");
+        let client_pid =
+            verify_pipe_client_identity(&server).expect("same-user same-IL client accepted");
+        assert_eq!(client_pid, std::process::id());
         let mut probe = [0u8; 1];
         server
             .read_exact(&mut probe)

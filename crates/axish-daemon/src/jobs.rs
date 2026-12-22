@@ -30,10 +30,13 @@ use axish_core::axi::{clean_output, default_data_dir};
 use axish_core::ipc::{
     job_input_pipe_name, read_frame, write_frame, CallerInterface, JobInputAck, JobInputFrame,
 };
+use axish_win32::job::JobGuard;
 use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
 };
-use axish_win32::runner::{spawn_detached_with_env, spawn_piped_in_job, ProcessHandle};
+use axish_win32::runner::{
+    spawn_detached_with_env_in_job, spawn_piped_in_job, JobHook, ProcessHandle,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::shell::BackgroundPlan;
@@ -468,6 +471,32 @@ impl JobRegistry {
         interactive: bool,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        self.start_with_tracking_job(
+            command,
+            plan,
+            wait_for,
+            wait,
+            owner_pid,
+            interactive,
+            caller,
+            None,
+        )
+    }
+
+    /// Like [`Self::start`], optionally assigning the detached supervisor to a daemon-owned
+    /// tracking `JobGuard` and invoking `on_job` before resuming the supervisor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_tracking_job(
+        &self,
+        command: &str,
+        plan: &BackgroundPlan,
+        wait_for: Option<&str>,
+        wait: Duration,
+        owner_pid: Option<u32>,
+        interactive: bool,
+        caller: CallerInterface,
+        tracking_job: Option<(&Arc<JobGuard>, JobHook<'_>)>,
+    ) -> Result<String, String> {
         let matcher = wait_for
             .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
             .transpose()?;
@@ -482,6 +511,10 @@ impl JobRegistry {
             cwd: plan.cwd.clone(),
             interactive,
         };
+        let (job, on_job) = match tracking_job {
+            Some((j, hook)) => (Some(j), Some(hook)),
+            None => (None, None),
+        };
         let spawn = fs::write(
             file(&self.dir, &id, "spec.json"),
             serde_json::to_vec(&spec).map_err(|e| e.to_string())?,
@@ -490,8 +523,15 @@ impl JobRegistry {
         .and_then(|()| {
             let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
             let dir = self.dir.to_string_lossy().into_owned();
-            spawn_detached_with_env(&exe, &["--job-host", &dir, &id], Some(&plan.env))
-                .map_err(|e| format!("spawn job supervisor: {e}"))
+            spawn_detached_with_env_in_job(
+                &exe,
+                &["--job-host", &dir, &id],
+                Some(&plan.env),
+                job,
+                on_job,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("spawn job supervisor: {e}"))
         });
         if let Err(e) = spawn {
             let _ = fs::remove_file(file(&self.dir, &id, "spec.json"));
