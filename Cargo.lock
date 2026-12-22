@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "axish-builtins"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axish-win32",
  "grep-matcher",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "axish-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axish-builtins",
  "axish-core",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "axish-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axish-win32",
  "serde",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "axish-daemon"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axish-builtins",
  "axish-core",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "axish-pypool"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axish-core",
  "axish-win32",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "axish-win32"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "windows-sys",
 ]
