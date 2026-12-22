@@ -20,7 +20,7 @@ const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"]
 const DEFAULT_READY_WAIT_MS: u64 = 30_000;
 
 const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell for agents. \
-Use `exec` for commands (POSIX-lite or PowerShell) and `search` for code search. \
+Use `exec` for commands (bash or PowerShell) and `search` for code search. \
 Independent calls run in parallel. Long output is truncated with a run_id: read more with \
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
@@ -240,7 +240,7 @@ fn tool_definitions() -> Value {
         {
             "name": "exec",
             "title": "Run shell command",
-            "description": "Run a command on Windows. Accepts POSIX-lite (&&, ||, |, redirects, $VAR, cd, export) or PowerShell (cmdlets, loops run via real pwsh). In-process rg and coreutils, warm Python pool, whole process tree killed on timeout or cancel. Output is ANSI-stripped and truncated with a run_id for read_log. Non-zero exit codes are reported as [AXI: exit N]. Set background=true for dev servers and watchers (or end the command with &).",
+            "description": "Run a command on Windows. Accepts bash (loops, heredocs and GNU tools run in Git Bash when Git is installed) or PowerShell (cmdlets run in real pwsh). In-process rg and coreutils, warm Python pool, whole process tree killed on timeout or cancel. Output is ANSI-stripped and truncated with a run_id for read_log. Non-zero exit codes are reported as [AXI: exit N]. Set background=true for dev servers and watchers (or end the command with &).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

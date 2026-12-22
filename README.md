@@ -65,7 +65,8 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
     │     ├─ coreutils      -> In-memory fs/text builtins          │
     │     ├─ python / py    -> Warm one-shot worker pool (os.dup)  │
     │     ├─ pwsh cmdlets   -> Fast translation or real pwsh       │
-    │     ├─ non-POSIX text -> Whole command delegated to pwsh     │
+    │     ├─ bash syntax    -> Whole command runs in Git Bash      │
+    │     ├─ PowerShell     -> Whole command runs in real pwsh     │
     │     └─ external bins  -> CreateProcess + Win32 Job Object    │
     │  3. AXI Output Layer (ANSI strip, \r collapse, spill logs)   │
     └──────────────────────────────────────────────────────────────┘
@@ -270,6 +271,8 @@ axish hook uninstall
 Versions up to 0.3 could install a `PreToolUse` hook that rewrote simple `Bash` calls to `axish -c`. Claude Code 2.1.333 and later runs read-only commands inside its own process on Windows, so the hook made them slower. `axish install` removes it and keeps every other setting.
 
 ### Git Bash habits
+
+Git Bash (from Git for Windows) runs every line that the evaluator cannot run exactly like bash: loops, `if`, heredocs, `[[ ]]`, `$((..))`, `${..}`, `a & b`, and the GNU tools without a builtin (`grep`, `sed`, `awk`, `find`, `sort`, ...). PowerShell runs only PowerShell. When `allowed_directories` is set, a line that the evaluator can parse stays in-process, because bash does not check that list.
 
 The evaluator handles the Git Bash habits that agents write: `$?`, `2>/dev/null` (also in the pwsh fallback), MSYS drive paths (`/c/Users` → `C:/Users`), and unquoted globs (`*.md`, `src/?.rs`, `[ab].txt`, with bash order and no-match behavior). `cd` and `pwd` print plain paths, without the `\\?\` prefix.
 

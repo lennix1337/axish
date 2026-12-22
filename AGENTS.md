@@ -40,6 +40,7 @@
    - Non-interactive execution by default (`stdin = NUL` when no pipeline input exists).
 
 6. **Transparent fallback over partial emulation**
+   - Never send bash text to PowerShell: it can answer with wrong output and exit code 0. `gitbash.rs` decides; a new construct or tool that the evaluator gets wrong goes in its tables with a case in `bash_syntax_and_gnu_tools_give_the_same_result_as_git_bash`.
    - Builtins (`rg`, coreutils, `pwsh`, `python`) are optimistic fast-paths. Any unsupported flag or edge case must delegate transparently to the real binary rather than failing or silently altering semantics.
 
 7. **Safe Windows binary upgrades**
