@@ -26,7 +26,7 @@ use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse,
 use axish_core::stats::TelemetryStats;
 use axish_daemon::{
     current_cwd_string, current_env_map, run_daemon_server, send_or_autostart, send_rpc_on_conn,
-    shell, shutdown_pipe_daemon,
+    shell, shutdown_pipe_daemon, RpcError,
 };
 use axish_win32::pipe::try_connect_pipe_once;
 use axish_win32::runner::run_command;
@@ -120,6 +120,19 @@ fn main() -> ExitCode {
     }
 }
 
+/// Runs `req` in the daemon. `None` means that it never started, so the caller may run it
+/// in-process; a command that may have started is reported and never repeated.
+fn run_in_daemon(req: &DaemonRequest) -> Option<ExitCode> {
+    match send_or_autostart(req) {
+        Ok(resp) => Some(emit_daemon_response(resp)),
+        Err(RpcError::NotStarted(_)) => None,
+        Err(e @ RpcError::MaybeStarted(_)) => {
+            eprintln!("[AXI: daemon_error] {e}");
+            Some(ExitCode::from(1))
+        }
+    }
+}
+
 fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool) -> ExitCode {
     let env_timeout_ms = env::var("AXISH_TIMEOUT_MS")
         .ok()
@@ -139,8 +152,8 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             // CLI jobs (`axish -c "cmd &"`) behave like `nohup`: no owning session.
             owner_pid: None,
         };
-        if let Ok(resp) = send_or_autostart(&req) {
-            return emit_daemon_response(resp);
+        if let Some(code) = run_in_daemon(&req) {
+            return code;
         }
     }
 
@@ -264,8 +277,8 @@ fn dispatch_python_shim(args: &[String]) -> ExitCode {
         raw_output: true,
     };
 
-    if let Ok(resp) = send_or_autostart(&req) {
-        return emit_daemon_response(resp);
+    if let Some(code) = run_in_daemon(&req) {
+        return code;
     }
 
     match run_command(
@@ -455,7 +468,9 @@ fn stop_daemon_if_running() -> Result<bool, String> {
     if try_connect_pipe_once(&pipe, 50).is_err() {
         return Ok(false);
     }
-    shutdown_pipe_daemon(&pipe);
+    if !shutdown_pipe_daemon(&pipe) {
+        return Err("commands are still running; axishd exits when they finish".to_string());
+    }
     std::thread::sleep(Duration::from_millis(40));
     Ok(true)
 }
@@ -535,7 +550,7 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("axishd stop failed: {e}");
+                eprintln!("axishd not stopped yet: {e}");
                 ExitCode::from(1)
             }
         },
@@ -547,10 +562,10 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
     match cmd {
         ConfigCmd::Get { key } => {
             let snapshot = try_connect_pipe_once(&pipe_name(), 50)
-                .and_then(|mut conn| {
-                    send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig)
-                })
                 .ok()
+                .and_then(|mut conn| {
+                    send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig).ok()
+                })
                 .filter(|resp| resp.exit_code == 0)
                 .and_then(|resp| serde_json::from_str::<ConfigSnapshot>(&resp.stdout).ok());
             let (cfg, load_error) = match snapshot {
@@ -594,9 +609,7 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
                     value: parsed.clone(),
                 };
                 if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &req) {
-                    if resp.route != "version-mismatch" {
-                        return emit_daemon_response(resp);
-                    }
+                    return emit_daemon_response(resp);
                 }
             }
             let mut cfg = match RuntimeConfig::try_load(&path) {
@@ -621,9 +634,7 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
             if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
                 if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::ResetConfig)
                 {
-                    if resp.route != "version-mismatch" {
-                        return emit_daemon_response(resp);
-                    }
+                    return emit_daemon_response(resp);
                 }
             }
             let fresh = RuntimeConfig::default();
