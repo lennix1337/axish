@@ -614,6 +614,21 @@ fn cmd_touch(args: &[String], cwd: &Path) -> BuiltinOutcome {
     handled(code, Vec::new(), err)
 }
 
+/// Why GNU rm never removes this target. An empty variable makes `rm -rf "$DIR"` mean the current
+/// folder and `rm -rf $DIR/` mean the root of the drive.
+fn rm_refusal(raw: &str, path: &Path) -> Option<&'static str> {
+    let last = raw.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next();
+    if raw.is_empty() {
+        Some("cannot remove '': No such file or directory")
+    } else if path.parent().is_none() {
+        Some("refusing to remove the root of a drive")
+    } else if matches!(last, Some("." | "..")) {
+        Some("refusing to remove '.' or '..'")
+    } else {
+        None
+    }
+}
+
 fn cmd_rm(args: &[String], cwd: &Path) -> BuiltinOutcome {
     let mut recursive = false;
     let mut force = false;
@@ -638,6 +653,11 @@ fn cmd_rm(args: &[String], cwd: &Path) -> BuiltinOutcome {
     let mut code = 0;
     for t in targets {
         let p = resolve_path(cwd, &t);
+        if let Some(reason) = rm_refusal(&t, &p) {
+            code = 1;
+            err.extend_from_slice(format!("rm: {reason}\n").as_bytes());
+            continue;
+        }
         if !p.exists() {
             if !force {
                 code = 1;
@@ -803,5 +823,30 @@ mod tests {
             err_str.contains(&format!("PID {}", std::process::id())),
             "expected locking PID in stderr, got: {err_str}"
         );
+    }
+
+    #[test]
+    fn rm_refuses_the_drive_root_and_the_current_folder() {
+        let cwd = Path::new(r"C:\work\repo");
+        for raw in [
+            "", "/", "\\", "/c", "/c/", "C:/", "D:\\", "C:", ".", "./", "..", "sub/..", "../",
+        ] {
+            assert!(
+                rm_refusal(raw, &resolve_path(cwd, raw)).is_some(),
+                "{raw:?}"
+            );
+        }
+        for raw in [
+            "a",
+            "./a",
+            "/tmp/a",
+            "/c/work/a",
+            "a/",
+            ".git",
+            "..a",
+            "C:/x",
+        ] {
+            assert_eq!(rm_refusal(raw, &resolve_path(cwd, raw)), None, "{raw:?}");
+        }
     }
 }
