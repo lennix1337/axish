@@ -99,7 +99,16 @@ fn main() -> ExitCode {
         CliAction::Hook(cmd) => hook::handle_hook_cmd(cmd),
         CliAction::Daemon(cmd) => handle_daemon_cmd(cmd),
         CliAction::Config(cmd) => handle_config_cmd(cmd),
-        CliAction::Shell(shell_inv) => {
+        CliAction::Shell(mut shell_inv) => {
+            if shell_inv.command == "-" {
+                shell_inv.command = match read_script_from_stdin() {
+                    Ok(script) => script,
+                    Err(e) => {
+                        eprintln!("[AXI: stdin_error] {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+            }
             if shell_inv.is_powershell {
                 if let Some(translated) = translate_trivial_pwsh(&shell_inv.command) {
                     return execute_via_daemon_or_local(
@@ -118,6 +127,28 @@ fn main() -> ExitCode {
             )
         }
     }
+}
+
+/// The script of `-c -` and `-Command -`. It never passes through a caller's quoting, so
+/// `ssh pc axish -c - <<'EOF'` runs exactly what was written.
+fn read_script_from_stdin() -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, IsTerminal};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "'-' reads the script from stdin; pipe one in",
+        ));
+    }
+    let text = std::io::read_to_string(stdin)?.replace("\r\n", "\n");
+    let script = text.trim_start_matches('\u{feff}');
+    if script.trim().is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "the script on stdin is empty",
+        ));
+    }
+    Ok(script.to_string())
 }
 
 /// Runs `req` in the daemon. `None` means that it never started, so the caller may run it
@@ -196,7 +227,7 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
         "-NoProfile".to_string(),
         "-NonInteractive".to_string(),
         "-Command".to_string(),
-        cmd_line.to_string(),
+        shell::pwsh_script(cmd_line),
     ];
     match run_command(
         "pwsh",
