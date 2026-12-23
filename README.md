@@ -253,6 +253,12 @@ From a terminal: `axish job list`, `axish job output <id> [tail]`, `axish job ki
 # Run a bash or PowerShell command through the resident daemon
 axish -c "rg -n 'pattern' src && python -c 'print(1 + 1)'"
 
+# Read the script from stdin: no quoting, also from another machine. In a Linux shell:
+#   ssh pc axish -c - <<'EOF'
+#   cd C:/projects/app && for f in *.log; do tail -n 5 "$f"; done
+#   EOF
+Get-Content script.sh -Raw | axish -c -
+
 # Inspect truncated spill logs
 axish log <run_id> --lines 61..180
 
