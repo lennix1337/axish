@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -120,6 +120,8 @@ fn cmd_which(args: &[String], cwd: &Path, env: &BTreeMap<String, String>) -> Bui
     handled(code, out, err)
 }
 
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+
 type NamedInputs = Vec<(String, Vec<u8>)>;
 
 fn read_inputs(files: &[String], cwd: &Path, stdin: &[u8], cmd: &str) -> (NamedInputs, String) {
@@ -136,6 +138,53 @@ fn read_inputs(files: &[String], cwd: &Path, stdin: &[u8], cmd: &str) -> (NamedI
         let p = resolve_path(cwd, f);
         match fs::read(&p) {
             Ok(bytes) => items.push((f.clone(), bytes)),
+            Err(e) => errs.push_str(&err_with_lock_hint(cmd, &p, &e)),
+        }
+    }
+    (items, errs)
+}
+
+enum InputSource<'a> {
+    Stdin(&'a [u8]),
+    File { file: fs::File, path: PathBuf },
+}
+
+struct OpenedInput<'a> {
+    name: String,
+    source: InputSource<'a>,
+}
+
+fn open_inputs<'a>(
+    files: &[String],
+    cwd: &Path,
+    stdin: &'a [u8],
+    cmd: &str,
+) -> (Vec<OpenedInput<'a>>, String) {
+    if files.is_empty() || (files.len() == 1 && files[0] == "-") {
+        return (
+            vec![OpenedInput {
+                name: "-".to_string(),
+                source: InputSource::Stdin(stdin),
+            }],
+            String::new(),
+        );
+    }
+    let mut items = Vec::new();
+    let mut errs = String::new();
+    for f in files {
+        if f == "-" {
+            items.push(OpenedInput {
+                name: "-".to_string(),
+                source: InputSource::Stdin(stdin),
+            });
+            continue;
+        }
+        let p = resolve_path(cwd, f);
+        match fs::File::open(&p) {
+            Ok(file) => items.push(OpenedInput {
+                name: f.clone(),
+                source: InputSource::File { file, path: p },
+            }),
             Err(e) => errs.push_str(&err_with_lock_hint(cmd, &p, &e)),
         }
     }
@@ -202,48 +251,403 @@ fn parse_count_flag(args: &[String], default_n: usize) -> Option<(usize, Vec<Str
     Some((n, files))
 }
 
+fn head_slice(bytes: &[u8], n: usize, out: &mut Vec<u8>) {
+    if n == 0 || bytes.is_empty() {
+        return;
+    }
+    let mut lines_left = n;
+    let mut take = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            lines_left -= 1;
+            if lines_left == 0 {
+                take = i + 1;
+                break;
+            }
+        }
+    }
+    out.extend_from_slice(&bytes[..take]);
+}
+
+fn head_reader<R: Read>(
+    reader: R,
+    n: usize,
+    out: &mut Vec<u8>,
+    buf_size: usize,
+) -> std::io::Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let mut reader = BufReader::with_capacity(buf_size, reader);
+    let mut lines_left = n;
+    while lines_left > 0 {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let mut take = chunk.len();
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'\n' {
+                lines_left -= 1;
+                if lines_left == 0 {
+                    take = i + 1;
+                    break;
+                }
+            }
+        }
+        out.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+    }
+    Ok(())
+}
+
 fn cmd_head(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     let Some((n, files)) = parse_count_flag(args, 10) else {
         return BuiltinOutcome::Fallback;
     };
-    let (items, errs) = read_inputs(&files, cwd, stdin, "head");
+    let (items, mut errs) = open_inputs(&files, cwd, stdin, "head");
     let multi = items.len() > 1;
     let mut out = Vec::new();
-    for (idx, (name, bytes)) in items.iter().enumerate() {
+    for (idx, item) in items.into_iter().enumerate() {
         if multi {
             if idx > 0 {
                 out.push(b'\n');
             }
-            let _ = writeln!(out, "==> {name} <==");
+            let _ = writeln!(out, "==> {} <==", item.name);
         }
-        for line in bytes.split_inclusive(|&b| b == b'\n').take(n) {
-            out.extend_from_slice(line);
+        match item.source {
+            InputSource::Stdin(bytes) => head_slice(bytes, n, &mut out),
+            InputSource::File { file, path } => {
+                if let Err(e) = head_reader(file, n, &mut out, STREAM_BUF_SIZE) {
+                    errs.push_str(&err_with_lock_hint("head", &path, &e));
+                }
+            }
         }
     }
     handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
+}
+
+fn tail_slice(bytes: &[u8], n: usize, out: &mut Vec<u8>) {
+    if n == 0 || bytes.is_empty() {
+        return;
+    }
+    let scan_end = if bytes.last() == Some(&b'\n') {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    let mut found = 0usize;
+    let mut start = 0usize;
+    for i in (0..scan_end).rev() {
+        if bytes[i] == b'\n' {
+            found += 1;
+            if found == n {
+                start = i + 1;
+                break;
+            }
+        }
+    }
+    out.extend_from_slice(&bytes[start..]);
+}
+
+fn tail_non_seekable<R: Read>(
+    mut reader: R,
+    n: usize,
+    out: &mut Vec<u8>,
+    buf_size: usize,
+) -> std::io::Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let mut ring: VecDeque<Vec<u8>> = VecDeque::with_capacity(n.min(1024));
+    let mut current = Vec::new();
+    let mut buf = vec![0u8; buf_size];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        for part in buf[..read].split_inclusive(|&b| b == b'\n') {
+            current.extend_from_slice(part);
+            if part.last() == Some(&b'\n') {
+                if ring.len() == n {
+                    ring.pop_front();
+                }
+                ring.push_back(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !current.is_empty() {
+        if ring.len() == n {
+            ring.pop_front();
+        }
+        ring.push_back(current);
+    }
+    for line in ring {
+        out.extend_from_slice(&line);
+    }
+    Ok(())
+}
+
+fn tail_file(
+    file: &mut fs::File,
+    n: usize,
+    out: &mut Vec<u8>,
+    chunk_size: usize,
+) -> std::io::Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let Ok(file_len) = file.seek(SeekFrom::End(0)) else {
+        return tail_non_seekable(file, n, out, chunk_size);
+    };
+    if file_len == 0 {
+        return Ok(());
+    }
+
+    let mut buf = vec![0u8; chunk_size];
+    let mut pos = file_len;
+    let mut found = 0usize;
+    let mut start = 0u64;
+    let mut is_last_chunk = true;
+
+    'scan: while pos > 0 {
+        let to_read = pos.min(chunk_size as u64) as usize;
+        pos -= to_read as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..to_read])?;
+
+        let scan_end = if is_last_chunk && buf[to_read - 1] == b'\n' {
+            to_read - 1
+        } else {
+            to_read
+        };
+        is_last_chunk = false;
+
+        for i in (0..scan_end).rev() {
+            if buf[i] == b'\n' {
+                found += 1;
+                if found == n {
+                    start = pos + i as u64 + 1;
+                    break 'scan;
+                }
+            }
+        }
+    }
+
+    file.seek(SeekFrom::Start(start))?;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read]);
+    }
+    Ok(())
 }
 
 fn cmd_tail(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     let Some((n, files)) = parse_count_flag(args, 10) else {
         return BuiltinOutcome::Fallback;
     };
-    let (items, errs) = read_inputs(&files, cwd, stdin, "tail");
+    let (items, mut errs) = open_inputs(&files, cwd, stdin, "tail");
     let multi = items.len() > 1;
     let mut out = Vec::new();
-    for (idx, (name, bytes)) in items.iter().enumerate() {
+    for (idx, item) in items.into_iter().enumerate() {
         if multi {
             if idx > 0 {
                 out.push(b'\n');
             }
-            let _ = writeln!(out, "==> {name} <==");
+            let _ = writeln!(out, "==> {} <==", item.name);
         }
-        let lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
-        let skip = lines.len().saturating_sub(n);
-        for line in &lines[skip..] {
-            out.extend_from_slice(line);
+        match item.source {
+            InputSource::Stdin(bytes) => tail_slice(bytes, n, &mut out),
+            InputSource::File { mut file, path } => {
+                if let Err(e) = tail_file(&mut file, n, &mut out, STREAM_BUF_SIZE) {
+                    errs.push_str(&err_with_lock_hint("tail", &path, &e));
+                }
+            }
         }
     }
     handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
+}
+
+#[derive(Default)]
+struct WordCounter {
+    words: usize,
+    in_word: bool,
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl WordCounter {
+    fn feed(&mut self, mut chunk: &[u8]) {
+        while self.pending_len > 0 && !chunk.is_empty() {
+            let orig_pending = self.pending_len;
+            let take = (4 - orig_pending).min(chunk.len());
+            let mut tmp = [0u8; 4];
+            tmp[..orig_pending].copy_from_slice(&self.pending[..orig_pending]);
+            tmp[orig_pending..orig_pending + take].copy_from_slice(&chunk[..take]);
+            let combined_len = orig_pending + take;
+
+            match std::str::from_utf8(&tmp[..combined_len]) {
+                Ok(valid) => {
+                    self.process_str(valid);
+                    self.pending_len = 0;
+                    chunk = &chunk[take..];
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&tmp[..valid_up_to]).unwrap();
+                        self.process_str(valid);
+                        self.pending_len = 0;
+                        chunk = &chunk[valid_up_to - orig_pending..];
+                    } else if let Some(err_len) = err.error_len() {
+                        self.push_non_whitespace();
+                        if err_len >= orig_pending {
+                            self.pending_len = 0;
+                            chunk = &chunk[err_len - orig_pending..];
+                        } else {
+                            self.pending.copy_within(err_len..orig_pending, 0);
+                            self.pending_len = orig_pending - err_len;
+                        }
+                    } else {
+                        self.pending[..combined_len].copy_from_slice(&tmp[..combined_len]);
+                        self.pending_len = combined_len;
+                        chunk = &chunk[take..];
+                    }
+                }
+            }
+        }
+
+        while !chunk.is_empty() {
+            match std::str::from_utf8(chunk) {
+                Ok(valid) => {
+                    self.process_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&chunk[..valid_up_to]).unwrap();
+                        self.process_str(valid);
+                    }
+                    chunk = &chunk[valid_up_to..];
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            self.push_non_whitespace();
+                            chunk = &chunk[invalid_len..];
+                        }
+                        None => {
+                            self.pending[..chunk.len()].copy_from_slice(chunk);
+                            self.pending_len = chunk.len();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_non_whitespace(&mut self) {
+        if !self.in_word {
+            self.words += 1;
+            self.in_word = true;
+        }
+    }
+
+    fn process_str(&mut self, s: &str) {
+        if s.is_ascii() {
+            for &b in s.as_bytes() {
+                if matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') {
+                    self.in_word = false;
+                } else if !self.in_word {
+                    self.words += 1;
+                    self.in_word = true;
+                }
+            }
+        } else {
+            for ch in s.chars() {
+                if ch.is_whitespace() {
+                    self.in_word = false;
+                } else if !self.in_word {
+                    self.words += 1;
+                    self.in_word = true;
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> usize {
+        if self.pending_len > 0 {
+            self.push_non_whitespace();
+        }
+        self.words
+    }
+}
+
+fn wc_slice(bytes: &[u8], flags: WcFlags) -> (usize, usize, usize) {
+    let l = if flags.lines {
+        bytes.iter().filter(|&&b| b == b'\n').count()
+    } else {
+        0
+    };
+    let w = if flags.words {
+        let mut counter = WordCounter::default();
+        counter.feed(bytes);
+        counter.finish()
+    } else {
+        0
+    };
+    let c = if flags.bytes { bytes.len() } else { 0 };
+    (l, w, c)
+}
+
+fn wc_reader<R: Read>(
+    mut reader: R,
+    flags: WcFlags,
+    buf_size: usize,
+) -> std::io::Result<(usize, usize, usize)> {
+    let mut buf = vec![0u8; buf_size];
+    let mut lines = 0usize;
+    let mut bytes = 0usize;
+    let mut words = WordCounter::default();
+
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buf[..read];
+        if flags.lines {
+            lines += chunk.iter().filter(|&&b| b == b'\n').count();
+        }
+        if flags.words {
+            words.feed(chunk);
+        }
+        if flags.bytes {
+            bytes += read;
+        }
+    }
+
+    let word_count = if flags.words { words.finish() } else { 0 };
+    Ok((lines, word_count, bytes))
+}
+
+fn wc_file(
+    file: &mut fs::File,
+    flags: WcFlags,
+    buf_size: usize,
+) -> std::io::Result<(usize, usize, usize)> {
+    if flags.bytes && !flags.lines && !flags.words {
+        let meta = file.metadata()?;
+        if meta.is_file() {
+            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+            return Ok((0, 0, len));
+        }
+    }
+    wc_reader(file, flags, buf_size)
 }
 
 fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
@@ -271,7 +675,7 @@ fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
         show_c = true;
     }
 
-    let (items, errs) = read_inputs(&files, cwd, stdin, "wc");
+    let (items, mut errs) = open_inputs(&files, cwd, stdin, "wc");
 
     let flags = WcFlags {
         lines: show_l,
@@ -280,21 +684,31 @@ fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     };
     let mut out = Vec::new();
     let (mut tot_l, mut tot_w, mut tot_c) = (0usize, 0usize, 0usize);
-    for (name, bytes) in &items {
-        let l = bytes.iter().filter(|&&b| b == b'\n').count();
-        let w = String::from_utf8_lossy(bytes).split_whitespace().count();
-        let c = bytes.len();
-        tot_l += l;
-        tot_w += w;
-        tot_c += c;
+    let items_len = items.len();
+    for item in items {
+        let counts = match item.source {
+            InputSource::Stdin(bytes) => wc_slice(bytes, flags),
+            InputSource::File { mut file, path } => {
+                match wc_file(&mut file, flags, STREAM_BUF_SIZE) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errs.push_str(&err_with_lock_hint("wc", &path, &e));
+                        continue;
+                    }
+                }
+            }
+        };
+        tot_l += counts.0;
+        tot_w += counts.1;
+        tot_c += counts.2;
         format_wc_line(
             &mut out,
             flags,
-            (l, w, c),
-            if name == "-" && items.len() == 1 {
+            counts,
+            if item.name == "-" && items_len == 1 {
                 None
             } else {
-                Some(name.as_str())
+                Some(item.name.as_str())
             },
         );
     }
@@ -853,5 +1267,399 @@ mod tests {
         ] {
             assert_eq!(rm_refusal(raw, &resolve_path(cwd, raw)), None, "{raw:?}");
         }
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("axish-fstest-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_handled(cmd: &str, args: &[&str], cwd: &Path, stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        let arg_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        match run_fs_builtin(cmd, &arg_vec, cwd, &BTreeMap::new(), stdin) {
+            BuiltinOutcome::Handled {
+                exit_code,
+                stdout,
+                stderr,
+                ..
+            } => (exit_code, stdout, stderr),
+            BuiltinOutcome::Fallback => panic!("expected {cmd} {args:?} to be handled"),
+        }
+    }
+
+    #[test]
+    fn head_tail_wc_edge_cases_on_files_and_stdin() {
+        let dir = temp_test_dir("edge-cases");
+        let empty = dir.join("empty.txt");
+        let single_no_nl = dir.join("single_no_nl.txt");
+        let single_nl = dir.join("single_nl.txt");
+        let crlf = dir.join("crlf.txt");
+        let multi = dir.join("multi.txt");
+
+        fs::write(&empty, b"").unwrap();
+        fs::write(&single_no_nl, b"hello world").unwrap();
+        fs::write(&single_nl, b"hello world\n").unwrap();
+        fs::write(&crlf, b"one\r\ntwo\r\nthree\r\n").unwrap();
+        fs::write(&multi, b"l1\nl2\nl3\nl4\nl5").unwrap();
+
+        // Empty file
+        assert_eq!(
+            run_handled("head", &["empty.txt"], &dir, &[]),
+            (0, vec![], vec![])
+        );
+        assert_eq!(
+            run_handled("tail", &["empty.txt"], &dir, &[]),
+            (0, vec![], vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &["empty.txt"], &dir, &[]),
+            (0, b"0 0 0 empty.txt\n".to_vec(), vec![])
+        );
+
+        // Single line without trailing newline
+        assert_eq!(
+            run_handled("head", &["-n", "1", "single_no_nl.txt"], &dir, &[]),
+            (0, b"hello world".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("tail", &["-n", "1", "single_no_nl.txt"], &dir, &[]),
+            (0, b"hello world".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &["single_no_nl.txt"], &dir, &[]),
+            (0, b"0 2 11 single_no_nl.txt\n".to_vec(), vec![])
+        );
+
+        // Single line with trailing newline
+        assert_eq!(
+            run_handled("head", &["-n", "1", "single_nl.txt"], &dir, &[]),
+            (0, b"hello world\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("tail", &["-n", "1", "single_nl.txt"], &dir, &[]),
+            (0, b"hello world\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &["single_nl.txt"], &dir, &[]),
+            (0, b"1 2 12 single_nl.txt\n".to_vec(), vec![])
+        );
+
+        // CRLF preservation
+        assert_eq!(
+            run_handled("head", &["-n", "2", "crlf.txt"], &dir, &[]),
+            (0, b"one\r\ntwo\r\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("tail", &["-n", "2", "crlf.txt"], &dir, &[]),
+            (0, b"two\r\nthree\r\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &["crlf.txt"], &dir, &[]),
+            (0, b"3 3 17 crlf.txt\n".to_vec(), vec![])
+        );
+
+        // n == 0
+        assert_eq!(
+            run_handled("head", &["-n", "0", "multi.txt"], &dir, &[]),
+            (0, vec![], vec![])
+        );
+        assert_eq!(
+            run_handled("tail", &["-n", "0", "multi.txt"], &dir, &[]),
+            (0, vec![], vec![])
+        );
+        assert_eq!(
+            run_handled(
+                "head",
+                &["-n", "0", "single_nl.txt", "multi.txt"],
+                &dir,
+                &[]
+            ),
+            (
+                0,
+                b"==> single_nl.txt <==\n\n==> multi.txt <==\n".to_vec(),
+                vec![]
+            )
+        );
+        let (code, stdout, stderr) = run_handled("head", &["-n", "0", "missing.txt"], &dir, &[]);
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert!(!stderr.is_empty());
+
+        // n larger than file line count
+        assert_eq!(
+            run_handled("head", &["-n", "100", "multi.txt"], &dir, &[]),
+            (0, b"l1\nl2\nl3\nl4\nl5".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("tail", &["-n", "100", "multi.txt"], &dir, &[]),
+            (0, b"l1\nl2\nl3\nl4\nl5".to_vec(), vec![])
+        );
+
+        // stdin (implicit and explicit "-")
+        let stdin = b"alpha\nbeta\ngamma\n";
+        assert_eq!(
+            run_handled("head", &["-n", "2"], &dir, stdin),
+            (0, b"alpha\nbeta\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("head", &["-n", "2", "-"], &dir, stdin),
+            (0, b"alpha\nbeta\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("tail", &["-n", "2", "-"], &dir, stdin),
+            (0, b"beta\ngamma\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &["-"], &dir, stdin),
+            (0, b"3 3 17\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &[], &dir, stdin),
+            (0, b"3 3 17\n".to_vec(), vec![])
+        );
+
+        // wc individual flags and multi-file total
+        assert_eq!(
+            run_handled("wc", &["-c", "crlf.txt"], &dir, &[]),
+            (0, b"17 crlf.txt\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &["-l", "crlf.txt"], &dir, &[]),
+            (0, b"3 crlf.txt\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &["-w", "crlf.txt"], &dir, &[]),
+            (0, b"3 crlf.txt\n".to_vec(), vec![])
+        );
+        assert_eq!(
+            run_handled("wc", &["-lc", "single_nl.txt", "crlf.txt"], &dir, &[]),
+            (
+                0,
+                b"1 12 single_nl.txt\n3 17 crlf.txt\n4 29 total\n".to_vec(),
+                vec![]
+            )
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_tail_wc_multiple_files_with_missing_and_locked_file() {
+        let dir = temp_test_dir("multi-errors");
+        let ok1 = dir.join("ok1.txt");
+        let ok2 = dir.join("ok2.txt");
+        let locked = dir.join("locked.txt");
+
+        fs::write(&ok1, b"a1\na2\na3\n").unwrap();
+        fs::write(&ok2, b"b1\nb2\nb3\n").unwrap();
+
+        let _held = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+
+        let expected_pid = format!("PID {}", std::process::id());
+
+        let (code, stdout, stderr) = run_handled(
+            "head",
+            &["-n", "1", "ok1.txt", "missing.txt", "locked.txt", "ok2.txt"],
+            &dir,
+            &[],
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stdout, b"==> ok1.txt <==\na1\n\n==> ok2.txt <==\nb1\n");
+        let err_str = String::from_utf8_lossy(&stderr);
+        assert!(err_str.contains("missing.txt"), "got: {err_str}");
+        assert!(err_str.contains(&expected_pid), "got: {err_str}");
+
+        let (code, stdout, stderr) = run_handled(
+            "tail",
+            &["-n", "1", "ok1.txt", "missing.txt", "locked.txt", "ok2.txt"],
+            &dir,
+            &[],
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stdout, b"==> ok1.txt <==\na3\n\n==> ok2.txt <==\nb3\n");
+        let err_str = String::from_utf8_lossy(&stderr);
+        assert!(err_str.contains("missing.txt"), "got: {err_str}");
+        assert!(err_str.contains(&expected_pid), "got: {err_str}");
+
+        let (code, stdout, stderr) = run_handled(
+            "wc",
+            &["-l", "ok1.txt", "missing.txt", "locked.txt", "ok2.txt"],
+            &dir,
+            &[],
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stdout, b"3 ok1.txt\n3 ok2.txt\n6 total\n");
+        let err_str = String::from_utf8_lossy(&stderr);
+        assert!(err_str.contains("missing.txt"), "got: {err_str}");
+        assert!(err_str.contains(&expected_pid), "got: {err_str}");
+
+        drop(_held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_flags_still_fallback() {
+        let cwd = Path::new(".");
+        for (cmd, args) in [
+            ("tail", vec!["-n", "+3", "a.txt"]),
+            ("head", vec!["-c", "5", "a.txt"]),
+            ("wc", vec!["-m", "a.txt"]),
+        ] {
+            let arg_vec: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(
+                matches!(
+                    run_fs_builtin(cmd, &arg_vec, cwd, &BTreeMap::new(), &[]),
+                    BuiltinOutcome::Fallback
+                ),
+                "expected fallback for {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn word_counter_matches_utf8_lossy_across_chunk_boundaries() {
+        // Verify ASCII fast-path whitespace table matches char::is_whitespace for 0..=127.
+        for b in 0u8..=127 {
+            let fast = matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r');
+            assert_eq!(fast, (b as char).is_whitespace(), "byte 0x{b:02X}");
+        }
+
+        let cases: &[&[u8]] = &[
+            b"",
+            b"   \t\r\n\x0B\x0C  ",
+            // U+00A0 (NO-BREAK SPACE: C2 A0) and U+3000 (IDEOGRAPHIC SPACE: E3 80 80)
+            "alpha\u{00A0}beta\u{3000}gamma\u{2003}delta".as_bytes(),
+            "\u{00A0}\u{3000}lead\u{3000}trail\u{00A0}".as_bytes(),
+            // Invalid UTF-8 sequences: lone continuation, truncated 2/3/4-byte, overlong, between whitespace
+            b"\xFF",
+            b"a\xFFb",
+            b"a \xFF b",
+            b"\xC2\x20\xE3\x80\x20\xF0\x90\x80\x20end",
+            b"pre\xE3\x80\x80\xFF\xFE\xC2\xA0post\xF0\x90\x80",
+            b"\xE0\x80\x20\xF4\x90\x80\x80\xC2\xA0word\xE3\x80",
+        ];
+
+        for &data in cases {
+            let expected = String::from_utf8_lossy(data).split_whitespace().count();
+            for chunk_size in 1..=16 {
+                let mut counter = WordCounter::default();
+                for chunk in data.chunks(chunk_size) {
+                    counter.feed(chunk);
+                }
+                assert_eq!(
+                    counter.finish(),
+                    expected,
+                    "chunk_size={chunk_size} data={data:?}"
+                );
+            }
+        }
+
+        // Also test U+00A0 and U+3000 and invalid UTF-8 directly crossing the 64 KiB boundary.
+        let mut boundary_data = vec![b'a'; STREAM_BUF_SIZE - 1];
+        boundary_data.extend_from_slice("\u{00A0}b".as_bytes());
+        boundary_data.resize(2 * STREAM_BUF_SIZE - 2, b'c');
+        boundary_data.extend_from_slice("\u{3000}d".as_bytes());
+        boundary_data.resize(3 * STREAM_BUF_SIZE - 1, b' ');
+        boundary_data.extend_from_slice(&[0xF0, 0x90, 0x80, b' ', b'e']);
+
+        let expected = String::from_utf8_lossy(&boundary_data)
+            .split_whitespace()
+            .count();
+        let flags = WcFlags {
+            lines: true,
+            words: true,
+            bytes: true,
+        };
+        let (l, w, c) = wc_reader(boundary_data.as_slice(), flags, STREAM_BUF_SIZE).unwrap();
+        assert_eq!(l, 0);
+        assert_eq!(w, expected);
+        assert_eq!(c, boundary_data.len());
+    }
+
+    #[test]
+    fn tail_reverse_seek_and_ring_buffer_match_across_chunk_sizes() {
+        let dir = temp_test_dir("tail-chunks");
+        let path = dir.join("lines.txt");
+
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\n\n",
+            b"only_one",
+            b"only_one\n",
+            b"a\nb\nc\nd\ne",
+            b"a\nb\nc\nd\ne\n",
+            b"line1\r\nline2\r\nline3\r\nline4\r\n",
+        ];
+
+        for &data in cases {
+            fs::write(&path, data).unwrap();
+            let lines: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').collect();
+            for n in [0, 1, 2, 3, 5, 10] {
+                let skip = lines.len().saturating_sub(n);
+                let expected: Vec<u8> = lines[skip..].iter().copied().flatten().copied().collect();
+
+                let mut slice_out = Vec::new();
+                tail_slice(data, n, &mut slice_out);
+                assert_eq!(slice_out, expected, "tail_slice n={n} data={data:?}");
+
+                for chunk_size in [1, 2, 3, 7, 16, STREAM_BUF_SIZE] {
+                    let mut file = fs::File::open(&path).unwrap();
+                    let mut file_out = Vec::new();
+                    tail_file(&mut file, n, &mut file_out, chunk_size).unwrap();
+                    assert_eq!(
+                        file_out, expected,
+                        "tail_file n={n} chunk={chunk_size} data={data:?}"
+                    );
+
+                    let mut ring_out = Vec::new();
+                    tail_non_seekable(data, n, &mut ring_out, chunk_size).unwrap();
+                    assert_eq!(
+                        ring_out, expected,
+                        "tail_non_seekable n={n} chunk={chunk_size} data={data:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify multi-chunk (> 64 KiB) file streaming for head, tail, and wc.
+        let mut big = Vec::with_capacity(200_000);
+        for i in 0..5_000 {
+            let _ = writeln!(big, "row-{i:05} alpha beta gamma delta epsilon");
+        }
+        fs::write(&path, &big).unwrap();
+
+        let (code, head_out, err) = run_handled("head", &["-n", "3", "lines.txt"], &dir, &[]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+        assert_eq!(
+            head_out,
+            b"row-00000 alpha beta gamma delta epsilon\nrow-00001 alpha beta gamma delta epsilon\nrow-00002 alpha beta gamma delta epsilon\n"
+        );
+
+        let (code, tail_out, err) = run_handled("tail", &["-n", "2", "lines.txt"], &dir, &[]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+        assert_eq!(
+            tail_out,
+            b"row-04998 alpha beta gamma delta epsilon\nrow-04999 alpha beta gamma delta epsilon\n"
+        );
+
+        let expected_wc = format!("5000 30000 {} lines.txt\n", big.len());
+        let (code, wc_out, err) = run_handled("wc", &["lines.txt"], &dir, &[]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+        assert_eq!(String::from_utf8(wc_out).unwrap(), expected_wc);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
