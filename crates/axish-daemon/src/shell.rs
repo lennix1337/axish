@@ -314,6 +314,11 @@ fn run_git_bash(
     }
 }
 
+/// `command` for `pwsh -Command`. Redirected pwsh writes in the OEM code page, which breaks accents, unless told UTF-8.
+pub fn pwsh_script(command: &str) -> String {
+    format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}")
+}
+
 fn run_pwsh_fallback(
     command: &str,
     cwd: &Path,
@@ -345,10 +350,8 @@ fn run_pwsh_fallback(
         return not_run(parse_error.unwrap_or_else(|| "[AXI: pwsh not found]\n".into()));
     };
 
-    // Redirected pwsh writes in the OEM code page by default; force UTF-8 for the AXI layer.
     // Agents write bash redirections (`2>/dev/null`) out of habit; pwsh spells the sink `$null`.
-    let command = command.replace("/dev/null", "$null");
-    let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}");
+    let script = pwsh_script(&command.replace("/dev/null", "$null"));
     let args: Vec<String> = [
         "-NoLogo",
         "-NoProfile",
@@ -1275,7 +1278,7 @@ pub fn plan_background(
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}"),
+            &pwsh_script(command),
         ]
         .into_iter()
         .map(str::to_string)

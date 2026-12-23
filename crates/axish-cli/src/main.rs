@@ -227,7 +227,7 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
         "-NoProfile".to_string(),
         "-NonInteractive".to_string(),
         "-Command".to_string(),
-        cmd_line.to_string(),
+        shell::pwsh_script(cmd_line),
     ];
     match run_command(
         "pwsh",
