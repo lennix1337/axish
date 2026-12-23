@@ -482,7 +482,16 @@ impl RuntimeConfig {
         if self.blocked_commands.is_empty() {
             return None;
         }
-        self.scan_command_line(&without_heredoc_bodies(command), 0)
+        self.scan_command_line(&without_heredoc_bodies(command), None, 0)
+    }
+
+    /// Same as [`Self::find_blocked_in_command_line`], resolving relative script paths (such as
+    /// `pwsh -File script.ps1`) against the command's working directory `cwd`.
+    pub fn find_blocked_in_command_line_in(&self, command: &str, cwd: &Path) -> Option<String> {
+        if self.blocked_commands.is_empty() {
+            return None;
+        }
+        self.scan_command_line(&without_heredoc_bodies(command), Some(cwd), 0)
     }
 
     /// Checks a parsed simple command (`program` + `args`) after word expansion, including common
@@ -494,10 +503,27 @@ impl RuntimeConfig {
         if let Some(hit) = self.find_blocked_program(program) {
             return Some(hit);
         }
-        self.check_wrapper_args(program, args, 0)
+        self.check_wrapper_args(program, args, None, 0)
     }
 
-    fn scan_command_line(&self, command: &str, depth: usize) -> Option<String> {
+    /// Same as [`Self::find_blocked_in_invocation`], resolving relative script paths (such as
+    /// `pwsh -File script.ps1`) against the command's working directory `cwd`.
+    pub fn find_blocked_in_invocation_in(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+    ) -> Option<String> {
+        if self.blocked_commands.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.find_blocked_program(program) {
+            return Some(hit);
+        }
+        self.check_wrapper_args(program, args, Some(cwd), 0)
+    }
+
+    fn scan_command_line(&self, command: &str, cwd: Option<&Path>, depth: usize) -> Option<String> {
         if depth > 6 {
             return None;
         }
@@ -510,7 +536,7 @@ impl RuntimeConfig {
             // Also inspect any nested command substitutions inside tokens: $(...) or `...`
             for tok in &tokens {
                 for nested in extract_substitutions(tok) {
-                    if let Some(hit) = self.scan_command_line(&nested, depth + 1) {
+                    if let Some(hit) = self.scan_command_line(&nested, cwd, depth + 1) {
                         return Some(hit);
                     }
                 }
@@ -536,14 +562,20 @@ impl RuntimeConfig {
                 .iter()
                 .map(|t| strip_outer_quotes(t).to_string())
                 .collect();
-            if let Some(hit) = self.check_wrapper_args(cmd_tok, &rest, depth) {
+            if let Some(hit) = self.check_wrapper_args(cmd_tok, &rest, cwd, depth) {
                 return Some(hit);
             }
         }
         None
     }
 
-    fn check_wrapper_args(&self, program: &str, args: &[String], depth: usize) -> Option<String> {
+    fn check_wrapper_args(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        depth: usize,
+    ) -> Option<String> {
         if self.blocked_commands.is_empty() || depth > 6 {
             return None;
         }
@@ -558,7 +590,7 @@ impl RuntimeConfig {
                     {
                         let attached = strip_outer_quotes(&arg[2..]);
                         let tail = join_inline_and_rest(attached, &args[i + 1..]);
-                        return self.scan_command_line(&tail, depth + 1);
+                        return self.scan_command_line(&tail, cwd, depth + 1);
                     }
                 }
                 None
@@ -574,7 +606,7 @@ impl RuntimeConfig {
                     if is_pwsh_command_flag(&name) {
                         let first = inline_val.map(strip_outer_quotes).unwrap_or("");
                         let tail = join_inline_and_rest(first, &args[i + 1..]);
-                        return self.scan_command_line(&tail, depth + 1);
+                        return self.scan_command_line(&tail, cwd, depth + 1);
                     }
                     if is_pwsh_encoded_command_flag(&name) {
                         let raw_payload = inline_val
@@ -585,17 +617,15 @@ impl RuntimeConfig {
                         else {
                             return Some(format!("{stem} -EncodedCommand"));
                         };
-                        return self.scan_command_line(&decoded, depth + 1);
+                        return self.scan_command_line(&decoded, cwd, depth + 1);
                     }
                     if is_pwsh_file_flag(&name) {
                         let raw_path = inline_val
                             .filter(|v| !v.is_empty())
                             .or_else(|| args.get(i + 1).map(|s| s.as_str()))
                             .map(strip_outer_quotes);
-                        let Some(script) = raw_path.and_then(read_pwsh_script_file) else {
-                            return Some(format!("{stem} -File"));
-                        };
-                        return self.scan_command_line(&script, depth + 1);
+                        let script = raw_path.and_then(|p| read_pwsh_script_file(p, cwd))?;
+                        return self.scan_command_line(&script, cwd, depth + 1);
                     }
                 }
                 None
@@ -608,7 +638,7 @@ impl RuntimeConfig {
                     let low = arg.to_ascii_lowercase();
                     if let Some(val) = low.strip_prefix("--command=").map(|_| &arg[10..]) {
                         let cmd = strip_outer_quotes(val);
-                        return self.scan_command_line(cmd, depth + 1);
+                        return self.scan_command_line(cmd, cwd, depth + 1);
                     }
                     let is_cmd_flag = low == "-c"
                         || low == "--command"
@@ -617,10 +647,14 @@ impl RuntimeConfig {
                     if is_cmd_flag {
                         if stem == "axish" {
                             let tail = args[i + 1..].join(" ");
-                            return self.scan_command_line(&tail, depth + 1);
+                            return self.scan_command_line(&tail, cwd, depth + 1);
                         }
                         if let Some(next) = args.get(i + 1) {
-                            return self.scan_command_line(strip_outer_quotes(next), depth + 1);
+                            return self.scan_command_line(
+                                strip_outer_quotes(next),
+                                cwd,
+                                depth + 1,
+                            );
                         }
                         return None;
                     }
@@ -890,16 +924,23 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Reads a bounded regular PowerShell script file (UTF-8 or UTF-16 with BOM) for static scanning.
-fn read_pwsh_script_file(path: &str) -> Option<String> {
+/// Reads a bounded regular PowerShell script file (UTF-8, UTF-16 with BOM, or ANSI) for static
+/// scanning, resolving relative paths strictly against `cwd` (never the process working directory).
+fn read_pwsh_script_file(path: &str, cwd: Option<&Path>) -> Option<String> {
     if path.is_empty() || path == "-" {
         return None;
     }
-    let meta = fs::metadata(path).ok()?;
+    let candidate = Path::new(path);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd?.join(candidate)
+    };
+    let meta = fs::metadata(&resolved).ok()?;
     if !meta.is_file() || meta.len() > 1024 * 1024 {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    let bytes = fs::read(&resolved).ok()?;
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let (pairs, rem) = rest.as_chunks::<2>();
         if !rem.is_empty() {
@@ -916,7 +957,7 @@ fn read_pwsh_script_file(path: &str) -> Option<String> {
         let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_be_bytes(pair)).collect();
         return String::from_utf16(&units).ok();
     }
-    let text = String::from_utf8(bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
     Some(text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_string())
 }
 
@@ -1531,16 +1572,24 @@ mod tests {
         // Unpaired UTF-16 high surrogate 0xD800 (LE bytes [0x00, 0xD8] -> "ANg=")
         assert!(cfg.find_blocked_in_command_line("pwsh -ec ANg=").is_some());
 
-        // PowerShell -File: scans readable script files and fails closed on unreadable/missing
+        // PowerShell -File: scans readable script files resolved against command cwd without
+        // blocking normal relative invocations or not-yet-resolved paths
         let dir = std::env::temp_dir().join(format!("axish-ps1-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let safe_ps1 = dir.join("safe.ps1");
         let evil_ps1 = dir.join("evil.ps1");
+        let ansi_ps1 = dir.join("ansi.ps1");
         let missing_ps1 = dir.join("missing.ps1");
         fs::write(&safe_ps1, "Write-Output 'ok'\n").unwrap();
         fs::write(&evil_ps1, "reg query HKLM\n").unwrap();
+        fs::write(
+            &ansi_ps1,
+            b"# coment\xe1rio em Windows-1252\nWrite-Output 'ok'\n",
+        )
+        .unwrap();
 
+        // Absolute paths work with or without cwd
         assert_eq!(
             cfg.find_blocked_in_command_line(&format!(r#"pwsh -File "{}""#, safe_ps1.display())),
             None
@@ -1549,10 +1598,50 @@ mod tests {
             cfg.find_blocked_in_command_line(&format!(r#"pwsh -f:"{}""#, evil_ps1.display())),
             Some("reg".into())
         );
-        assert!(cfg
-            .find_blocked_in_command_line(&format!(r#"pwsh -File "{}""#, missing_ps1.display()))
-            .is_some());
-        assert!(cfg.find_blocked_in_command_line("pwsh -f").is_some());
+        // Relative paths resolve against the command's cwd
+        assert_eq!(
+            cfg.find_blocked_in_command_line_in("pwsh -File safe.ps1", &dir),
+            None
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line_in("pwsh -File ansi.ps1", &dir),
+            None
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line_in("pwsh -File evil.ps1", &dir),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_invocation_in("pwsh", &["-File".into(), "evil.ps1".into()], &dir),
+            Some("reg".into())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_invocation_in(
+                "pwsh",
+                &[
+                    "-File".into(),
+                    "safe.ps1".into(),
+                    "-Command".into(),
+                    "reg".into()
+                ],
+                &dir
+            ),
+            None
+        );
+        // Without cwd (or when the file does not exist at pre-scan time, e.g. after `cd`), do not
+        // falsely block normal invocations
+        assert_eq!(
+            cfg.find_blocked_in_command_line("pwsh -File script.ps1"),
+            None
+        );
+        assert_eq!(
+            cfg.find_blocked_in_command_line_in(
+                &format!(r#"pwsh -File "{}""#, missing_ps1.display()),
+                &dir
+            ),
+            None
+        );
+        assert_eq!(cfg.find_blocked_in_command_line("pwsh -f"), None);
         let _ = fs::remove_dir_all(&dir);
 
         // POSIX combined short flags and --command

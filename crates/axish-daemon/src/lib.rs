@@ -613,14 +613,16 @@ impl DaemonCore {
         if let Err(msg) = cfg.check_allowed_directory(Path::new(cwd)) {
             return blocked_daemon_response(msg, &self.build_id);
         }
-        if let Some(matched) = cfg.find_blocked_in_command_line(command) {
+        if let Some(matched) = cfg.find_blocked_in_command_line_in(command, Path::new(cwd)) {
             return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
         }
         let plan = shell::plan_background(command, Path::new(cwd), env);
         if let Err(msg) = cfg.check_allowed_directory(&plan.cwd) {
             return blocked_daemon_response(msg, &self.build_id);
         }
-        if let Some(matched) = cfg.find_blocked_in_invocation(&plan.program, &plan.args) {
+        if let Some(matched) =
+            cfg.find_blocked_in_invocation_in(&plan.program, &plan.args, &plan.cwd)
+        {
             return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
         }
         job_response(self.jobs.start(

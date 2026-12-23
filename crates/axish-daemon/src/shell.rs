@@ -192,7 +192,7 @@ pub fn eval_posix_command(
     if let Err(msg) = config.check_allowed_directory(cwd) {
         return blocked_shell_output(msg);
     }
-    if let Some(matched) = config.find_blocked_in_command_line(command) {
+    if let Some(matched) = config.find_blocked_in_command_line_in(command, cwd) {
         return blocked_shell_output(format_blocked_command_error(&matched));
     }
 
@@ -326,7 +326,7 @@ fn run_pwsh_fallback(
     if let Err(msg) = config.check_allowed_directory(cwd) {
         return blocked_shell_output(msg);
     }
-    if let Some(matched) = config.find_blocked_in_command_line(command) {
+    if let Some(matched) = config.find_blocked_in_command_line_in(command, cwd) {
         return blocked_shell_output(format_blocked_command_error(&matched));
     }
 
@@ -773,7 +773,10 @@ fn run_words(
     let Some((cmd, args)) = words.split_first() else {
         return (0, Vec::new(), Vec::new());
     };
-    if let Some(matched) = ctx.config.find_blocked_in_invocation(cmd, args) {
+    if let Some(matched) = ctx
+        .config
+        .find_blocked_in_invocation_in(cmd, args, &ctx.cwd)
+    {
         ctx.blocked = true;
         ctx.routes.push("blocked".to_string());
         return (
