@@ -1,7 +1,6 @@
-use std::ffi::{c_void, OsStr};
+use std::ffi::c_void;
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::ptr;
 
@@ -32,13 +31,6 @@ use windows_sys::Win32::System::Threading::{
 
 /// Client-side `CreateFileW` flags preventing the named pipe server from impersonating the client.
 const CLIENT_PIPE_OPEN_FLAGS: u32 = SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
 
 struct OwnedHandle(HANDLE);
 
@@ -311,8 +303,8 @@ pub fn verify_pipe_server_identity(pipe: &File) -> io::Result<()> {
 pub fn create_pipe_server(name: &str, first_instance: bool) -> io::Result<File> {
     let identity = ProcessIdentity::current()?;
     let sddl = build_pipe_sddl(&identity.user_sid, &identity.integrity_sid);
-    let wide_sddl = to_wide_null(&sddl);
-    let wide = to_wide_null(name);
+    let wide_sddl = crate::to_wide_null(sddl);
+    let wide = crate::to_wide_null(name);
     let mut open_mode = PIPE_ACCESS_DUPLEX;
     if first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
@@ -372,7 +364,7 @@ pub fn wait_for_client(pipe: &File) -> io::Result<()> {
 /// Attempts a single immediate connection (retrying only `ERROR_PIPE_BUSY`), returning
 /// `ERROR_FILE_NOT_FOUND` right away if no daemon pipe exists yet.
 pub fn try_connect_pipe_once(name: &str, busy_wait_ms: u32) -> io::Result<File> {
-    let wide = to_wide_null(name);
+    let wide = crate::to_wide_null(name);
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(busy_wait_ms as u64);
     unsafe {
@@ -408,7 +400,7 @@ pub fn try_connect_pipe_once(name: &str, busy_wait_ms: u32) -> io::Result<File> 
 }
 
 pub fn connect_pipe_client(name: &str, timeout_ms: u32) -> io::Result<File> {
-    let wide = to_wide_null(name);
+    let wide = crate::to_wide_null(name);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
     let mut backoff_ms: u64 = 1;
     unsafe {
@@ -524,7 +516,7 @@ mod tests {
     /// The full-access allow ACE for `sid` exactly as Windows prints it in a DACL, so the
     /// expectation survives alias substitution (a RID-500 user prints as `LA`, not `S-1-5-...-500`).
     fn expected_full_access_ace(sid: &str) -> String {
-        let wide = to_wide_null(&format!("D:(A;;FA;;;{sid})"));
+        let wide = crate::to_wide_null(format!("D:(A;;FA;;;{sid})"));
         unsafe {
             let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
             assert_ne!(
@@ -595,7 +587,7 @@ mod tests {
     }
 
     fn connect_with_default_impersonation(name: &str) -> io::Result<File> {
-        let wide = to_wide_null(name);
+        let wide = crate::to_wide_null(name);
         unsafe {
             let handle = CreateFileW(
                 wide.as_ptr(),
