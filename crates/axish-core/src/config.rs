@@ -19,6 +19,47 @@ pub const DEFAULT_TAIL_LINES: usize = 100;
 pub const DEFAULT_MAX_BYTES: usize = 16 * 1024;
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_IDLE_SECS: u64 = 30 * 60;
+pub const DEFAULT_SHELL: &str = "auto";
+
+/// Valid values for `default_shell` and per-call `shell` selection.
+pub const VALID_SHELLS: &[&str] = &["auto", "bash", "pwsh", "powershell", "cmd"];
+
+/// Supported execution shell modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellKind {
+    #[default]
+    Auto,
+    Bash,
+    Pwsh,
+    PowerShell,
+    Cmd,
+}
+
+impl ShellKind {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "bash" => Ok(Self::Bash),
+            "pwsh" => Ok(Self::Pwsh),
+            "powershell" => Ok(Self::PowerShell),
+            "cmd" => Ok(Self::Cmd),
+            _ => Err(ConfigError::Invalid(format!(
+                "invalid shell '{raw}'; expected one of: {}",
+                VALID_SHELLS.join(", ")
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bash => "bash",
+            Self::Pwsh => "pwsh",
+            Self::PowerShell => "powershell",
+            Self::Cmd => "cmd",
+        }
+    }
+}
 
 /// Default Windows destructive-command blocklist matching Desktop Commander's baseline.
 pub const DEFAULT_BLOCKED_COMMANDS: &[&str] = &[
@@ -40,6 +81,7 @@ pub const ALL_CONFIG_KEYS: &[&str] = &[
     "max_bytes",
     "default_timeout_ms",
     "idle_secs",
+    "default_shell",
     "blocked_commands",
     "allowed_directories",
     "allow_mcp_security_edits",
@@ -69,6 +111,10 @@ fn default_idle_secs() -> u64 {
     DEFAULT_IDLE_SECS
 }
 
+fn default_shell() -> String {
+    DEFAULT_SHELL.to_string()
+}
+
 fn default_blocked_commands() -> Vec<String> {
     DEFAULT_BLOCKED_COMMANDS
         .iter()
@@ -91,6 +137,8 @@ pub struct RuntimeConfig {
     pub default_timeout_ms: u64,
     #[serde(default = "default_idle_secs")]
     pub idle_secs: u64,
+    #[serde(default = "default_shell")]
+    pub default_shell: String,
     #[serde(default = "default_blocked_commands")]
     pub blocked_commands: Vec<String>,
     #[serde(default)]
@@ -108,6 +156,7 @@ impl Default for RuntimeConfig {
             max_bytes: DEFAULT_MAX_BYTES,
             default_timeout_ms: DEFAULT_TIMEOUT_MS,
             idle_secs: DEFAULT_IDLE_SECS,
+            default_shell: default_shell(),
             blocked_commands: default_blocked_commands(),
             allowed_directories: Vec::new(),
             allow_mcp_security_edits: false,
@@ -306,6 +355,7 @@ impl RuntimeConfig {
         if self.idle_secs == 0 {
             return Err("idle_secs must be greater than 0".to_string());
         }
+        ShellKind::parse(&self.default_shell).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -335,6 +385,7 @@ impl RuntimeConfig {
             "max_bytes" => Ok(json!(self.max_bytes)),
             "default_timeout_ms" => Ok(json!(self.default_timeout_ms)),
             "idle_secs" => Ok(json!(self.idle_secs)),
+            "default_shell" => Ok(json!(self.default_shell)),
             "blocked_commands" => Ok(json!(self.blocked_commands)),
             "allowed_directories" => Ok(json!(self.allowed_directories)),
             "allow_mcp_security_edits" => Ok(json!(self.allow_mcp_security_edits)),
@@ -364,6 +415,10 @@ impl RuntimeConfig {
                     "invalid value '{raw}' for '{key}': expected true or false"
                 ))),
             },
+            "default_shell" => {
+                let kind = ShellKind::parse(raw)?;
+                Ok(json!(kind.as_str()))
+            }
             "blocked_commands" | "allowed_directories" => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() || trimmed == "[]" {
@@ -420,6 +475,15 @@ impl RuntimeConfig {
             "max_bytes" => candidate.max_bytes = parse_usize_value(key, value)?,
             "default_timeout_ms" => candidate.default_timeout_ms = parse_u64_value(key, value)?,
             "idle_secs" => candidate.idle_secs = parse_u64_value(key, value)?,
+            "default_shell" => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConfigError::Invalid(format!(
+                        "'{key}' expects a string value ({})",
+                        VALID_SHELLS.join(", ")
+                    ))
+                })?;
+                candidate.default_shell = ShellKind::parse(raw)?.as_str().to_string();
+            }
             "allow_mcp_security_edits" => {
                 candidate.allow_mcp_security_edits = value.as_bool().ok_or_else(|| {
                     ConfigError::Invalid(format!("'{key}' expects a boolean value"))
@@ -441,6 +505,9 @@ impl RuntimeConfig {
     }
 
     fn normalize_lists(&mut self) {
+        if let Ok(kind) = ShellKind::parse(&self.default_shell) {
+            self.default_shell = kind.as_str().to_string();
+        }
         let mut seen = Vec::with_capacity(self.blocked_commands.len());
         for item in &self.blocked_commands {
             let norm = normalize_command_stem(item);
@@ -1229,5 +1296,57 @@ mod tests {
             RuntimeConfig::parse_cli_value("blocked_commands", "").unwrap(),
             json!([])
         );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("default_shell", "PWSH").unwrap(),
+            json!("pwsh")
+        );
+        assert!(matches!(
+            RuntimeConfig::parse_cli_value("default_shell", "zsh"),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn default_shell_validates_enum_persists_and_is_editable_over_mcp() {
+        let mut cfg = RuntimeConfig::default();
+        assert_eq!(cfg.default_shell, "auto");
+        assert!(!RuntimeConfig::is_security_key("default_shell"));
+        assert!(ALL_CONFIG_KEYS.contains(&"default_shell"));
+
+        // Legacy config.json without default_shell defaults to "auto"
+        let legacy: RuntimeConfig = serde_json::from_str(r#"{"max_lines": 200}"#).unwrap();
+        assert_eq!(legacy.default_shell, "auto");
+
+        // All five supported shells are accepted (including trimmed/case-normalized forms)
+        for shell in VALID_SHELLS {
+            cfg.set_key(
+                "default_shell",
+                &json!(shell.to_uppercase()),
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+            assert_eq!(cfg.default_shell, *shell);
+            assert_eq!(cfg.get_key("default_shell").unwrap(), json!(*shell));
+        }
+
+        // Unknown shells, arbitrary executable paths, and non-strings are rejected
+        for bad in [
+            json!("zsh"),
+            json!("sh"),
+            json!(""),
+            json!(r"C:\Windows\System32\cmd.exe"),
+            json!("/usr/bin/bash"),
+            json!(123),
+            json!(true),
+        ] {
+            let err = cfg
+                .set_key("default_shell", &bad, CallerInterface::Cli)
+                .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for {bad:?}, got {err:?}"
+            );
+            assert_eq!(err.axi_prefix(), "[AXI: invalid_config]");
+        }
     }
 }

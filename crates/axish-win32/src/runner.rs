@@ -659,6 +659,23 @@ fn build_batch_command_line(
     ))
 }
 
+/// Builds a `cmd.exe /D /S /C "<command>"` command line with verbatim command text.
+///
+/// With `/S`, `cmd.exe` unconditionally strips the outermost pair of double quotes and
+/// executes everything inside verbatim, preserving inner quotes, `&&`, `||`, `%VAR%`, and `call`.
+pub fn build_verbatim_cmd_command_line(cmd_exe: &Path, command: &str) -> io::Result<String> {
+    if command.bytes().any(|b| b == b'\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cmd command cannot contain NUL bytes",
+        ));
+    }
+    Ok(format!(
+        "{} /D /S /C \"{command}\"",
+        quote_win32_arg(&cmd_exe.to_string_lossy())
+    ))
+}
+
 fn is_batch_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -756,7 +773,6 @@ pub fn spawn_piped_in_job(
     pipe_stdin: bool,
     pipe_stderr: bool,
 ) -> io::Result<SpawnedProcess> {
-    let job = Arc::new(JobGuard::new()?);
     let resolved = resolve_program(program, cwd, env);
     let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
 
@@ -773,6 +789,39 @@ pub fn spawn_piped_in_job(
         }
         (resolved, full)
     };
+
+    spawn_piped_in_job_with_cmdline(app_path, cmdline, cwd, env, pipe_stdin, pipe_stderr)
+}
+
+/// Like [`spawn_piped_in_job`], but passes `raw_cmdline` verbatim to `CreateProcessW`
+/// without `CommandLineToArgvW` argument quoting (used for explicit `cmd.exe /D /S /C`).
+pub fn spawn_verbatim_in_job(
+    program: &Path,
+    raw_cmdline: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    pipe_stdin: bool,
+    pipe_stderr: bool,
+) -> io::Result<SpawnedProcess> {
+    spawn_piped_in_job_with_cmdline(
+        Some(program.to_path_buf()),
+        raw_cmdline.to_string(),
+        cwd,
+        env,
+        pipe_stdin,
+        pipe_stderr,
+    )
+}
+
+fn spawn_piped_in_job_with_cmdline(
+    app_path: Option<PathBuf>,
+    cmdline: String,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    pipe_stdin: bool,
+    pipe_stderr: bool,
+) -> io::Result<SpawnedProcess> {
+    let job = Arc::new(JobGuard::new()?);
 
     let env_block = build_unicode_env_block(env);
     let mut wide_cmd: Vec<u16> = OsStr::new(&cmdline)
@@ -977,6 +1026,20 @@ pub fn run_command_with_cancel(
 ) -> io::Result<ExecResult> {
     let spawned = spawn_piped_in_job(program, args, cwd, env, stdin_data.is_some(), true)?;
     Ok(finish_process(spawned, stdin_data, timeout, cancel))
+}
+
+/// Runs `command` directly through `cmd_exe /D /S /C "<command>"` with verbatim command text.
+pub fn run_cmd_verbatim_with_cancel(
+    cmd_exe: &Path,
+    command: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<ExecResult> {
+    let cmdline = build_verbatim_cmd_command_line(cmd_exe, command)?;
+    let spawned = spawn_verbatim_in_job(cmd_exe, &cmdline, cwd, env, false, true)?;
+    Ok(finish_process(spawned, None, timeout, cancel))
 }
 
 /// Feeds stdin to a running process, collects its output and waits for its exit. Kills the whole
@@ -1628,5 +1691,26 @@ mod tests {
             cached_elapsed * 2 < uncached_elapsed,
             "expected cached ({cached_elapsed:?}) to be >2x faster than uncached ({uncached_elapsed:?})"
         );
+    }
+
+    #[test]
+    fn build_verbatim_cmd_command_line_preserves_batch_operators_and_quotes() {
+        let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        let chain = r#"call "C:\Program Files\vcvars64.bat" && set VAR=1 && echo %VAR%"#;
+        let built = build_verbatim_cmd_command_line(cmd_exe, chain).unwrap();
+        assert_eq!(
+            built,
+            format!(r#"C:\Windows\System32\cmd.exe /D /S /C "{chain}""#)
+        );
+
+        let spaced_exe = Path::new(r"C:\My Tools\cmd.exe");
+        let built_spaced = build_verbatim_cmd_command_line(spaced_exe, "echo \"hi\"").unwrap();
+        assert_eq!(
+            built_spaced,
+            r#""C:\My Tools\cmd.exe" /D /S /C "echo "hi"""#
+        );
+
+        let err = build_verbatim_cmd_command_line(cmd_exe, "echo a\0b").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

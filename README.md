@@ -216,7 +216,7 @@ args = ["--mcp"]
 
 | Tool | Purpose |
 | :--- | :--- |
-| `exec` | Run a bash or PowerShell command. One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. `background=true` starts a job; `wait_for` (regex) and `wait_ms` control how long the call waits for readiness; `persist=true` keeps the job after the agent session ends. |
+| `exec` | Run a command. Defaults to `config.default_shell` (`auto`: bash/PowerShell heuristics), or set `shell` to `auto`, `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `/D /S /C`). One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. `background=true` starts a job; `wait_for` (regex) and `wait_ms` control how long the call waits for readiness; `persist=true` keeps the job after the agent session ends. |
 | `search` | In-process ripgrep with `cwd`, `path`, `glob`, `type`, `fixed_strings`, `ignore_case`, `context`, `max_count`, `files_only`. |
 | `read_log` | Read a truncated output by `run_id`: a line range, or every line that matches `pattern`. |
 | `job` | `list`, `output` (`since_line` for new lines, or `tail`), `input` (text and `eof` for a job started with `interactive=true`), `kill` (whole process tree). |
@@ -336,9 +336,10 @@ The daemon sends a "started" signal right before it runs a command. If the conne
 axish config get
 axish config get max_lines
 
-# Tune truncation limits or timeouts live
+# Tune truncation limits, timeouts, or default shell live
 axish config set max_lines 300
 axish config set max_bytes 32768
+axish config set default_shell pwsh   # auto | bash | pwsh | powershell | cmd
 
 # Edit the advisory Windows command blocklist locally (MCP edits are blocked by default)
 axish config set blocked_commands "diskpart,format,bcdedit,reg,netsh,sc,shutdown,takeown,cipher"

@@ -20,7 +20,7 @@ use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{default_data_dir, format_axi_output, AxiPolicy};
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
-    RuntimeConfig,
+    RuntimeConfig, ShellKind,
 };
 use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_core::stats::TelemetryStats;
@@ -182,6 +182,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             request_key: None,
             // CLI jobs (`axish -c "cmd &"`) behave like `nohup`: no owning session.
             owner_pid: None,
+            shell: None,
         };
         if let Some(code) = run_in_daemon(&req) {
             return code;
@@ -191,6 +192,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
     // Direct in-process fallback (used if --no-daemon or pipe unavailable)
     let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
     let timeout_ms = env_timeout_ms.unwrap_or(cfg.default_timeout_ms);
+    let effective_shell = ShellKind::parse(&cfg.default_shell).unwrap_or(ShellKind::Auto);
     let out = shell::eval_posix_command(
         cmd_line,
         Path::new(&cwd),
@@ -199,6 +201,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
         None,
         None,
         &cfg,
+        effective_shell,
     );
     emit_raw_buffers(
         out.exit_code,

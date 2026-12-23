@@ -151,6 +151,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 raw_output: false,
                 request_key: None,
                 owner_pid: None,
+                shell: None,
             };
             let resp =
                 send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;

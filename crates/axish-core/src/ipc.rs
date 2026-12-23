@@ -140,6 +140,9 @@ pub enum DaemonRequest {
         /// Owner of a job started by a trailing `&` (see `JobStart::owner_pid`).
         #[serde(default)]
         owner_pid: Option<u32>,
+        /// Optional per-call shell override (`auto`, `bash`, `pwsh`, `powershell`, `cmd`).
+        #[serde(default)]
+        shell: Option<String>,
     },
     /// Stops the in-flight `ExecShell` registered under `request_key` and kills its process trees.
     Cancel {
@@ -159,6 +162,9 @@ pub enum DaemonRequest {
         /// When true, attach a writable stdin pipe and per-job Named Pipe for `JobInput`.
         #[serde(default)]
         interactive: bool,
+        /// Optional per-call shell override (`auto`, `bash`, `pwsh`, `powershell`, `cmd`).
+        #[serde(default)]
+        shell: Option<String>,
     },
     JobOutput {
         id: String,
@@ -428,6 +434,41 @@ mod tests {
             let json = serde_json::to_string(&env).unwrap();
             let decoded: IpcEnvelope = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded.caller, CallerInterface::Mcp);
+        }
+    }
+
+    #[test]
+    fn exec_shell_and_job_start_default_shell_to_none_and_round_trip() {
+        let legacy_exec = r#"{"kind":"exec_shell","command":"echo hi","cwd":".","env":{},"timeout_ms":1000,"raw_output":false}"#;
+        let req: DaemonRequest = serde_json::from_str(legacy_exec).unwrap();
+        match req {
+            DaemonRequest::ExecShell { shell, .. } => assert_eq!(shell, None),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let legacy_job =
+            r#"{"kind":"job_start","command":"echo hi","cwd":".","env":{},"wait_ms":1000}"#;
+        let req: DaemonRequest = serde_json::from_str(legacy_job).unwrap();
+        match req {
+            DaemonRequest::JobStart { shell, .. } => assert_eq!(shell, None),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let explicit = DaemonRequest::ExecShell {
+            command: "set X=1 && echo %X%".into(),
+            cwd: ".".into(),
+            env: BTreeMap::new(),
+            timeout_ms: 5000,
+            raw_output: false,
+            request_key: None,
+            owner_pid: None,
+            shell: Some("cmd".into()),
+        };
+        let encoded = serde_json::to_string(&explicit).unwrap();
+        let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            DaemonRequest::ExecShell { shell, .. } => assert_eq!(shell.as_deref(), Some("cmd")),
+            other => panic!("unexpected: {other:?}"),
         }
     }
 }
