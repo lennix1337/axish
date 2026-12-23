@@ -42,13 +42,15 @@ pub const SHELL_FLAGS: &[FlagSpec] = &[
         short: Some("-c"),
         long: "/c",
         value: Some("<command>"),
-        description: "Run a bash or PowerShell command (remaining args pass through)",
+        description:
+            "Run a bash or PowerShell command (remaining args pass through); - reads it from stdin",
     },
     FlagSpec {
         short: None,
         long: "-Command",
         value: Some("<pwsh>"),
-        description: "Execute PowerShell command (remaining args pass through)",
+        description:
+            "Execute PowerShell command (remaining args pass through); - reads it from stdin",
     },
     FlagSpec {
         short: None,
