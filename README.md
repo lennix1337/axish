@@ -313,7 +313,7 @@ axish reads each command line and picks the fastest engine that gives the same r
 
 - **Git Bash is optional.** Without Git for Windows, lines that need it go to PowerShell, as in older versions.
 - **Drive paths** work in both forms (`/c/Users` and `C:/Users`), and `/dev/null` is the null device.
-- **Restricted folders:** when `allowed_directories` is set, axish evaluates every line that it can parse in-process, because Git Bash does not check that list.
+- **Restricted folders:** when `allowed_directories` is set, axish evaluates every line that it can parse in-process, because external shells do not check that list. Explicit shell selection is blocked in this mode.
 - `ls` and `wc` use a compact layout: `ls` marks folders with `/` when its output goes to the agent and not to another command, and `ls -la` shows type, size, date and name.
 - **Each command has the environment, the PATH and the folder of its caller.** The daemon serves many sessions, and nothing of one session reaches another.
 - **Switches of Windows tools** work in both forms: `taskkill /F` and `taskkill //F`.
