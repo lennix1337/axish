@@ -2968,14 +2968,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("axish-binary-grep-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("data"), b"match\nzero\0tail\n").unwrap();
-        for command in ["cat data | grep match", "cat data | grep -v nomatch"] {
-            let out = run(command, &dir);
-            assert_eq!(out.exit_code, 0, "{command}");
-            assert_eq!(
-                out.stdout, b"Binary file (standard input) matches\n",
-                "{command}"
+        // GNU grep 3.5 moved this notice from stdout to stderr, so the installed grep is the reference.
+        let grep = gitbash::git_root().unwrap().join("usr/bin/grep.exe");
+        for args in ["match", "-v nomatch"] {
+            let expected = std::process::Command::new(&grep)
+                .args(args.split(' '))
+                .stdin(fs::File::open(dir.join("data")).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                !expected.stdout.is_empty() || !expected.stderr.is_empty(),
+                "{args}"
             );
-            assert!(out.stderr.is_empty(), "{command}");
+            let out = run(&format!("cat data | grep {args}"), &dir);
+            assert_eq!(out.exit_code, 0, "{args}");
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(text(&out.stdout), text(&expected.stdout), "{args}");
+            assert_eq!(
+                text(&out.stderr).contains("binary file matches"),
+                text(&expected.stderr).contains("binary file matches"),
+                "{args}"
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
