@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Condvar, Mutex};
 use std::time::Duration;
 
 use grep_printer::StandardBuilder;
@@ -11,9 +11,12 @@ use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder};
 use ignore::overrides::OverrideBuilder;
 use ignore::types::TypesBuilder;
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkBuilder;
 
 use crate::{is_broken_pipe, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
+
+const SEARCH_BATCH_SIZE: usize = 8;
+const SEARCH_WINDOW_BATCHES: usize = 16;
 
 #[derive(Debug, Default)]
 struct RgOpts {
@@ -366,6 +369,18 @@ pub fn run_rg_stream(
     stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> StreamBuiltinOutcome {
+    run_rg_stream_inner(args, cwd, stdin, stdout, stderr, stop, None)
+}
+
+fn run_rg_stream_inner(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+    visited: Option<&AtomicUsize>,
+) -> StreamBuiltinOutcome {
     let mut opts = match parse_rg_args(args) {
         None => return StreamBuiltinOutcome::Fallback,
         Some(Err(msg)) => {
@@ -399,7 +414,7 @@ pub fn run_rg_stream(
         .collect();
 
     // Like rg: report the missing paths and search the others.
-    let (resolved_paths, missing): (Vec<PathBuf>, Vec<PathBuf>) = resolved_paths
+    let (mut resolved_paths, missing): (Vec<PathBuf>, Vec<PathBuf>) = resolved_paths
         .into_iter()
         .partition(|p| use_stdin || p.exists());
     let errors: String = missing
@@ -414,6 +429,8 @@ pub fn run_rg_stream(
         };
     }
 
+    resolved_paths.sort();
+
     let multiple_targets = opts.paths.len() > 1 || resolved_paths.iter().any(|p| p.is_dir());
     let show_path = opts.with_filename.unwrap_or(multiple_targets);
 
@@ -421,6 +438,7 @@ pub fn run_rg_stream(
     for extra in &resolved_paths[1..] {
         walk_builder.add(extra);
     }
+    walk_builder.sort_by_file_path(|a, b| a.cmp(b));
     walk_builder.hidden(!opts.hidden);
     if opts.no_ignore {
         walk_builder
@@ -487,6 +505,7 @@ pub fn run_rg_stream(
             stdout,
             stderr,
             stop,
+            visited,
         );
     }
 
@@ -588,100 +607,241 @@ pub fn run_rg_stream(
         };
     }
 
-    let quit = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>, u64)>(64);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8);
+    let single_file = resolved_paths.len() == 1 && resolved_paths[0].is_file();
     let mut matched_any = false;
-    let mut results = Vec::new();
 
-    std::thread::scope(|s| {
-        let quit_walk = quit.clone();
-        let opts_ref = &opts;
-        let matcher_ref = &matcher;
-        let searcher_builder_ref = &searcher_builder;
-        s.spawn(move || {
-            walk_builder.build_parallel().run(|| {
-                let tx = tx.clone();
-                let matcher = matcher_ref.clone();
-                let mut searcher = searcher_builder_ref.build();
-                let quit_inner = quit_walk.clone();
-                let explicit_dot = opts_ref.explicit_dot;
-                let quiet = opts_ref.quiet;
-
-                Box::new(move |entry| {
-                    if quit_inner.load(Ordering::Relaxed) {
-                        return WalkState::Quit;
-                    }
-                    let Ok(dent) = entry else {
-                        return WalkState::Continue;
-                    };
-                    if !dent.file_type().is_some_and(|ft| ft.is_file()) {
-                        return WalkState::Continue;
-                    }
-                    let path = dent.path();
-                    let label = show_path.then(|| display_path(path, cwd, explicit_dot));
-                    if let Some((out, count)) =
-                        search_one(&mut searcher, &matcher, opts_ref, path, label.as_deref())
-                    {
-                        if tx.send((path.to_path_buf(), out, count)).is_err() {
-                            return WalkState::Quit;
-                        }
-                        if quiet {
-                            return WalkState::Quit;
-                        }
-                    }
-                    WalkState::Continue
-                })
-            });
-        });
-
-        loop {
+    if workers == 1 || single_file {
+        let mut searcher = searcher_builder.build();
+        let mut seen = BTreeSet::new();
+        for entry in walk_builder.build() {
             if stop() {
-                quit.store(true, Ordering::Relaxed);
                 break;
             }
-            match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(result) => {
-                    matched_any = true;
-                    if opts.quiet {
-                        quit.store(true, Ordering::Relaxed);
+            let Ok(dent) = entry else {
+                continue;
+            };
+            if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            if let Some(c) = visited {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            let path = dent.path();
+            let label = show_path.then(|| display_path(path, cwd, opts.explicit_dot));
+            if let Some((buf, count)) =
+                search_one(&mut searcher, &matcher, &opts, path, label.as_deref())
+            {
+                matched_any = true;
+                if opts.quiet {
+                    break;
+                }
+                if stop()
+                    || !emit_rg_match(&opts, show_path, cwd, &mut seen, stdout, path, &buf, count)
+                {
+                    break;
+                }
+            }
+        }
+    } else {
+        let quit = AtomicBool::new(false);
+        let (permit_tx, permit_rx) = mpsc::sync_channel::<()>(SEARCH_WINDOW_BATCHES);
+        for _ in 0..SEARCH_WINDOW_BATCHES {
+            let _ = permit_tx.send(());
+        }
+        let queue = (
+            Mutex::new((
+                VecDeque::<(usize, Vec<PathBuf>)>::with_capacity(SEARCH_WINDOW_BATCHES),
+                false,
+            )),
+            Condvar::new(),
+        );
+        type RgBatchResult = Vec<(PathBuf, Vec<u8>, u64)>;
+        let (result_tx, result_rx) = mpsc::channel::<(usize, RgBatchResult)>();
+
+        std::thread::scope(|s| {
+            let quit_ref = &quit;
+            let queue_ref = &queue;
+            let opts_ref = &opts;
+            let matcher_ref = &matcher;
+            let searcher_builder_ref = &searcher_builder;
+
+            s.spawn(move || {
+                let mut seq = 0usize;
+                let mut batch = Vec::with_capacity(SEARCH_BATCH_SIZE);
+                for entry in walk_builder.build() {
+                    if quit_ref.load(Ordering::Relaxed) {
                         break;
                     }
-                    results.push(result);
+                    let Ok(dent) = entry else {
+                        continue;
+                    };
+                    if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+                        continue;
+                    }
+                    if batch.is_empty()
+                        && (permit_rx.recv().is_err() || quit_ref.load(Ordering::Relaxed))
+                    {
+                        break;
+                    }
+                    if let Some(c) = visited {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    batch.push(dent.into_path());
+                    if batch.len() >= SEARCH_BATCH_SIZE {
+                        let send_batch =
+                            std::mem::replace(&mut batch, Vec::with_capacity(SEARCH_BATCH_SIZE));
+                        if let Ok(mut guard) = queue_ref.0.lock() {
+                            guard.0.push_back((seq, send_batch));
+                            queue_ref.1.notify_one();
+                        } else {
+                            break;
+                        }
+                        seq += 1;
+                    }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        drop(rx);
-    });
+                if !batch.is_empty() && !quit_ref.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = queue_ref.0.lock() {
+                        guard.0.push_back((seq, batch));
+                        queue_ref.1.notify_one();
+                    }
+                }
+                if let Ok(mut guard) = queue_ref.0.lock() {
+                    guard.1 = true;
+                    queue_ref.1.notify_all();
+                }
+            });
 
-    results.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut seen = BTreeSet::new();
-    for (path, buf, count) in results {
-        if stop() {
-            break;
-        }
-        let rel = display_path(&path, cwd, opts.explicit_dot);
-        let ok = if opts.files_with_matches {
-            if seen.insert(rel.clone()) {
-                write_all_checked(stdout, rel.to_string_lossy().as_bytes())
-                    && write_all_checked(stdout, b"\n")
-            } else {
-                true
+            for _ in 0..workers {
+                let res_tx = result_tx.clone();
+                s.spawn(move || {
+                    let matcher = matcher_ref.clone();
+                    let mut searcher = searcher_builder_ref.build();
+                    let explicit_dot = opts_ref.explicit_dot;
+                    let quiet = opts_ref.quiet;
+
+                    loop {
+                        if quit_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let task = {
+                            let Ok(mut guard) = queue_ref.0.lock() else {
+                                break;
+                            };
+                            loop {
+                                if quit_ref.load(Ordering::Relaxed) {
+                                    break None;
+                                }
+                                if let Some(item) = guard.0.pop_front() {
+                                    break Some(item);
+                                }
+                                if guard.1 {
+                                    break None;
+                                }
+                                guard = match queue_ref.1.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(_) => break None,
+                                };
+                            }
+                        };
+                        let Some((seq, paths)) = task else {
+                            break;
+                        };
+                        let mut hits = Vec::new();
+                        for path in paths {
+                            if quit_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let label = show_path.then(|| display_path(&path, cwd, explicit_dot));
+                            if let Some((out, count)) = search_one(
+                                &mut searcher,
+                                &matcher,
+                                opts_ref,
+                                &path,
+                                label.as_deref(),
+                            ) {
+                                hits.push((path, out, count));
+                                if quiet {
+                                    quit_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                        if res_tx.send((seq, hits)).is_err() {
+                            break;
+                        }
+                    }
+                });
             }
-        } else if opts.count {
-            let line = if show_path {
-                format!("{}:{count}\n", rel.to_string_lossy())
-            } else {
-                format!("{count}\n")
-            };
-            write_all_checked(stdout, line.as_bytes())
-        } else {
-            write_all_checked(stdout, &buf)
-        };
-        if !ok {
-            break;
-        }
+            drop(result_tx);
+
+            let mut pending: BTreeMap<usize, RgBatchResult> = BTreeMap::new();
+            let mut next_seq = 0usize;
+            let mut seen = BTreeSet::new();
+            let mut halted = false;
+
+            loop {
+                if stop() {
+                    quit_ref.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let first = match result_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(msg) => msg,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let mut batch_msg = Some(first);
+                while let Some((seq, hits)) = batch_msg.take().or_else(|| result_rx.try_recv().ok())
+                {
+                    if opts.quiet && !hits.is_empty() {
+                        matched_any = true;
+                        quit_ref.store(true, Ordering::Relaxed);
+                        halted = true;
+                        break;
+                    }
+                    pending.insert(seq, hits);
+                    while let Some(batch_hits) = pending.remove(&next_seq) {
+                        next_seq += 1;
+                        for (path, buf, count) in batch_hits {
+                            matched_any = true;
+                            if opts.quiet {
+                                quit_ref.store(true, Ordering::Relaxed);
+                                halted = true;
+                                break;
+                            }
+                            if stop()
+                                || !emit_rg_match(
+                                    opts_ref, show_path, cwd, &mut seen, stdout, &path, &buf, count,
+                                )
+                            {
+                                quit_ref.store(true, Ordering::Relaxed);
+                                halted = true;
+                                break;
+                            }
+                        }
+                        if halted {
+                            break;
+                        }
+                        let _ = permit_tx.send(());
+                    }
+                    if halted {
+                        break;
+                    }
+                }
+                if halted {
+                    break;
+                }
+            }
+
+            if let Ok(mut guard) = queue_ref.0.lock() {
+                guard.1 = true;
+                queue_ref.1.notify_all();
+            }
+            drop(permit_tx);
+            drop(result_rx);
+        });
     }
 
     if !matched_any {
@@ -708,6 +868,39 @@ pub fn run_rg_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_rg_match(
+    opts: &RgOpts,
+    show_path: bool,
+    cwd: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+    stdout: &mut dyn Write,
+    path: &Path,
+    buf: &[u8],
+    count: u64,
+) -> bool {
+    let rel = display_path(path, cwd, opts.explicit_dot);
+    if opts.files_with_matches {
+        if seen.insert(rel.clone()) {
+            let mut line = rel.to_string_lossy().into_owned();
+            line.push('\n');
+            write_all_checked(stdout, line.as_bytes())
+        } else {
+            true
+        }
+    } else if opts.count {
+        let line = if show_path {
+            format!("{}:{count}\n", rel.to_string_lossy())
+        } else {
+            format!("{count}\n")
+        };
+        write_all_checked(stdout, line.as_bytes())
+    } else {
+        write_all_checked(stdout, buf)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_files_only_stream(
     walk_builder: WalkBuilder,
     cwd: &Path,
@@ -716,60 +909,27 @@ fn run_files_only_stream(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
+    visited: Option<&AtomicUsize>,
 ) -> StreamBuiltinOutcome {
-    let quit = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::sync_channel::<PathBuf>(256);
     let mut found_any = false;
-    let mut files = Vec::new();
-
-    std::thread::scope(|s| {
-        let quit_walk = quit.clone();
-        s.spawn(move || {
-            walk_builder.build_parallel().run(|| {
-                let tx = tx.clone();
-                let quit_inner = quit_walk.clone();
-                Box::new(move |entry| {
-                    if quit_inner.load(Ordering::Relaxed) {
-                        return WalkState::Quit;
-                    }
-                    if let Ok(dent) = entry {
-                        if dent.file_type().is_some_and(|ft| ft.is_file())
-                            && tx.send(dent.path().to_path_buf()).is_err()
-                        {
-                            return WalkState::Quit;
-                        }
-                    }
-                    WalkState::Continue
-                })
-            });
-        });
-
-        loop {
-            if stop() {
-                quit.store(true, Ordering::Relaxed);
-                break;
-            }
-            match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(f) => {
-                    found_any = true;
-                    files.push(f);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        drop(rx);
-    });
-
-    files.sort();
-    for f in files {
+    for entry in walk_builder.build() {
         if stop() {
             break;
         }
-        let rel = display_path(&f, cwd, explicit_dot);
-        if !write_all_checked(stdout, rel.to_string_lossy().as_bytes())
-            || !write_all_checked(stdout, b"\n")
-        {
+        let Ok(dent) = entry else {
+            continue;
+        };
+        if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if let Some(c) = visited {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        found_any = true;
+        let rel = display_path(dent.path(), cwd, explicit_dot);
+        let mut line = rel.to_string_lossy().into_owned();
+        line.push('\n');
+        if !write_all_checked(stdout, line.as_bytes()) {
             break;
         }
     }
@@ -961,6 +1121,90 @@ mod tests {
         assert!(
             saw_bp.load(Ordering::Relaxed),
             "expected rg stdin feeder to observe broken pipe early"
+        );
+    }
+
+    fn make_many_files_tree(tag: &str, dirs: usize, files_per_dir: usize) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("axish-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for d in 0..dirs {
+            let sub = root.join(format!("d{d:03}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..files_per_dir {
+                std::fs::write(
+                    sub.join(format!("f{f:03}.txt")),
+                    format!("needle line in d{d:03}/f{f:03}\n"),
+                )
+                .unwrap();
+            }
+        }
+        root
+    }
+
+    #[test]
+    fn streaming_rg_recursive_stops_early_on_broken_pipe() {
+        let dir = make_many_files_tree("rg-rec-bp", 40, 50); // 2,000 files
+        let (out_r, out_w) = axish_win32::os_pipe::pipe().unwrap();
+        drop(out_r);
+
+        let visited = AtomicUsize::new(0);
+        let mut writer = out_w.into_file();
+        let mut err = Vec::new();
+        let outcome = run_rg_stream_inner(
+            &["needle".into(), ".".into()],
+            &dir,
+            None,
+            &mut writer,
+            &mut err,
+            &|| false,
+            Some(&visited),
+        );
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(matches!(
+            outcome,
+            StreamBuiltinOutcome::Handled { exit_code: 0, .. }
+        ));
+        assert!(err.is_empty());
+        let seen = visited.load(Ordering::Relaxed);
+        assert!(
+            seen > 0 && seen < 256,
+            "expected recursive rg to stop early on broken pipe, visited {seen} / 2000 files"
+        );
+    }
+
+    #[test]
+    fn streaming_rg_files_stops_early_on_broken_pipe() {
+        let dir = make_many_files_tree("rg-files-bp", 40, 50); // 2,000 files
+        let (out_r, out_w) = axish_win32::os_pipe::pipe().unwrap();
+        drop(out_r);
+
+        let visited = AtomicUsize::new(0);
+        let mut writer = out_w.into_file();
+        let mut err = Vec::new();
+        let outcome = run_rg_stream_inner(
+            &["--files".into(), ".".into()],
+            &dir,
+            None,
+            &mut writer,
+            &mut err,
+            &|| false,
+            Some(&visited),
+        );
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(matches!(
+            outcome,
+            StreamBuiltinOutcome::Handled { exit_code: 0, .. }
+        ));
+        assert!(err.is_empty());
+        let seen = visited.load(Ordering::Relaxed);
+        assert!(
+            seen > 0 && seen <= 16,
+            "expected rg --files to stop immediately on broken pipe, visited {seen} / 2000 files"
         );
     }
 }
