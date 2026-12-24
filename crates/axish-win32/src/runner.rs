@@ -277,10 +277,10 @@ impl BufferingCapture {
     }
 
     fn push(&mut self, is_stderr: bool, chunk: &[u8]) {
-        if chunk.is_empty() || self.disk_failed || self.payload_bytes >= self.max_bytes {
+        if chunk.is_empty() || self.payload_bytes >= self.max_bytes {
             return;
         }
-        let remaining = (self.max_bytes - self.payload_bytes) as usize;
+        let remaining = usize::try_from(self.max_bytes - self.payload_bytes).unwrap_or(usize::MAX);
         let slice = &chunk[..chunk.len().min(remaining)];
         if slice.is_empty() {
             return;
@@ -289,53 +289,59 @@ impl BufferingCapture {
             self.first_stdout_byte = Some(slice[0]);
         }
 
-        match &mut self.backing {
-            CaptureBacking::Memory(chunks) => {
-                if self.payload_bytes.saturating_add(slice.len() as u64)
-                    <= self.ram_threshold as u64
-                {
-                    chunks.push((is_stderr, slice.to_vec()));
-                    self.payload_bytes += slice.len() as u64;
-                    return;
-                }
-                let mut tmp = match TempSpillFile::create("axish-capture") {
-                    Ok(t) => t,
-                    Err(_) => {
-                        self.disk_failed = true;
-                        return;
-                    }
-                };
-                let spill_res = {
-                    let f = tmp.file_mut();
-                    let mut res = Ok(());
-                    for (err_flag, data) in chunks.drain(..) {
-                        if !data.is_empty() {
-                            res = Self::write_record(f, err_flag, &data);
-                            if res.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    if res.is_ok() {
-                        res = Self::write_record(f, is_stderr, slice);
-                    }
-                    res
-                };
-                if spill_res.is_err() {
-                    self.disk_failed = true;
-                    return;
-                }
-                self.backing = CaptureBacking::Spilled(tmp);
+        if let CaptureBacking::Spilled(tmp) = &mut self.backing {
+            let f = tmp.file_mut();
+            let written = f.stream_position().and_then(|end| {
+                Self::write_record(f, is_stderr, slice).inspect_err(|_| {
+                    // Remove the partial record, so that the file still reads back whole.
+                    let _ = f.set_len(end);
+                })
+            });
+            if written.is_ok() {
                 self.payload_bytes += slice.len() as u64;
+                return;
             }
-            CaptureBacking::Spilled(tmp) => {
-                if Self::write_record(tmp.file_mut(), is_stderr, slice).is_err() {
-                    self.disk_failed = true;
-                    return;
-                }
-                self.payload_bytes += slice.len() as u64;
-            }
+            self.return_to_memory();
         }
+
+        let CaptureBacking::Memory(chunks) = &mut self.backing else {
+            return;
+        };
+        let total = self.payload_bytes.saturating_add(slice.len() as u64);
+        if !self.disk_failed && total > self.ram_threshold as u64 {
+            let spilled = TempSpillFile::create("axish-capture").and_then(|mut tmp| {
+                let f = tmp.file_mut();
+                for (err_flag, data) in chunks.iter().filter(|(_, data)| !data.is_empty()) {
+                    Self::write_record(f, *err_flag, data)?;
+                }
+                Self::write_record(f, is_stderr, slice)?;
+                Ok(tmp)
+            });
+            if let Ok(tmp) = spilled {
+                self.backing = CaptureBacking::Spilled(tmp);
+                self.payload_bytes = total;
+                return;
+            }
+            self.disk_failed = true;
+        }
+        chunks.push((is_stderr, slice.to_vec()));
+        self.payload_bytes = total;
+    }
+
+    /// Moves the records of a failed spill file back to memory; the disk is not tried again.
+    fn return_to_memory(&mut self) {
+        self.disk_failed = true;
+        let strip = std::mem::take(&mut self.strip_first_stdout_byte);
+        let CaptureBacking::Spilled(tmp) = &mut self.backing else {
+            return;
+        };
+        let mut chunks = Vec::new();
+        let _ = Self::stream_spilled(tmp, strip, |is_err, data| {
+            chunks.push((is_err, data.to_vec()));
+            Ok(())
+        });
+        self.payload_bytes = chunks.iter().map(|(_, data)| data.len() as u64).sum();
+        self.backing = CaptureBacking::Memory(chunks);
     }
 
     fn strip_leading_stdout_byte(&mut self, expected: u8) -> bool {

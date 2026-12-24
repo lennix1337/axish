@@ -7,9 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Default in-memory threshold before spilling to a temporary file (64 KiB).
 pub const DEFAULT_SPILL_RAM_THRESHOLD: usize = 64 * 1024;
 
-/// Default maximum total bytes retained in a foreground capture buffer (64 MiB),
-/// matching `MAX_JOB_LOG_BYTES` for background job logs.
-pub const DEFAULT_SPILL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Foreground capture keeps every byte: a pipeline, a substitution or a redirect must never
+/// receive cut data with exit code 0.
+pub const DEFAULT_SPILL_MAX_BYTES: u64 = u64::MAX;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -101,7 +101,7 @@ pub struct SpillBuffer {
     max_bytes: u64,
     /// True when the underlying `File` cursor is already positioned at EOF.
     seek_at_end: bool,
-    /// Set if creating or writing to the temporary spill file failed.
+    /// Set if the temporary spill file failed; the buffer then stays in memory.
     disk_failed: bool,
 }
 
@@ -166,7 +166,7 @@ impl SpillBuffer {
         }
     }
 
-    /// Number of bytes discarded after reaching `max_bytes` (or on disk spill failure).
+    /// Number of bytes discarded after reaching `max_bytes`, or lost with an unreadable spill file.
     pub fn dropped_bytes(&self) -> u64 {
         self.dropped_bytes
     }
@@ -188,17 +188,17 @@ impl SpillBuffer {
     }
 
     /// Appends `data` to the buffer, spilling to disk if `ram_threshold` is exceeded
-    /// and discarding bytes beyond `max_bytes`.
+    /// and discarding bytes beyond `max_bytes`. When the disk fails, the data stays in memory.
     pub fn write_bytes(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        if self.disk_failed || self.raw_len >= self.max_bytes {
+        if self.raw_len >= self.max_bytes {
             self.dropped_bytes = self.dropped_bytes.saturating_add(data.len() as u64);
             return;
         }
 
-        let remaining = (self.max_bytes - self.raw_len) as usize;
+        let remaining = usize::try_from(self.max_bytes - self.raw_len).unwrap_or(usize::MAX);
         let take = data.len().min(remaining);
         let overflow = data.len() - take;
         if overflow > 0 {
@@ -209,51 +209,54 @@ impl SpillBuffer {
             return;
         }
 
-        match &mut self.backing {
-            SpillBacking::Memory(mem) => {
-                if mem.len().saturating_add(slice.len()) <= self.ram_threshold {
-                    mem.extend_from_slice(slice);
-                    self.raw_len += slice.len() as u64;
-                    return;
-                }
-                // Spill existing in-memory bytes + new slice to a temp file.
-                let mut tmp = match TempSpillFile::create("axish-spill") {
-                    Ok(t) => t,
-                    Err(_) => {
-                        self.disk_failed = true;
-                        self.dropped_bytes = self.dropped_bytes.saturating_add(slice.len() as u64);
-                        return;
-                    }
-                };
-                let write_res = {
-                    let f = tmp.file_mut();
-                    f.write_all(mem).and_then(|()| f.write_all(slice))
-                };
-                if write_res.is_err() {
-                    self.disk_failed = true;
-                    self.dropped_bytes = self.dropped_bytes.saturating_add(slice.len() as u64);
-                    return;
-                }
+        if let SpillBacking::File(tmp) = &mut self.backing {
+            let f = tmp.file_mut();
+            let at_end = self.seek_at_end || f.seek(SeekFrom::Start(self.raw_len)).is_ok();
+            if at_end && f.write_all(slice).is_ok() {
+                self.raw_len += slice.len() as u64;
+                self.seek_at_end = true;
+                return;
+            }
+            self.return_to_memory();
+        }
+
+        let SpillBacking::Memory(mem) = &mut self.backing else {
+            return;
+        };
+        if !self.disk_failed && mem.len().saturating_add(slice.len()) > self.ram_threshold {
+            let spilled = TempSpillFile::create("axish-spill").and_then(|mut tmp| {
+                let f = tmp.file_mut();
+                f.write_all(mem)?;
+                f.write_all(slice)?;
+                Ok(tmp)
+            });
+            if let Ok(tmp) = spilled {
                 self.backing = SpillBacking::File(tmp);
                 self.raw_len += slice.len() as u64;
                 self.seek_at_end = true;
+                return;
             }
-            SpillBacking::File(tmp) => {
-                let f = tmp.file_mut();
-                if !self.seek_at_end && f.seek(SeekFrom::End(0)).is_err() {
-                    self.disk_failed = true;
-                    self.dropped_bytes = self.dropped_bytes.saturating_add(slice.len() as u64);
-                    return;
-                }
-                if f.write_all(slice).is_err() {
-                    self.disk_failed = true;
-                    self.dropped_bytes = self.dropped_bytes.saturating_add(slice.len() as u64);
-                    return;
-                }
-                self.raw_len += slice.len() as u64;
-                self.seek_at_end = true;
-            }
+            self.disk_failed = true;
         }
+        mem.extend_from_slice(slice);
+        self.raw_len += slice.len() as u64;
+    }
+
+    /// Moves the retained bytes of a failed spill file back to memory.
+    fn return_to_memory(&mut self) {
+        self.disk_failed = true;
+        let SpillBacking::File(tmp) = &mut self.backing else {
+            return;
+        };
+        let f = tmp.file_mut();
+        let mut mem = Vec::new();
+        let _ = f
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| f.take(self.raw_len).read_to_end(&mut mem));
+        self.dropped_bytes += self.raw_len - mem.len() as u64;
+        self.raw_len = mem.len() as u64;
+        self.start_offset = self.start_offset.min(self.raw_len);
+        self.backing = SpillBacking::Memory(mem);
     }
 
     /// Inserts `data` at logical byte `offset` if still in memory and within `ram_threshold`,
@@ -469,6 +472,23 @@ impl BufRead for SpillReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_spill_file_keeps_every_byte_in_memory() {
+        let mut buf = SpillBuffer::with_limits(16, u64::MAX);
+        buf.write_bytes(&[b'a'; 32]);
+        let path = buf.spill_path().unwrap().to_path_buf();
+        // A read-only handle makes the next write fail, as a full disk does.
+        if let SpillBacking::File(tmp) = &mut buf.backing {
+            tmp.file = Some(File::open(&path).unwrap());
+        }
+        buf.write_bytes(&[b'b'; 32]);
+        buf.write_bytes(b"c");
+        let expected = [&[b'a'; 32][..], &[b'b'; 32][..], b"c"].concat();
+        assert_eq!(buf.to_vec(), expected);
+        assert_eq!(buf.dropped_bytes(), 0);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn small_output_stays_strictly_in_memory_without_temp_file() {
