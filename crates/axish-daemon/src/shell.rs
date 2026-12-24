@@ -202,9 +202,8 @@ pub(crate) fn check_shell_guardrails(
     }
     if !config.allowed_directories.is_empty() && shell != ShellKind::Auto {
         return Err(
-            "[AXI: blocked_directory] explicit shells cannot enforce allowed_directories
-"
-            .to_string(),
+            "[AXI: blocked_directory] explicit shells cannot enforce allowed_directories\n"
+                .to_string(),
         );
     }
     Ok(())
@@ -2011,6 +2010,44 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_command]"),
                 "shell={shell:?}"
             );
+        }
+
+        // Non-POSIX shells must inspect the raw line, not strip heredoc-shaped text.
+        for shell in [ShellKind::Pwsh, ShellKind::PowerShell, ShellKind::Cmd] {
+            let out = eval_posix_command(
+                "echo <<'EOF'\ndiskpart\nEOF",
+                &tmp,
+                BTreeMap::new(),
+                Duration::from_secs(5),
+                None,
+                None,
+                &cfg,
+                shell,
+            );
+            assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_command]"));
+        }
+
+        // Explicit shells cannot enforce directory changes, even from an allowed cwd.
+        cfg.allowed_directories = vec![tmp.to_string_lossy().into_owned()];
+        for shell in [
+            ShellKind::Bash,
+            ShellKind::Pwsh,
+            ShellKind::PowerShell,
+            ShellKind::Cmd,
+        ] {
+            let out = eval_posix_command(
+                "cd ..",
+                &tmp,
+                BTreeMap::new(),
+                Duration::from_secs(5),
+                None,
+                None,
+                &cfg,
+                shell,
+            );
+            assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_directory]"));
         }
 
         // Disallowed cwd is rejected before any explicit shell dispatch
