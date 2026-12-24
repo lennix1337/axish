@@ -8,7 +8,7 @@ use std::thread;
 use axish_core::axi::AxiPolicy;
 use axish_core::config::{ShellKind, VALID_SHELLS};
 use axish_core::ipc::{
-    pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID, MAX_TTY_DIM,
+    pipe_name, CallerInterface, DaemonRequest, DaemonResponse, TimeoutPolicy, BUILD_ID, MAX_TTY_DIM,
 };
 use axish_daemon::{
     current_cwd_string, current_env_map, send_or_autostart_as, send_rpc_on_conn_as, RpcError,
@@ -251,16 +251,18 @@ fn tool_definitions() -> Value {
                     "command": { "type": "string", "description": "Command line to run." },
                     "cwd": { "type": "string", "description": "Working directory. Default: the MCP server's directory." },
                     "shell": { "type": "string", "enum": ["auto", "bash", "pwsh", "powershell", "cmd"], "description": "Shell to run the command in. Default: active config.default_shell (\"auto\")." },
-                    "timeout_ms": { "type": "integer", "description": "Total time budget for the whole command line. Default: AXISH_TIMEOUT_MS or 120000." },
+                    "timeout_ms": { "type": "integer", "description": "Total time budget for the whole command line (or hard runtime ceiling when combined with yield_ms). Default: AXISH_TIMEOUT_MS or 120000." },
+                    "yield_ms": { "type": "integer", "minimum": 1, "description": "Initial foreground wait window in ms. If still running at yield_ms, promote to a tracked background job and return partial output with job_id (defaults on_timeout to \"detach\")." },
+                    "on_timeout": { "type": "string", "enum": ["kill", "detach"], "description": "Action when the foreground wait window expires: \"kill\" terminates the process tree (default when yield_ms is omitted); \"detach\" promotes the live process tree to a background job (default when yield_ms is provided)." },
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
-                    "interactive": { "type": "boolean", "description": "With background: attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
+                    "interactive": { "type": "boolean", "description": "With background, yield_ms, or on_timeout=\"detach\": attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
                     "tty": { "type": "boolean", "description": "With background: allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Default: false." },
                     "cols": { "type": "integer", "description": "With background and tty=true: initial terminal width in columns (1..=32767). Default: 120." },
                     "rows": { "type": "integer", "description": "With background and tty=true: initial terminal height in rows (1..=32767). Default: 30." },
                     "wait_for": { "type": "string", "description": "With background: regex that marks the job as ready (e.g. \"Local:|listening on\"). Returns as soon as a line matches." },
                     "wait_ms": { "type": "integer", "description": "With background: how long to wait for wait_for or early exit. Default: 30000 with wait_for, else 2000." },
-                    "persist": { "type": "boolean", "description": "With background: keep the job running after this agent session ends. Default: the job stops with the session." }
+                    "persist": { "type": "boolean", "description": "With background or detached jobs: keep the job running after this agent session ends. Default: the job stops with the session." }
                 },
                 "required": ["command"]
             }
@@ -460,6 +462,29 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         Ok(v) => v,
         Err(msg) => return tool_error(&msg),
     };
+    let yield_ms = match args.get("yield_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Some(n),
+            _ => {
+                return tool_error(
+                    "[AXI: invalid_config] 'yield_ms' expects a positive integer (milliseconds)",
+                );
+            }
+        },
+    };
+    let on_timeout = match args.get("on_timeout") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match TimeoutPolicy::parse(raw) {
+            Ok(policy) => Some(policy),
+            Err(err) => return tool_error(&err),
+        },
+        Some(_) => {
+            return tool_error(
+                "[AXI: invalid_config] 'on_timeout' expects a string value (\"kill\" or \"detach\")",
+            );
+        }
+    };
 
     if bool_arg(args, "background") {
         let wait_for = str_arg(args, "wait_for").map(str::to_string);
@@ -487,18 +512,26 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     if tty {
         return tool_error("tty=true requires background=true");
     }
+    let timeout_ms = if yield_ms.is_some() {
+        u64_arg(args, "timeout_ms").map(|n| n.max(1)).unwrap_or(0)
+    } else {
+        u64_arg(args, "timeout_ms")
+            .map(|n| n.max(1))
+            .unwrap_or_else(env_timeout_ms_or_daemon_default)
+    };
 
     let resp = match client.send(&DaemonRequest::ExecShell {
         command: command.to_string(),
         cwd,
         env: current_env_map(),
-        timeout_ms: u64_arg(args, "timeout_ms")
-            .map(|n| n.max(1))
-            .unwrap_or_else(env_timeout_ms_or_daemon_default),
+        timeout_ms,
         raw_output: bool_arg(args, "raw"),
         request_key: Some(request_key.to_string()),
         owner_pid: session_owner(args),
         shell,
+        yield_ms,
+        on_timeout,
+        interactive: bool_arg(args, "interactive"),
     }) {
         Ok(r) => r,
         Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
@@ -826,6 +859,9 @@ mod tests {
         assert_eq!(exec_props["tty"]["type"], "boolean");
         assert_eq!(exec_props["cols"]["type"], "integer");
         assert_eq!(exec_props["rows"]["type"], "integer");
+        assert_eq!(exec_props["yield_ms"]["type"], "integer");
+        assert_eq!(exec_props["yield_ms"]["minimum"], 1);
+        assert_eq!(exec_props["on_timeout"]["enum"], json!(["kill", "detach"]));
         assert_eq!(
             exec_props["shell"]["enum"],
             json!(["auto", "bash", "pwsh", "powershell", "cmd"])
@@ -927,6 +963,28 @@ mod tests {
             json!({"command": "echo hi", "shell": 42}),
         ] {
             let res = exec_tool(&client, &bad, "req-bad-shell");
+            assert_eq!(res["isError"], true, "{bad:?}");
+            assert!(
+                res["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[AXI: invalid_config]"),
+                "{bad:?}: {res}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_tool_rejects_invalid_yield_ms_and_on_timeout_before_ipc() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+        for bad in [
+            json!({"command": "echo hi", "yield_ms": 0}),
+            json!({"command": "echo hi", "yield_ms": -5}),
+            json!({"command": "echo hi", "yield_ms": "500"}),
+            json!({"command": "echo hi", "on_timeout": "ignore"}),
+            json!({"command": "echo hi", "on_timeout": 123}),
+        ] {
+            let res = exec_tool(&client, &bad, "req-bad-yield");
             assert_eq!(res["isError"], true, "{bad:?}");
             assert!(
                 res["content"][0]["text"]

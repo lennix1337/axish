@@ -115,6 +115,33 @@ pub enum CallerInterface {
     Mcp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeoutPolicy {
+    #[default]
+    Kill,
+    Detach,
+}
+
+impl TimeoutPolicy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "kill" => Ok(Self::Kill),
+            "detach" => Ok(Self::Detach),
+            other => Err(format!(
+                "[AXI: invalid_config] invalid on_timeout {other:?} (expected \"kill\" or \"detach\")"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kill => "kill",
+            Self::Detach => "detach",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcEnvelope {
     #[serde(default)]
@@ -152,6 +179,15 @@ pub enum DaemonRequest {
         /// Optional per-call shell override (`auto`, `bash`, `pwsh`, `powershell`, `cmd`).
         #[serde(default)]
         shell: Option<String>,
+        /// Optional initial foreground wait window in ms before handing off to a background job.
+        #[serde(default)]
+        yield_ms: Option<u64>,
+        /// Timeout policy: `"kill"` (default when `yield_ms` is omitted) or `"detach"` (default when `yield_ms` is provided).
+        #[serde(default)]
+        on_timeout: Option<TimeoutPolicy>,
+        /// When true and detach/yield handoff is active, attach a writable stdin pipe for `JobInput`.
+        #[serde(default)]
+        interactive: bool,
     },
     /// Stops the in-flight `ExecShell` registered under `request_key` and kills its process trees.
     Cancel {
@@ -483,7 +519,18 @@ mod tests {
         let legacy_exec = r#"{"kind":"exec_shell","command":"echo hi","cwd":".","env":{},"timeout_ms":1000,"raw_output":false}"#;
         let req: DaemonRequest = serde_json::from_str(legacy_exec).unwrap();
         match req {
-            DaemonRequest::ExecShell { shell, .. } => assert_eq!(shell, None),
+            DaemonRequest::ExecShell {
+                shell,
+                yield_ms,
+                on_timeout,
+                interactive,
+                ..
+            } => {
+                assert_eq!(shell, None);
+                assert_eq!(yield_ms, None);
+                assert_eq!(on_timeout, None);
+                assert!(!interactive);
+            }
             other => panic!("unexpected: {other:?}"),
         }
 
@@ -562,12 +609,30 @@ mod tests {
             request_key: None,
             owner_pid: None,
             shell: Some("cmd".into()),
+            yield_ms: Some(500),
+            on_timeout: Some(TimeoutPolicy::Detach),
+            interactive: true,
         };
         let encoded = serde_json::to_string(&explicit).unwrap();
         let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
         match decoded {
-            DaemonRequest::ExecShell { shell, .. } => assert_eq!(shell.as_deref(), Some("cmd")),
+            DaemonRequest::ExecShell {
+                shell,
+                yield_ms,
+                on_timeout,
+                interactive,
+                ..
+            } => {
+                assert_eq!(shell.as_deref(), Some("cmd"));
+                assert_eq!(yield_ms, Some(500));
+                assert_eq!(on_timeout, Some(TimeoutPolicy::Detach));
+                assert!(interactive);
+            }
             other => panic!("unexpected: {other:?}"),
         }
+
+        assert_eq!(TimeoutPolicy::parse("kill"), Ok(TimeoutPolicy::Kill));
+        assert_eq!(TimeoutPolicy::parse("DETACH"), Ok(TimeoutPolicy::Detach));
+        assert!(TimeoutPolicy::parse("ignore").is_err());
     }
 }

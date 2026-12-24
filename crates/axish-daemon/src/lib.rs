@@ -25,7 +25,7 @@ use axish_core::config::{
 };
 use axish_core::ipc::{
     pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
-    IpcEnvelope, BUILD_ID, REQUEST_STARTED,
+    IpcEnvelope, TimeoutPolicy, BUILD_ID, REQUEST_STARTED,
 };
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
@@ -36,7 +36,9 @@ use axish_win32::pipe::{
 use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
 use jobs::JobRegistry;
 pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
-use shell::{CancelFlag, BLOCKED_EXIT_CODE, SHELL_NOT_FOUND_EXIT_CODE};
+use shell::{
+    CancelFlag, EvalOptions, ShellExecOutcome, BLOCKED_EXIT_CODE, SHELL_NOT_FOUND_EXIT_CODE,
+};
 
 pub struct DaemonCore {
     build_id: String,
@@ -89,6 +91,41 @@ fn resolve_effective_shell(
     match requested {
         Some(raw) => ShellKind::parse(raw),
         None => ShellKind::parse(&config.default_shell),
+    }
+}
+
+/// Resolves `(wait_ms, detach_on_timeout, hard_timeout_ms)` for a foreground `ExecShell` call.
+fn resolve_exec_timing(
+    timeout_ms: u64,
+    default_timeout_ms: u64,
+    yield_ms: Option<u64>,
+    on_timeout: Option<TimeoutPolicy>,
+) -> (u64, bool, Option<u64>) {
+    let policy = on_timeout.unwrap_or(if yield_ms.is_some() {
+        TimeoutPolicy::Detach
+    } else {
+        TimeoutPolicy::Kill
+    });
+    let effective_timeout_ms = if timeout_ms == 0 {
+        default_timeout_ms
+    } else {
+        timeout_ms
+    }
+    .max(1);
+
+    match (policy, yield_ms) {
+        (TimeoutPolicy::Detach, Some(y)) => {
+            let y = y.max(1);
+            if timeout_ms > 0 && y >= timeout_ms {
+                (timeout_ms, false, None)
+            } else {
+                let hard_ceiling = (timeout_ms > 0).then_some(timeout_ms);
+                (y, true, hard_ceiling)
+            }
+        }
+        (TimeoutPolicy::Detach, None) => (effective_timeout_ms, true, None),
+        (TimeoutPolicy::Kill, Some(y)) => (y.max(1).min(effective_timeout_ms), false, None),
+        (TimeoutPolicy::Kill, None) => (effective_timeout_ms, false, None),
     }
 }
 
@@ -353,6 +390,9 @@ impl DaemonCore {
                 request_key,
                 owner_pid,
                 shell,
+                yield_ms,
+                on_timeout,
+                interactive,
             } => {
                 // `cmd &` asks for a background process: start a job instead of blocking.
                 if let Some(bg) = shell::strip_single_async(&command) {
@@ -364,7 +404,7 @@ impl DaemonCore {
                         None,
                         DEFAULT_JOB_WAIT_MS,
                         owner_pid,
-                        false,
+                        interactive,
                         false,
                         None,
                         None,
@@ -381,11 +421,16 @@ impl DaemonCore {
                         );
                     }
                 };
-                let effective_timeout_ms = if timeout_ms == 0 {
-                    cfg.default_timeout_ms
-                } else {
-                    timeout_ms
-                };
+                if let Some(0) = yield_ms {
+                    return DaemonResponse::error_msg(
+                        "config",
+                        "[AXI: invalid_config] 'yield_ms' expects a positive integer (milliseconds)\n"
+                            .to_string(),
+                    );
+                }
+                let (wait_ms, detach_on_timeout, hard_timeout_ms) =
+                    resolve_exec_timing(timeout_ms, cfg.default_timeout_ms, yield_ms, on_timeout);
+                let effective_interactive = detach_on_timeout && interactive;
                 let cwd_path = PathBuf::from(&cwd);
                 let cancel: CancelFlag = match request_key {
                     Some(ref key) => self
@@ -398,31 +443,63 @@ impl DaemonCore {
                         .clone(),
                     None => Arc::new(AtomicBool::new(false)),
                 };
-                let out = shell::eval_posix_command(
+                let outcome = shell::eval_posix_command_with_options(
                     &command,
                     &cwd_path,
                     env,
-                    Duration::from_millis(effective_timeout_ms.max(1)),
+                    Duration::from_millis(wait_ms.max(1)),
                     self.pypool.as_ref(),
                     Some(cancel),
                     &cfg,
                     effective_shell,
+                    EvalOptions {
+                        detach_on_timeout,
+                        interactive: effective_interactive,
+                    },
                 );
                 if let Some(ref key) = request_key {
                     self.inflight.lock().unwrap().remove(key);
                 }
-                let mut resp = self.finalize_response(
-                    out.exit_code,
-                    &out.stdout,
-                    &out.stderr,
-                    out.timed_out,
-                    &out.route,
-                    raw_output,
-                    start.elapsed().as_millis() as u64,
-                    caller,
-                );
-                resp.cancelled = out.cancelled;
-                resp
+                match outcome {
+                    ShellExecOutcome::Finished(out) => {
+                        let mut resp = self.finalize_response(
+                            out.exit_code,
+                            &out.stdout,
+                            &out.stderr,
+                            out.timed_out,
+                            &out.route,
+                            raw_output,
+                            start.elapsed().as_millis() as u64,
+                            caller,
+                        );
+                        resp.cancelled = out.cancelled;
+                        resp
+                    }
+                    ShellExecOutcome::Yielded {
+                        yielded,
+                        prefix_stdout,
+                        prefix_stderr,
+                        ..
+                    } => {
+                        let elapsed_ms = start.elapsed().as_millis() as u64;
+                        let hard_timeout = hard_timeout_ms
+                            .map(|total| (start + Duration::from_millis(total), total));
+                        let mut resp = job_response(self.jobs.promote(
+                            &command,
+                            &cwd_path,
+                            yielded,
+                            &prefix_stdout,
+                            &prefix_stderr,
+                            owner_pid,
+                            effective_interactive,
+                            elapsed_ms,
+                            hard_timeout,
+                            caller,
+                        ));
+                        resp.duration_ms = elapsed_ms;
+                        resp
+                    }
+                }
             }
             DaemonRequest::Cancel { request_key } => {
                 let mut inflight = self.inflight.lock().unwrap();
@@ -842,8 +919,12 @@ pub fn run_daemon_server_with_build_id(
             }
             let idle = core.last_activity.lock().unwrap().elapsed();
             let current_idle_limit = core.effective_idle_timeout(idle_timeout);
-            // Background jobs run under their own supervisors, so they do not keep the daemon up.
-            if idle >= current_idle_limit && core.try_close() {
+            // Detached jobs run under their own supervisors, but promoted foreground jobs are
+            // supervised in-daemon and must keep the daemon alive until they finish.
+            if idle >= current_idle_limit
+                && core.jobs.in_daemon_live_count() == 0
+                && core.try_close()
+            {
                 let _ = connect_pipe_client(&pipe_wake, 50);
                 break;
             }
@@ -1056,6 +1137,9 @@ mod tests {
                     request_key: None,
                     owner_pid: None,
                     shell: None,
+                    yield_ms: None,
+                    on_timeout: None,
+                    interactive: false,
                 };
                 let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &req).unwrap();
                 assert_eq!(resp.exit_code, 0);
@@ -1151,6 +1235,9 @@ mod tests {
             request_key: Some("early".into()),
             owner_pid: None,
             shell: None,
+            yield_ms: None,
+            on_timeout: None,
+            interactive: false,
         });
         assert!(
             resp.cancelled,
@@ -1286,6 +1373,9 @@ mod tests {
                 request_key: None,
                 owner_pid: None,
                 shell: None,
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
             },
             CallerInterface::Mcp,
         );
@@ -1304,6 +1394,9 @@ mod tests {
                 request_key: None,
                 owner_pid: None,
                 shell: Some("zsh".to_string()),
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
             },
             CallerInterface::Mcp,
         );
@@ -1483,5 +1576,73 @@ mod tests {
         let err = create_pipe_server(&test_pipe, true)
             .expect_err("duplicate first instance must fail with access denied");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn resolve_exec_timing_handles_yield_detach_and_ceiling_combinations() {
+        // Default: omit yield_ms and on_timeout -> kill at timeout_ms (or default).
+        assert_eq!(
+            resolve_exec_timing(0, 120_000, None, None),
+            (120_000, false, None)
+        );
+        assert_eq!(
+            resolve_exec_timing(5_000, 120_000, None, None),
+            (5_000, false, None)
+        );
+
+        // yield_ms without timeout_ms -> detach at yield_ms, no hard ceiling.
+        assert_eq!(
+            resolve_exec_timing(0, 120_000, Some(500), None),
+            (500, true, None)
+        );
+
+        // yield_ms with larger timeout_ms -> detach at yield_ms, hard ceiling at timeout_ms.
+        assert_eq!(
+            resolve_exec_timing(1_500, 120_000, Some(500), None),
+            (500, true, Some(1_500))
+        );
+
+        // yield_ms >= timeout_ms -> hard ceiling expires first, kill at timeout_ms.
+        assert_eq!(
+            resolve_exec_timing(1_000, 120_000, Some(2_000), None),
+            (1_000, false, None)
+        );
+
+        // on_timeout=detach without yield_ms -> detach at timeout_ms, no post-detach ceiling.
+        assert_eq!(
+            resolve_exec_timing(1_000, 120_000, None, Some(TimeoutPolicy::Detach)),
+            (1_000, true, None)
+        );
+
+        // Explicit on_timeout=kill overrides yield_ms default detach.
+        assert_eq!(
+            resolve_exec_timing(5_000, 120_000, Some(500), Some(TimeoutPolicy::Kill)),
+            (500, false, None)
+        );
+    }
+
+    #[test]
+    fn cancel_is_destructive_even_when_detach_on_timeout_is_enabled() {
+        let core = DaemonCore::new();
+        core.handle(DaemonRequest::Cancel {
+            request_key: "detach-cancel".into(),
+        });
+        let t0 = Instant::now();
+        let resp = core.handle(DaemonRequest::ExecShell {
+            command: "ping -n 30 127.0.0.1".into(),
+            cwd: current_cwd_string(),
+            env: current_env_map(),
+            timeout_ms: 60_000,
+            raw_output: true,
+            request_key: Some("detach-cancel".into()),
+            owner_pid: None,
+            shell: None,
+            yield_ms: Some(10_000),
+            on_timeout: Some(TimeoutPolicy::Detach),
+            interactive: false,
+        });
+        assert!(resp.cancelled, "expected cancel, got {resp:?}");
+        assert_ne!(resp.route, "job");
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     }
 }

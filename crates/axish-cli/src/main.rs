@@ -183,6 +183,9 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             // CLI jobs (`axish -c "cmd &"`) behave like `nohup`: no owning session.
             owner_pid: None,
             shell: None,
+            yield_ms: None,
+            on_timeout: None,
+            interactive: false,
         };
         if let Some(code) = run_in_daemon(&req) {
             return code;

@@ -20,7 +20,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,7 +37,7 @@ use axish_win32::pipe::{
 };
 use axish_win32::runner::{
     spawn_conpty_in_job, spawn_detached_with_env, spawn_piped_in_job, spawn_verbatim_conpty_in_job,
-    spawn_verbatim_in_job, ProcessHandle,
+    spawn_verbatim_in_job, ProcessHandle, YieldedProcess,
 };
 use serde::{Deserialize, Serialize};
 
@@ -348,8 +348,18 @@ pub struct JobRegistry {
     /// Sharded with per-job mutexes so scanning one job's log never blocks unrelated jobs
     /// or garbage collection. Never nest the outer map lock with a per-job mutex.
     log_index: Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>,
+    /// Number of promoted foreground jobs currently supervised by in-daemon threads.
+    in_daemon_jobs: Arc<AtomicUsize>,
     #[cfg(test)]
     bytes_read: AtomicU64,
+}
+
+struct InDaemonJobGuard(Arc<AtomicUsize>);
+
+impl Drop for InDaemonJobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl JobRegistry {
@@ -362,9 +372,15 @@ impl JobRegistry {
             dir,
             alloc: Mutex::new(()),
             log_index: Mutex::new(HashMap::new()),
+            in_daemon_jobs: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             bytes_read: AtomicU64::new(0),
         }
+    }
+
+    /// Number of promoted foreground jobs still supervised by threads inside this daemon.
+    pub fn in_daemon_live_count(&self) -> usize {
+        self.in_daemon_jobs.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -593,6 +609,231 @@ impl JobRegistry {
         text.push_str(&ready_note);
         if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
             text.push_str(&format_job_start_hint(&id, caller, effective_interactive));
+        }
+        Ok(text)
+    }
+
+    /// Promotes a live yielded foreground process into a tracked background job.
+    ///
+    /// Flushes any prefix output (from earlier commands in a POSIX chain) and all buffered bytes
+    /// from the yielded process into `<id>.log` atomically before switching the live pipe reader
+    /// threads to stream directly into `<id>.log`. Starts the per-job interactive stdin pipe when
+    /// `interactive` is true, and spawns an in-daemon supervisor thread enforcing `owner_pid`,
+    /// `<id>.kill`, and any optional `hard_timeout` ceiling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote(
+        &self,
+        command: &str,
+        cwd: &Path,
+        mut yielded: YieldedProcess,
+        prefix_stdout: &[u8],
+        prefix_stderr: &[u8],
+        owner_pid: Option<u32>,
+        interactive: bool,
+        yielded_after_ms: u64,
+        hard_timeout: Option<(Instant, u64)>,
+        caller: CallerInterface,
+    ) -> Result<String, String> {
+        let abort_yielded = |yielded: YieldedProcess| {
+            let _ = yielded.job.terminate_tree(1);
+            let _ = yielded.process.wait_ms(1000);
+            drop(yielded.stdin);
+            drop(yielded.process);
+            drop(yielded.job);
+            for h in yielded.io_threads {
+                let _ = h.join();
+            }
+        };
+
+        if let Err(e) = fs::create_dir_all(&self.dir) {
+            abort_yielded(yielded);
+            return Err(format!("create {}: {e}", self.dir.display()));
+        }
+        self.gc();
+
+        let mut rec = match self.claim(command, cwd, owner_pid, interactive, false, None, None) {
+            Ok(r) => r,
+            Err(e) => {
+                abort_yielded(yielded);
+                return Err(e);
+            }
+        };
+        let id = rec.id.clone();
+
+        let lock = match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(file(&self.dir, &id, "lock"))
+        {
+            Ok(f) => f,
+            Err(e) => {
+                abort_yielded(yielded);
+                rec.status = JobStatus::Failed;
+                rec.ended_ms = Some(now_ms());
+                let _ = write_record(&self.dir, &rec);
+                return Err(format!("lock promoted job {id}: {e}"));
+            }
+        };
+
+        let log = match File::create(file(&self.dir, &id, "log")) {
+            Ok(f) => Arc::new(Mutex::new(f)),
+            Err(e) => {
+                abort_yielded(yielded);
+                rec.status = JobStatus::Failed;
+                rec.ended_ms = Some(now_ms());
+                let _ = write_record(&self.dir, &rec);
+                return Err(format!("create log for promoted job {id}: {e}"));
+            }
+        };
+
+        let mut initial_written: u64 = 0;
+        {
+            let mut f = log.lock().unwrap();
+            for slice in [prefix_stdout, prefix_stderr] {
+                if !slice.is_empty() && initial_written < MAX_JOB_LOG_BYTES {
+                    let take =
+                        (slice.len() as u64).min(MAX_JOB_LOG_BYTES - initial_written) as usize;
+                    if let Err(e) = f.write_all(&slice[..take]) {
+                        drop(f);
+                        abort_yielded(yielded);
+                        rec.status = JobStatus::Failed;
+                        rec.ended_ms = Some(now_ms());
+                        let _ = write_record(&self.dir, &rec);
+                        return Err(format!("write prefix log for promoted job {id}: {e}"));
+                    }
+                    initial_written += take as u64;
+                }
+            }
+            let _ = f.flush();
+        }
+
+        if let Err(e) =
+            yielded
+                .capture
+                .switch_to_log(log.clone(), initial_written, MAX_JOB_LOG_BYTES)
+        {
+            abort_yielded(yielded);
+            rec.status = JobStatus::Failed;
+            rec.ended_ms = Some(now_ms());
+            let _ = write_record(&self.dir, &rec);
+            return Err(format!("flush promoted job {id} log: {e}"));
+        }
+
+        let owner = match rec.owner_pid {
+            Some(pid) => match ProcessHandle::open_for_wait(pid) {
+                Some(handle) => Some(handle),
+                None => {
+                    abort_yielded(yielded);
+                    rec.status = JobStatus::Killed;
+                    rec.reason = Some("session ended".to_string());
+                    rec.ended_ms = Some(now_ms());
+                    let _ = write_record(&self.dir, &rec);
+                    return self.render(&id, None, DEFAULT_TAIL_LINES, caller);
+                }
+            },
+            None => None,
+        };
+
+        let input_server = if interactive {
+            let pipe = job_input_pipe_name(&rec.id, rec.started_ms);
+            match start_input_pipe_server(pipe, yielded.stdin.take(), None) {
+                Ok(srv) => Some(srv),
+                Err(e) => {
+                    let _ = writeln!(log.lock().unwrap(), "[AXI: pipe_error] {e}");
+                    abort_yielded(yielded);
+                    rec.status = JobStatus::Failed;
+                    rec.exit_code = Some(1);
+                    rec.ended_ms = Some(now_ms());
+                    let _ = write_record(&self.dir, &rec);
+                    return Err(format!("start stdin pipe for promoted job {id}: {e}"));
+                }
+            }
+        } else {
+            drop(yielded.stdin.take());
+            None
+        };
+
+        rec.pid = yielded.process.pid();
+        rec.status = JobStatus::Running;
+        if let Err(e) = write_record(&self.dir, &rec) {
+            if let Some(srv) = input_server {
+                srv.stop();
+            }
+            abort_yielded(yielded);
+            return Err(format!("write promoted job {id} record: {e}"));
+        }
+
+        let dir = self.dir.clone();
+        let mut supervisor_rec = rec;
+        self.in_daemon_jobs.fetch_add(1, Ordering::SeqCst);
+        let in_daemon_guard = InDaemonJobGuard(Arc::clone(&self.in_daemon_jobs));
+        thread::spawn(move || {
+            let _lock = lock;
+            let _guard = in_daemon_guard;
+            let kill_path = file(&dir, &supervisor_rec.id, "kill");
+            loop {
+                let wait_slice = match hard_timeout {
+                    Some((deadline, _)) => {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            0
+                        } else {
+                            KILL_POLL_MS.min(rem.as_millis().clamp(1, u32::MAX as u128) as u32)
+                        }
+                    }
+                    None => KILL_POLL_MS,
+                };
+                if yielded.process.wait_ms(wait_slice) {
+                    supervisor_rec.status = JobStatus::Exited;
+                    supervisor_rec.exit_code = Some(yielded.process.exit_code());
+                    break;
+                }
+                let timed_out =
+                    hard_timeout.is_some_and(|(deadline, _)| Instant::now() >= deadline);
+                let session_ended = owner.as_ref().is_some_and(|o| o.wait_ms(0));
+                if timed_out || session_ended || kill_path.exists() {
+                    let kill_code = if timed_out { 124 } else { 1 };
+                    let _ = yielded.job.terminate_tree(kill_code);
+                    let _ = yielded.process.wait_ms(2000);
+                    supervisor_rec.status = JobStatus::Killed;
+                    if let Some((_, total_ms)) = hard_timeout.filter(|_| timed_out) {
+                        supervisor_rec.reason = Some(format!("timeout after {total_ms}ms"));
+                    } else if session_ended {
+                        supervisor_rec.reason = Some("session ended".to_string());
+                    }
+                    break;
+                }
+            }
+            if let Some(ref srv) = input_server {
+                srv.shutdown.store(true, Ordering::SeqCst);
+            }
+            let _ = yielded.job.terminate_tree(1);
+            if let Some(srv) = input_server {
+                srv.stop();
+            }
+            drop(yielded.process);
+            drop(yielded.job);
+            for h in yielded.io_threads {
+                let _ = h.join();
+            }
+            supervisor_rec.ended_ms = Some(now_ms());
+            let _ = write_record(&dir, &supervisor_rec);
+            let _ = fs::remove_file(kill_path);
+        });
+
+        let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
+        match hard_timeout {
+            Some((_, total_ms)) => text.push_str(&format!(
+                "[AXI: yielded after {yielded_after_ms}ms — continuing as background job {id} (timeout ceiling {total_ms}ms)]\n"
+            )),
+            None => text.push_str(&format!(
+                "[AXI: yielded after {yielded_after_ms}ms — continuing as background job {id}]\n"
+            )),
+        }
+        if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
+            text.push_str(&format_job_start_hint(&id, caller, interactive));
         }
         Ok(text)
     }
