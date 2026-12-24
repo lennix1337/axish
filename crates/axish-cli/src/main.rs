@@ -685,6 +685,34 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct StepOutcome {
+    messages: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl StepOutcome {
+    fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+}
+
+fn emit_step_outcome(
+    outcome: StepOutcome,
+    error_tag: &str,
+    succeeded: &mut usize,
+    failed: &mut usize,
+) {
+    for m in outcome.messages {
+        println!("{m}");
+        *succeeded += 1;
+    }
+    for e in outcome.errors {
+        eprintln!("[AXI: {error_tag}] {e}");
+        *failed += 1;
+    }
+}
+
 fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
     let with_shims = cmd.with_shims;
     let dry_run = cmd.dry_run;
@@ -697,6 +725,9 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
         eprintln!("[AXI: install_error] cannot resolve current_exe");
         return ExitCode::from(1);
     };
+
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
 
     if dry_run {
         let same_path = matches!(
@@ -715,6 +746,7 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
                 dst_exe.display()
             );
         }
+        succeeded += 1;
     } else {
         if let Err(e) = stop_daemon_if_running() {
             eprintln!("[AXI: install_warn] stop daemon: {e}");
@@ -728,34 +760,40 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
             }
         };
         println!("{msg}");
+        succeeded += 1;
     }
 
     let home = env::var_os("USERPROFILE").map(PathBuf::from);
     if let Some(ref mcp_target) = cmd.mcp {
-        let Some(ref home) = home else {
+        if let Some(ref home) = home {
+            let outcome = mcp_setup::install_mcp_clients(home, &dst_exe, mcp_target, dry_run);
+            for m in outcome.messages {
+                println!("{m}");
+                succeeded += 1;
+            }
+            for e in outcome.errors {
+                eprintln!("[AXI: install_error] {e}");
+                failed += 1;
+            }
+        } else {
             eprintln!(
                 "[AXI: install_error] USERPROFILE not set; cannot locate user config directory"
             );
-            return ExitCode::from(1);
-        };
-        match mcp_setup::install_mcp_clients(home, &dst_exe, mcp_target, dry_run) {
-            Ok(msgs) => {
-                for m in msgs {
-                    println!("{m}");
-                }
-            }
-            Err(e) => {
-                eprintln!("[AXI: install_error] {e}");
-                return ExitCode::from(1);
-            }
+            failed += 1;
         }
     }
 
     // Older versions registered a hook that now only slows Claude Code down.
-    if let Some(settings) = home.map(|h| h.join(".claude").join("settings.json")) {
+    if let Some(settings) = home
+        .as_ref()
+        .map(|h| h.join(".claude").join("settings.json"))
+    {
         if hook::has_claude_hook(&settings) {
             match hook::uninstall_claude_hook_with_dry_run(&settings, dry_run) {
-                Ok(m) => println!("{m}"),
+                Ok(m) => {
+                    println!("{m}");
+                    succeeded += 1;
+                }
                 Err(e) => eprintln!("[AXI: install_warn] remove retired hook: {e}"),
             }
         }
@@ -768,9 +806,10 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
                 "[dry-run] Would install shims (rg.exe, python.exe, python3.exe) in {}",
                 shim_dir.display()
             );
-        } else if let Err(e) = install_shims_to(&dst_exe, &shim_dir) {
-            eprintln!("[AXI: shim_error] {e}");
-            return ExitCode::from(1);
+            succeeded += 1;
+        } else {
+            let outcome = install_shims_to(&dst_exe, &shim_dir);
+            emit_step_outcome(outcome, "shim_error", &mut succeeded, &mut failed);
         }
     }
 
@@ -778,6 +817,15 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
         println!(
             "Optional integrations: 'axish install --mcp' (MCP clients) | 'axish install --shims' (rg/python PATH shims) | '--all'"
         );
+    }
+
+    if failed > 0 {
+        if succeeded > 0 {
+            eprintln!(
+                "[AXI: install_error] Completed with partial failures ({succeeded} succeeded, {failed} failed). Review the errors above and re-run."
+            );
+        }
+        return ExitCode::from(1);
     }
 
     ExitCode::SUCCESS
@@ -789,117 +837,163 @@ fn handle_uninstall_cmd(cmd: UninstallCmd) -> ExitCode {
         .target_dir
         .unwrap_or_else(|| default_data_dir().join("bin"));
 
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
     if cmd.mcp.is_some() || cmd.remove_hooks {
-        let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) else {
+        if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+            if let Some(ref mcp_target) = cmd.mcp {
+                let outcome = mcp_setup::uninstall_mcp_clients(&home, mcp_target, dry_run);
+                for m in outcome.messages {
+                    println!("{m}");
+                    succeeded += 1;
+                }
+                for e in outcome.errors {
+                    eprintln!("[AXI: uninstall_error] {e}");
+                    failed += 1;
+                }
+            }
+
+            if cmd.remove_hooks {
+                let settings_path = home.join(".claude").join("settings.json");
+                match hook::uninstall_claude_hook_with_dry_run(&settings_path, dry_run) {
+                    Ok(m) => {
+                        println!("{m}");
+                        succeeded += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("[AXI: uninstall_error] {e}");
+                        failed += 1;
+                    }
+                }
+            }
+        } else {
             eprintln!(
                 "[AXI: uninstall_error] USERPROFILE not set; cannot locate user config directory"
             );
-            return ExitCode::from(1);
-        };
-
-        if let Some(ref mcp_target) = cmd.mcp {
-            match mcp_setup::uninstall_mcp_clients(&home, mcp_target, dry_run) {
-                Ok(msgs) => {
-                    for m in msgs {
-                        println!("{m}");
-                    }
-                }
-                Err(e) => {
-                    eprintln!("[AXI: uninstall_error] {e}");
-                    return ExitCode::from(1);
-                }
-            }
-        }
-
-        if cmd.remove_hooks {
-            let settings_path = home.join(".claude").join("settings.json");
-            let res = if dry_run {
-                hook::uninstall_claude_hook_with_dry_run(&settings_path, true)
-            } else {
-                hook::uninstall_claude_hook(&settings_path)
-            };
-            match res {
-                Ok(m) => println!("{m}"),
-                Err(e) => {
-                    eprintln!("[AXI: uninstall_error] {e}");
-                    return ExitCode::from(1);
-                }
-            }
+            failed += 1;
         }
     }
 
     if cmd.remove_shims {
         let shim_dir = default_data_dir().join("shims");
-        match uninstall_shims_from(&shim_dir, dry_run) {
-            Ok(m) => println!("{m}"),
-            Err(e) => {
-                eprintln!("[AXI: uninstall_error] {e}");
-                return ExitCode::from(1);
-            }
-        }
+        let outcome = uninstall_shims_from(&shim_dir, dry_run);
+        emit_step_outcome(outcome, "uninstall_error", &mut succeeded, &mut failed);
     }
 
     if cmd.remove_binary {
-        uninstall_binary_from(&bin_dir, dry_run);
+        let outcome = uninstall_binary_from(&bin_dir, dry_run);
+        emit_step_outcome(outcome, "uninstall_error", &mut succeeded, &mut failed);
+    }
+
+    if failed > 0 {
+        if succeeded > 0 {
+            eprintln!(
+                "[AXI: uninstall_error] Completed with partial failures ({succeeded} succeeded, {failed} failed). Review the errors above and re-run."
+            );
+        }
+        return ExitCode::from(1);
     }
 
     ExitCode::SUCCESS
 }
 
-fn uninstall_shims_from(dir: &Path, dry_run: bool) -> Result<String, String> {
+fn uninstall_shims_from(dir: &Path, dry_run: bool) -> StepOutcome {
+    let mut outcome = StepOutcome::default();
     let prefix = if dry_run { "[dry-run] " } else { "" };
     if !dir.exists() {
-        return Ok(format!("{prefix}Shims: none found in {}", dir.display()));
+        outcome
+            .messages
+            .push(format!("{prefix}Shims: none found in {}", dir.display()));
+        return outcome;
     }
 
-    let names = ["rg.exe", "python.exe", "python3.exe", ".axish-shim-dir"];
-    let mut found = Vec::new();
-    for name in names {
+    let shim_names = ["rg.exe", "python.exe", "python3.exe"];
+    let marker_path = dir.join(".axish-shim-dir");
+    let mut found_shims = Vec::new();
+    for name in shim_names {
         let path = dir.join(name);
         if path.exists() {
-            found.push(path);
+            found_shims.push(path);
         }
     }
+    let has_marker = marker_path.exists();
+    let total_found = found_shims.len() + usize::from(has_marker);
 
-    if found.is_empty() {
-        return Ok(format!("{prefix}Shims: none found in {}", dir.display()));
+    if total_found == 0 {
+        outcome
+            .messages
+            .push(format!("{prefix}Shims: none found in {}", dir.display()));
+        return outcome;
     }
 
     if dry_run {
-        return Ok(format!(
-            "[dry-run] Shims: would remove {} file(s) from {}",
-            found.len(),
+        outcome.messages.push(format!(
+            "[dry-run] Shims: would remove {total_found} file(s) from {}",
             dir.display()
         ));
+        return outcome;
     }
 
-    for path in &found {
-        fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    let mut removed = Vec::new();
+    for path in &found_shims {
+        match fs::remove_file(path) {
+            Ok(()) => removed.push(path.clone()),
+            Err(e) => outcome.errors.push(format!(
+                "remove {} (file may be locked by an active process): {e}. Close active clients/shells using this shim and retry.",
+                path.display()
+            )),
+        }
     }
-    let _ = fs::remove_dir(dir);
-    Ok(format!(
-        "Shims: removed {} file(s) from {}",
-        found.len(),
-        dir.display()
-    ))
+
+    // Only remove the anti-loop marker once all shim executables are gone.
+    if has_marker && !outcome.has_errors() {
+        match fs::remove_file(&marker_path) {
+            Ok(()) => removed.push(marker_path),
+            Err(e) => outcome
+                .errors
+                .push(format!("remove {}: {e}", marker_path.display())),
+        }
+    }
+
+    if !outcome.has_errors() {
+        let _ = fs::remove_dir(dir);
+        outcome.messages.push(format!(
+            "Shims: removed {} file(s) from {}",
+            removed.len(),
+            dir.display()
+        ));
+    } else {
+        for path in removed {
+            outcome
+                .messages
+                .push(format!("Shims: removed {}", path.display()));
+        }
+    }
+
+    outcome
 }
 
-fn uninstall_binary_from(bin_dir: &Path, dry_run: bool) {
+fn uninstall_binary_from(bin_dir: &Path, dry_run: bool) -> StepOutcome {
+    let mut outcome = StepOutcome::default();
     let dst_exe = bin_dir.join("axish.exe");
     if dry_run {
         if dst_exe.exists() {
-            println!(
+            outcome.messages.push(format!(
                 "[dry-run] Binary: would stop axishd and remove {}",
                 dst_exe.display()
-            );
+            ));
         } else {
-            println!("[dry-run] Binary: not found at {}", dst_exe.display());
+            outcome.messages.push(format!(
+                "[dry-run] Binary: not found at {}",
+                dst_exe.display()
+            ));
         }
-        return;
+        return outcome;
     }
 
     match stop_daemon_if_running() {
-        Ok(true) => println!("axishd stopped"),
+        Ok(true) => outcome.messages.push("axishd stopped".to_string()),
         Ok(false) => {}
         Err(e) => eprintln!("[AXI: uninstall_warn] stop daemon: {e}"),
     }
@@ -907,22 +1001,27 @@ fn uninstall_binary_from(bin_dir: &Path, dry_run: bool) {
     cleanup_stale_old_binaries(bin_dir);
 
     if !dst_exe.exists() {
-        println!("Binary: not found at {}", dst_exe.display());
-        return;
+        outcome
+            .messages
+            .push(format!("Binary: not found at {}", dst_exe.display()));
+        return outcome;
     }
 
     match fs::remove_file(&dst_exe) {
         Ok(()) => {
             let _ = fs::remove_dir(bin_dir);
-            println!("Binary: removed {}", dst_exe.display());
+            outcome
+                .messages
+                .push(format!("Binary: removed {}", dst_exe.display()));
         }
         Err(e) => {
-            eprintln!(
-                "[AXI: uninstall_warn] Could not remove {} (file may be locked by an active MCP client or this process): {e}. Close active MCP clients and remove it manually.",
+            outcome.errors.push(format!(
+                "Could not remove {} (file may be locked by an active MCP client or this process): {e}. Close active MCP clients and retry or remove it manually.",
                 dst_exe.display()
-            );
+            ));
         }
     }
+    outcome
 }
 
 fn cleanup_stale_old_binaries(bin_dir: &Path) {
@@ -999,33 +1098,69 @@ fn handle_shim_cmd(cmd: ShimCmd) -> ExitCode {
         return ExitCode::from(1);
     };
 
-    match install_shims_to(&exe, &dir) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("[AXI: shim_error] {e}");
-            ExitCode::from(1)
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let outcome = install_shims_to(&exe, &dir);
+    emit_step_outcome(outcome, "shim_error", &mut succeeded, &mut failed);
+    if failed > 0 {
+        if succeeded > 0 {
+            eprintln!(
+                "[AXI: shim_error] Completed with partial failures ({succeeded} succeeded, {failed} failed). Review the errors above and re-run."
+            );
         }
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
-fn install_shims_to(exe: &Path, dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+fn install_shims_to(exe: &Path, dir: &Path) -> StepOutcome {
+    let mut outcome = StepOutcome::default();
+    if let Err(e) = fs::create_dir_all(dir) {
+        outcome
+            .errors
+            .push(format!("create {}: {e}", dir.display()));
+        return outcome;
+    }
     let _ = fs::write(dir.join(".axish-shim-dir"), b"axish-shims\n");
 
+    let mut installed = Vec::new();
     for name in ["rg.exe", "python.exe", "python3.exe"] {
         let dst = dir.join(name);
         let _ = fs::remove_file(&dst);
-        if fs::hard_link(exe, &dst).is_err() {
-            fs::copy(exe, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        if fs::hard_link(exe, &dst).is_ok() {
+            installed.push(dst);
+            continue;
+        }
+        match fs::copy(exe, &dst) {
+            Ok(_) => installed.push(dst),
+            Err(e) => outcome.errors.push(format!("{}: {e}", dst.display())),
         }
     }
 
-    println!("Shims installed in {}", dir.display());
-    println!(
-        "Prepend to PATH: $env:PATH = \"{};$env:PATH\"",
-        dir.display()
-    );
-    Ok(())
+    if !outcome.has_errors() {
+        outcome
+            .messages
+            .push(format!("Shims installed in {}", dir.display()));
+        outcome.messages.push(format!(
+            "Prepend to PATH: $env:PATH = \"{};$env:PATH\"",
+            dir.display()
+        ));
+    } else {
+        for dst in &installed {
+            outcome
+                .messages
+                .push(format!("Shims: installed {}", dst.display()));
+        }
+        if !installed.is_empty() {
+            outcome.messages.push(format!(
+                "Prepend to PATH: $env:PATH = \"{};$env:PATH\"",
+                dir.display()
+            ));
+        }
+    }
+
+    outcome
 }
 
 #[cfg(test)]
@@ -1061,6 +1196,140 @@ mod tests {
         let res2 = install_binary_to(&src_exe, &bin_dir, &["--help"]);
         assert!(res2.is_ok(), "second install failed: {res2:?}");
         assert!(!bin_dir.join("axish.exe.old").exists());
+
+        let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn uninstall_shims_continues_past_locked_file_and_reports_both_outcomes() {
+        let shim_dir =
+            std::env::temp_dir().join(format!("axish-shim-uninstall-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&shim_dir);
+        fs::create_dir_all(&shim_dir).unwrap();
+
+        for name in ["rg.exe", "python.exe", "python3.exe", ".axish-shim-dir"] {
+            fs::write(shim_dir.join(name), b"test").unwrap();
+        }
+
+        // Hold python.exe with FILE_SHARE_READ (1) only so DELETE fails with sharing violation
+        let locked_shim = shim_dir.join("python.exe");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked_shim)
+            .unwrap();
+
+        let outcome = uninstall_shims_from(&shim_dir, false);
+        assert!(outcome.has_errors(), "expected error for locked shim");
+        assert_eq!(outcome.errors.len(), 1, "errors: {:?}", outcome.errors);
+        assert!(
+            outcome.errors[0].contains("python.exe"),
+            "error missing locked shim path: {}",
+            outcome.errors[0]
+        );
+        // Unlocked shims were removed and reported
+        assert!(!shim_dir.join("rg.exe").exists());
+        assert!(!shim_dir.join("python3.exe").exists());
+        assert!(locked_shim.exists());
+        // Anti-loop marker stays while a shim executable remains
+        assert!(shim_dir.join(".axish-shim-dir").exists());
+        assert_eq!(
+            outcome.messages.len(),
+            2,
+            "messages: {:?}",
+            outcome.messages
+        );
+        assert!(outcome.messages.iter().any(|m| m.contains("rg.exe")));
+        assert!(outcome.messages.iter().any(|m| m.contains("python3.exe")));
+
+        drop(lock);
+
+        // Retry after releasing lock removes remaining shim and marker cleanly
+        let retry = uninstall_shims_from(&shim_dir, false);
+        assert!(
+            !retry.has_errors(),
+            "retry after unlock failed: {:?}",
+            retry.errors
+        );
+        assert!(!locked_shim.exists());
+        assert!(!shim_dir.join(".axish-shim-dir").exists());
+
+        let _ = fs::remove_dir_all(&shim_dir);
+    }
+
+    #[test]
+    fn install_shims_continues_past_locked_file_and_reports_both_outcomes() {
+        let shim_dir =
+            std::env::temp_dir().join(format!("axish-shim-install-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&shim_dir);
+        fs::create_dir_all(&shim_dir).unwrap();
+
+        let src_exe = env::current_exe().unwrap();
+        let locked_shim = shim_dir.join("python.exe");
+        fs::write(&locked_shim, b"locked").unwrap();
+
+        // Hold python.exe with FILE_SHARE_READ (1) only so remove/copy both fail
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked_shim)
+            .unwrap();
+
+        let outcome = install_shims_to(&src_exe, &shim_dir);
+        assert!(outcome.has_errors(), "expected error for locked shim");
+        assert_eq!(outcome.errors.len(), 1, "errors: {:?}", outcome.errors);
+        assert!(
+            outcome.errors[0].contains("python.exe"),
+            "error missing locked shim path: {}",
+            outcome.errors[0]
+        );
+        assert!(shim_dir.join("rg.exe").is_file());
+        assert!(shim_dir.join("python3.exe").is_file());
+        assert!(outcome.messages.iter().any(|m| m.contains("rg.exe")));
+        assert!(outcome.messages.iter().any(|m| m.contains("python3.exe")));
+
+        drop(lock);
+        let _ = fs::remove_dir_all(&shim_dir);
+    }
+
+    #[test]
+    fn uninstall_binary_returns_error_when_binary_is_locked() {
+        let bin_dir =
+            std::env::temp_dir().join(format!("axish-uninst-bin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bin_dir);
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let dst_exe = bin_dir.join("axish.exe");
+        fs::write(&dst_exe, b"binary").unwrap();
+
+        // Hold axish.exe with FILE_SHARE_READ (1) only so remove_file fails
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&dst_exe)
+            .unwrap();
+
+        let outcome = uninstall_binary_from(&bin_dir, false);
+        assert!(outcome.has_errors(), "expected error for locked binary");
+        assert_eq!(outcome.errors.len(), 1, "errors: {:?}", outcome.errors);
+        assert!(
+            outcome.errors[0].contains("axish.exe")
+                && outcome.errors[0].contains("Close active MCP clients"),
+            "error missing path or recovery guidance: {}",
+            outcome.errors[0]
+        );
+        assert!(dst_exe.exists());
+
+        drop(lock);
+
+        let retry = uninstall_binary_from(&bin_dir, false);
+        assert!(
+            !retry.has_errors(),
+            "retry after unlock failed: {:?}",
+            retry.errors
+        );
+        assert!(!dst_exe.exists());
+        assert!(retry.messages.iter().any(|m| m.contains("Binary: removed")));
 
         let _ = fs::remove_dir_all(&bin_dir);
     }
