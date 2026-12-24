@@ -1,6 +1,8 @@
 //! Turns heredocs into pipelines, which the parser of the evaluator knows:
 //! `python - <<'E' > out` becomes `__axish_heredoc 0 | python -  > out`.
 
+use axish_core::heredoc::{parse_heredoc_delimiter, read_heredoc_body, HeredocSpec};
+
 /// Name of the command that prints a heredoc body.
 pub const HEREDOC: &str = "__axish_heredoc";
 
@@ -13,9 +15,7 @@ pub struct Extracted {
 struct Pending {
     /// Where the command that reads the body starts in the output.
     start: usize,
-    delimiter: String,
-    quoted: bool,
-    strip_tabs: bool,
+    spec: HeredocSpec,
 }
 
 /// Returns `None` when there is no heredoc, or when only bash can expand it.
@@ -45,15 +45,18 @@ pub fn extract(command: &str) -> Option<Extracted> {
                 if piped || pending.last().is_some_and(|p| p.start == start) {
                     return None;
                 }
-                let (found, len) = delimiter(rest, start)?;
-                pending.push(found);
+                let (spec, len) = parse_heredoc_delimiter(rest)?;
+                pending.push(Pending { start, spec });
                 rest = &rest[len..];
                 continue;
             }
             '\n' if !pending.is_empty() => {
                 rest = &rest[1..];
                 for doc in &pending {
-                    let (body, after) = read_body(rest, doc)?;
+                    let (body, after) = read_heredoc_body(rest, &doc.spec)?;
+                    if !doc.spec.quoted && body.contains(['$', '`', '\\']) {
+                        return None;
+                    }
                     bodies.push(body);
                     rest = after;
                 }
@@ -97,62 +100,6 @@ fn double_quoted(text: &str) -> Option<usize> {
             '$' if matches!(chars.peek(), Some((_, '('))) => return None,
             _ => {}
         }
-    }
-    None
-}
-
-/// Reads `<<'E'`, `<<-"E"`, `<<\E` or `<<E`. Returns the heredoc and the length of the operator.
-fn delimiter(text: &str, start: usize) -> Option<(Pending, usize)> {
-    let after = &text[2..];
-    let strip_tabs = after.starts_with('-');
-    let word = after[usize::from(strip_tabs)..].trim_start_matches([' ', '\t']);
-    let (open, close) = match word.chars().next()? {
-        q @ ('\'' | '"') => (1, Some(q)),
-        '\\' => (1, None),
-        _ => (0, None),
-    };
-    let name = &word[open..];
-    let len = match close {
-        Some(quote) => name.find(quote)?,
-        None => name
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .unwrap_or(name.len()),
-    };
-    if len == 0 || name[..len].contains('\n') {
-        return None;
-    }
-    let end = text.len() - name.len() + len + usize::from(close.is_some());
-    let ends_word = text[end..]
-        .chars()
-        .next()
-        .is_none_or(|c| c.is_whitespace() || ";&|<>)".contains(c));
-    ends_word.then(|| {
-        let pending = Pending {
-            start,
-            delimiter: name[..len].to_string(),
-            quoted: open == 1,
-            strip_tabs,
-        };
-        (pending, end)
-    })
-}
-
-fn read_body<'a>(text: &'a str, doc: &Pending) -> Option<(String, &'a str)> {
-    let mut body = String::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let (full, after) = rest.split_at(rest.find('\n').map_or(rest.len(), |at| at + 1));
-        rest = after;
-        let shown = if doc.strip_tabs {
-            full.trim_start_matches('\t')
-        } else {
-            full
-        };
-        if shown.trim_end_matches('\n') == doc.delimiter {
-            let plain = doc.quoted || !body.contains(['$', '`', '\\']);
-            return plain.then_some((body, rest));
-        }
-        body.push_str(shown);
     }
     None
 }

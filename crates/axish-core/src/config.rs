@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::axi::{default_data_dir, AxiPolicy};
+use crate::heredoc::{parse_heredoc_delimiter, read_heredoc_body, HeredocSpec};
 use crate::ipc::CallerInterface;
 
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -232,13 +233,6 @@ const SHELL_PREFIXES: &[&str] = &[
     "&", ".", "!", "{", "(", "do", "then", "else", "elif", "if", "while", "until", "time",
 ];
 
-#[derive(Debug)]
-struct PendingHeredoc {
-    delimiter: String,
-    quoted: bool,
-    strip_tabs: bool,
-}
-
 /// Removes the literal bodies of valid POSIX heredocs: they are data, not commands.
 ///
 /// Tracks single quotes, double quotes, backslash escapes, `#` comments, `$((...))` / `((...))`
@@ -251,7 +245,7 @@ pub fn without_heredoc_bodies(command: &str) -> String {
         return command.to_string();
     }
     let mut out = String::with_capacity(command.len());
-    let mut pending: Vec<PendingHeredoc> = Vec::new();
+    let mut pending: Vec<HeredocSpec> = Vec::new();
     let mut rest = command;
 
     while let Some(c) = rest.chars().next() {
@@ -377,65 +371,6 @@ fn consume_arithmetic(text: &str, start: usize) -> usize {
         }
     }
     text.len()
-}
-
-/// Parses `<<'E'`, `<<-"E"`, `<<\E`, or `<<E`, matching `heredoc.rs` delimiter rules.
-fn parse_heredoc_delimiter(text: &str) -> Option<(PendingHeredoc, usize)> {
-    let after = &text[2..];
-    let strip_tabs = after.starts_with('-');
-    let word = after[usize::from(strip_tabs)..].trim_start_matches([' ', '\t']);
-    let (open, close) = match word.chars().next()? {
-        q @ ('\'' | '"') => (1, Some(q)),
-        '\\' => (1, None),
-        _ => (0, None),
-    };
-    let name = &word[open..];
-    let len = match close {
-        Some(quote) => name.find(quote)?,
-        None => name
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .unwrap_or(name.len()),
-    };
-    if len == 0 || name[..len].contains(['\n', '\r']) {
-        return None;
-    }
-    let end = text.len() - name.len() + len + usize::from(close.is_some());
-    let ends_word = text[end..]
-        .chars()
-        .next()
-        .is_none_or(|c| c.is_whitespace() || ";&|<>)".contains(c));
-    ends_word.then(|| {
-        let pending = PendingHeredoc {
-            delimiter: name[..len].to_string(),
-            quoted: open == 1,
-            strip_tabs,
-        };
-        (pending, end)
-    })
-}
-
-fn read_heredoc_body<'a>(text: &'a str, doc: &PendingHeredoc) -> Option<(String, &'a str)> {
-    let mut body = String::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let (full, after) = rest.split_at(rest.find('\n').map_or(rest.len(), |at| at + 1));
-        rest = after;
-        let shown = if doc.strip_tabs {
-            full.trim_start_matches('\t')
-        } else {
-            full
-        };
-        let line_text = shown
-            .strip_suffix('\n')
-            .unwrap_or(shown)
-            .strip_suffix('\r')
-            .unwrap_or_else(|| shown.strip_suffix('\n').unwrap_or(shown));
-        if line_text == doc.delimiter {
-            return Some((body, rest));
-        }
-        body.push_str(shown);
-    }
-    None
 }
 
 /// Extracts active `$(...)` and `` `...` `` command substitutions from an unquoted POSIX heredoc
