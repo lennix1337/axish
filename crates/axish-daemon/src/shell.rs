@@ -411,9 +411,11 @@ pub fn eval_posix_command_with_options(
     let parsed = parse_line(&line);
     let bash = match &parsed {
         Ok(list) => {
+            // The in-process evaluator cannot hand off the rest of a line, so a line that may be
+            // promoted to a job runs whole in one Git Bash process tree.
             !restricted
                 && !invokes_unresolved_cmdlet(list, cwd, &vars)
-                && gitbash::needs_bash(&line, list)
+                && (options.detach_on_timeout || gitbash::needs_bash(&line, list))
         }
         Err(_) => !gitbash::looks_like_powershell(command),
     };
