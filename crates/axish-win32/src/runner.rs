@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,9 @@ use windows_sys::Win32::System::Threading::{
 use crate::conpty::PseudoConsole;
 use crate::job::JobGuard;
 use crate::os_pipe::{self, PipeReader, PipeWriter};
+use crate::spill::{
+    SpillBuffer, TempSpillFile, DEFAULT_SPILL_MAX_BYTES, DEFAULT_SPILL_RAM_THRESHOLD,
+};
 
 /// Spawns a detached background process with `bInheritHandles = FALSE` so it never holds the
 /// caller's stdout/stderr pipes open, attempting `CREATE_BREAKAWAY_FROM_JOB` when permitted.
@@ -111,11 +114,11 @@ pub fn spawn_detached_with_env(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ExecResult {
     pub exit_code: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+    pub stdout: SpillBuffer,
+    pub stderr: SpillBuffer,
     pub timed_out: bool,
     /// True when the caller's cancel flag stopped the process tree before it exited.
     pub cancelled: bool,
@@ -232,9 +235,183 @@ pub struct SpawnedProcess {
     pub pty: Option<Arc<PseudoConsole>>,
 }
 
+enum CaptureBacking {
+    /// Collecting chronological `(is_stderr, chunk)` entries in RAM up to `ram_threshold`.
+    Memory(Vec<(bool, Vec<u8>)>),
+    /// Spilled tagged chronological records `[is_stderr: u8, len: u32 LE, payload: [u8; len]]`.
+    Spilled(TempSpillFile),
+}
+
+struct BufferingCapture {
+    backing: CaptureBacking,
+    /// Total payload bytes currently stored (in memory or in the spill file).
+    payload_bytes: u64,
+    /// First non-empty stdout byte ever observed (for O(1) `strip_leading_stdout_byte` after spill).
+    first_stdout_byte: Option<u8>,
+    /// When true, drop the first byte of the first non-empty stdout record when draining a spill file.
+    strip_first_stdout_byte: bool,
+    ram_threshold: usize,
+    max_bytes: u64,
+    disk_failed: bool,
+}
+
+impl BufferingCapture {
+    fn new(ram_threshold: usize, max_bytes: u64) -> Self {
+        Self {
+            backing: CaptureBacking::Memory(Vec::new()),
+            payload_bytes: 0,
+            first_stdout_byte: None,
+            strip_first_stdout_byte: false,
+            ram_threshold,
+            max_bytes,
+            disk_failed: false,
+        }
+    }
+
+    fn write_record(file: &mut File, is_stderr: bool, data: &[u8]) -> io::Result<()> {
+        let mut header = [0u8; 5];
+        header[0] = u8::from(is_stderr);
+        header[1..5].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        file.write_all(&header)?;
+        file.write_all(data)
+    }
+
+    fn push(&mut self, is_stderr: bool, chunk: &[u8]) {
+        if chunk.is_empty() || self.disk_failed || self.payload_bytes >= self.max_bytes {
+            return;
+        }
+        let remaining = (self.max_bytes - self.payload_bytes) as usize;
+        let slice = &chunk[..chunk.len().min(remaining)];
+        if slice.is_empty() {
+            return;
+        }
+        if !is_stderr && self.first_stdout_byte.is_none() {
+            self.first_stdout_byte = Some(slice[0]);
+        }
+
+        match &mut self.backing {
+            CaptureBacking::Memory(chunks) => {
+                if self.payload_bytes.saturating_add(slice.len() as u64)
+                    <= self.ram_threshold as u64
+                {
+                    chunks.push((is_stderr, slice.to_vec()));
+                    self.payload_bytes += slice.len() as u64;
+                    return;
+                }
+                let mut tmp = match TempSpillFile::create("axish-capture") {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.disk_failed = true;
+                        return;
+                    }
+                };
+                let spill_res = {
+                    let f = tmp.file_mut();
+                    let mut res = Ok(());
+                    for (err_flag, data) in chunks.drain(..) {
+                        if !data.is_empty() {
+                            res = Self::write_record(f, err_flag, &data);
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    if res.is_ok() {
+                        res = Self::write_record(f, is_stderr, slice);
+                    }
+                    res
+                };
+                if spill_res.is_err() {
+                    self.disk_failed = true;
+                    return;
+                }
+                self.backing = CaptureBacking::Spilled(tmp);
+                self.payload_bytes += slice.len() as u64;
+            }
+            CaptureBacking::Spilled(tmp) => {
+                if Self::write_record(tmp.file_mut(), is_stderr, slice).is_err() {
+                    self.disk_failed = true;
+                    return;
+                }
+                self.payload_bytes += slice.len() as u64;
+            }
+        }
+    }
+
+    fn strip_leading_stdout_byte(&mut self, expected: u8) -> bool {
+        match &mut self.backing {
+            CaptureBacking::Memory(chunks) => {
+                if let Some((_, data)) = chunks
+                    .iter_mut()
+                    .find(|(is_err, d)| !*is_err && !d.is_empty())
+                {
+                    if data[0] == expected {
+                        data.remove(0);
+                        self.payload_bytes = self.payload_bytes.saturating_sub(1);
+                        self.first_stdout_byte = chunks
+                            .iter()
+                            .find(|(is_err, d)| !*is_err && !d.is_empty())
+                            .map(|(_, d)| d[0]);
+                        return true;
+                    }
+                }
+                false
+            }
+            CaptureBacking::Spilled(_) => {
+                if !self.strip_first_stdout_byte && self.first_stdout_byte == Some(expected) {
+                    self.strip_first_stdout_byte = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Streams tagged chronological records from a spilled temp file in 8 KiB chunks,
+    /// applying `strip_first_stdout_byte` to the first non-empty stdout record if set.
+    fn stream_spilled<F>(
+        tmp: &mut TempSpillFile,
+        mut strip_first_stdout: bool,
+        mut on_chunk: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(bool, &[u8]) -> io::Result<()>,
+    {
+        let f = tmp.file_mut();
+        f.seek(SeekFrom::Start(0))?;
+        let mut header = [0u8; 5];
+        let mut buf = [0u8; 8192];
+        loop {
+            match f.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+            let is_stderr = header[0] != 0;
+            let mut remaining =
+                u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len());
+                f.read_exact(&mut buf[..to_read])?;
+                remaining -= to_read;
+                let mut slice = &buf[..to_read];
+                if !is_stderr && strip_first_stdout && !slice.is_empty() {
+                    slice = &slice[1..];
+                    strip_first_stdout = false;
+                }
+                if !slice.is_empty() {
+                    on_chunk(is_stderr, slice)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 enum CaptureState {
     /// Collecting chronological `(is_stderr, chunk)` entries while waiting in the foreground.
-    Buffering(Vec<(bool, Vec<u8>)>),
+    Buffering(BufferingCapture),
     /// Streaming directly into a promoted background job's `<id>.log` file.
     Log {
         file: Arc<Mutex<File>>,
@@ -246,10 +423,12 @@ enum CaptureState {
 /// Shared output sink for a detachable foreground process.
 ///
 /// While waiting in the foreground, stdout and stderr reader threads append tagged chunks in
-/// arrival order. If the process exits before the wait window expires, [`take_buffers`] separates
-/// them into `(stdout, stderr)`. If the process yields, [`switch_to_log`] atomically flushes all
-/// buffered chunks in chronological order to `<id>.log` and redirects all subsequent chunks from
-/// the live reader threads directly to `<id>.log` with zero dropped or duplicated bytes.
+/// arrival order, spilling to a temporary file once buffered bytes exceed 64 KiB. If the process
+/// exits before the wait window expires, [`take_spill_buffers`] separates them into bounded
+/// `(stdout, stderr)` [`SpillBuffer`]s. If the process yields, [`switch_to_log`] atomically
+/// flushes all buffered chunks (including any spilled temp file) in chronological order to
+/// `<id>.log` and redirects all subsequent chunks from the live reader threads directly to
+/// `<id>.log` with zero dropped or duplicated bytes.
 #[derive(Clone)]
 pub struct OutputCapture {
     state: Arc<Mutex<CaptureState>>,
@@ -257,8 +436,15 @@ pub struct OutputCapture {
 
 impl OutputCapture {
     pub fn new() -> Self {
+        Self::with_limits(DEFAULT_SPILL_RAM_THRESHOLD, DEFAULT_SPILL_MAX_BYTES)
+    }
+
+    pub fn with_limits(ram_threshold: usize, max_bytes: u64) -> Self {
         Self {
-            state: Arc::new(Mutex::new(CaptureState::Buffering(Vec::new()))),
+            state: Arc::new(Mutex::new(CaptureState::Buffering(BufferingCapture::new(
+                ram_threshold,
+                max_bytes,
+            )))),
         }
     }
 
@@ -268,7 +454,7 @@ impl OutputCapture {
         }
         let mut guard = self.state.lock().unwrap();
         match &mut *guard {
-            CaptureState::Buffering(chunks) => chunks.push((is_stderr, chunk.to_vec())),
+            CaptureState::Buffering(buf) => buf.push(is_stderr, chunk),
             CaptureState::Log {
                 file,
                 written,
@@ -301,42 +487,61 @@ impl OutputCapture {
     }
 
     /// Removes a single leading marker byte (e.g. `PythonPool`'s `'S'` start byte) from the first
-    /// buffered stdout chunk if present.
+    /// buffered stdout chunk if present, whether still in RAM or already spilled to disk.
     pub fn strip_leading_stdout_byte(&self, expected: u8) -> bool {
         let mut guard = self.state.lock().unwrap();
-        if let CaptureState::Buffering(chunks) = &mut *guard {
-            if let Some((_, data)) = chunks
-                .iter_mut()
-                .find(|(is_err, d)| !*is_err && !d.is_empty())
-            {
-                if data[0] == expected {
-                    data.remove(0);
-                    return true;
-                }
-            }
+        if let CaptureState::Buffering(buf) = &mut *guard {
+            return buf.strip_leading_stdout_byte(expected);
         }
         false
     }
 
-    /// Consumes buffered chunks into separate `(stdout, stderr)` vectors after the process exits.
-    pub fn take_buffers(&self) -> (Vec<u8>, Vec<u8>) {
+    /// Consumes buffered chunks into separate bounded `(stdout, stderr)` [`SpillBuffer`]s
+    /// after the process exits, deleting any temporary capture file.
+    pub fn take_spill_buffers(&self) -> (SpillBuffer, SpillBuffer) {
         let mut guard = self.state.lock().unwrap();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        if let CaptureState::Buffering(chunks) = &mut *guard {
-            for (is_err, data) in chunks.drain(..) {
-                if is_err {
-                    stderr.extend_from_slice(&data);
-                } else {
-                    stdout.extend_from_slice(&data);
+        let mut stdout = SpillBuffer::new();
+        let mut stderr = SpillBuffer::new();
+        let prev = std::mem::replace(
+            &mut *guard,
+            CaptureState::Buffering(BufferingCapture::new(
+                DEFAULT_SPILL_RAM_THRESHOLD,
+                DEFAULT_SPILL_MAX_BYTES,
+            )),
+        );
+        if let CaptureState::Buffering(mut buf) = prev {
+            match &mut buf.backing {
+                CaptureBacking::Memory(chunks) => {
+                    for (is_err, data) in chunks.drain(..) {
+                        if is_err {
+                            stderr.write_bytes(&data);
+                        } else {
+                            stdout.write_bytes(&data);
+                        }
+                    }
+                }
+                CaptureBacking::Spilled(tmp) => {
+                    let _ = BufferingCapture::stream_spilled(
+                        tmp,
+                        buf.strip_first_stdout_byte,
+                        |is_err, slice| {
+                            if is_err {
+                                stderr.write_bytes(slice);
+                            } else {
+                                stdout.write_bytes(slice);
+                            }
+                            Ok(())
+                        },
+                    );
                 }
             }
         }
         (stdout, stderr)
     }
 
-    /// Atomically flushes all buffered chunks in chronological order into `file` and switches all
-    /// live reader threads to stream subsequent bytes directly into `file`.
+    /// Atomically flushes all buffered chunks (including any spilled temp file) in chronological
+    /// order into `file` and switches all live reader threads to stream subsequent bytes directly
+    /// into `file`.
     pub fn switch_to_log(
         &self,
         file: Arc<Mutex<File>>,
@@ -345,17 +550,36 @@ impl OutputCapture {
     ) -> io::Result<u64> {
         let mut guard = self.state.lock().unwrap();
         let mut written = initial_written;
-        if let CaptureState::Buffering(chunks) = &mut *guard {
+        if let CaptureState::Buffering(buf) = &mut *guard {
             let mut f = file.lock().unwrap();
-            for (_, data) in chunks.drain(..) {
-                if written < max_bytes {
-                    let take = (data.len() as u64).min(max_bytes - written) as usize;
-                    f.write_all(&data[..take])?;
-                    written += take as u64;
+            match &mut buf.backing {
+                CaptureBacking::Memory(chunks) => {
+                    for (_, data) in chunks.drain(..) {
+                        if written < max_bytes {
+                            let take = (data.len() as u64).min(max_bytes - written) as usize;
+                            f.write_all(&data[..take])?;
+                            written += take as u64;
+                        }
+                    }
+                }
+                CaptureBacking::Spilled(tmp) => {
+                    BufferingCapture::stream_spilled(
+                        tmp,
+                        buf.strip_first_stdout_byte,
+                        |_, slice| {
+                            if written < max_bytes {
+                                let take = (slice.len() as u64).min(max_bytes - written) as usize;
+                                f.write_all(&slice[..take])?;
+                                written += take as u64;
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
             }
             f.flush()?;
         }
+        // Replacing `CaptureState::Buffering` drops any `TempSpillFile`, deleting it from disk.
         *guard = CaptureState::Log {
             file,
             written,
@@ -1484,7 +1708,7 @@ pub fn finish_process_or_yield(
             for h in io_threads {
                 let _ = h.join();
             }
-            let (stdout, stderr) = capture.take_buffers();
+            let (stdout, stderr) = capture.take_spill_buffers();
             ProcessOutcome::Finished(ExecResult {
                 exit_code,
                 stdout,
@@ -1515,15 +1739,15 @@ pub fn finish_process(
 
         let mut out_file = spawned.stdout;
         let out_handle = s.spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out_file.read_to_end(&mut buf);
+            let mut buf = SpillBuffer::new();
+            let _ = buf.drain_reader(&mut out_file);
             buf
         });
 
         let err_handle = spawned.stderr.take().map(|mut err_file| {
             s.spawn(move || {
-                let mut buf = Vec::new();
-                let _ = err_file.read_to_end(&mut buf);
+                let mut buf = SpillBuffer::new();
+                let _ = buf.drain_reader(&mut err_file);
                 buf
             })
         });
@@ -1803,7 +2027,7 @@ mod tests {
             "a\"&echo INJECTED_MARKER&\"".to_string(),
             "%COMSPEC%".to_string(),
         ];
-        let res = run_command(
+        let mut res = run_command(
             &script.to_string_lossy(),
             &args,
             Some(&dir),
@@ -1814,7 +2038,7 @@ mod tests {
         .expect("cmd script ran");
 
         assert_eq!(res.exit_code, 0);
-        let out = String::from_utf8_lossy(&res.stdout).replace("\r\n", "\n");
+        let out = res.stdout.to_string_lossy().replace("\r\n", "\n");
         assert!(out.contains("A1=\"a & b\""), "out: {out}");
         assert!(out.contains("A2=\"100\"%\" ok\""), "out: {out}");
         assert!(out.contains("A3=\"say \"\"hi\"\"\""), "out: {out}");
@@ -2319,5 +2543,57 @@ mod tests {
         let content = std::fs::read_to_string(&log_path).unwrap();
         assert_eq!(content, "line1\nerr1\nline2\nline3\nerr2\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_capture_spills_chronologically_and_strips_leading_byte_on_switch_to_log() {
+        let dir = std::env::temp_dir().join(format!("axish-capture-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("j_spill.log");
+
+        // Low RAM threshold (32 bytes) to force spilling across interleaved stdout/stderr chunks.
+        let capture = OutputCapture::with_limits(32, 64 * 1024);
+        capture.push(true, b"err0\n");
+        capture.push(false, b"S");
+        capture.push(false, b"stdout-chunk-1-0123456789abcdef\n");
+        capture.push(true, b"stderr-chunk-2-0123456789abcdef\n");
+        capture.push(false, b"stdout-chunk-3\n");
+
+        // Strip PythonPool 'S' start marker after capture has already spilled to disk.
+        assert!(capture.strip_leading_stdout_byte(b'S'));
+        assert!(!capture.strip_leading_stdout_byte(b'S'));
+
+        let log = Arc::new(Mutex::new(File::create(&log_path).unwrap()));
+        let written = capture.switch_to_log(log, 0, 64 * 1024).unwrap();
+
+        capture.push(false, b"live-after-yield\n");
+        capture.push(true, b"live-err\n");
+
+        let expected = "err0\nstdout-chunk-1-0123456789abcdef\nstderr-chunk-2-0123456789abcdef\nstdout-chunk-3\nlive-after-yield\nlive-err\n";
+        assert_eq!(
+            written,
+            "err0\nstdout-chunk-1-0123456789abcdef\nstderr-chunk-2-0123456789abcdef\nstdout-chunk-3\n"
+                .len() as u64
+        );
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_capture_take_spill_buffers_separates_spilled_streams_and_strips_marker() {
+        let capture = OutputCapture::with_limits(16, 64 * 1024);
+        capture.push(false, b"Shello-stdout-");
+        capture.push(true, b"err-part-1-");
+        capture.push(false, b"world-stdout-0123456789");
+        capture.push(true, b"err-part-2");
+
+        assert!(capture.strip_leading_stdout_byte(b'S'));
+        let (mut stdout, mut stderr) = capture.take_spill_buffers();
+        assert_eq!(
+            stdout.to_string_lossy(),
+            "hello-stdout-world-stdout-0123456789"
+        );
+        assert_eq!(stderr.to_string_lossy(), "err-part-1-err-part-2");
     }
 }

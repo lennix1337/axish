@@ -39,6 +39,7 @@ use axish_win32::runner::{
     spawn_conpty_in_job, spawn_detached_with_env, spawn_piped_in_job, spawn_verbatim_conpty_in_job,
     spawn_verbatim_in_job, ProcessHandle, YieldedProcess,
 };
+use axish_win32::SpillBuffer;
 use serde::{Deserialize, Serialize};
 
 use crate::shell::BackgroundPlan;
@@ -626,8 +627,8 @@ impl JobRegistry {
         command: &str,
         cwd: &Path,
         mut yielded: YieldedProcess,
-        prefix_stdout: &[u8],
-        prefix_stderr: &[u8],
+        prefix_stdout: &mut SpillBuffer,
+        prefix_stderr: &mut SpillBuffer,
         owner_pid: Option<u32>,
         interactive: bool,
         yielded_after_ms: u64,
@@ -691,19 +692,20 @@ impl JobRegistry {
         let mut initial_written: u64 = 0;
         {
             let mut f = log.lock().unwrap();
-            for slice in [prefix_stdout, prefix_stderr] {
-                if !slice.is_empty() && initial_written < MAX_JOB_LOG_BYTES {
-                    let take =
-                        (slice.len() as u64).min(MAX_JOB_LOG_BYTES - initial_written) as usize;
-                    if let Err(e) = f.write_all(&slice[..take]) {
-                        drop(f);
-                        abort_yielded(yielded);
-                        rec.status = JobStatus::Failed;
-                        rec.ended_ms = Some(now_ms());
-                        let _ = write_record(&self.dir, &rec);
-                        return Err(format!("write prefix log for promoted job {id}: {e}"));
+            for prefix in [prefix_stdout, prefix_stderr] {
+                if !prefix.is_empty() && initial_written < MAX_JOB_LOG_BYTES {
+                    let cap = MAX_JOB_LOG_BYTES - initial_written;
+                    match prefix.copy_to_capped(&mut *f, cap) {
+                        Ok(n) => initial_written += n,
+                        Err(e) => {
+                            drop(f);
+                            abort_yielded(yielded);
+                            rec.status = JobStatus::Failed;
+                            rec.ended_ms = Some(now_ms());
+                            let _ = write_record(&self.dir, &rec);
+                            return Err(format!("write prefix log for promoted job {id}: {e}"));
+                        }
                     }
-                    initial_written += take as u64;
                 }
             }
             let _ = f.flush();

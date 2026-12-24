@@ -17,7 +17,7 @@ use crate::cli::{
 
 use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
-use axish_core::axi::{default_data_dir, format_axi_output, AxiPolicy};
+use axish_core::axi::{default_data_dir, format_axi_output_reader, AxiPolicy};
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
     RuntimeConfig, ShellKind,
@@ -30,6 +30,7 @@ use axish_daemon::{
 };
 use axish_win32::pipe::try_connect_pipe_once;
 use axish_win32::runner::run_command;
+use axish_win32::SpillBuffer;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -196,7 +197,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
     let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
     let timeout_ms = env_timeout_ms.unwrap_or(cfg.default_timeout_ms);
     let effective_shell = ShellKind::parse(&cfg.default_shell).unwrap_or(ShellKind::Auto);
-    let out = shell::eval_posix_command(
+    let mut out = shell::eval_posix_command(
         cmd_line,
         Path::new(&cwd),
         env_map,
@@ -208,8 +209,8 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
     );
     emit_raw_buffers(
         out.exit_code,
-        &out.stdout,
-        &out.stderr,
+        &mut out.stdout,
+        &mut out.stderr,
         out.timed_out,
         raw_output,
         &cfg.to_axi_policy(),
@@ -243,10 +244,10 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
         None,
         Duration::from_millis(timeout_ms),
     ) {
-        Ok(r) => emit_raw_buffers(
+        Ok(mut r) => emit_raw_buffers(
             r.exit_code,
-            &r.stdout,
-            &r.stderr,
+            &mut r.stdout,
+            &mut r.stderr,
             r.timed_out,
             raw_output,
             &cfg.to_axi_policy(),
@@ -283,10 +284,9 @@ fn dispatch_rg_shim(args: &[String]) -> ExitCode {
             None,
             Duration::from_secs(120),
         ) {
-            Ok(r) => {
-                use std::io::Write;
-                let _ = std::io::stdout().write_all(&r.stdout);
-                let _ = std::io::stderr().write_all(&r.stderr);
+            Ok(mut r) => {
+                let _ = r.stdout.copy_to(&mut std::io::stdout());
+                let _ = r.stderr.copy_to(&mut std::io::stderr());
                 ExitCode::from(r.exit_code as u8)
             }
             Err(e) => {
@@ -326,10 +326,9 @@ fn dispatch_python_shim(args: &[String]) -> ExitCode {
         None,
         Duration::from_millis(timeout_ms),
     ) {
-        Ok(r) => {
-            use std::io::Write;
-            let _ = std::io::stdout().write_all(&r.stdout);
-            let _ = std::io::stderr().write_all(&r.stderr);
+        Ok(mut r) => {
+            let _ = r.stdout.copy_to(&mut std::io::stdout());
+            let _ = r.stderr.copy_to(&mut std::io::stderr());
             ExitCode::from(r.exit_code as u8)
         }
         Err(e) => {
@@ -357,26 +356,28 @@ fn emit_daemon_response(resp: DaemonResponse) -> ExitCode {
 
 fn emit_raw_buffers(
     exit_code: i32,
-    stdout: &[u8],
-    stderr: &[u8],
+    stdout: &mut SpillBuffer,
+    stderr: &mut SpillBuffer,
     timed_out: bool,
     raw_output: bool,
     policy: &AxiPolicy,
 ) -> ExitCode {
     if !stdout.is_empty() {
         if raw_output {
-            use std::io::Write;
-            let _ = std::io::stdout().write_all(stdout);
-        } else if let Ok(f) = format_axi_output(stdout, policy, CallerInterface::Cli) {
-            print!("{}", f.text);
+            let _ = stdout.copy_to(&mut std::io::stdout());
+        } else if let Ok(mut reader) = stdout.reader() {
+            if let Ok(f) = format_axi_output_reader(&mut reader, policy, CallerInterface::Cli) {
+                print!("{}", f.text);
+            }
         }
     }
     if !stderr.is_empty() {
         if raw_output {
-            use std::io::Write;
-            let _ = std::io::stderr().write_all(stderr);
-        } else if let Ok(f) = format_axi_output(stderr, policy, CallerInterface::Cli) {
-            eprint!("{}", f.text);
+            let _ = stderr.copy_to(&mut std::io::stderr());
+        } else if let Ok(mut reader) = stderr.reader() {
+            if let Ok(f) = format_axi_output_reader(&mut reader, policy, CallerInterface::Cli) {
+                eprint!("{}", f.text);
+            }
         }
     }
     if timed_out {
