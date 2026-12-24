@@ -20,6 +20,7 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
     InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess,
@@ -27,9 +28,10 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
+use crate::conpty::PseudoConsole;
 use crate::job::JobGuard;
 use crate::os_pipe::{self, PipeReader, PipeWriter};
 
@@ -207,6 +209,7 @@ pub struct SpawnedProcess {
     pub stdin: Option<File>,
     pub stdout: File,
     pub stderr: Option<File>,
+    pub pty: Option<Arc<PseudoConsole>>,
 }
 
 /// Caller-supplied standard I/O handle configuration for [`spawn_with_stdio_in_job`].
@@ -753,6 +756,30 @@ unsafe fn open_inheritable_nul(write_access: bool) -> io::Result<File> {
     Ok(File::from_raw_handle(h as _))
 }
 
+fn resolve_app_and_cmdline(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+) -> io::Result<(Option<PathBuf>, String)> {
+    let resolved = resolve_program(program, cwd, env);
+    let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
+
+    if is_batch_file(&target_path) {
+        let cmd_exe = resolve_real_binary("cmd")
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let full = build_batch_command_line(&cmd_exe, &target_path, args)?;
+        Ok((Some(cmd_exe), full))
+    } else {
+        let mut full = quote_win32_arg(&target_path.to_string_lossy());
+        for a in args {
+            full.push(' ');
+            full.push_str(&quote_win32_arg(a));
+        }
+        Ok((resolved, full))
+    }
+}
+
 /// Spawns a child process suspended with caller-supplied stdio handles and
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing cross-thread handle leaks),
 /// assigns it to `job` (or a fresh `JobGuard` when `None`), and resumes execution.
@@ -771,23 +798,7 @@ pub fn spawn_with_stdio_in_job(
     stderr: ChildStdio,
     job: Option<Arc<JobGuard>>,
 ) -> io::Result<SpawnedChild> {
-    let resolved = resolve_program(program, cwd, env);
-    let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
-
-    let (app_path, cmdline) = if is_batch_file(&target_path) {
-        let cmd_exe = resolve_real_binary("cmd")
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        let full = build_batch_command_line(&cmd_exe, &target_path, args)?;
-        (Some(cmd_exe), full)
-    } else {
-        let mut full = quote_win32_arg(&target_path.to_string_lossy());
-        for a in args {
-            full.push(' ');
-            full.push_str(&quote_win32_arg(a));
-        }
-        (resolved, full)
-    };
-
+    let (app_path, cmdline) = resolve_app_and_cmdline(program, args, cwd, env)?;
     spawn_with_stdio_cmdline_in_job(app_path, cmdline, cwd, env, stdin, stdout, stderr, job)
 }
 
@@ -962,6 +973,7 @@ pub fn spawn_piped_in_job(
         stdin: in_write_opt.map(PipeWriter::into_file),
         stdout: out_read.into_file(),
         stderr: err_read_opt.map(PipeReader::into_file),
+        pty: None,
     })
 }
 
@@ -1003,7 +1015,147 @@ pub fn spawn_verbatim_in_job(
         stdin: in_write.map(PipeWriter::into_file),
         stdout: out_read.into_file(),
         stderr: err_read.map(PipeReader::into_file),
+        pty: None,
     })
+}
+
+/// Spawns a child process inside a native Windows ConPTY (`PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`)
+/// attached to a fresh `JobGuard`.
+///
+/// The child is created suspended without `CREATE_NO_WINDOW` or `STARTF_USESTDHANDLES`, assigned
+/// to the `JobGuard` before resuming, and exposes merged output on `stdout` with `stderr = None`.
+pub fn spawn_conpty_in_job(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    cols: u16,
+    rows: u16,
+) -> io::Result<SpawnedProcess> {
+    let (app_path, cmdline) = resolve_app_and_cmdline(program, args, cwd, env)?;
+    spawn_conpty_cmdline_in_job(app_path, cmdline, cwd, env, cols, rows)
+}
+
+/// Spawns a process with a verbatim command line inside a native Windows ConPTY attached to a
+/// fresh `JobGuard`.
+pub fn spawn_verbatim_conpty_in_job(
+    program: &Path,
+    raw_cmdline: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    cols: u16,
+    rows: u16,
+) -> io::Result<SpawnedProcess> {
+    spawn_conpty_cmdline_in_job(
+        Some(program.to_path_buf()),
+        raw_cmdline.to_string(),
+        cwd,
+        env,
+        cols,
+        rows,
+    )
+}
+
+fn spawn_conpty_cmdline_in_job(
+    app_path: Option<PathBuf>,
+    cmdline: String,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    cols: u16,
+    rows: u16,
+) -> io::Result<SpawnedProcess> {
+    let job = Arc::new(JobGuard::new()?);
+    let (pty, pty_in_write, pty_out_read) = PseudoConsole::new(cols, rows)?;
+    let hpc = pty.raw_handle()?;
+
+    let env_block = build_unicode_env_block(env);
+    let mut wide_cmd = crate::to_wide_null(cmdline);
+    let wide_app = app_path.as_ref().map(crate::to_wide_null);
+    let wide_cwd = cwd.map(crate::to_wide_null);
+
+    unsafe {
+        let mut attr_size: usize = 0;
+        InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
+        let mut attr_buf = vec![0u8; attr_size];
+        let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
+            let err = io::Error::last_os_error();
+            drop(pty_in_write);
+            drop(pty_out_read);
+            pty.close();
+            return Err(err);
+        }
+
+        // For PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, lpValue is the HPCON handle value itself
+        // (not a pointer to HPCON) and cbSize is size_of::<HPCON>().
+        if UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+            hpc as *const std::ffi::c_void,
+            std::mem::size_of::<HPCON>(),
+            ptr::null_mut(),
+            ptr::null(),
+        ) == 0
+        {
+            let err = io::Error::last_os_error();
+            DeleteProcThreadAttributeList(attr_list);
+            drop(pty_in_write);
+            drop(pty_out_read);
+            pty.close();
+            return Err(err);
+        }
+
+        let mut si_ex: STARTUPINFOEXW = std::mem::zeroed();
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.lpAttributeList = attr_list;
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            wide_app.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            wide_cmd.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr() as *const _,
+            wide_cwd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            &si_ex.StartupInfo,
+            &mut pi,
+        );
+
+        DeleteProcThreadAttributeList(attr_list);
+
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            drop(pty_in_write);
+            drop(pty_out_read);
+            pty.close();
+            return Err(err);
+        }
+
+        if let Err(err) = job.assign_raw_handle(pi.hProcess) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            drop(pty_in_write);
+            drop(pty_out_read);
+            pty.close();
+            return Err(err);
+        }
+
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+
+        Ok(SpawnedProcess {
+            process: ProcessHandle { raw: pi.hProcess },
+            job,
+            stdin: Some(pty_in_write),
+            stdout: pty_out_read,
+            stderr: None,
+            pty: Some(Arc::new(pty)),
+        })
+    }
 }
 
 pub fn run_command(
@@ -1766,5 +1918,46 @@ mod tests {
             WaitOutcome::Exited(0)
         ));
         assert_eq!(String::from_utf8_lossy(&out).trim(), "hello-pipe");
+    }
+
+    #[test]
+    fn spawn_conpty_in_job_runs_child_with_tty_and_closes_without_deadlock() {
+        let mut spawned = spawn_conpty_in_job(
+            "python",
+            &[
+                "-c".into(),
+                "import os, sys; sz = os.get_terminal_size(); print(f'TTY={sys.stdout.isatty()} SIZE={sz.columns}x{sz.lines}')".into(),
+            ],
+            None,
+            None,
+            100,
+            40,
+        )
+        .expect("spawn ConPTY child");
+
+        let mut out_file = spawned.stdout;
+        let reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out_file.read_to_end(&mut buf);
+            buf
+        });
+
+        assert!(
+            spawned.process.wait_ms(10_000),
+            "ConPTY python child timed out"
+        );
+        assert_eq!(spawned.process.exit_code(), 0);
+        drop(spawned.stdin.take());
+        let _ = spawned.job.terminate_tree(1);
+        if let Some(pty) = spawned.pty.take() {
+            pty.close();
+        }
+        let raw = reader.join().unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("TTY=True"), "expected TTY=True in: {text:?}");
+        assert!(
+            text.contains("SIZE=100x40"),
+            "expected SIZE=100x40 in: {text:?}"
+        );
     }
 }

@@ -867,4 +867,16 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn clean_output_strips_conpty_vt_and_osc_sequences() {
+        let raw = concat!(
+            "\x1b[?25l\x1b[2J\x1b[H",
+            "\x1b]0;C:\\Windows\\System32\\cmd.exe\x07",
+            "\x1b[32m>>> \x1b[0mprint('hi')\r\n",
+            "hi\r\n",
+            "\x1b[?25h>>> "
+        );
+        assert_eq!(clean_output(raw.as_bytes()), ">>> print('hi')\nhi\n>>> ");
+    }
 }

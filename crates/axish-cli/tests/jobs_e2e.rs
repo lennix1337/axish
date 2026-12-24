@@ -641,3 +641,163 @@ fn interactive_job_rejects_non_interactive_and_cleans_up_on_session_end() {
     let listed = sb.cli(&["job", "list"]);
     assert!(listed.contains("j2 · killed (session ended)"), "{listed}");
 }
+
+#[test]
+fn tty_conpty_python_repl_supports_prompt_input_resize_ctrl_c_and_kill() {
+    let sb = Sandbox::new("ttypy");
+    let mut mcp = sb.mcp();
+
+    let (started, is_err) = mcp.call(
+        "exec",
+        json!({
+            "command": "python",
+            "background": true,
+            "interactive": true,
+            "tty": true,
+            "cols": 100,
+            "rows": 32,
+            "wait_for": ">>>",
+            "wait_ms": 10000
+        }),
+    );
+    assert!(!is_err, "{started}");
+    assert!(started.contains("[AXI: job j1 · running"), "{started}");
+    assert!(
+        started.contains(">>>"),
+        "expected immediate prompt: {started}"
+    );
+    let pid = header_pid(&started);
+
+    let (check_tty, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "import os, sys; sz = os.get_terminal_size(); print(f'ISATTY={sys.stdout.isatty()} SZ={sz.columns}x{sz.lines}')\n",
+            "wait_for": "ISATTY=True SZ=100x32",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{check_tty}");
+    assert!(check_tty.contains("ISATTY=True SZ=100x32"), "{check_tty}");
+
+    let (resized, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "resize",
+            "id": "j1",
+            "cols": 110,
+            "rows": 42
+        }),
+    );
+    assert!(!is_err, "{resized}");
+    assert!(resized.contains("resized to 110x42"), "{resized}");
+
+    let (after_resize, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "sz = os.get_terminal_size(); print(f'RESIZED={sz.columns}x{sz.lines}')\n",
+            "wait_for": "RESIZED=110x42",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{after_resize}");
+    assert!(after_resize.contains("RESIZED=110x42"), "{after_resize}");
+
+    // Start a blocking sleep inside the REPL, then interrupt it with Ctrl+C (\u0003).
+    let (_sleeping, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "import time; print('SLEEPING', flush=True); time.sleep(60)\n",
+            "wait_for": "SLEEPING",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err);
+
+    let (interrupted, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "\u{0003}",
+            "wait_for": "KeyboardInterrupt",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{interrupted}");
+    assert!(interrupted.contains("KeyboardInterrupt"), "{interrupted}");
+
+    // The REPL itself must remain alive after interrupting the foreground statement.
+    let (alive, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "print('STILL_ALIVE')\n",
+            "wait_for": "STILL_ALIVE",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{alive}");
+    assert!(alive.contains("STILL_ALIVE"), "{alive}");
+
+    let (killed, is_err) = mcp.call("job", json!({"action": "kill", "id": "j1"}));
+    assert!(!is_err, "{killed}");
+    assert!(killed.contains("· killed ·"), "{killed}");
+    assert!(
+        wait_until(Duration::from_secs(3), || !process_alive(pid)),
+        "ConPTY job process {pid} survived kill"
+    );
+}
+
+#[test]
+fn tty_conpty_rejects_resize_on_non_tty_and_cleans_up_on_session_end() {
+    let sb = Sandbox::new("ttyclean");
+    let pid = {
+        let mut mcp = sb.mcp();
+        let (non_tty, is_err) = mcp.call(
+            "exec",
+            json!({
+                "command": "python -u -i",
+                "background": true,
+                "interactive": true,
+                "wait_ms": 1500
+            }),
+        );
+        assert!(!is_err, "{non_tty}");
+
+        let (rejected, is_err) = mcp.call(
+            "job",
+            json!({"action": "resize", "id": "j1", "cols": 100, "rows": 40}),
+        );
+        assert!(is_err, "{rejected}");
+        assert!(rejected.contains("[AXI: job_error]"), "{rejected}");
+        assert!(rejected.contains("tty=true"), "{rejected}");
+
+        let (tty_started, is_err) = mcp.call(
+            "exec",
+            json!({
+                "command": "python",
+                "background": true,
+                "interactive": true,
+                "tty": true,
+                "wait_for": ">>>",
+                "wait_ms": 10000
+            }),
+        );
+        assert!(!is_err, "{tty_started}");
+        assert!(tty_started.contains("j2 · running"), "{tty_started}");
+        header_pid(&tty_started)
+    };
+    assert!(
+        wait_until(Duration::from_secs(3), || !process_alive(pid)),
+        "ConPTY job survived MCP session end"
+    );
+    let listed = sb.cli(&["job", "list"]);
+    assert!(listed.contains("j2 · killed (session ended)"), "{listed}");
+}

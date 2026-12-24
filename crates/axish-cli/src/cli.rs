@@ -112,7 +112,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "job",
         summary: "Manage background jobs",
-        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | kill <id|all>]",
+        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | resize <id> <cols> <rows> | kill <id|all>]",
         args: &[
             ArgSpec {
                 name: "list",
@@ -125,6 +125,10 @@ pub const COMMANDS: &[CommandSpec] = &[
             ArgSpec {
                 name: "input <id> [text]",
                 description: "Send text (or piped stdin) and optional --eof to an interactive job and wait for incremental output",
+            },
+            ArgSpec {
+                name: "resize <id> <cols> <rows>",
+                description: "Resize the ConPTY terminal of a running tty=true job",
             },
             ArgSpec {
                 name: "kill <id|all>",
@@ -455,6 +459,11 @@ pub enum JobCmd {
         eof: bool,
         wait_for: Option<String>,
         wait_ms: Option<u64>,
+    },
+    Resize {
+        id: String,
+        cols: u16,
+        rows: u16,
     },
     Kill {
         id: String,
@@ -847,6 +856,56 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                 eof,
                 wait_for,
                 wait_ms,
+            }))
+        }
+        Some("resize") => {
+            let Some(id) = args.get(1) else {
+                return Err(CliError::usage(format!(
+                    "missing <id> for 'job resize'; expected: {usage}"
+                )));
+            };
+            if id.starts_with('-') {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{id}' for 'job resize'; expected: {usage}"
+                )));
+            }
+            let Some(cols_raw) = args.get(2) else {
+                return Err(CliError::usage(format!(
+                    "missing <cols> for 'job resize'; expected: {usage}"
+                )));
+            };
+            let Some(rows_raw) = args.get(3) else {
+                return Err(CliError::usage(format!(
+                    "missing <rows> for 'job resize'; expected: {usage}"
+                )));
+            };
+            if args.len() > 4 {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{}' for 'job resize'; expected: {usage}",
+                    args[4]
+                )));
+            }
+            let parse_dim = |raw: &str, name: &str| -> Result<u16, CliError> {
+                let n = raw.parse::<u16>().map_err(|_| {
+                    CliError::usage(format!(
+                        "invalid {name} value '{raw}' (expected integer 1..={}); usage: {usage}",
+                        i16::MAX
+                    ))
+                })?;
+                if n == 0 || n > i16::MAX as u16 {
+                    return Err(CliError::usage(format!(
+                        "invalid {name} value '{raw}' (expected integer 1..={}); usage: {usage}",
+                        i16::MAX
+                    )));
+                }
+                Ok(n)
+            };
+            let cols = parse_dim(cols_raw, "cols")?;
+            let rows = parse_dim(rows_raw, "rows")?;
+            Ok(CliAction::Job(JobCmd::Resize {
+                id: id.clone(),
+                cols,
+                rows,
             }))
         }
         Some("kill") => {
