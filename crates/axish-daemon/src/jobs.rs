@@ -20,7 +20,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,12 +29,15 @@ use axish_builtins::LineMatcher;
 use axish_core::axi::{clean_output, default_data_dir};
 use axish_core::ipc::{
     job_input_pipe_name, read_frame, write_frame, CallerInterface, JobInputAck, JobInputFrame,
+    DEFAULT_TTY_COLS, DEFAULT_TTY_ROWS, MAX_TTY_DIM,
 };
+use axish_win32::conpty::{check_available as check_conpty_available, PseudoConsole};
 use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
 };
 use axish_win32::runner::{
-    spawn_detached_with_env, spawn_piped_in_job, spawn_verbatim_in_job, ProcessHandle,
+    spawn_conpty_in_job, spawn_detached_with_env, spawn_piped_in_job, spawn_verbatim_conpty_in_job,
+    spawn_verbatim_in_job, ProcessHandle, YieldedProcess,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +105,15 @@ struct JobRecord {
     /// Whether the job was started with a pipe-backed writable stdin.
     #[serde(default)]
     interactive: bool,
+    /// Whether the job was started inside a native Windows ConPTY pseudoconsole.
+    #[serde(default)]
+    tty: bool,
+    /// Initial ConPTY width in columns (when `tty` is true).
+    #[serde(default)]
+    cols: Option<u16>,
+    /// Initial ConPTY height in rows (when `tty` is true).
+    #[serde(default)]
+    rows: Option<u16>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -111,6 +123,12 @@ struct JobSpec {
     cwd: PathBuf,
     #[serde(default)]
     interactive: bool,
+    #[serde(default)]
+    tty: bool,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
     #[serde(default)]
     raw_cmdline: Option<String>,
 }
@@ -330,8 +348,18 @@ pub struct JobRegistry {
     /// Sharded with per-job mutexes so scanning one job's log never blocks unrelated jobs
     /// or garbage collection. Never nest the outer map lock with a per-job mutex.
     log_index: Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>,
+    /// Number of promoted foreground jobs currently supervised by in-daemon threads.
+    in_daemon_jobs: Arc<AtomicUsize>,
     #[cfg(test)]
     bytes_read: AtomicU64,
+}
+
+struct InDaemonJobGuard(Arc<AtomicUsize>);
+
+impl Drop for InDaemonJobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl JobRegistry {
@@ -344,9 +372,15 @@ impl JobRegistry {
             dir,
             alloc: Mutex::new(()),
             log_index: Mutex::new(HashMap::new()),
+            in_daemon_jobs: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             bytes_read: AtomicU64::new(0),
         }
+    }
+
+    /// Number of promoted foreground jobs still supervised by threads inside this daemon.
+    pub fn in_daemon_live_count(&self) -> usize {
+        self.in_daemon_jobs.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -419,12 +453,16 @@ impl JobRegistry {
     }
 
     /// Claims the next free id by creating its record with `create_new`.
+    #[allow(clippy::too_many_arguments)]
     fn claim(
         &self,
         command: &str,
         cwd: &Path,
         owner_pid: Option<u32>,
         interactive: bool,
+        tty: bool,
+        cols: Option<u16>,
+        rows: Option<u16>,
     ) -> Result<JobRecord, String> {
         let _guard = self.alloc.lock().unwrap();
         let mut n = self.ids().last().and_then(|id| job_number(id)).unwrap_or(0) + 1;
@@ -448,6 +486,9 @@ impl JobRegistry {
                         owner_pid,
                         reason: None,
                         interactive,
+                        tty,
+                        cols,
+                        rows,
                     };
                     write_record(&self.dir, &rec).map_err(|e| format!("write job record: {e}"))?;
                     return Ok(rec);
@@ -470,21 +511,45 @@ impl JobRegistry {
         wait: Duration,
         owner_pid: Option<u32>,
         interactive: bool,
+        tty: bool,
+        cols: Option<u16>,
+        rows: Option<u16>,
         caller: CallerInterface,
     ) -> Result<String, String> {
         let matcher = wait_for
             .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
             .transpose()?;
+        let (effective_cols, effective_rows) = if tty {
+            let c = cols.unwrap_or(DEFAULT_TTY_COLS);
+            let r = rows.unwrap_or(DEFAULT_TTY_ROWS);
+            validate_tty_dims(c, r)?;
+            check_conpty_available().map_err(|e| e.to_string())?;
+            (Some(c), Some(r))
+        } else {
+            (None, None)
+        };
+        let effective_interactive = interactive || tty;
         fs::create_dir_all(&self.dir).map_err(|e| format!("create {}: {e}", self.dir.display()))?;
         self.gc();
 
-        let mut rec = self.claim(command, &plan.cwd, owner_pid, interactive)?;
+        let mut rec = self.claim(
+            command,
+            &plan.cwd,
+            owner_pid,
+            effective_interactive,
+            tty,
+            effective_cols,
+            effective_rows,
+        )?;
         let id = rec.id.clone();
         let spec = JobSpec {
             program: plan.program.clone(),
             args: plan.args.clone(),
             cwd: plan.cwd.clone(),
-            interactive,
+            interactive: effective_interactive,
+            tty,
+            cols: effective_cols,
+            rows: effective_rows,
             raw_cmdline: plan.raw_cmdline.clone(),
         };
         let spawn = fs::write(
@@ -542,6 +607,231 @@ impl JobRegistry {
 
         let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
         text.push_str(&ready_note);
+        if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
+            text.push_str(&format_job_start_hint(&id, caller, effective_interactive));
+        }
+        Ok(text)
+    }
+
+    /// Promotes a live yielded foreground process into a tracked background job.
+    ///
+    /// Flushes any prefix output (from earlier commands in a POSIX chain) and all buffered bytes
+    /// from the yielded process into `<id>.log` atomically before switching the live pipe reader
+    /// threads to stream directly into `<id>.log`. Starts the per-job interactive stdin pipe when
+    /// `interactive` is true, and spawns an in-daemon supervisor thread enforcing `owner_pid`,
+    /// `<id>.kill`, and any optional `hard_timeout` ceiling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote(
+        &self,
+        command: &str,
+        cwd: &Path,
+        mut yielded: YieldedProcess,
+        prefix_stdout: &[u8],
+        prefix_stderr: &[u8],
+        owner_pid: Option<u32>,
+        interactive: bool,
+        yielded_after_ms: u64,
+        hard_timeout: Option<(Instant, u64)>,
+        caller: CallerInterface,
+    ) -> Result<String, String> {
+        let abort_yielded = |yielded: YieldedProcess| {
+            let _ = yielded.job.terminate_tree(1);
+            let _ = yielded.process.wait_ms(1000);
+            drop(yielded.stdin);
+            drop(yielded.process);
+            drop(yielded.job);
+            for h in yielded.io_threads {
+                let _ = h.join();
+            }
+        };
+
+        if let Err(e) = fs::create_dir_all(&self.dir) {
+            abort_yielded(yielded);
+            return Err(format!("create {}: {e}", self.dir.display()));
+        }
+        self.gc();
+
+        let mut rec = match self.claim(command, cwd, owner_pid, interactive, false, None, None) {
+            Ok(r) => r,
+            Err(e) => {
+                abort_yielded(yielded);
+                return Err(e);
+            }
+        };
+        let id = rec.id.clone();
+
+        let lock = match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(file(&self.dir, &id, "lock"))
+        {
+            Ok(f) => f,
+            Err(e) => {
+                abort_yielded(yielded);
+                rec.status = JobStatus::Failed;
+                rec.ended_ms = Some(now_ms());
+                let _ = write_record(&self.dir, &rec);
+                return Err(format!("lock promoted job {id}: {e}"));
+            }
+        };
+
+        let log = match File::create(file(&self.dir, &id, "log")) {
+            Ok(f) => Arc::new(Mutex::new(f)),
+            Err(e) => {
+                abort_yielded(yielded);
+                rec.status = JobStatus::Failed;
+                rec.ended_ms = Some(now_ms());
+                let _ = write_record(&self.dir, &rec);
+                return Err(format!("create log for promoted job {id}: {e}"));
+            }
+        };
+
+        let mut initial_written: u64 = 0;
+        {
+            let mut f = log.lock().unwrap();
+            for slice in [prefix_stdout, prefix_stderr] {
+                if !slice.is_empty() && initial_written < MAX_JOB_LOG_BYTES {
+                    let take =
+                        (slice.len() as u64).min(MAX_JOB_LOG_BYTES - initial_written) as usize;
+                    if let Err(e) = f.write_all(&slice[..take]) {
+                        drop(f);
+                        abort_yielded(yielded);
+                        rec.status = JobStatus::Failed;
+                        rec.ended_ms = Some(now_ms());
+                        let _ = write_record(&self.dir, &rec);
+                        return Err(format!("write prefix log for promoted job {id}: {e}"));
+                    }
+                    initial_written += take as u64;
+                }
+            }
+            let _ = f.flush();
+        }
+
+        if let Err(e) =
+            yielded
+                .capture
+                .switch_to_log(log.clone(), initial_written, MAX_JOB_LOG_BYTES)
+        {
+            abort_yielded(yielded);
+            rec.status = JobStatus::Failed;
+            rec.ended_ms = Some(now_ms());
+            let _ = write_record(&self.dir, &rec);
+            return Err(format!("flush promoted job {id} log: {e}"));
+        }
+
+        let owner = match rec.owner_pid {
+            Some(pid) => match ProcessHandle::open_for_wait(pid) {
+                Some(handle) => Some(handle),
+                None => {
+                    abort_yielded(yielded);
+                    rec.status = JobStatus::Killed;
+                    rec.reason = Some("session ended".to_string());
+                    rec.ended_ms = Some(now_ms());
+                    let _ = write_record(&self.dir, &rec);
+                    return self.render(&id, None, DEFAULT_TAIL_LINES, caller);
+                }
+            },
+            None => None,
+        };
+
+        let input_server = if interactive {
+            let pipe = job_input_pipe_name(&rec.id, rec.started_ms);
+            match start_input_pipe_server(pipe, yielded.stdin.take(), None) {
+                Ok(srv) => Some(srv),
+                Err(e) => {
+                    let _ = writeln!(log.lock().unwrap(), "[AXI: pipe_error] {e}");
+                    abort_yielded(yielded);
+                    rec.status = JobStatus::Failed;
+                    rec.exit_code = Some(1);
+                    rec.ended_ms = Some(now_ms());
+                    let _ = write_record(&self.dir, &rec);
+                    return Err(format!("start stdin pipe for promoted job {id}: {e}"));
+                }
+            }
+        } else {
+            drop(yielded.stdin.take());
+            None
+        };
+
+        rec.pid = yielded.process.pid();
+        rec.status = JobStatus::Running;
+        if let Err(e) = write_record(&self.dir, &rec) {
+            if let Some(srv) = input_server {
+                srv.stop();
+            }
+            abort_yielded(yielded);
+            return Err(format!("write promoted job {id} record: {e}"));
+        }
+
+        let dir = self.dir.clone();
+        let mut supervisor_rec = rec;
+        self.in_daemon_jobs.fetch_add(1, Ordering::SeqCst);
+        let in_daemon_guard = InDaemonJobGuard(Arc::clone(&self.in_daemon_jobs));
+        thread::spawn(move || {
+            let _lock = lock;
+            let _guard = in_daemon_guard;
+            let kill_path = file(&dir, &supervisor_rec.id, "kill");
+            loop {
+                let wait_slice = match hard_timeout {
+                    Some((deadline, _)) => {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            0
+                        } else {
+                            KILL_POLL_MS.min(rem.as_millis().clamp(1, u32::MAX as u128) as u32)
+                        }
+                    }
+                    None => KILL_POLL_MS,
+                };
+                if yielded.process.wait_ms(wait_slice) {
+                    supervisor_rec.status = JobStatus::Exited;
+                    supervisor_rec.exit_code = Some(yielded.process.exit_code());
+                    break;
+                }
+                let timed_out =
+                    hard_timeout.is_some_and(|(deadline, _)| Instant::now() >= deadline);
+                let session_ended = owner.as_ref().is_some_and(|o| o.wait_ms(0));
+                if timed_out || session_ended || kill_path.exists() {
+                    let kill_code = if timed_out { 124 } else { 1 };
+                    let _ = yielded.job.terminate_tree(kill_code);
+                    let _ = yielded.process.wait_ms(2000);
+                    supervisor_rec.status = JobStatus::Killed;
+                    if let Some((_, total_ms)) = hard_timeout.filter(|_| timed_out) {
+                        supervisor_rec.reason = Some(format!("timeout after {total_ms}ms"));
+                    } else if session_ended {
+                        supervisor_rec.reason = Some("session ended".to_string());
+                    }
+                    break;
+                }
+            }
+            if let Some(ref srv) = input_server {
+                srv.shutdown.store(true, Ordering::SeqCst);
+            }
+            let _ = yielded.job.terminate_tree(1);
+            if let Some(srv) = input_server {
+                srv.stop();
+            }
+            drop(yielded.process);
+            drop(yielded.job);
+            for h in yielded.io_threads {
+                let _ = h.join();
+            }
+            supervisor_rec.ended_ms = Some(now_ms());
+            let _ = write_record(&dir, &supervisor_rec);
+            let _ = fs::remove_file(kill_path);
+        });
+
+        let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
+        match hard_timeout {
+            Some((_, total_ms)) => text.push_str(&format!(
+                "[AXI: yielded after {yielded_after_ms}ms — continuing as background job {id} (timeout ceiling {total_ms}ms)]\n"
+            )),
+            None => text.push_str(&format!(
+                "[AXI: yielded after {yielded_after_ms}ms — continuing as background job {id}]\n"
+            )),
+        }
         if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
             text.push_str(&format_job_start_hint(&id, caller, interactive));
         }
@@ -688,7 +978,11 @@ impl JobRegistry {
                 .unwrap_or_else(|| "unavailable".to_string());
             format!("connect to job {} stdin pipe ({fresh_status}): {e}", rec.id)
         })?;
-        let frame = JobInputFrame { data, eof };
+        let frame = JobInputFrame {
+            data,
+            eof,
+            resize: None,
+        };
         write_frame(&mut conn, &frame).map_err(|e| format!("send input to job {}: {e}", rec.id))?;
         let ack: JobInputAck = read_frame(&mut conn)
             .map_err(|e| format!("read input ack from job {}: {e}", rec.id))?;
@@ -746,6 +1040,66 @@ impl JobRegistry {
         let mut text = self.render(&rec.id, Some(baseline_line), MAX_OUTPUT_LINES, caller)?;
         text.push_str(&ready_note);
         Ok(text)
+    }
+
+    /// Resizes the ConPTY pseudoconsole of a running `tty=true` background job.
+    pub fn resize(
+        &self,
+        id: &str,
+        cols: u16,
+        rows: u16,
+        caller: CallerInterface,
+    ) -> Result<String, String> {
+        validate_tty_dims(cols, rows)?;
+        let rec = self.record(id)?;
+        if !rec.tty {
+            let hint = match caller {
+                CallerInterface::Mcp => {
+                    "restart with exec(command=..., background=true, interactive=true, tty=true)"
+                }
+                CallerInterface::Cli => "restart the job with tty=true",
+            };
+            return Err(format!(
+                "job {} was not started with tty=true; {hint}",
+                rec.id
+            ));
+        }
+        let status = effective_status(&self.dir, &rec);
+        if !status.is_live() {
+            return Err(format!(
+                "job {} is not running ({})",
+                rec.id,
+                format_job_status(&rec, status)
+            ));
+        }
+        let pipe = job_input_pipe_name(&rec.id, rec.started_ms);
+        let mut conn = connect_pipe_client(&pipe, 2_000).map_err(|e| {
+            let fresh_status = read_record(&self.dir, &rec.id)
+                .map(|r| format_job_status(&r, effective_status(&self.dir, &r)))
+                .unwrap_or_else(|| "unavailable".to_string());
+            format!(
+                "connect to job {} control pipe ({fresh_status}): {e}",
+                rec.id
+            )
+        })?;
+        let frame = JobInputFrame {
+            data: Vec::new(),
+            eof: false,
+            resize: Some((cols, rows)),
+        };
+        write_frame(&mut conn, &frame)
+            .map_err(|e| format!("send resize to job {}: {e}", rec.id))?;
+        let ack: JobInputAck = read_frame(&mut conn)
+            .map_err(|e| format!("read resize ack from job {}: {e}", rec.id))?;
+        if !ack.ok {
+            return Err(ack
+                .error
+                .unwrap_or_else(|| format!("job {} rejected resize request", rec.id)));
+        }
+        Ok(format!(
+            "[AXI: job {} · resized to {cols}x{rows}]\n",
+            rec.id
+        ))
     }
 
     fn advance_scanned_len(&self, id: &str) -> u64 {
@@ -968,23 +1322,46 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
         None => None,
     };
 
-    let spawn_result = match spec.raw_cmdline.as_deref() {
-        Some(raw_cmdline) => spawn_verbatim_in_job(
-            Path::new(&spec.program),
-            raw_cmdline,
-            Some(&spec.cwd),
-            None, // the supervisor's own environment is the job's environment
-            spec.interactive,
-            true,
-        ),
-        None => spawn_piped_in_job(
-            &spec.program,
-            &spec.args,
-            Some(&spec.cwd),
-            None, // the supervisor's own environment is the job's environment
-            spec.interactive,
-            true,
-        ),
+    let spawn_result = if spec.tty {
+        let cols = spec.cols.unwrap_or(DEFAULT_TTY_COLS);
+        let rows = spec.rows.unwrap_or(DEFAULT_TTY_ROWS);
+        match spec.raw_cmdline.as_deref() {
+            Some(raw_cmdline) => spawn_verbatim_conpty_in_job(
+                Path::new(&spec.program),
+                raw_cmdline,
+                Some(&spec.cwd),
+                None, // the supervisor's own environment is the job's environment
+                cols,
+                rows,
+            ),
+            None => spawn_conpty_in_job(
+                &spec.program,
+                &spec.args,
+                Some(&spec.cwd),
+                None, // the supervisor's own environment is the job's environment
+                cols,
+                rows,
+            ),
+        }
+    } else {
+        match spec.raw_cmdline.as_deref() {
+            Some(raw_cmdline) => spawn_verbatim_in_job(
+                Path::new(&spec.program),
+                raw_cmdline,
+                Some(&spec.cwd),
+                None, // the supervisor's own environment is the job's environment
+                spec.interactive,
+                true,
+            ),
+            None => spawn_piped_in_job(
+                &spec.program,
+                &spec.args,
+                Some(&spec.cwd),
+                None, // the supervisor's own environment is the job's environment
+                spec.interactive,
+                true,
+            ),
+        }
     };
     let mut spawned = match spawn_result {
         Ok(s) => s,
@@ -1001,15 +1378,20 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
         }
     };
 
-    // Host the per-job Named Pipe before advertising `Running` so immediate `job input` calls
-    // never race supervisor startup.
-    let input_server = if spec.interactive {
+    // Host the per-job Named Pipe before advertising `Running` so immediate `job input` /
+    // `job resize` calls never race supervisor startup.
+    let input_server = if spec.interactive || spec.tty {
         let pipe = job_input_pipe_name(&rec.id, rec.started_ms);
-        match start_input_pipe_server(pipe, spawned.stdin.take()) {
+        match start_input_pipe_server(pipe, spawned.stdin.take(), spawned.pty.clone()) {
             Ok(srv) => Some(srv),
             Err(e) => {
                 let _ = writeln!(log.lock().unwrap(), "[AXI: pipe_error] {e}");
+                drop(spawned.stdin.take());
+                drop(spawned.stdout);
                 let _ = spawned.job.terminate_tree(1);
+                if let Some(pty) = spawned.pty.take() {
+                    pty.close();
+                }
                 let _ = spawned.process.wait_ms(2000);
                 rec.status = JobStatus::Failed;
                 rec.exit_code = Some(1);
@@ -1054,6 +1436,11 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
     // The job ends with its main process: stop leftover children so nothing leaks, and close the
     // child's stdin read handle so any stalled stdin write unblocks immediately.
     let _ = spawned.job.terminate_tree(1);
+    // Close the ConPTY handle while `readers` is actively draining the output pipe so
+    // ClosePseudoConsole flushes remaining bytes without deadlocking and signals EOF.
+    if let Some(pty) = spawned.pty.take() {
+        pty.close();
+    }
     if let Some(srv) = input_server {
         srv.stop();
     }
@@ -1064,6 +1451,35 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
     write_record(dir, &rec)?;
     let _ = fs::remove_file(kill_path);
     Ok(())
+}
+
+fn validate_tty_dims(cols: u16, rows: u16) -> Result<(), String> {
+    if cols == 0 || rows == 0 || cols > MAX_TTY_DIM || rows > MAX_TTY_DIM {
+        return Err(format!(
+            "invalid terminal size {cols}x{rows}: cols and rows must be between 1 and {MAX_TTY_DIM}"
+        ));
+    }
+    Ok(())
+}
+
+/// Normalizes `\r\n` and standalone `\n` to `\r` for ConPTY input so newline-terminated commands
+/// submit cleanly while raw control bytes (such as `0x03` for Ctrl+C) pass through unchanged.
+fn normalize_tty_input(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'\r' && i + 1 < data.len() && data[i + 1] == b'\n' {
+            out.push(b'\r');
+            i += 2;
+        } else if data[i] == b'\n' {
+            out.push(b'\r');
+            i += 1;
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 type InputCommand = (JobInputFrame, mpsc::Sender<JobInputAck>);
@@ -1087,45 +1503,17 @@ impl InputPipeServer {
 fn start_input_pipe_server(
     pipe_name: String,
     mut stdin: Option<File>,
+    pty: Option<Arc<PseudoConsole>>,
 ) -> io::Result<InputPipeServer> {
     let first_pipe = create_pipe_server(&pipe_name, true)?;
     let spare_pipe = create_pipe_server(&pipe_name, false)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<InputCommand>();
+    let is_tty = pty.is_some();
 
     let writer = thread::spawn(move || {
         while let Ok((frame, ack_tx)) = rx.recv() {
-            let ack = match stdin.as_mut() {
-                None => JobInputAck {
-                    ok: false,
-                    error: Some("job stdin is already closed (EOF was sent)".to_string()),
-                },
-                Some(file) => {
-                    let write_res = if frame.data.is_empty() {
-                        Ok(())
-                    } else {
-                        file.write_all(&frame.data).and_then(|()| file.flush())
-                    };
-                    match write_res {
-                        Ok(()) => {
-                            if frame.eof {
-                                stdin = None;
-                            }
-                            JobInputAck {
-                                ok: true,
-                                error: None,
-                            }
-                        }
-                        Err(e) => {
-                            stdin = None;
-                            JobInputAck {
-                                ok: false,
-                                error: Some(format!("write to job stdin failed: {e}")),
-                            }
-                        }
-                    }
-                }
-            };
+            let ack = handle_input_frame(&mut stdin, pty.as_deref(), is_tty, &frame);
             let _ = ack_tx.send(ack);
         }
     });
@@ -1168,6 +1556,74 @@ fn start_input_pipe_server(
         listener,
         writer,
     })
+}
+
+fn handle_input_frame(
+    stdin: &mut Option<File>,
+    pty: Option<&PseudoConsole>,
+    is_tty: bool,
+    frame: &JobInputFrame,
+) -> JobInputAck {
+    if let Some((cols, rows)) = frame.resize {
+        match pty {
+            Some(pty) => {
+                if let Err(e) = pty.resize(cols, rows) {
+                    return JobInputAck {
+                        ok: false,
+                        error: Some(format!("resize pseudoconsole failed: {e}")),
+                    };
+                }
+            }
+            None => {
+                return JobInputAck {
+                    ok: false,
+                    error: Some("job does not have a ConPTY pseudoconsole".to_string()),
+                };
+            }
+        }
+    }
+
+    if frame.data.is_empty() && !frame.eof {
+        return JobInputAck {
+            ok: true,
+            error: None,
+        };
+    }
+
+    match stdin.as_mut() {
+        None => JobInputAck {
+            ok: false,
+            error: Some("job stdin is already closed (EOF was sent)".to_string()),
+        },
+        Some(file) => {
+            let write_res = if frame.data.is_empty() {
+                Ok(())
+            } else if is_tty {
+                let normalized = normalize_tty_input(&frame.data);
+                file.write_all(&normalized).and_then(|()| file.flush())
+            } else {
+                file.write_all(&frame.data).and_then(|()| file.flush())
+            };
+            match write_res {
+                Ok(()) => {
+                    if frame.eof {
+                        *stdin = None;
+                    }
+                    JobInputAck {
+                        ok: true,
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    *stdin = None;
+                    JobInputAck {
+                        ok: false,
+                        error: Some(format!("write to job stdin failed: {e}")),
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn handle_input_connection(mut conn: File, tx: mpsc::Sender<InputCommand>) {
@@ -1235,6 +1691,9 @@ mod tests {
             Duration::from_millis(200),
             None,
             false,
+            false,
+            None,
+            None,
             CallerInterface::Cli,
         );
         let spec = fs::read_to_string(file(&dir, "j1", "spec.json")).expect("spec written");
@@ -1274,6 +1733,9 @@ mod tests {
             owner_pid: None,
             reason: None,
             interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
         };
         write_record(dir, &rec).unwrap();
         fs::write(file(dir, id, "log"), content).unwrap();
@@ -1752,5 +2214,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_tty_input_converts_newlines_and_preserves_control_bytes() {
+        assert_eq!(normalize_tty_input(b"print(1)\n"), b"print(1)\r");
+        assert_eq!(normalize_tty_input(b"print(1)\r\n"), b"print(1)\r");
+        assert_eq!(normalize_tty_input(b"a\nb\r\nc\r"), b"a\rb\rc\r");
+        assert_eq!(normalize_tty_input(b"\x03"), b"\x03");
+        assert_eq!(normalize_tty_input(b"\x1b[A"), b"\x1b[A");
+        assert_eq!(normalize_tty_input(b""), b"");
+    }
+
+    #[test]
+    fn validate_tty_dims_rejects_zero_and_overflow() {
+        assert!(validate_tty_dims(120, 30).is_ok());
+        assert!(validate_tty_dims(1, 1).is_ok());
+        assert!(validate_tty_dims(MAX_TTY_DIM, MAX_TTY_DIM).is_ok());
+        assert!(validate_tty_dims(0, 30).is_err());
+        assert!(validate_tty_dims(120, 0).is_err());
+        assert!(validate_tty_dims(MAX_TTY_DIM + 1, 30).is_err());
     }
 }

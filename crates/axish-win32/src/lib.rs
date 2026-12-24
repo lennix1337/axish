@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
+pub mod conpty;
 pub mod job;
 pub mod lock;
 pub mod os_pipe;

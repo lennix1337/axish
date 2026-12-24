@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
     InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess,
@@ -27,9 +28,10 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
+use crate::conpty::PseudoConsole;
 use crate::job::JobGuard;
 use crate::os_pipe::{self, PipeReader, PipeWriter};
 
@@ -125,27 +127,36 @@ pub const CANCELLED_EXIT_CODE: i32 = 130;
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// Outcome of waiting on a child until it exits, its deadline passes, or `cancel` is raised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
     Exited(i32),
     TimedOut,
     Cancelled,
+    /// The wait window expired while `kill_on_timeout` was false; the process tree is still alive.
+    Yielded,
 }
 
-/// Waits for `process` until `timeout` elapses or `cancel` becomes true. On timeout or cancel
-/// the whole Job Object tree is terminated before returning.
-pub fn wait_or_kill(
+/// Waits for `process` until `timeout` elapses or `cancel` becomes true.
+/// When `kill_on_timeout` is true, timeout terminates the whole Job Object tree and returns
+/// [`WaitOutcome::TimedOut`]. When false, timeout leaves the process tree running and returns
+/// [`WaitOutcome::Yielded`]. Explicit cancellation always terminates the process tree.
+pub fn wait_or_yield(
     process: &ProcessHandle,
     job: &JobGuard,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
 ) -> WaitOutcome {
     let deadline = Instant::now() + timeout;
     loop {
         let now = Instant::now();
         if now >= deadline {
-            let _ = job.terminate_tree(124);
-            let _ = process.wait_ms(1000);
-            return WaitOutcome::TimedOut;
+            if kill_on_timeout {
+                let _ = job.terminate_tree(124);
+                let _ = process.wait_ms(1000);
+                return WaitOutcome::TimedOut;
+            }
+            return WaitOutcome::Yielded;
         }
         let mut slice = deadline - now;
         if cancel.is_some() {
@@ -160,6 +171,17 @@ pub fn wait_or_kill(
             return WaitOutcome::Cancelled;
         }
     }
+}
+
+/// Waits for `process` until `timeout` elapses or `cancel` becomes true. On timeout or cancel
+/// the whole Job Object tree is terminated before returning.
+pub fn wait_or_kill(
+    process: &ProcessHandle,
+    job: &JobGuard,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> WaitOutcome {
+    wait_or_yield(process, job, timeout, cancel, true)
 }
 
 pub struct ProcessHandle {
@@ -207,6 +229,164 @@ pub struct SpawnedProcess {
     pub stdin: Option<File>,
     pub stdout: File,
     pub stderr: Option<File>,
+    pub pty: Option<Arc<PseudoConsole>>,
+}
+
+enum CaptureState {
+    /// Collecting chronological `(is_stderr, chunk)` entries while waiting in the foreground.
+    Buffering(Vec<(bool, Vec<u8>)>),
+    /// Streaming directly into a promoted background job's `<id>.log` file.
+    Log {
+        file: Arc<Mutex<File>>,
+        written: u64,
+        max_bytes: u64,
+    },
+}
+
+/// Shared output sink for a detachable foreground process.
+///
+/// While waiting in the foreground, stdout and stderr reader threads append tagged chunks in
+/// arrival order. If the process exits before the wait window expires, [`take_buffers`] separates
+/// them into `(stdout, stderr)`. If the process yields, [`switch_to_log`] atomically flushes all
+/// buffered chunks in chronological order to `<id>.log` and redirects all subsequent chunks from
+/// the live reader threads directly to `<id>.log` with zero dropped or duplicated bytes.
+#[derive(Clone)]
+pub struct OutputCapture {
+    state: Arc<Mutex<CaptureState>>,
+}
+
+impl OutputCapture {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(CaptureState::Buffering(Vec::new()))),
+        }
+    }
+
+    pub fn push(&self, is_stderr: bool, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        match &mut *guard {
+            CaptureState::Buffering(chunks) => chunks.push((is_stderr, chunk.to_vec())),
+            CaptureState::Log {
+                file,
+                written,
+                max_bytes,
+            } => {
+                if *written < *max_bytes {
+                    let take = (chunk.len() as u64).min(*max_bytes - *written) as usize;
+                    if let Ok(mut f) = file.lock() {
+                        let _ = f.write_all(&chunk[..take]);
+                        let _ = f.flush();
+                    }
+                    *written += take as u64;
+                }
+            }
+        }
+    }
+
+    /// Spawns a background reader thread that drains `src` into this capture sink until EOF.
+    pub fn spawn_reader(&self, mut src: File, is_stderr: bool) -> thread::JoinHandle<()> {
+        let sink = self.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sink.push(is_stderr, &buf[..n]),
+                }
+            }
+        })
+    }
+
+    /// Removes a single leading marker byte (e.g. `PythonPool`'s `'S'` start byte) from the first
+    /// buffered stdout chunk if present.
+    pub fn strip_leading_stdout_byte(&self, expected: u8) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if let CaptureState::Buffering(chunks) = &mut *guard {
+            if let Some((_, data)) = chunks
+                .iter_mut()
+                .find(|(is_err, d)| !*is_err && !d.is_empty())
+            {
+                if data[0] == expected {
+                    data.remove(0);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Consumes buffered chunks into separate `(stdout, stderr)` vectors after the process exits.
+    pub fn take_buffers(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        if let CaptureState::Buffering(chunks) = &mut *guard {
+            for (is_err, data) in chunks.drain(..) {
+                if is_err {
+                    stderr.extend_from_slice(&data);
+                } else {
+                    stdout.extend_from_slice(&data);
+                }
+            }
+        }
+        (stdout, stderr)
+    }
+
+    /// Atomically flushes all buffered chunks in chronological order into `file` and switches all
+    /// live reader threads to stream subsequent bytes directly into `file`.
+    pub fn switch_to_log(
+        &self,
+        file: Arc<Mutex<File>>,
+        initial_written: u64,
+        max_bytes: u64,
+    ) -> io::Result<u64> {
+        let mut guard = self.state.lock().unwrap();
+        let mut written = initial_written;
+        if let CaptureState::Buffering(chunks) = &mut *guard {
+            let mut f = file.lock().unwrap();
+            for (_, data) in chunks.drain(..) {
+                if written < max_bytes {
+                    let take = (data.len() as u64).min(max_bytes - written) as usize;
+                    f.write_all(&data[..take])?;
+                    written += take as u64;
+                }
+            }
+            f.flush()?;
+        }
+        *guard = CaptureState::Log {
+            file,
+            written,
+            max_bytes,
+        };
+        Ok(written)
+    }
+}
+
+impl Default for OutputCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Live process tree returned when a foreground wait expires with `on_timeout = "detach"`.
+pub struct YieldedProcess {
+    pub process: ProcessHandle,
+    pub job: Arc<JobGuard>,
+    /// Writable stdin handle when the command was launched with `interactive = true`.
+    pub stdin: Option<File>,
+    /// Shared sink currently receiving bytes from the live stdout/stderr reader threads.
+    pub capture: OutputCapture,
+    /// Live background pipe reader/writer threads to join once the promoted job terminates.
+    pub io_threads: Vec<thread::JoinHandle<()>>,
+}
+
+/// Result of running a process that may either finish in the foreground or yield for promotion.
+pub enum ProcessOutcome {
+    Finished(ExecResult),
+    Yielded(YieldedProcess),
 }
 
 /// Caller-supplied standard I/O handle configuration for [`spawn_with_stdio_in_job`].
@@ -753,6 +933,30 @@ unsafe fn open_inheritable_nul(write_access: bool) -> io::Result<File> {
     Ok(File::from_raw_handle(h as _))
 }
 
+fn resolve_app_and_cmdline(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+) -> io::Result<(Option<PathBuf>, String)> {
+    let resolved = resolve_program(program, cwd, env);
+    let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
+
+    if is_batch_file(&target_path) {
+        let cmd_exe = resolve_real_binary("cmd")
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let full = build_batch_command_line(&cmd_exe, &target_path, args)?;
+        Ok((Some(cmd_exe), full))
+    } else {
+        let mut full = quote_win32_arg(&target_path.to_string_lossy());
+        for a in args {
+            full.push(' ');
+            full.push_str(&quote_win32_arg(a));
+        }
+        Ok((resolved, full))
+    }
+}
+
 /// Spawns a child process suspended with caller-supplied stdio handles and
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing cross-thread handle leaks),
 /// assigns it to `job` (or a fresh `JobGuard` when `None`), and resumes execution.
@@ -771,23 +975,7 @@ pub fn spawn_with_stdio_in_job(
     stderr: ChildStdio,
     job: Option<Arc<JobGuard>>,
 ) -> io::Result<SpawnedChild> {
-    let resolved = resolve_program(program, cwd, env);
-    let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
-
-    let (app_path, cmdline) = if is_batch_file(&target_path) {
-        let cmd_exe = resolve_real_binary("cmd")
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        let full = build_batch_command_line(&cmd_exe, &target_path, args)?;
-        (Some(cmd_exe), full)
-    } else {
-        let mut full = quote_win32_arg(&target_path.to_string_lossy());
-        for a in args {
-            full.push(' ');
-            full.push_str(&quote_win32_arg(a));
-        }
-        (resolved, full)
-    };
-
+    let (app_path, cmdline) = resolve_app_and_cmdline(program, args, cwd, env)?;
     spawn_with_stdio_cmdline_in_job(app_path, cmdline, cwd, env, stdin, stdout, stderr, job)
 }
 
@@ -962,6 +1150,7 @@ pub fn spawn_piped_in_job(
         stdin: in_write_opt.map(PipeWriter::into_file),
         stdout: out_read.into_file(),
         stderr: err_read_opt.map(PipeReader::into_file),
+        pty: None,
     })
 }
 
@@ -1003,7 +1192,150 @@ pub fn spawn_verbatim_in_job(
         stdin: in_write.map(PipeWriter::into_file),
         stdout: out_read.into_file(),
         stderr: err_read.map(PipeReader::into_file),
+        pty: None,
     })
+}
+
+/// Spawns a child process inside a native Windows ConPTY (`PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`)
+/// attached to a fresh `JobGuard`.
+///
+/// The child is created suspended without `CREATE_NO_WINDOW` and with null standard handles, assigned
+/// to the `JobGuard` before resuming, and exposes merged output on `stdout` with `stderr = None`.
+pub fn spawn_conpty_in_job(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    cols: u16,
+    rows: u16,
+) -> io::Result<SpawnedProcess> {
+    let (app_path, cmdline) = resolve_app_and_cmdline(program, args, cwd, env)?;
+    spawn_conpty_cmdline_in_job(app_path, cmdline, cwd, env, cols, rows)
+}
+
+/// Spawns a process with a verbatim command line inside a native Windows ConPTY attached to a
+/// fresh `JobGuard`.
+pub fn spawn_verbatim_conpty_in_job(
+    program: &Path,
+    raw_cmdline: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    cols: u16,
+    rows: u16,
+) -> io::Result<SpawnedProcess> {
+    spawn_conpty_cmdline_in_job(
+        Some(program.to_path_buf()),
+        raw_cmdline.to_string(),
+        cwd,
+        env,
+        cols,
+        rows,
+    )
+}
+
+fn spawn_conpty_cmdline_in_job(
+    app_path: Option<PathBuf>,
+    cmdline: String,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    cols: u16,
+    rows: u16,
+) -> io::Result<SpawnedProcess> {
+    let job = Arc::new(JobGuard::new()?);
+    let (pty, pty_in_write, pty_out_read) = PseudoConsole::new(cols, rows)?;
+    let hpc = pty.raw_handle()?;
+
+    let env_block = build_unicode_env_block(env);
+    let mut wide_cmd = crate::to_wide_null(cmdline);
+    let wide_app = app_path.as_ref().map(crate::to_wide_null);
+    let wide_cwd = cwd.map(crate::to_wide_null);
+
+    unsafe {
+        let mut attr_size: usize = 0;
+        InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
+        let mut attr_buf = vec![0u8; attr_size];
+        let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
+            let err = io::Error::last_os_error();
+            drop(pty_in_write);
+            drop(pty_out_read);
+            pty.close();
+            return Err(err);
+        }
+
+        // For PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, lpValue is the HPCON handle value itself
+        // (not a pointer to HPCON) and cbSize is size_of::<HPCON>().
+        if UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+            hpc as *const std::ffi::c_void,
+            std::mem::size_of::<HPCON>(),
+            ptr::null_mut(),
+            ptr::null(),
+        ) == 0
+        {
+            let err = io::Error::last_os_error();
+            DeleteProcThreadAttributeList(attr_list);
+            drop(pty_in_write);
+            drop(pty_out_read);
+            pty.close();
+            return Err(err);
+        }
+
+        let mut si_ex: STARTUPINFOEXW = std::mem::zeroed();
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.lpAttributeList = attr_list;
+        // Null standard handles make the child use the pseudoconsole. Without this it takes over
+        // redirected handles of the parent and has no terminal.
+        si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            wide_app.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            wide_cmd.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr() as *const _,
+            wide_cwd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            &si_ex.StartupInfo,
+            &mut pi,
+        );
+
+        DeleteProcThreadAttributeList(attr_list);
+
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            drop(pty_in_write);
+            drop(pty_out_read);
+            pty.close();
+            return Err(err);
+        }
+
+        if let Err(err) = job.assign_raw_handle(pi.hProcess) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            drop(pty_in_write);
+            drop(pty_out_read);
+            pty.close();
+            return Err(err);
+        }
+
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+
+        Ok(SpawnedProcess {
+            process: ProcessHandle { raw: pi.hProcess },
+            job,
+            stdin: Some(pty_in_write),
+            stdout: pty_out_read,
+            stderr: None,
+            pty: Some(Arc::new(pty)),
+        })
+    }
 }
 
 pub fn run_command(
@@ -1045,6 +1377,125 @@ pub fn run_cmd_verbatim_with_cancel(
     Ok(finish_process(spawned, None, timeout, cancel))
 }
 
+/// Runs a command with optional non-destructive yield on timeout and optional interactive stdin.
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_or_yield(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
+    interactive: bool,
+) -> io::Result<ProcessOutcome> {
+    let keep_stdin = interactive && stdin_data.is_none();
+    let pipe_stdin = stdin_data.is_some() || keep_stdin;
+    let spawned = spawn_piped_in_job(program, args, cwd, env, pipe_stdin, true)?;
+    Ok(finish_process_or_yield(
+        spawned,
+        stdin_data,
+        timeout,
+        cancel,
+        kill_on_timeout,
+        keep_stdin,
+    ))
+}
+
+/// Runs `command` directly through `cmd_exe /D /S /C "<command>"` with optional yield on timeout.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cmd_verbatim_or_yield(
+    cmd_exe: &Path,
+    command: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
+    interactive: bool,
+) -> io::Result<ProcessOutcome> {
+    let cmdline = build_verbatim_cmd_command_line(cmd_exe, command)?;
+    let spawned = spawn_verbatim_in_job(cmd_exe, &cmdline, cwd, env, interactive, true)?;
+    Ok(finish_process_or_yield(
+        spawned,
+        None,
+        timeout,
+        cancel,
+        kill_on_timeout,
+        interactive,
+    ))
+}
+
+/// Feeds stdin to a running process, drains stdout/stderr concurrently, and waits up to `timeout`.
+/// When `kill_on_timeout` is false and the wait expires before exit or cancel, returns
+/// [`ProcessOutcome::Yielded`] with the live process tree, optional writable stdin handle, and
+/// live pipe reader threads ready for promotion to a background job.
+pub fn finish_process_or_yield(
+    mut spawned: SpawnedProcess,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
+    keep_stdin: bool,
+) -> ProcessOutcome {
+    if kill_on_timeout {
+        return ProcessOutcome::Finished(finish_process(spawned, stdin_data, timeout, cancel));
+    }
+
+    let mut io_threads = Vec::new();
+    let stdin_for_yield = if keep_stdin {
+        spawned.stdin.take()
+    } else {
+        if let Some(mut in_file) = spawned.stdin.take() {
+            let owned = stdin_data.unwrap_or(&[]).to_vec();
+            io_threads.push(thread::spawn(move || {
+                let _ = in_file.write_all(&owned);
+                let _ = in_file.flush();
+            }));
+        }
+        None
+    };
+
+    let capture = OutputCapture::new();
+    io_threads.push(capture.spawn_reader(spawned.stdout, false));
+    if let Some(err_file) = spawned.stderr.take() {
+        io_threads.push(capture.spawn_reader(err_file, true));
+    }
+
+    match wait_or_yield(&spawned.process, &spawned.job, timeout, cancel, false) {
+        WaitOutcome::Yielded => ProcessOutcome::Yielded(YieldedProcess {
+            process: spawned.process,
+            job: spawned.job,
+            stdin: stdin_for_yield,
+            capture,
+            io_threads,
+        }),
+        outcome => {
+            let (exit_code, timed_out, cancelled) = match outcome {
+                WaitOutcome::Exited(code) => (code, false, false),
+                WaitOutcome::TimedOut => (124, true, false),
+                WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+                WaitOutcome::Yielded => unreachable!(),
+            };
+            drop(stdin_for_yield);
+            drop(spawned.process);
+            drop(spawned.job);
+            for h in io_threads {
+                let _ = h.join();
+            }
+            let (stdout, stderr) = capture.take_buffers();
+            ProcessOutcome::Finished(ExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                timed_out,
+                cancelled,
+            })
+        }
+    }
+}
+
 /// Feeds stdin to a running process, collects its output and waits for its exit. Kills the whole
 /// process tree on timeout, on cancel and after the exit of the main process.
 pub fn finish_process(
@@ -1082,6 +1533,7 @@ pub fn finish_process(
                 WaitOutcome::Exited(code) => (code, false, false),
                 WaitOutcome::TimedOut => (124, true, false),
                 WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+                WaitOutcome::Yielded => unreachable!("wait_or_kill always kills on timeout"),
             };
 
         drop(spawned.process);
@@ -1766,5 +2218,106 @@ mod tests {
             WaitOutcome::Exited(0)
         ));
         assert_eq!(String::from_utf8_lossy(&out).trim(), "hello-pipe");
+    }
+
+    #[test]
+    fn spawn_conpty_in_job_runs_child_with_tty_and_closes_without_deadlock() {
+        let mut spawned = spawn_conpty_in_job(
+            "python",
+            &[
+                "-c".into(),
+                "import os, sys; sz = os.get_terminal_size(); print(f'TTY={sys.stdout.isatty()} SIZE={sz.columns}x{sz.lines}')".into(),
+            ],
+            None,
+            None,
+            100,
+            40,
+        )
+        .expect("spawn ConPTY child");
+
+        let mut out_file = spawned.stdout;
+        let reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out_file.read_to_end(&mut buf);
+            buf
+        });
+
+        assert!(
+            spawned.process.wait_ms(10_000),
+            "ConPTY python child timed out"
+        );
+        assert_eq!(spawned.process.exit_code(), 0);
+        drop(spawned.stdin.take());
+        let _ = spawned.job.terminate_tree(1);
+        if let Some(pty) = spawned.pty.take() {
+            pty.close();
+        }
+        let raw = reader.join().unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("TTY=True"), "expected TTY=True in: {text:?}");
+        assert!(
+            text.contains("SIZE=100x40"),
+            "expected SIZE=100x40 in: {text:?}"
+        );
+    }
+
+    #[test]
+    fn wait_or_yield_keeps_process_alive_on_timeout_and_kills_on_cancel() {
+        let spawned = spawn_piped_in_job(
+            "ping",
+            &["-n".into(), "10".into(), "127.0.0.1".into()],
+            None,
+            None,
+            false,
+            true,
+        )
+        .expect("ping spawned");
+        let outcome = wait_or_yield(
+            &spawned.process,
+            &spawned.job,
+            Duration::from_millis(150),
+            None,
+            false,
+        );
+        assert_eq!(outcome, WaitOutcome::Yielded);
+        // Process must still be alive after a non-destructive yield.
+        assert!(!spawned.process.wait_ms(0));
+
+        // Explicit cancel must still kill the process tree immediately even with kill_on_timeout=false.
+        let cancel = AtomicBool::new(true);
+        let cancelled = wait_or_yield(
+            &spawned.process,
+            &spawned.job,
+            Duration::from_secs(10),
+            Some(&cancel),
+            false,
+        );
+        assert_eq!(cancelled, WaitOutcome::Cancelled);
+        assert!(spawned.process.wait_ms(1000));
+    }
+
+    #[test]
+    fn output_capture_flushes_buffered_bytes_and_streams_new_bytes_in_order() {
+        let dir = std::env::temp_dir().join(format!("axish-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("j1.log");
+
+        let capture = OutputCapture::new();
+        capture.push(false, b"Sline1\n");
+        capture.push(true, b"err1\n");
+        capture.push(false, b"line2\n");
+        assert!(capture.strip_leading_stdout_byte(b'S'));
+
+        let log = Arc::new(Mutex::new(File::create(&log_path).unwrap()));
+        let written = capture.switch_to_log(log, 0, 1024).unwrap();
+        assert_eq!(written, b"line1\nerr1\nline2\n".len() as u64);
+
+        capture.push(false, b"line3\n");
+        capture.push(true, b"err2\n");
+
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(content, "line1\nerr1\nline2\nline3\nerr2\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

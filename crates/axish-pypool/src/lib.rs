@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_win32::runner::{
-    finish_process, resolve_program, spawn_piped_in_job, ExecResult, SpawnedProcess,
+    finish_process, finish_process_or_yield, resolve_program, spawn_piped_in_job, ExecResult,
+    ProcessOutcome, SpawnedProcess,
 };
 use serde::Serialize;
 
@@ -347,6 +348,86 @@ impl PythonPool {
             return None;
         }
         Some(result)
+    }
+
+    /// Like [`try_execute`], but when `kill_on_timeout` is false and the script is still running
+    /// when `timeout` elapses, returns [`ProcessOutcome::Yielded`] with the live Python worker
+    /// process instead of killing it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_execute_or_yield(
+        &self,
+        job: &PythonJob,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        stdin_data: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        kill_on_timeout: bool,
+    ) -> Option<ProcessOutcome> {
+        if kill_on_timeout {
+            return self
+                .try_execute(job, cwd, env, stdin_data, timeout, cancel)
+                .map(ProcessOutcome::Finished);
+        }
+        let (mode, target) = match &job.program {
+            PythonProgram::Code(code) => ("code", code.as_str()),
+            PythonProgram::File(path) if cwd.join(path).is_file() && !path.ends_with(".pyz") => {
+                ("file", path.as_str())
+            }
+            PythonProgram::File(_) => return None,
+            PythonProgram::Stdin => ("stdin", ""),
+        };
+        *self.inner.last_used.lock().unwrap() = Instant::now();
+        let key = EnvKey::resolve(&job.python, cwd, env, &job.flags)?;
+        let worker = {
+            let mut buckets = self.inner.buckets.lock().unwrap();
+            buckets.get_mut(&key).and_then(VecDeque::pop_front)
+        };
+        let target_count = {
+            let mut targets = self.inner.targets.lock().unwrap();
+            let count = targets.entry(key.clone()).or_insert(0);
+            if worker.is_none() {
+                *count = (*count + 1).min(self.inner.pool_size);
+            }
+            *count
+        };
+        self.replenish_count(key, target_count);
+        let worker = worker?;
+
+        let (env_set, env_unset) = compute_env_delta(&worker.base_env, env);
+        if env_set.keys().any(|k| is_startup_variable(k)) {
+            return None;
+        }
+        let request = serde_json::to_vec(&WorkerRequest {
+            mode,
+            target,
+            argv: &job.argv,
+            cwd: &cwd.to_string_lossy(),
+            env_set,
+            env_unset,
+        })
+        .ok()?;
+        let mut input = u32::try_from(request.len()).ok()?.to_le_bytes().to_vec();
+        input.extend_from_slice(&request);
+        input.extend_from_slice(stdin_data.unwrap_or(&[]));
+
+        let outcome =
+            finish_process_or_yield(worker.process, Some(&input), timeout, cancel, false, false);
+        *self.inner.last_used.lock().unwrap() = Instant::now();
+        match outcome {
+            ProcessOutcome::Finished(mut result) => {
+                if result.stdout.first() == Some(&b'S') {
+                    result.stdout.remove(0);
+                } else if !result.timed_out && !result.cancelled {
+                    return None;
+                }
+                Some(ProcessOutcome::Finished(result))
+            }
+            ProcessOutcome::Yielded(yielded) => {
+                let _ = yielded.capture.strip_leading_stdout_byte(b'S');
+                Some(ProcessOutcome::Yielded(yielded))
+            }
+        }
     }
 }
 

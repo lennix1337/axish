@@ -18,9 +18,9 @@ use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
 use axish_win32::os_pipe;
 use axish_win32::runner::{
-    build_verbatim_cmd_command_line, resolve_program, run_cmd_verbatim_with_cancel,
-    run_command_with_cancel, spawn_with_stdio_in_job, wait_or_kill, ChildStdio, WaitOutcome,
-    CANCELLED_EXIT_CODE,
+    build_verbatim_cmd_command_line, resolve_program, run_cmd_verbatim_or_yield,
+    run_command_or_yield, spawn_with_stdio_in_job, wait_or_kill, wait_or_yield, ChildStdio,
+    OutputCapture, ProcessOutcome, WaitOutcome, YieldedProcess, CANCELLED_EXIT_CODE,
 };
 use deno_task_shell::parser::{
     self, BooleanListOperator, Command, CommandInner, EnvVar, IoFile, PipeSequenceOperator,
@@ -36,6 +36,28 @@ pub struct ShellExecOutput {
     pub timed_out: bool,
     pub cancelled: bool,
     pub route: String,
+}
+
+/// Optional foreground execution controls for [`eval_posix_command_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvalOptions {
+    /// When true, expiring the foreground wait window yields a live process tree instead of
+    /// killing it.
+    pub detach_on_timeout: bool,
+    /// When true (with `detach_on_timeout`), attach a writable stdin pipe so `job input` can
+    /// interact with the promoted process after handoff.
+    pub interactive: bool,
+}
+
+/// Outcome of foreground shell evaluation: either completed or yielded for background promotion.
+pub enum ShellExecOutcome {
+    Finished(ShellExecOutput),
+    Yielded {
+        yielded: YieldedProcess,
+        prefix_stdout: Vec<u8>,
+        prefix_stderr: Vec<u8>,
+        route: String,
+    },
 }
 
 /// Shared flag a caller raises to stop a running command line and kill its process trees.
@@ -74,6 +96,12 @@ struct ShellEnv {
     last_exit: i32,
     /// Per-stage exit codes of the last executed pipeline in left-to-right order (for `pipefail`).
     last_pipestatus: Vec<i32>,
+    /// Whether an external child should yield instead of being killed when the deadline expires.
+    detach_on_timeout: bool,
+    /// Whether an external child should get a writable stdin pipe for post-handoff `job input`.
+    interactive: bool,
+    /// Populated when an external child yields on timeout, halting any remaining commands.
+    yielded: Option<YieldedProcess>,
 }
 
 impl ShellEnv {
@@ -110,11 +138,14 @@ impl ShellEnv {
             captured: false,
             last_exit: 0,
             last_pipestatus: Vec::new(),
+            detach_on_timeout: false,
+            interactive: false,
+            yielded: None,
         }
     }
 
     fn stopped(&self) -> bool {
-        self.timed_out || self.cancelled || self.blocked || self.exited
+        self.timed_out || self.cancelled || self.blocked || self.exited || self.yielded.is_some()
     }
 
     /// Creates an isolated subshell environment for a concurrent pipeline stage.
@@ -138,6 +169,9 @@ impl ShellEnv {
             captured,
             last_exit: self.last_exit,
             last_pipestatus: Vec::new(),
+            detach_on_timeout: false,
+            interactive: false,
+            yielded: None,
         }
     }
 
@@ -260,24 +294,66 @@ pub fn eval_posix_command(
     config: &RuntimeConfig,
     shell: ShellKind,
 ) -> ShellExecOutput {
+    match eval_posix_command_with_options(
+        command,
+        cwd,
+        vars,
+        timeout,
+        pypool,
+        cancel,
+        config,
+        shell,
+        EvalOptions::default(),
+    ) {
+        ShellExecOutcome::Finished(out) => out,
+        ShellExecOutcome::Yielded { .. } => {
+            unreachable!("EvalOptions::default() never yields")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_posix_command_with_options(
+    command: &str,
+    cwd: &Path,
+    vars: BTreeMap<String, String>,
+    timeout: Duration,
+    pypool: Option<&PythonPool>,
+    cancel: Option<CancelFlag>,
+    config: &RuntimeConfig,
+    shell: ShellKind,
+    options: EvalOptions,
+) -> ShellExecOutcome {
     if let Err(msg) = config.check_allowed_directory(cwd) {
-        return blocked_shell_output(msg);
+        return ShellExecOutcome::Finished(blocked_shell_output(msg));
     }
     if let Err(msg) = check_shell_guardrails(config, command, shell) {
-        return blocked_shell_output(msg);
+        return ShellExecOutcome::Finished(blocked_shell_output(msg));
     }
 
     match shell {
         ShellKind::Auto => {}
         ShellKind::Bash => {
             let Some(root) = gitbash::git_root() else {
-                return shell_not_found_output("Git Bash (usr\\bin\\bash.exe) not found");
+                return ShellExecOutcome::Finished(shell_not_found_output(
+                    "Git Bash (usr\\bin\\bash.exe) not found",
+                ));
             };
-            return run_git_bash(&root, command, cwd, &vars, timeout, cancel.as_deref());
+            return run_git_bash(
+                &root,
+                command,
+                cwd,
+                &vars,
+                timeout,
+                cancel.as_deref(),
+                options,
+            );
         }
         ShellKind::Pwsh => {
             let Some(exe) = resolve_program("pwsh", None, Some(&vars)) else {
-                return shell_not_found_output("pwsh not found on PATH");
+                return ShellExecOutcome::Finished(shell_not_found_output(
+                    "pwsh not found on PATH",
+                ));
             };
             return run_explicit_powershell(
                 &exe,
@@ -287,11 +363,14 @@ pub fn eval_posix_command(
                 &vars,
                 timeout,
                 cancel.as_deref(),
+                options,
             );
         }
         ShellKind::PowerShell => {
             let Some(exe) = resolve_program("powershell", None, Some(&vars)) else {
-                return shell_not_found_output("powershell not found on PATH");
+                return ShellExecOutcome::Finished(shell_not_found_output(
+                    "powershell not found on PATH",
+                ));
             };
             return run_explicit_powershell(
                 &exe,
@@ -301,13 +380,24 @@ pub fn eval_posix_command(
                 &vars,
                 timeout,
                 cancel.as_deref(),
+                options,
             );
         }
         ShellKind::Cmd => {
             let Some(exe) = resolve_program("cmd", None, Some(&vars)) else {
-                return shell_not_found_output("cmd.exe not found on PATH");
+                return ShellExecOutcome::Finished(shell_not_found_output(
+                    "cmd.exe not found on PATH",
+                ));
             };
-            return run_cmd_explicit(&exe, command, cwd, &vars, timeout, cancel.as_deref());
+            return run_cmd_explicit(
+                &exe,
+                command,
+                cwd,
+                &vars,
+                timeout,
+                cancel.as_deref(),
+                options,
+            );
         }
     }
 
@@ -321,14 +411,24 @@ pub fn eval_posix_command(
     let parsed = parse_line(&line);
     let bash = match &parsed {
         Ok(list) => {
+            // The in-process evaluator cannot hand off the rest of a line, so a line that may be
+            // promoted to a job runs whole in one Git Bash process tree.
             !restricted
                 && !invokes_unresolved_cmdlet(list, cwd, &vars)
-                && gitbash::needs_bash(&line, list)
+                && (options.detach_on_timeout || gitbash::needs_bash(&line, list))
         }
         Err(_) => !gitbash::looks_like_powershell(command),
     };
     if let Some(root) = bash.then(gitbash::git_root).flatten() {
-        return run_git_bash(&root, command, cwd, &vars, timeout, cancel.as_deref());
+        return run_git_bash(
+            &root,
+            command,
+            cwd,
+            &vars,
+            timeout,
+            cancel.as_deref(),
+            options,
+        );
     }
 
     let list = match parsed {
@@ -344,6 +444,7 @@ pub fn eval_posix_command(
                 cancel.as_deref(),
                 Some(parse_error),
                 config,
+                options,
             );
         }
     };
@@ -356,27 +457,56 @@ pub fn eval_posix_command(
             cancel.as_deref(),
             None,
             config,
+            options,
         );
     }
+
+    // A hand-off here would drop whatever follows the yielded command, so only a lone one may yield.
+    let lone =
+        matches!(list.items.as_slice(), [item] if matches!(item.sequence, Sequence::Pipeline(_)));
+    let detach_on_timeout = options.detach_on_timeout && lone;
 
     let mut ctx = ShellEnv {
         heredocs,
         cancel,
         pypool: pypool.cloned(),
         config: config.clone(),
+        detach_on_timeout,
+        interactive: detach_on_timeout && options.interactive,
         ..ShellEnv::new(cwd, vars, timeout)
     };
 
-    let (code, stdout, stderr) = eval_list(&list, &mut ctx, None);
+    let (code, stdout, mut stderr) = eval_list(&list, &mut ctx, None);
     let route = summarize_route(&ctx.routes);
-    ShellExecOutput {
+    if let Some(yielded) = ctx.yielded.take() {
+        return ShellExecOutcome::Yielded {
+            yielded,
+            prefix_stdout: stdout,
+            prefix_stderr: stderr,
+            route,
+        };
+    }
+    if ctx.timed_out && options.detach_on_timeout && !ctx.cancelled {
+        stderr.extend_from_slice(
+            b"[AXI: detach_unsupported] in-process builtin or pipeline cannot be detached on timeout; use background=true or an explicit shell\n",
+        );
+        return ShellExecOutcome::Finished(ShellExecOutput {
+            exit_code: 1,
+            stdout,
+            stderr,
+            timed_out: false,
+            cancelled: false,
+            route,
+        });
+    }
+    ShellExecOutcome::Finished(ShellExecOutput {
         exit_code: code,
         stdout,
         stderr,
         timed_out: ctx.timed_out,
         cancelled: ctx.cancelled,
         route,
-    }
+    })
 }
 
 fn blocked_shell_output(stderr: String) -> ShellExecOutput {
@@ -402,6 +532,7 @@ fn shell_not_found_output(detail: &str) -> ShellExecOutput {
 }
 
 /// Runs a whole line in an explicitly selected PowerShell (`pwsh` or `powershell`) binary.
+#[allow(clippy::too_many_arguments)]
 fn run_explicit_powershell(
     exe: &Path,
     route: &str,
@@ -410,20 +541,17 @@ fn run_explicit_powershell(
     vars: &BTreeMap<String, String>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-) -> ShellExecOutput {
+    options: EvalOptions,
+) -> ShellExecOutcome {
     let script = pwsh_script(command);
-    let args: Vec<String> = [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        &script,
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    let mut args: Vec<String> = vec!["-NoLogo".into(), "-NoProfile".into()];
+    if !(options.detach_on_timeout && options.interactive) {
+        args.push("-NonInteractive".into());
+    }
+    args.push("-Command".into());
+    args.push(script);
     let program = exe.to_string_lossy();
-    match run_command_with_cancel(
+    match run_command_or_yield(
         &program,
         &args,
         Some(cwd),
@@ -431,23 +559,31 @@ fn run_explicit_powershell(
         None,
         timeout,
         cancel,
+        !options.detach_on_timeout,
+        options.detach_on_timeout && options.interactive,
     ) {
-        Ok(res) => ShellExecOutput {
+        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: res.exit_code,
             stdout: res.stdout,
             stderr: res.stderr,
             timed_out: res.timed_out,
             cancelled: res.cancelled,
             route: route.to_string(),
+        }),
+        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
+            yielded,
+            prefix_stdout: Vec::new(),
+            prefix_stderr: Vec::new(),
+            route: route.to_string(),
         },
-        Err(e) => ShellExecOutput {
+        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: SHELL_NOT_FOUND_EXIT_CODE,
             stdout: Vec::new(),
             stderr: format!("[AXI: spawn_error] {program}: {e}\n").into_bytes(),
             timed_out: false,
             cancelled: false,
             route: "spawn-error".to_string(),
-        },
+        }),
     }
 }
 
@@ -459,24 +595,40 @@ fn run_cmd_explicit(
     vars: &BTreeMap<String, String>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-) -> ShellExecOutput {
-    match run_cmd_verbatim_with_cancel(exe, command, Some(cwd), Some(vars), timeout, cancel) {
-        Ok(res) => ShellExecOutput {
+    options: EvalOptions,
+) -> ShellExecOutcome {
+    match run_cmd_verbatim_or_yield(
+        exe,
+        command,
+        Some(cwd),
+        Some(vars),
+        timeout,
+        cancel,
+        !options.detach_on_timeout,
+        options.detach_on_timeout && options.interactive,
+    ) {
+        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: res.exit_code,
             stdout: res.stdout,
             stderr: res.stderr,
             timed_out: res.timed_out,
             cancelled: res.cancelled,
             route: "cmd".to_string(),
+        }),
+        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
+            yielded,
+            prefix_stdout: Vec::new(),
+            prefix_stderr: Vec::new(),
+            route: "cmd".to_string(),
         },
-        Err(e) => ShellExecOutput {
+        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: SHELL_NOT_FOUND_EXIT_CODE,
             stdout: Vec::new(),
             stderr: format!("[AXI: spawn_error] {}: {e}\n", exe.display()).into_bytes(),
             timed_out: false,
             cancelled: false,
             route: "spawn-error".to_string(),
-        },
+        }),
     }
 }
 
@@ -488,9 +640,10 @@ fn run_git_bash(
     vars: &BTreeMap<String, String>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-) -> ShellExecOutput {
+    options: EvalOptions,
+) -> ShellExecOutcome {
     let call = gitbash::bash_call(root, command, vars);
-    let run = run_command_with_cancel(
+    let run = run_command_or_yield(
         &call.program,
         &call.args,
         Some(cwd),
@@ -498,24 +651,32 @@ fn run_git_bash(
         call.stdin.as_deref(),
         timeout,
         cancel,
+        !options.detach_on_timeout,
+        options.detach_on_timeout && options.interactive,
     );
     match run {
-        Ok(res) => ShellExecOutput {
+        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: res.exit_code,
             stdout: res.stdout,
             stderr: res.stderr,
             timed_out: res.timed_out,
             cancelled: res.cancelled,
             route: "git-bash".to_string(),
+        }),
+        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
+            yielded,
+            prefix_stdout: Vec::new(),
+            prefix_stderr: Vec::new(),
+            route: "git-bash".to_string(),
         },
-        Err(e) => ShellExecOutput {
+        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: 127,
             stdout: Vec::new(),
             stderr: format!("[AXI: spawn_error] {}: {e}\n", call.program).into_bytes(),
             timed_out: false,
             cancelled: false,
             route: "spawn-error".to_string(),
-        },
+        }),
     }
 }
 
@@ -524,6 +685,7 @@ pub fn pwsh_script(command: &str) -> String {
     format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pwsh_fallback(
     command: &str,
     cwd: &Path,
@@ -532,21 +694,26 @@ fn run_pwsh_fallback(
     cancel: Option<&AtomicBool>,
     parse_error: Option<String>,
     config: &RuntimeConfig,
-) -> ShellExecOutput {
+    options: EvalOptions,
+) -> ShellExecOutcome {
     if let Err(msg) = config.check_allowed_directory(cwd) {
-        return blocked_shell_output(msg);
+        return ShellExecOutcome::Finished(blocked_shell_output(msg));
     }
     if let Some(matched) = config.find_blocked_in_raw_command_line(command) {
-        return blocked_shell_output(format_blocked_command_error(&matched));
+        return ShellExecOutcome::Finished(blocked_shell_output(format_blocked_command_error(
+            &matched,
+        )));
     }
 
-    let not_run = |stderr: String| ShellExecOutput {
-        exit_code: 2,
-        stdout: Vec::new(),
-        stderr: stderr.into_bytes(),
-        timed_out: false,
-        cancelled: false,
-        route: "parse-error".to_string(),
+    let not_run = |stderr: String| {
+        ShellExecOutcome::Finished(ShellExecOutput {
+            exit_code: 2,
+            stdout: Vec::new(),
+            stderr: stderr.into_bytes(),
+            timed_out: false,
+            cancelled: false,
+            route: "parse-error".to_string(),
+        })
     };
     let Some(program) = ["pwsh", "powershell"]
         .into_iter()
@@ -557,18 +724,24 @@ fn run_pwsh_fallback(
 
     // Agents write bash redirections (`2>/dev/null`) out of habit; pwsh spells the sink `$null`.
     let script = pwsh_script(&command.replace("/dev/null", "$null"));
-    let args: Vec<String> = [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        &script,
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    match run_command_with_cancel(program, &args, Some(cwd), Some(vars), None, timeout, cancel) {
-        Ok(res) => {
+    let mut args: Vec<String> = vec!["-NoLogo".into(), "-NoProfile".into()];
+    if !(options.detach_on_timeout && options.interactive) {
+        args.push("-NonInteractive".into());
+    }
+    args.push("-Command".into());
+    args.push(script);
+    match run_command_or_yield(
+        program,
+        &args,
+        Some(cwd),
+        Some(vars),
+        None,
+        timeout,
+        cancel,
+        !options.detach_on_timeout,
+        options.detach_on_timeout && options.interactive,
+    ) {
+        Ok(ProcessOutcome::Finished(res)) => {
             let mut stderr = res.stderr;
             if res.exit_code != 0 {
                 if let Some(e) = parse_error {
@@ -576,15 +749,21 @@ fn run_pwsh_fallback(
                     stderr.extend_from_slice(e.as_bytes());
                 }
             }
-            ShellExecOutput {
+            ShellExecOutcome::Finished(ShellExecOutput {
                 exit_code: res.exit_code,
                 stdout: res.stdout,
                 stderr,
                 timed_out: res.timed_out,
                 cancelled: res.cancelled,
                 route: "fallback".to_string(),
-            }
+            })
         }
+        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
+            yielded,
+            prefix_stdout: Vec::new(),
+            prefix_stderr: Vec::new(),
+            route: "fallback".to_string(),
+        },
         Err(e) => not_run(format!("[AXI: spawn_error] {program}: {e}\n")),
     }
 }
@@ -1575,52 +1754,64 @@ fn run_words_io(
             } else {
                 cmd
             };
-            if let Some(pool) = ctx.pypool.clone() {
-                if let Some(job_spec) = parse_python_fastpath(python, args, stdin.is_some()) {
-                    let mut buffered = Vec::new();
-                    let was_file = matches!(&stdin, CommandInput::File(_));
-                    if let CommandInput::File(file) = &mut stdin {
-                        if let Err(err) = file.read_to_end(&mut buffered) {
-                            stderr.write_all_ignore_broken_pipe(
-                                format!("axish: python stdin: {err}\n").as_bytes(),
-                            );
-                            return 1;
+            if !ctx.interactive {
+                if let Some(pool) = ctx.pypool.clone() {
+                    if let Some(job_spec) = parse_python_fastpath(python, args, stdin.is_some()) {
+                        let mut buffered = Vec::new();
+                        let was_file = matches!(&stdin, CommandInput::File(_));
+                        if let CommandInput::File(file) = &mut stdin {
+                            if let Err(err) = file.read_to_end(&mut buffered) {
+                                stderr.write_all_ignore_broken_pipe(
+                                    format!("axish: python stdin: {err}\n").as_bytes(),
+                                );
+                                return 1;
+                            }
                         }
-                    }
-                    let Some(budget) = ctx.budget() else {
-                        return ctx.stop_code();
-                    };
-                    let stdin_slice = match &stdin {
-                        CommandInput::Bytes(b) => Some(*b),
-                        CommandInput::File(_) => Some(buffered.as_slice()),
-                        CommandInput::None => None,
-                    };
-                    if let Some(res) = pool.try_execute(
-                        &job_spec,
-                        &ctx.cwd,
-                        env,
-                        stdin_slice,
-                        budget,
-                        ctx.cancel_flag(),
-                    ) {
-                        ctx.routes.push("python-warm".to_string());
-                        ctx.timed_out |= res.timed_out;
-                        ctx.cancelled |= res.cancelled;
-                        stdout.write_all_ignore_broken_pipe(&res.stdout);
-                        stderr.write_all_ignore_broken_pipe(&res.stderr);
-                        return res.exit_code;
-                    }
-                    if was_file {
-                        ctx.fallback_used = true;
-                        return run_external_with_job_io(
-                            python,
-                            args,
+                        let Some(budget) = ctx.budget() else {
+                            return ctx.stop_code();
+                        };
+                        let stdin_slice = match &stdin {
+                            CommandInput::Bytes(b) => Some(*b),
+                            CommandInput::File(_) => Some(buffered.as_slice()),
+                            CommandInput::None => None,
+                        };
+                        let kill_on_timeout = !(ctx.detach_on_timeout && !ctx.captured);
+                        if let Some(outcome) = pool.try_execute_or_yield(
+                            &job_spec,
+                            &ctx.cwd,
                             env,
-                            CommandInput::Bytes(&buffered),
-                            stdout,
-                            stderr,
-                            ctx,
-                        );
+                            stdin_slice,
+                            budget,
+                            ctx.cancel_flag(),
+                            kill_on_timeout,
+                        ) {
+                            ctx.routes.push("python-warm".to_string());
+                            match outcome {
+                                ProcessOutcome::Finished(res) => {
+                                    ctx.timed_out |= res.timed_out;
+                                    ctx.cancelled |= res.cancelled;
+                                    stdout.write_all_ignore_broken_pipe(&res.stdout);
+                                    stderr.write_all_ignore_broken_pipe(&res.stderr);
+                                    return res.exit_code;
+                                }
+                                ProcessOutcome::Yielded(yielded) => {
+                                    ctx.yielded = Some(yielded);
+                                    return 0;
+                                }
+                            }
+                        }
+                        if was_file {
+                            ctx.fallback_used = true;
+                            return run_external_with_job_io(
+                                python,
+                                args,
+                                env,
+                                CommandInput::Bytes(&buffered),
+                                stdout,
+                                stderr,
+                                ctx,
+                            );
+                        }
                     }
                 }
             }
@@ -1716,12 +1907,25 @@ fn run_external_with_job_io(
         None => (normalize_program_path(cmd), args, env),
     };
 
-    // Wire stdin directly through OS handles when file-backed, or feed borrowed bytes over a pipe.
-    let (in_stdio, in_feeder) = match stdin {
-        CommandInput::None => (ChildStdio::Null, None),
-        CommandInput::File(f) => (ChildStdio::Handle(f), None),
+    let can_detach = ctx.detach_on_timeout && !ctx.captured;
+
+    // Wire stdin directly through OS handles when file-backed, attach a writable pipe when
+    // interactive detach is requested, or feed borrowed bytes over a pipe.
+    let (in_stdio, in_feeder, stdin_for_yield) = match stdin {
+        CommandInput::None if can_detach && ctx.interactive => match os_pipe::pipe() {
+            Ok((r, w)) => (ChildStdio::Handle(r.into_file()), None, Some(w.into_file())),
+            Err(e) => {
+                ctx.routes.push("spawn-error".to_string());
+                stderr.write_all_ignore_broken_pipe(
+                    format!("[AXI: spawn_error] {program}: {e}\n").as_bytes(),
+                );
+                return 127;
+            }
+        },
+        CommandInput::None => (ChildStdio::Null, None, None),
+        CommandInput::File(f) => (ChildStdio::Handle(f), None, None),
         CommandInput::Bytes(slice) => match os_pipe::pipe() {
-            Ok((r, w)) => (ChildStdio::Handle(r.into_file()), Some((w, slice))),
+            Ok((r, w)) => (ChildStdio::Handle(r.into_file()), Some((w, slice)), None),
             Err(e) => {
                 ctx.routes.push("spawn-error".to_string());
                 stderr.write_all_ignore_broken_pipe(
@@ -1797,6 +2001,63 @@ fn run_external_with_job_io(
     };
 
     let cancel_flag = ctx.cancel_flag();
+    if can_detach {
+        let mut io_threads = Vec::new();
+        if let Some((mut w, slice)) = in_feeder {
+            let owned = slice.to_vec();
+            io_threads.push(thread::spawn(move || {
+                let _ = w.write_all(&owned);
+                let _ = w.flush();
+            }));
+        }
+        let capture = OutputCapture::new();
+        if let Some(r) = out_reader {
+            io_threads.push(capture.spawn_reader(r.into_file(), false));
+        }
+        if let Some(r) = err_reader {
+            io_threads.push(capture.spawn_reader(r.into_file(), true));
+        }
+
+        let outcome = wait_or_yield(&child.process, &child.job, budget, cancel_flag, false);
+        ctx.routes.push(if ctx.fallback_used {
+            "fallback".to_string()
+        } else {
+            "external".to_string()
+        });
+        return match outcome {
+            WaitOutcome::Yielded => {
+                ctx.yielded = Some(YieldedProcess {
+                    process: child.process,
+                    job: child.job,
+                    stdin: stdin_for_yield,
+                    capture,
+                    io_threads,
+                });
+                0
+            }
+            other => {
+                let (exit_code, timed_out, cancelled) = match other {
+                    WaitOutcome::Exited(code) => (code, false, false),
+                    WaitOutcome::TimedOut => (124, true, false),
+                    WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+                    WaitOutcome::Yielded => unreachable!(),
+                };
+                drop(stdin_for_yield);
+                drop(child.process);
+                drop(child.job);
+                for h in io_threads {
+                    let _ = h.join();
+                }
+                let (out_bytes, err_bytes) = capture.take_buffers();
+                stdout.write_all_ignore_broken_pipe(&out_bytes);
+                stderr.write_all_ignore_broken_pipe(&err_bytes);
+                ctx.timed_out |= timed_out;
+                ctx.cancelled |= cancelled;
+                exit_code
+            }
+        };
+    }
+
     let (exit_code, timed_out, cancelled) = thread::scope(|s| {
         let in_handle = in_feeder.map(|(mut w, slice)| {
             s.spawn(move || {
@@ -1820,6 +2081,7 @@ fn run_external_with_job_io(
                 WaitOutcome::Exited(code) => (code, false, false),
                 WaitOutcome::TimedOut => (124, true, false),
                 WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+                WaitOutcome::Yielded => unreachable!("wait_or_kill always kills on timeout"),
             };
 
         drop(child.process);

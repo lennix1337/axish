@@ -5,7 +5,7 @@
 ## Workspace Map
 
 - `crates/axish-core` — AXI sanitization, deterministic truncation, spill logs (`%LOCALAPPDATA%\axish\logs`), IPC framing, and `stats`.
-- `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain process runner, shim resolver, and Restart Manager (`RmGetList`).
+- `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain and native ConPTY process runners, shim resolver, and Restart Manager (`RmGetList`).
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
 - `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
@@ -62,7 +62,7 @@
    - `axish install` targets `%LOCALAPPDATA%\axish\bin\axish.exe` (never point MCP configs at `target\release\axish.exe`). Preserve rename-to-`.old` swap behavior so upgrades work even while MCP servers are active.
 
 8. **Background jobs survive the daemon and never leak processes**
-   - Each job runs under a detached supervisor (`axish --job-host <dir> <id>`) that owns the job's Job Object. `job kill`, main-process exit, owner-session exit (MCP jobs without `persist`), and supervisor death terminate the whole tree.
+   - Each `background=true` job runs under a detached supervisor (`axish --job-host <dir> <id>`) that owns the job's Job Object; foreground `exec` calls promoted via `yield_ms` or `on_timeout="detach"` are supervised by an in-daemon thread that keeps the daemon alive until the job ends and enforces `owner_pid`, `job kill`, and optional `timeout_ms` ceilings. `job kill`, main-process exit, owner-session exit (MCP jobs without `persist`), and supervisor death terminate the whole tree.
    - Never write a job's environment to disk. Pass it through the supervisor's environment block (`spawn_detached_with_env`).
    - Job state lives in files (`<id>.json`, `.log`, `.lock`, `.kill`), never only in daemon memory. A held `<id>.lock` is the only liveness signal.
    - Job tests run the real binary (`crates/axish-cli/tests/jobs_e2e.rs`) with isolated `USERNAME` and `LOCALAPPDATA`.
@@ -77,7 +77,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release
 .\target\release\axish.exe bench
-python bench\git_bash_parity.py target\release\axish.exe   # after a change to the evaluator, a builtin or gitbash.rs
+python bench\git_bash_parity.py target\release\axish.exe   # after a change to the evaluator, a builtin or gitbash.rs (also run in CI on every PR)
 ```
 
 - Always benchmark `--release` binaries (never `debug`).
