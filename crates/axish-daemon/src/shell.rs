@@ -461,13 +461,18 @@ pub fn eval_posix_command_with_options(
         );
     }
 
+    // A hand-off here would drop whatever follows the yielded command, so only a lone one may yield.
+    let lone =
+        matches!(list.items.as_slice(), [item] if matches!(item.sequence, Sequence::Pipeline(_)));
+    let detach_on_timeout = options.detach_on_timeout && lone;
+
     let mut ctx = ShellEnv {
         heredocs,
         cancel,
         pypool: pypool.cloned(),
         config: config.clone(),
-        detach_on_timeout: options.detach_on_timeout,
-        interactive: options.detach_on_timeout && options.interactive,
+        detach_on_timeout,
+        interactive: detach_on_timeout && options.interactive,
         ..ShellEnv::new(cwd, vars, timeout)
     };
 
