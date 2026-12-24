@@ -2,13 +2,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axish_win32::lock::describe_file_locks;
 use axish_win32::runner::resolve_program;
 use axish_win32::time::modified;
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkBuilder;
 
 use crate::{msys_to_windows, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
 
@@ -905,6 +904,17 @@ fn cmd_fd_stream(
     stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> StreamBuiltinOutcome {
+    cmd_fd_stream_inner(args, cwd, stdout, stderr, stop, None)
+}
+
+fn cmd_fd_stream_inner(
+    args: &[String],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+    visited: Option<&AtomicUsize>,
+) -> StreamBuiltinOutcome {
     let mut hidden = false;
     let mut no_ignore = false;
     let mut ext_filter: Option<String> = None;
@@ -952,6 +962,7 @@ fn cmd_fd_stream(
     }
 
     let mut wb = WalkBuilder::new(&root);
+    wb.sort_by_file_path(|a, b| a.cmp(b));
     wb.hidden(!hidden);
     if no_ignore {
         wb.ignore(false)
@@ -960,81 +971,46 @@ fn cmd_fd_stream(
             .git_exclude(false);
     }
 
-    let quit = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::sync_channel::<PathBuf>(256);
-    let mut items = Vec::new();
-    std::thread::scope(|s| {
-        let quit_walk = quit.clone();
-        s.spawn(move || {
-            wb.build_parallel().run(|| {
-                let tx = tx.clone();
-                let pattern = pattern.clone();
-                let ext_filter = ext_filter.clone();
-                let root_ref = root.clone();
-                let quit_inner = quit_walk.clone();
-                Box::new(move |entry| {
-                    if quit_inner.load(Ordering::Relaxed) {
-                        return WalkState::Quit;
-                    }
-                    let Ok(dent) = entry else {
-                        return WalkState::Continue;
-                    };
-                    if dent.path() == root_ref {
-                        return WalkState::Continue;
-                    }
-                    let is_dir = dent.file_type().is_some_and(|ft| ft.is_dir());
-                    let is_file = dent.file_type().is_some_and(|ft| ft.is_file());
-                    if let Some(tf) = type_filter {
-                        if (tf == 'f' && !is_file) || (tf == 'd' && !is_dir) {
-                            return WalkState::Continue;
-                        }
-                    }
-                    if let Some(ref ext) = ext_filter {
-                        let matches_ext = dent
-                            .path()
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
-                        if !matches_ext {
-                            return WalkState::Continue;
-                        }
-                    }
-                    if let Some(ref pat) = pattern {
-                        let rel = dent.path().strip_prefix(&root_ref).unwrap_or(dent.path());
-                        if !rel.to_string_lossy().to_ascii_lowercase().contains(pat) {
-                            return WalkState::Continue;
-                        }
-                    }
-                    if tx.send(dent.path().to_path_buf()).is_err() {
-                        return WalkState::Quit;
-                    }
-                    WalkState::Continue
-                })
-            });
-        });
-
-        loop {
-            if stop() {
-                quit.store(true, Ordering::Relaxed);
-                break;
-            }
-            match rx.recv_timeout(std::time::Duration::from_millis(25)) {
-                Ok(p) => items.push(p),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        drop(rx);
-    });
-    items.sort();
-    for p in items {
+    for entry in wb.build() {
         if stop() {
             break;
         }
-        let rel = p.strip_prefix(cwd).unwrap_or(&p);
-        if !write_all_checked(stdout, rel.to_string_lossy().as_bytes())
-            || !write_all_checked(stdout, b"\n")
-        {
+        let Ok(dent) = entry else {
+            continue;
+        };
+        if dent.path() == root {
+            continue;
+        }
+        if let Some(c) = visited {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        let is_dir = dent.file_type().is_some_and(|ft| ft.is_dir());
+        let is_file = dent.file_type().is_some_and(|ft| ft.is_file());
+        if let Some(tf) = type_filter {
+            if (tf == 'f' && !is_file) || (tf == 'd' && !is_dir) {
+                continue;
+            }
+        }
+        if let Some(ref ext) = ext_filter {
+            let matches_ext = dent
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+            if !matches_ext {
+                continue;
+            }
+        }
+        if let Some(ref pat) = pattern {
+            let rel = dent.path().strip_prefix(&root).unwrap_or(dent.path());
+            if !rel.to_string_lossy().to_ascii_lowercase().contains(pat) {
+                continue;
+            }
+        }
+        let rel = dent.path().strip_prefix(cwd).unwrap_or(dent.path());
+        let mut line = rel.to_string_lossy().into_owned();
+        line.push('\n');
+        if !write_all_checked(stdout, line.as_bytes()) {
             break;
         }
     }
@@ -1951,5 +1927,45 @@ mod tests {
         assert_eq!(String::from_utf8(wc_out).unwrap(), expected_wc);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_fd_stops_early_on_broken_pipe() {
+        let dir = temp_test_dir("fd-bp");
+        for d in 0..40 {
+            let sub = dir.join(format!("d{d:03}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..50 {
+                fs::write(sub.join(format!("f{f:03}.txt")), b"x\n").unwrap();
+            }
+        }
+
+        let (out_r, out_w) = axish_win32::os_pipe::pipe().unwrap();
+        drop(out_r);
+
+        let visited = AtomicUsize::new(0);
+        let mut writer = out_w.into_file();
+        let mut err = Vec::new();
+        let outcome = cmd_fd_stream_inner(
+            &["-t".into(), "f".into(), ".".into()],
+            &dir,
+            &mut writer,
+            &mut err,
+            &|| false,
+            Some(&visited),
+        );
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(matches!(
+            outcome,
+            StreamBuiltinOutcome::Handled { exit_code: 0, .. }
+        ));
+        assert!(err.is_empty());
+        let seen = visited.load(Ordering::Relaxed);
+        assert!(
+            seen > 0 && seen <= 64,
+            "expected fd to stop early on broken pipe, visited {seen} / 2000 entries"
+        );
     }
 }
