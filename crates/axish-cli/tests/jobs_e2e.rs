@@ -794,5 +794,14 @@ fn exec_on_timeout_detach_with_interactive_allows_job_input_after_handoff() {
     );
     assert!(!is_err, "{reply}");
     assert!(reply.contains("ANSWERED:yes"), "{reply}");
-    assert!(reply.contains("· exited 0 ·"), "{reply}");
+
+    // `input` answers once the output is quiet, which can be before the process has exited.
+    let mut last = reply;
+    let exited = wait_until(Duration::from_secs(10), || {
+        let (out, err) = mcp.call("job", json!({"action": "output", "id": "j1"}));
+        assert!(!err, "{out}");
+        last = out;
+        last.contains("· exited 0 ·")
+    });
+    assert!(exited, "{last}");
 }
