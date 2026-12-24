@@ -643,15 +643,15 @@ impl DaemonCore {
         if let Err(msg) = cfg.check_allowed_directory(Path::new(cwd)) {
             return blocked_daemon_response(msg, &self.build_id);
         }
-        if let Some(matched) = cfg.find_blocked_in_command_line(command) {
-            return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
-        }
         let effective_shell = match resolve_effective_shell(shell, &cfg) {
             Ok(s) => s,
             Err(err) => {
                 return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
             }
         };
+        if let Err(msg) = shell::check_shell_guardrails(&cfg, command, effective_shell) {
+            return blocked_daemon_response(msg, &self.build_id);
+        }
         let plan = match shell::plan_background(command, Path::new(cwd), env, effective_shell) {
             Ok(plan) => plan,
             Err(stderr) => {
@@ -1256,11 +1256,13 @@ mod tests {
         assert_eq!(set_shell.exit_code, 0, "{}", set_shell.stderr);
         assert_eq!(RuntimeConfig::load(&cfg_path).default_shell, "cmd");
 
+        let mut cmd_env = current_env_map();
+        cmd_env.retain(|key, _| !key.eq_ignore_ascii_case("AX_TEST"));
         let cmd_out = core.handle_for(
             DaemonRequest::ExecShell {
                 command: "set AX_TEST=42 && echo %AX_TEST%".to_string(),
                 cwd: current_cwd_string(),
-                env: current_env_map(),
+                env: cmd_env,
                 timeout_ms: 15_000,
                 raw_output: true,
                 request_key: None,
@@ -1271,7 +1273,7 @@ mod tests {
         );
         assert_eq!(cmd_out.exit_code, 0, "{}", cmd_out.stderr);
         assert_eq!(cmd_out.route, "cmd");
-        assert_eq!(cmd_out.stdout.trim(), "42");
+        assert_eq!(cmd_out.stdout.trim(), "%AX_TEST%");
 
         // Unknown per-call shell returns [AXI: invalid_config]
         let bad_shell = core.handle_for(

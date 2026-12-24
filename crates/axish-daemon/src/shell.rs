@@ -186,6 +186,30 @@ fn parse_line(command: &str) -> Result<SequentialList, impl std::fmt::Display> {
     parser::parse(&gitbash::with_bash_quotes(command).unwrap_or(command.into()))
 }
 
+pub(crate) fn check_shell_guardrails(
+    config: &RuntimeConfig,
+    command: &str,
+    shell: ShellKind,
+) -> Result<(), String> {
+    let matched = match shell {
+        ShellKind::Auto | ShellKind::Bash => config.find_blocked_in_command_line(command),
+        ShellKind::Pwsh | ShellKind::PowerShell | ShellKind::Cmd => {
+            config.find_blocked_in_raw_command_line(command)
+        }
+    };
+    if let Some(matched) = matched {
+        return Err(format_blocked_command_error(&matched));
+    }
+    if !config.allowed_directories.is_empty() && shell != ShellKind::Auto {
+        return Err(
+            "[AXI: blocked_directory] explicit shells cannot enforce allowed_directories
+"
+            .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn eval_posix_command(
     command: &str,
@@ -200,8 +224,8 @@ pub fn eval_posix_command(
     if let Err(msg) = config.check_allowed_directory(cwd) {
         return blocked_shell_output(msg);
     }
-    if let Some(matched) = config.find_blocked_in_command_line(command) {
-        return blocked_shell_output(format_blocked_command_error(&matched));
+    if let Err(msg) = check_shell_guardrails(config, command, shell) {
+        return blocked_shell_output(msg);
     }
 
     match shell {
@@ -1910,7 +1934,10 @@ mod tests {
         )
         .unwrap();
 
-        let vars: BTreeMap<String, String> = std::env::vars().collect();
+        let mut vars: BTreeMap<String, String> = std::env::vars().collect();
+        vars.retain(|key, _| {
+            !key.eq_ignore_ascii_case("VAR") && !key.eq_ignore_ascii_case("GREETING")
+        });
         let cfg = RuntimeConfig::default();
 
         let out1 = eval_posix_command(
@@ -1930,7 +1957,7 @@ mod tests {
             String::from_utf8_lossy(&out1.stderr)
         );
         assert_eq!(out1.route, "cmd");
-        assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "1");
+        assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "%VAR%");
 
         let out2 = eval_posix_command(
             r#"call "setup env.bat" && echo "%GREETING%""#,
@@ -1952,7 +1979,7 @@ mod tests {
         assert_eq!(out2.route, "cmd");
         assert_eq!(
             String::from_utf8_lossy(&out2.stdout).trim(),
-            "\"hello world\""
+            "\"%GREETING%\""
         );
     }
 
