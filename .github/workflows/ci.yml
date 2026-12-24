@@ -52,3 +52,6 @@ jobs:
 
       - name: Build release
         run: cargo build --release --locked
+
+      - name: Run Git Bash parity suite
+        run: python bench/git_bash_parity.py target/release/axish.exe
