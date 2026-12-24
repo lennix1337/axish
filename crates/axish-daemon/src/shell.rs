@@ -1,21 +1,26 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::gitbash;
 use crate::heredoc;
-use axish_builtins::{command_name, msys_to_windows, text, try_run_builtin, BuiltinOutcome};
+use axish_builtins::{
+    command_name, msys_to_windows, text, try_run_builtin_stream, StreamBuiltinOutcome,
+};
 use axish_core::config::{format_blocked_command_error, RuntimeConfig, ShellKind};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
+use axish_win32::os_pipe;
 use axish_win32::runner::{
     build_verbatim_cmd_command_line, resolve_program, run_cmd_verbatim_with_cancel,
-    run_command_with_cancel, CANCELLED_EXIT_CODE,
+    run_command_with_cancel, spawn_with_stdio_in_job, wait_or_kill, ChildStdio, WaitOutcome,
+    CANCELLED_EXIT_CODE,
 };
 use deno_task_shell::parser::{
     self, BooleanListOperator, Command, CommandInner, EnvVar, IoFile, PipeSequenceOperator,
@@ -67,6 +72,8 @@ struct ShellEnv {
     captured: bool,
     /// Exit code of the last finished command, read by `$?`.
     last_exit: i32,
+    /// Per-stage exit codes of the last executed pipeline in left-to-right order (for `pipefail`).
+    last_pipestatus: Vec<i32>,
 }
 
 impl ShellEnv {
@@ -102,11 +109,44 @@ impl ShellEnv {
             substitution_stderr: Vec::new(),
             captured: false,
             last_exit: 0,
+            last_pipestatus: Vec::new(),
         }
     }
 
     fn stopped(&self) -> bool {
         self.timed_out || self.cancelled || self.blocked || self.exited
+    }
+
+    /// Creates an isolated subshell environment for a concurrent pipeline stage.
+    fn fork_subshell(&self, captured: bool) -> Self {
+        Self {
+            cwd: self.cwd.clone(),
+            vars: self.vars.clone(),
+            unexported: self.unexported.clone(),
+            heredocs: self.heredocs.clone(),
+            deadline: self.deadline,
+            cancel: self.cancel.clone(),
+            pypool: self.pypool.clone(),
+            config: self.config.clone(),
+            routes: Vec::new(),
+            fallback_used: false,
+            timed_out: false,
+            cancelled: false,
+            blocked: false,
+            exited: false,
+            substitution_stderr: Vec::new(),
+            captured,
+            last_exit: self.last_exit,
+            last_pipestatus: Vec::new(),
+        }
+    }
+
+    fn stop_fn(&self) -> impl Fn() -> bool + Sync {
+        let cancel = self.cancel.clone();
+        let deadline = self.deadline;
+        move || {
+            Instant::now() >= deadline || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
+        }
     }
 
     /// Runs `body` as a subshell: its `cd`, variables and `exit` stay inside.
@@ -625,47 +665,187 @@ fn summarize_route(routes: &[String]) -> String {
     routes.join("+")
 }
 
+enum CommandInput<'a> {
+    None,
+    Bytes(&'a [u8]),
+    File(File),
+}
+
+impl<'a> CommandInput<'a> {
+    fn from_slice(stdin: Option<&'a [u8]>) -> Self {
+        match stdin {
+            Some(b) => Self::Bytes(b),
+            None => Self::None,
+        }
+    }
+
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn try_clone(&self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Bytes(b) => Self::Bytes(b),
+            Self::File(f) => f.try_clone().map(Self::File).unwrap_or(Self::None),
+        }
+    }
+
+    fn as_reader(&mut self) -> Option<InputReader<'_>> {
+        match self {
+            Self::None => None,
+            Self::Bytes(b) => Some(InputReader::Bytes(Cursor::new(b))),
+            Self::File(f) => Some(InputReader::File(f)),
+        }
+    }
+}
+
+enum InputReader<'a> {
+    Bytes(Cursor<&'a [u8]>),
+    File(&'a mut File),
+}
+
+impl Read for InputReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Bytes(c) => c.read(buf),
+            Self::File(f) => f.read(buf),
+        }
+    }
+}
+
+enum CommandOutput<'a> {
+    Buffer(&'a mut Vec<u8>),
+    File(File),
+    Redirect {
+        file: File,
+        error: Option<io::Error>,
+    },
+}
+
+impl Write for CommandOutput<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Buffer(buf) => buf.write(data),
+            Self::File(file) => file.write(data),
+            Self::Redirect { file, error } => {
+                let result = match file.write(data) {
+                    Ok(0) if !data.is_empty() => Err(io::Error::from(io::ErrorKind::WriteZero)),
+                    result => result,
+                };
+                if let Err(err) = &result {
+                    if err.kind() != io::ErrorKind::Interrupted && error.is_none() {
+                        *error = Some(io::Error::new(err.kind(), err.to_string()));
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Buffer(buf) => buf.flush(),
+            Self::File(file) => file.flush(),
+            Self::Redirect { file, error } => match file.flush() {
+                Err(err) => {
+                    if error.is_none() {
+                        *error = Some(io::Error::new(err.kind(), err.to_string()));
+                    }
+                    Err(err)
+                }
+                ok => ok,
+            },
+        }
+    }
+}
+
+impl CommandOutput<'_> {
+    fn write_all_ignore_broken_pipe(&mut self, data: &[u8]) {
+        let _ = self.write_all(data);
+    }
+
+    fn as_writer(&mut self) -> &mut dyn Write {
+        self
+    }
+
+    fn try_clone_file(&self) -> io::Result<Option<File>> {
+        match self {
+            Self::File(f) => f.try_clone().map(Some),
+            Self::Buffer(_) | Self::Redirect { .. } => Ok(None),
+        }
+    }
+
+    fn finish_redirect(mut self) -> Option<io::Error> {
+        let _ = self.flush();
+        if let Self::Redirect { file, error } = self {
+            let close_error = axish_win32::close_file(file).err();
+            error.or(close_error)
+        } else {
+            None
+        }
+    }
+}
+
 fn eval_list(
     list: &SequentialList,
     ctx: &mut ShellEnv,
     stdin: Option<&[u8]>,
 ) -> (i32, Vec<u8>, Vec<u8>) {
-    let mut last_code = 0;
     let mut out_all = Vec::new();
     let mut err_all = Vec::new();
+    let code = eval_list_io(
+        list,
+        ctx,
+        CommandInput::from_slice(stdin),
+        &mut CommandOutput::Buffer(&mut out_all),
+        &mut CommandOutput::Buffer(&mut err_all),
+    );
+    (code, out_all, err_all)
+}
 
+fn eval_list_io(
+    list: &SequentialList,
+    ctx: &mut ShellEnv,
+    stdin: CommandInput<'_>,
+    stdout: &mut CommandOutput<'_>,
+    stderr: &mut CommandOutput<'_>,
+) -> i32 {
+    if list.items.len() == 1 {
+        return eval_sequence_io(&list.items[0].sequence, ctx, stdin, stdout, stderr);
+    }
+    let mut last_code = 0;
     for item in &list.items {
-        let (code, out, err) = eval_sequence(&item.sequence, ctx, stdin);
+        let code = eval_sequence_io(&item.sequence, ctx, stdin.try_clone(), stdout, stderr);
         last_code = code;
-        out_all.extend_from_slice(&out);
-        err_all.extend_from_slice(&err);
         if ctx.stopped() {
             break;
         }
     }
-
-    (last_code, out_all, err_all)
+    last_code
 }
 
-fn eval_sequence(
+fn eval_sequence_io(
     seq: &Sequence,
     ctx: &mut ShellEnv,
-    stdin: Option<&[u8]>,
-) -> (i32, Vec<u8>, Vec<u8>) {
+    stdin: CommandInput<'_>,
+    stdout: &mut CommandOutput<'_>,
+    stderr: &mut CommandOutput<'_>,
+) -> i32 {
     match seq {
         Sequence::ShellVar(var) => {
             let code = ctx.assign(var);
-            (
-                code,
-                Vec::new(),
-                std::mem::take(&mut ctx.substitution_stderr),
-            )
+            if !ctx.substitution_stderr.is_empty() {
+                let sub_err = std::mem::take(&mut ctx.substitution_stderr);
+                stderr.write_all_ignore_broken_pipe(&sub_err);
+            }
+            code
         }
-        Sequence::Pipeline(p) => eval_pipeline(p, ctx, stdin),
+        Sequence::Pipeline(p) => eval_pipeline_io(p, ctx, stdin, stdout, stderr),
         Sequence::BooleanList(b) => {
             // The tree leans to the right (`a && (b || c)`), but bash reads from left to right:
             // each operator looks at the exit code of the last command that ran.
-            let (mut code, mut out, mut err) = eval_sequence(&b.current, ctx, stdin);
+            let mut code = eval_sequence_io(&b.current, ctx, stdin.try_clone(), stdout, stderr);
             let mut list = b;
             while !ctx.stopped() {
                 let (step, rest) = match &list.next {
@@ -677,72 +857,285 @@ fn eval_sequence(
                     BooleanListOperator::Or => code != 0,
                 };
                 if runs {
-                    let (step_code, step_out, step_err) = eval_sequence(step, ctx, stdin);
-                    code = step_code;
-                    out.extend_from_slice(&step_out);
-                    err.extend_from_slice(&step_err);
+                    code = eval_sequence_io(step, ctx, stdin.try_clone(), stdout, stderr);
                 }
                 let Some(next) = rest else { break };
                 list = next;
             }
-            (code, out, err)
+            code
         }
     }
 }
 
-fn eval_pipeline(
+struct StageOutcome {
+    exit_code: i32,
+    routes: Vec<String>,
+    timed_out: bool,
+    cancelled: bool,
+    blocked: bool,
+}
+
+fn eval_pipeline_io(
     pipeline: &Pipeline,
     ctx: &mut ShellEnv,
-    stdin: Option<&[u8]>,
-) -> (i32, Vec<u8>, Vec<u8>) {
+    stdin: CommandInput<'_>,
+    stdout: &mut CommandOutput<'_>,
+    stderr: &mut CommandOutput<'_>,
+) -> i32 {
     let stages = flatten_pipeline(&pipeline.inner);
-    let mut cur_stdin: Vec<u8> = stdin.unwrap_or(&[]).to_vec();
-    let mut all_stderr = Vec::new();
-    let mut last_code = 0;
+    if stages.is_empty() {
+        ctx.last_pipestatus.clear();
+        ctx.last_exit = 0;
+        return 0;
+    }
+
+    // Single-stage fast path: run directly without spawning pipeline coordinator threads.
+    if stages.len() == 1 {
+        let (cmd, _) = stages[0];
+        let outer = ctx.captured;
+        ctx.captured |= writes_to_file(cmd);
+        let mut code = eval_command_io(cmd, ctx, stdin, stdout, stderr);
+        ctx.captured = outer;
+        ctx.last_pipestatus = vec![code];
+        if pipeline.negated {
+            code = i32::from(code == 0);
+        }
+        ctx.last_exit = code;
+        return code;
+    }
+
+    let num_stages = stages.len();
+    let mut inter_pipes = Vec::with_capacity(num_stages - 1);
+    for _ in 0..(num_stages - 1) {
+        match os_pipe::pipe() {
+            Ok(pair) => inter_pipes.push(pair),
+            Err(e) => {
+                stderr.write_all_ignore_broken_pipe(
+                    format!("axish: failed to create pipe: {e}\n").as_bytes(),
+                );
+                ctx.last_exit = 1;
+                return 1;
+            }
+        }
+    }
+
+    // Prepare final stdout pipe if the caller expects an in-memory buffer; otherwise stream
+    // directly into the caller's File handle.
+    let (final_out_file, out_reader_opt) = match stdout.try_clone_file() {
+        Ok(Some(f)) => (f, None),
+        Ok(None) => match os_pipe::pipe() {
+            Ok((r, w)) => (w.into_file(), Some(r)),
+            Err(e) => {
+                stderr.write_all_ignore_broken_pipe(
+                    format!("axish: failed to create stdout pipe: {e}\n").as_bytes(),
+                );
+                ctx.last_exit = 1;
+                return 1;
+            }
+        },
+        Err(e) => {
+            stderr.write_all_ignore_broken_pipe(
+                format!("axish: failed to duplicate stdout handle: {e}\n").as_bytes(),
+            );
+            ctx.last_exit = 1;
+            return 1;
+        }
+    };
+
+    // Prepare shared stderr pipe for normal stages (non-`|&`).
+    let (shared_err_file, err_reader_opt) = match stderr.try_clone_file() {
+        Ok(Some(f)) => (f, None),
+        Ok(None) => match os_pipe::pipe() {
+            Ok((r, w)) => (w.into_file(), Some(r)),
+            Err(e) => {
+                stderr.write_all_ignore_broken_pipe(
+                    format!("axish: failed to create stderr pipe: {e}\n").as_bytes(),
+                );
+                ctx.last_exit = 1;
+                return 1;
+            }
+        },
+        Err(e) => {
+            stderr.write_all_ignore_broken_pipe(
+                format!("axish: failed to duplicate stderr handle: {e}\n").as_bytes(),
+            );
+            ctx.last_exit = 1;
+            return 1;
+        }
+    };
+
+    // If stage 0 receives borrowed bytes, feed them through an OS pipe on a scoped thread.
+    let (stage0_input, stdin_feeder) = match stdin {
+        CommandInput::None => (CommandInput::None, None),
+        CommandInput::File(f) => (CommandInput::File(f), None),
+        CommandInput::Bytes(slice) => match os_pipe::pipe() {
+            Ok((r, w)) => (CommandInput::File(r.into_file()), Some((w, slice))),
+            Err(e) => {
+                stderr.write_all_ignore_broken_pipe(
+                    format!("axish: failed to create stdin pipe: {e}\n").as_bytes(),
+                );
+                ctx.last_exit = 1;
+                return 1;
+            }
+        },
+    };
+
+    // Pre-wire each stage's owned stdin/stdout/stderr handles before spawning so the parent
+    // drops every unused pipe handle immediately.
+    let mut stage_specs: Vec<(&Command, ShellEnv, CommandInput<'static>, File, File)> =
+        Vec::with_capacity(num_stages);
+
+    let mut cur_in: CommandInput<'static> = match stage0_input {
+        CommandInput::None => CommandInput::None,
+        CommandInput::File(f) => CommandInput::File(f),
+        CommandInput::Bytes(_) => unreachable!("bytes converted to pipe above"),
+    };
+    let mut pipe_iter = inter_pipes.into_iter();
+    let mut final_out_opt = Some(final_out_file);
 
     for (idx, (cmd, pipe_op)) in stages.iter().enumerate() {
-        let is_last = idx + 1 == stages.len();
-        let stage_in = if idx == 0 && stdin.is_none() {
-            None
+        let is_last = idx + 1 == num_stages;
+        let (stage_out, next_in) = if !is_last {
+            let (next_r, cur_w) = pipe_iter.next().expect("inter-stage pipe");
+            (
+                cur_w.into_file(),
+                Some(CommandInput::File(next_r.into_file())),
+            )
         } else {
-            Some(cur_stdin.as_slice())
+            (final_out_opt.take().expect("final stdout handle"), None)
         };
-        let outer = ctx.captured;
-        ctx.captured |= !is_last || writes_to_file(cmd);
-        let (code, out, err) = if stages.len() == 1 {
-            eval_command(cmd, ctx, stage_in)
-        } else {
-            ctx.subshell(|sub| eval_command(cmd, sub, stage_in))
-        };
-        ctx.captured = outer;
-        last_code = code;
 
-        if !is_last {
-            match pipe_op {
-                Some(PipeSequenceOperator::StdoutStderr) => {
-                    cur_stdin = out;
-                    cur_stdin.extend_from_slice(&err);
-                }
-                _ => {
-                    cur_stdin = out;
-                    all_stderr.extend_from_slice(&err);
+        let stage_err = if !is_last && matches!(pipe_op, Some(PipeSequenceOperator::StdoutStderr)) {
+            match stage_out.try_clone() {
+                Ok(cloned) => cloned,
+                Err(e) => {
+                    stderr.write_all_ignore_broken_pipe(
+                        format!("axish: failed to duplicate |& pipe handle: {e}\n").as_bytes(),
+                    );
+                    ctx.last_exit = 1;
+                    return 1;
                 }
             }
         } else {
-            cur_stdin = out;
-            all_stderr.extend_from_slice(&err);
-        }
+            match shared_err_file.try_clone() {
+                Ok(cloned) => cloned,
+                Err(e) => {
+                    stderr.write_all_ignore_broken_pipe(
+                        format!("axish: failed to duplicate stderr handle: {e}\n").as_bytes(),
+                    );
+                    ctx.last_exit = 1;
+                    return 1;
+                }
+            }
+        };
 
-        if ctx.stopped() {
-            break;
-        }
+        let captured = ctx.captured || !is_last || writes_to_file(cmd);
+        let sub = ctx.fork_subshell(captured);
+        stage_specs.push((cmd, sub, cur_in, stage_out, stage_err));
+        cur_in = next_in.unwrap_or(CommandInput::None);
     }
 
-    if pipeline.negated {
-        last_code = if last_code == 0 { 1 } else { 0 };
+    // Close the coordinator's own copy of the shared stderr write end immediately so the
+    // stderr drainer observes EOF as soon as all stages finish.
+    drop(shared_err_file);
+
+    let (outcomes, collected_out, collected_err) = thread::scope(|s| {
+        let feeder_handle = stdin_feeder.map(|(mut w, slice)| {
+            s.spawn(move || {
+                let _ = w.write_all(slice);
+                let _ = w.flush();
+            })
+        });
+
+        let out_handle = out_reader_opt.map(|mut r| {
+            s.spawn(move || {
+                let mut buf = Vec::new();
+                let _ = r.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let err_handle = err_reader_opt.map(|mut r| {
+            s.spawn(move || {
+                let mut buf = Vec::new();
+                let _ = r.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let stage_handles: Vec<_> = stage_specs
+            .into_iter()
+            .map(|(cmd, mut sub, stage_in, stage_out_file, stage_err_file)| {
+                s.spawn(move || {
+                    let mut out = CommandOutput::File(stage_out_file);
+                    let mut err = CommandOutput::File(stage_err_file);
+                    let exit_code = eval_command_io(cmd, &mut sub, stage_in, &mut out, &mut err);
+                    // Drop handles explicitly before returning so downstream sees EOF and
+                    // upstream sees broken pipe immediately.
+                    drop(out);
+                    drop(err);
+                    StageOutcome {
+                        exit_code,
+                        routes: sub.routes,
+                        timed_out: sub.timed_out,
+                        cancelled: sub.cancelled,
+                        blocked: sub.blocked,
+                    }
+                })
+            })
+            .collect();
+
+        let mut outcomes = Vec::with_capacity(stage_handles.len());
+        for handle in stage_handles {
+            match handle.join() {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(_) => outcomes.push(StageOutcome {
+                    exit_code: 1,
+                    routes: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    blocked: false,
+                }),
+            }
+        }
+
+        if let Some(h) = feeder_handle {
+            let _ = h.join();
+        }
+        let out_buf = out_handle.and_then(|h| h.join().ok());
+        let err_buf = err_handle.and_then(|h| h.join().ok());
+        (outcomes, out_buf, err_buf)
+    });
+
+    if let Some(buf) = collected_out {
+        stdout.write_all_ignore_broken_pipe(&buf);
+    }
+    if let Some(buf) = collected_err {
+        stderr.write_all_ignore_broken_pipe(&buf);
+    }
+
+    let mut stage_codes = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        stage_codes.push(outcome.exit_code);
+        ctx.routes.extend(outcome.routes);
+        ctx.timed_out |= outcome.timed_out;
+        ctx.cancelled |= outcome.cancelled;
+        ctx.blocked |= outcome.blocked;
+    }
+
+    let mut last_code = if ctx.cancelled {
+        130
+    } else if ctx.timed_out {
+        124
+    } else {
+        *stage_codes.last().unwrap_or(&0)
+    };
+    ctx.last_pipestatus = stage_codes;
+    if pipeline.negated && !ctx.cancelled && !ctx.timed_out {
+        last_code = i32::from(last_code == 0);
     }
     ctx.last_exit = last_code;
-    (last_code, cur_stdin, all_stderr)
+    last_code
 }
 
 fn writes_to_file(cmd: &Command) -> bool {
@@ -769,94 +1162,7 @@ fn flatten_pipeline(inner: &PipelineInner) -> Vec<(&Command, Option<PipeSequence
     stages
 }
 
-fn eval_command(
-    cmd: &Command,
-    ctx: &mut ShellEnv,
-    stdin: Option<&[u8]>,
-) -> (i32, Vec<u8>, Vec<u8>) {
-    let mut effective_stdin = stdin.map(|s| s.to_vec());
-    if let Some(ref redir) = cmd.redirect {
-        if let RedirectOp::Input(RedirectOpInput::Redirect) = redir.op {
-            if let IoFile::Word(ref w) = redir.io_file {
-                let raw_path = expand_text(w.parts(), ctx);
-                let path = resolve_shell_path(&ctx.cwd, &raw_path);
-                match fs::read(&path) {
-                    Ok(bytes) => effective_stdin = Some(bytes),
-                    Err(e) => {
-                        return (
-                            1,
-                            Vec::new(),
-                            format!("axish: {}: {e}\n", path.display()).into_bytes(),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    let (code, mut stdout, mut stderr) = match &cmd.inner {
-        CommandInner::Simple(simple) => {
-            eval_simple_command(simple, ctx, effective_stdin.as_deref())
-        }
-        CommandInner::Subshell(list) => {
-            ctx.subshell(|sub| eval_list(list, sub, effective_stdin.as_deref()))
-        }
-    };
-
-    if let Some(ref redir) = cmd.redirect {
-        if let RedirectOp::Output(ref out_op) = redir.op {
-            let append = matches!(out_op, RedirectOpOutput::Append);
-            match (&redir.maybe_fd, &redir.io_file) {
-                (Some(RedirectFd::Fd(2)), IoFile::Fd(1)) => {
-                    stdout.extend_from_slice(&stderr);
-                    stderr.clear();
-                }
-                (Some(RedirectFd::Fd(1)) | None, IoFile::Fd(2)) => {
-                    stderr.extend_from_slice(&stdout);
-                    stdout.clear();
-                }
-                (fd, IoFile::Word(ref w)) => {
-                    let raw_path = expand_text(w.parts(), ctx);
-                    let path = resolve_shell_path(&ctx.cwd, &raw_path);
-                    let data = match fd {
-                        Some(RedirectFd::Fd(2)) => std::mem::take(&mut stderr),
-                        Some(RedirectFd::StdoutStderr) => {
-                            let mut both = std::mem::take(&mut stdout);
-                            both.extend_from_slice(&std::mem::take(&mut stderr));
-                            both
-                        }
-                        _ => std::mem::take(&mut stdout),
-                    };
-                    if let Err(e) = write_redirect_file(&path, &data, append) {
-                        let hint = if e.raw_os_error() == Some(32) {
-                            describe_file_locks(&path)
-                                .map(|l| format!(" [locked by: {l}]"))
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        stderr.extend_from_slice(
-                            format!("axish: {}: {e}{hint}\n", path.display()).as_bytes(),
-                        );
-                        return (1, stdout, stderr);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    // Bash expands the words before it redirects the command.
-    if !ctx.substitution_stderr.is_empty() {
-        let mut all = std::mem::take(&mut ctx.substitution_stderr);
-        all.extend_from_slice(&stderr);
-        stderr = all;
-    }
-
-    ctx.last_exit = code;
-    (code, stdout, stderr)
-}
-
-fn write_redirect_file(path: &Path, data: &[u8], append: bool) -> std::io::Result<()> {
+fn open_redirect_file(path: &Path, append: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true);
     if append {
@@ -864,24 +1170,209 @@ fn write_redirect_file(path: &Path, data: &[u8], append: bool) -> std::io::Resul
     } else {
         opts.truncate(true);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(data)
+    opts.open(path)
 }
 
-fn eval_simple_command(
+fn format_redirect_open_error(path: &Path, e: &io::Error) -> String {
+    let hint = if e.raw_os_error() == Some(32) {
+        describe_file_locks(path)
+            .map(|l| format!(" [locked by: {l}]"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!("axish: {}: {e}{hint}\n", path.display())
+}
+
+fn eval_command_io<'o, 'e>(
+    cmd: &Command,
+    ctx: &mut ShellEnv,
+    mut effective_stdin: CommandInput<'_>,
+    stdout: &mut CommandOutput<'o>,
+    stderr: &mut CommandOutput<'e>,
+) -> i32 {
+    let stderr_start = match stderr {
+        CommandOutput::Buffer(buf) => buf.len(),
+        CommandOutput::File(_) | CommandOutput::Redirect { .. } => 0,
+    };
+    if let Some(ref redir) = cmd.redirect {
+        if let RedirectOp::Input(RedirectOpInput::Redirect) = redir.op {
+            if let IoFile::Word(ref w) = redir.io_file {
+                let raw_path = expand_text(w.parts(), ctx);
+                let path = resolve_shell_path(&ctx.cwd, &raw_path);
+                match File::open(&path) {
+                    Ok(file) => effective_stdin = CommandInput::File(file),
+                    Err(e) => {
+                        stderr.write_all_ignore_broken_pipe(
+                            format!("axish: {}: {e}\n", path.display()).as_bytes(),
+                        );
+                        ctx.last_exit = 1;
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut redir_out_file: Option<CommandOutput<'o>> = None;
+    let mut redir_err_file: Option<CommandOutput<'e>> = None;
+    let mut redir_path = None;
+    let mut merge_err_to_out = false;
+    let mut merge_out_to_err = false;
+    let mut temp_buf = Vec::new();
+
+    if let Some(ref redir) = cmd.redirect {
+        if let RedirectOp::Output(ref out_op) = redir.op {
+            let append = matches!(out_op, RedirectOpOutput::Append);
+            match (&redir.maybe_fd, &redir.io_file) {
+                (Some(RedirectFd::Fd(2)), IoFile::Fd(1)) => match stdout.try_clone_file() {
+                    Ok(Some(f)) => redir_err_file = Some(CommandOutput::File(f)),
+                    Ok(None) => merge_err_to_out = true,
+                    Err(e) => {
+                        stderr
+                            .write_all_ignore_broken_pipe(format!("axish: 2>&1: {e}\n").as_bytes());
+                        ctx.last_exit = 1;
+                        return 1;
+                    }
+                },
+                (Some(RedirectFd::Fd(1)) | None, IoFile::Fd(2)) => match stderr.try_clone_file() {
+                    Ok(Some(f)) => redir_out_file = Some(CommandOutput::File(f)),
+                    Ok(None) => merge_out_to_err = true,
+                    Err(e) => {
+                        stderr
+                            .write_all_ignore_broken_pipe(format!("axish: 1>&2: {e}\n").as_bytes());
+                        ctx.last_exit = 1;
+                        return 1;
+                    }
+                },
+                (fd, IoFile::Word(ref w)) => {
+                    let raw_path = expand_text(w.parts(), ctx);
+                    let path = resolve_shell_path(&ctx.cwd, &raw_path);
+                    match open_redirect_file(&path, append) {
+                        Ok(file) => {
+                            redir_path = Some(path.clone());
+                            match fd {
+                                Some(RedirectFd::Fd(2)) => {
+                                    redir_err_file =
+                                        Some(CommandOutput::Redirect { file, error: None });
+                                }
+                                Some(RedirectFd::StdoutStderr) => match file.try_clone() {
+                                    Ok(file2) => {
+                                        redir_out_file =
+                                            Some(CommandOutput::Redirect { file, error: None });
+                                        redir_err_file = Some(CommandOutput::Redirect {
+                                            file: file2,
+                                            error: None,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        stderr.write_all_ignore_broken_pipe(
+                                            format_redirect_open_error(&path, &e).as_bytes(),
+                                        );
+                                        ctx.last_exit = 1;
+                                        return 1;
+                                    }
+                                },
+                                _ => {
+                                    redir_out_file =
+                                        Some(CommandOutput::Redirect { file, error: None });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            stderr.write_all_ignore_broken_pipe(
+                                format_redirect_open_error(&path, &e).as_bytes(),
+                            );
+                            ctx.last_exit = 1;
+                            return 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut code = if merge_err_to_out {
+        let mut temp_err = CommandOutput::Buffer(&mut temp_buf);
+        let eff_out = redir_out_file.as_mut().unwrap_or(stdout);
+        run_command_inner(&cmd.inner, ctx, effective_stdin, eff_out, &mut temp_err)
+    } else if merge_out_to_err {
+        let mut temp_out = CommandOutput::Buffer(&mut temp_buf);
+        let eff_err = redir_err_file.as_mut().unwrap_or(stderr);
+        run_command_inner(&cmd.inner, ctx, effective_stdin, &mut temp_out, eff_err)
+    } else {
+        let eff_out = redir_out_file.as_mut().unwrap_or(stdout);
+        let eff_err = redir_err_file.as_mut().unwrap_or(stderr);
+        run_command_inner(&cmd.inner, ctx, effective_stdin, eff_out, eff_err)
+    };
+
+    for output in [redir_out_file, redir_err_file].into_iter().flatten() {
+        if let Some(err) = output.finish_redirect() {
+            let path = redir_path
+                .as_deref()
+                .unwrap_or_else(|| Path::new("redirect"));
+            stderr.write_all_ignore_broken_pipe(
+                format!("axish: {}: {err}\n", path.display()).as_bytes(),
+            );
+            code = 1;
+        }
+    }
+
+    if merge_err_to_out && !temp_buf.is_empty() {
+        stdout.write_all_ignore_broken_pipe(&temp_buf);
+    } else if merge_out_to_err && !temp_buf.is_empty() {
+        stderr.write_all_ignore_broken_pipe(&temp_buf);
+    }
+
+    // Bash expands the words before it redirects the command.
+    if !ctx.substitution_stderr.is_empty() {
+        let sub_err = std::mem::take(&mut ctx.substitution_stderr);
+        match stderr {
+            CommandOutput::Buffer(buf) => {
+                buf.splice(stderr_start..stderr_start, sub_err);
+            }
+            CommandOutput::File(_) | CommandOutput::Redirect { .. } => {
+                stderr.write_all_ignore_broken_pipe(&sub_err);
+            }
+        }
+    }
+
+    ctx.last_exit = code;
+    code
+}
+
+fn run_command_inner(
+    inner: &CommandInner,
+    ctx: &mut ShellEnv,
+    stdin: CommandInput<'_>,
+    stdout: &mut CommandOutput<'_>,
+    stderr: &mut CommandOutput<'_>,
+) -> i32 {
+    match inner {
+        CommandInner::Simple(simple) => eval_simple_command_io(simple, ctx, stdin, stdout, stderr),
+        CommandInner::Subshell(list) => {
+            ctx.subshell(|sub| eval_list_io(list, sub, stdin, stdout, stderr))
+        }
+    }
+}
+
+fn eval_simple_command_io(
     simple: &SimpleCommand,
     ctx: &mut ShellEnv,
-    stdin: Option<&[u8]>,
-) -> (i32, Vec<u8>, Vec<u8>) {
+    stdin: CommandInput<'_>,
+    stdout: &mut CommandOutput<'_>,
+    stderr: &mut CommandOutput<'_>,
+) -> i32 {
     if ctx.budget().is_none() {
-        return (ctx.stop_code(), Vec::new(), Vec::new());
+        return ctx.stop_code();
     }
     if simple.args.is_empty() {
         let mut code = 0;
         for var in &simple.env_vars {
             code = ctx.assign(var);
         }
-        return (code, Vec::new(), Vec::new());
+        return code;
     }
     let mut env = ctx.exported();
     for var in &simple.env_vars {
@@ -889,7 +1380,7 @@ fn eval_simple_command(
         env.insert(var.name.clone(), value);
     }
     let words = expand_args(simple, ctx);
-    run_words(&words, &env, ctx, stdin)
+    run_words_io(&words, &env, ctx, stdin, stdout, stderr)
 }
 
 /// The words of a command after the expansion of variables, globs and Unix paths.
@@ -932,23 +1423,22 @@ fn expand_args(simple: &SimpleCommand, ctx: &mut ShellEnv) -> Vec<String> {
     words
 }
 
-fn run_words(
+fn run_words_io(
     words: &[String],
     env: &BTreeMap<String, String>,
     ctx: &mut ShellEnv,
-    stdin: Option<&[u8]>,
-) -> (i32, Vec<u8>, Vec<u8>) {
+    mut stdin: CommandInput<'_>,
+    stdout: &mut CommandOutput<'_>,
+    stderr: &mut CommandOutput<'_>,
+) -> i32 {
     let Some((cmd, args)) = words.split_first() else {
-        return (0, Vec::new(), Vec::new());
+        return 0;
     };
     if let Some(matched) = ctx.config.find_blocked_in_invocation(cmd, args) {
         ctx.blocked = true;
         ctx.routes.push("blocked".to_string());
-        return (
-            BLOCKED_EXIT_CODE,
-            Vec::new(),
-            format_blocked_command_error(&matched).into_bytes(),
-        );
+        stderr.write_all_ignore_broken_pipe(format_blocked_command_error(&matched).as_bytes());
+        return BLOCKED_EXIT_CODE;
     }
 
     let name = command_name(cmd);
@@ -963,15 +1453,21 @@ fn run_words(
 
     // Shell state builtins
     match name.as_str() {
-        ":" => (0, Vec::new(), Vec::new()),
+        ":" => 0,
         heredoc::HEREDOC => {
             let number = args.first().and_then(|n| n.parse::<usize>().ok());
             let body = number.and_then(|n| ctx.heredocs.get(n)).cloned();
-            (0, body.unwrap_or_default().into_bytes(), Vec::new())
+            if let Some(body) = body {
+                stdout.write_all_ignore_broken_pipe(body.as_bytes());
+            }
+            0
         }
         "cd" => {
             ctx.routes.push("builtin".to_string());
-            let fail = |why: String| (1, Vec::new(), format!("cd: {why}\n").into_bytes());
+            let mut fail = |why: String| {
+                stderr.write_all_ignore_broken_pipe(format!("cd: {why}\n").as_bytes());
+                1
+            };
             let back = args.first().is_some_and(|dir| dir == "-");
             let target = match args {
                 [] => ctx.vars.get("USERPROFILE").or_else(|| ctx.vars.get("HOME")),
@@ -995,18 +1491,19 @@ fn run_words(
                     if let Err(msg) = ctx.config.check_allowed_directory(&clean) {
                         ctx.blocked = true;
                         ctx.routes.push("blocked".to_string());
-                        return (BLOCKED_EXIT_CODE, Vec::new(), msg.into_bytes());
+                        stderr.write_all_ignore_broken_pipe(msg.as_bytes());
+                        return BLOCKED_EXIT_CODE;
                     }
                     let old = with_slashes(&ctx.cwd);
                     ctx.vars.insert("OLDPWD".to_string(), old);
                     ctx.vars.insert("PWD".to_string(), with_slashes(&clean));
-                    let shown = if back {
-                        format!("{}\n", clean.display()).into_bytes()
-                    } else {
-                        Vec::new()
-                    };
+                    if back {
+                        stdout.write_all_ignore_broken_pipe(
+                            format!("{}\n", clean.display()).as_bytes(),
+                        );
+                    }
                     ctx.cwd = clean;
-                    (0, shown, Vec::new())
+                    0
                 }
                 Ok(_) => fail(format!("{}: Not a directory", dir.display())),
                 Err(e) => fail(format!("{}: {e}", dir.display())),
@@ -1024,7 +1521,7 @@ fn run_words(
                 }
                 ctx.unexported.remove(name);
             }
-            (0, Vec::new(), Vec::new())
+            0
         }
         "unset" => {
             ctx.routes.push("builtin".to_string());
@@ -1032,15 +1529,14 @@ fn run_words(
                 ctx.vars.remove(a);
                 ctx.unexported.remove(a);
             }
-            (0, Vec::new(), Vec::new())
+            0
         }
         "exit" => {
             ctx.routes.push("builtin".to_string());
             ctx.exited = true;
-            let code = args.first().map_or(ctx.last_exit, |code| {
+            args.first().map_or(ctx.last_exit, |code| {
                 code.parse::<i32>().map_or(2, |code| code & 0xff)
-            });
-            (code, Vec::new(), Vec::new())
+            })
         }
         "sleep" if gitbash::sleep_time(args).is_some() => {
             ctx.routes.push("builtin".to_string());
@@ -1048,10 +1544,10 @@ fn run_words(
             loop {
                 let left = end.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return (0, Vec::new(), Vec::new());
+                    return 0;
                 }
                 let Some(budget) = ctx.budget() else {
-                    return (ctx.stop_code(), Vec::new(), Vec::new());
+                    return ctx.stop_code();
                 };
                 std::thread::sleep(left.min(budget).min(Duration::from_millis(50)));
             }
@@ -1062,14 +1558,14 @@ fn run_words(
             };
             let outer = ctx.deadline;
             ctx.deadline = outer.min(Instant::now() + limit);
-            let (code, out, err) = run_words(command, env, ctx, stdin);
+            let code = run_words_io(command, env, ctx, stdin, stdout, stderr);
             let own_limit = ctx.deadline < outer;
             ctx.deadline = outer;
             if ctx.timed_out && own_limit {
                 ctx.timed_out = false;
-                return (124, out, err);
+                return 124;
             }
-            (code, out, err)
+            code
         }
         _ if is_python(&name) => {
             // Windows Python has no `python3.exe`.
@@ -1081,80 +1577,133 @@ fn run_words(
             };
             if let Some(pool) = ctx.pypool.clone() {
                 if let Some(job_spec) = parse_python_fastpath(python, args, stdin.is_some()) {
+                    let mut buffered = Vec::new();
+                    let was_file = matches!(&stdin, CommandInput::File(_));
+                    if let CommandInput::File(file) = &mut stdin {
+                        if let Err(err) = file.read_to_end(&mut buffered) {
+                            stderr.write_all_ignore_broken_pipe(
+                                format!("axish: python stdin: {err}\n").as_bytes(),
+                            );
+                            return 1;
+                        }
+                    }
                     let Some(budget) = ctx.budget() else {
-                        return (ctx.stop_code(), Vec::new(), Vec::new());
+                        return ctx.stop_code();
                     };
-                    if let Some(res) =
-                        pool.try_execute(&job_spec, &ctx.cwd, env, stdin, budget, ctx.cancel_flag())
-                    {
+                    let stdin_slice = match &stdin {
+                        CommandInput::Bytes(b) => Some(*b),
+                        CommandInput::File(_) => Some(buffered.as_slice()),
+                        CommandInput::None => None,
+                    };
+                    if let Some(res) = pool.try_execute(
+                        &job_spec,
+                        &ctx.cwd,
+                        env,
+                        stdin_slice,
+                        budget,
+                        ctx.cancel_flag(),
+                    ) {
                         ctx.routes.push("python-warm".to_string());
                         ctx.timed_out |= res.timed_out;
                         ctx.cancelled |= res.cancelled;
-                        return (res.exit_code, res.stdout, res.stderr);
+                        stdout.write_all_ignore_broken_pipe(&res.stdout);
+                        stderr.write_all_ignore_broken_pipe(&res.stderr);
+                        return res.exit_code;
+                    }
+                    if was_file {
+                        ctx.fallback_used = true;
+                        return run_external_with_job_io(
+                            python,
+                            args,
+                            env,
+                            CommandInput::Bytes(&buffered),
+                            stdout,
+                            stderr,
+                            ctx,
+                        );
                     }
                 }
             }
             ctx.fallback_used = true;
-            run_external_with_job(python, args, env, stdin, ctx)
+            run_external_with_job_io(python, args, env, stdin, stdout, stderr, ctx)
         }
         _ if is_text_tool(cmd) => {
-            let cancel = ctx.cancel.clone();
-            let deadline = ctx.deadline;
-            let stop = move || {
-                Instant::now() >= deadline
-                    || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
+            // GNU grep decides binary handling from buffered input, including bytes after a
+            // matching line. Delegate before reading so the real tool receives every byte.
+            if stdin.is_some() && text::grep_reads_stdin(cmd, args) {
+                return run_external_with_job_io(cmd, args, env, stdin, stdout, stderr, ctx);
+            }
+            let stop = ctx.stop_fn();
+            let outcome = {
+                let mut reader = stdin.as_reader();
+                text::run_stream(
+                    cmd,
+                    args,
+                    &ctx.cwd,
+                    reader.as_mut().map(|r| r as &mut dyn Read),
+                    stdout.as_writer(),
+                    stderr.as_writer(),
+                    &stop,
+                )
             };
-            match text::run(cmd, args, &ctx.cwd, stdin.unwrap_or(&[]), &stop) {
-                BuiltinOutcome::Handled {
-                    exit_code,
-                    stdout,
-                    stderr,
-                    route,
-                } => {
+            match outcome {
+                StreamBuiltinOutcome::Handled { exit_code, route } => {
                     ctx.routes.push(route.to_string());
                     if ctx.budget().is_none() {
-                        return (ctx.stop_code(), stdout, stderr);
+                        return ctx.stop_code();
                     }
-                    (exit_code, stdout, stderr)
+                    exit_code
                 }
-                BuiltinOutcome::Fallback => run_external_with_job(cmd, args, env, stdin, ctx),
+                StreamBuiltinOutcome::Fallback => {
+                    run_external_with_job_io(cmd, args, env, stdin, stdout, stderr, ctx)
+                }
             }
         }
-        _ => match try_run_builtin(
-            cmd,
-            if plain_ls.is_empty() { args } else { &plain_ls },
-            &ctx.cwd,
-            env,
-            stdin,
-        ) {
-            BuiltinOutcome::Handled {
-                exit_code,
-                stdout,
-                stderr,
-                route,
-            } => {
-                ctx.routes.push(route.to_string());
-                (exit_code, stdout, stderr)
-            }
-            BuiltinOutcome::Fallback => {
-                if name == "rg" {
-                    ctx.fallback_used = true;
+        _ => {
+            let stop = ctx.stop_fn();
+            let outcome = {
+                let mut reader = stdin.as_reader();
+                try_run_builtin_stream(
+                    cmd,
+                    if plain_ls.is_empty() { args } else { &plain_ls },
+                    &ctx.cwd,
+                    env,
+                    reader.as_mut().map(|r| r as &mut dyn Read),
+                    stdout.as_writer(),
+                    stderr.as_writer(),
+                    &stop,
+                )
+            };
+            match outcome {
+                StreamBuiltinOutcome::Handled { exit_code, route } => {
+                    ctx.routes.push(route.to_string());
+                    if ctx.budget().is_none() {
+                        return ctx.stop_code();
+                    }
+                    exit_code
                 }
-                run_external_with_job(cmd, args, env, stdin, ctx)
+                StreamBuiltinOutcome::Fallback => {
+                    if name == "rg" {
+                        ctx.fallback_used = true;
+                    }
+                    run_external_with_job_io(cmd, args, env, stdin, stdout, stderr, ctx)
+                }
             }
-        },
+        }
     }
 }
 
-fn run_external_with_job(
+fn run_external_with_job_io(
     cmd: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
-    stdin: Option<&[u8]>,
+    stdin: CommandInput<'_>,
+    stdout: &mut CommandOutput<'_>,
+    stderr: &mut CommandOutput<'_>,
     ctx: &mut ShellEnv,
-) -> (i32, Vec<u8>, Vec<u8>) {
+) -> i32 {
     let Some(budget) = ctx.budget() else {
-        return (ctx.stop_code(), Vec::new(), Vec::new());
+        return ctx.stop_code();
     };
     // A GNU tool, a builtin with a flag that only the real tool knows, or something that Windows
     // cannot start: a script, or a program that only Git has.
@@ -1166,34 +1715,136 @@ fn run_external_with_job(
         Some(call) => (call.program.clone(), call.args.as_slice(), &call.env),
         None => (normalize_program_path(cmd), args, env),
     };
-    match run_command_with_cancel(
+
+    // Wire stdin directly through OS handles when file-backed, or feed borrowed bytes over a pipe.
+    let (in_stdio, in_feeder) = match stdin {
+        CommandInput::None => (ChildStdio::Null, None),
+        CommandInput::File(f) => (ChildStdio::Handle(f), None),
+        CommandInput::Bytes(slice) => match os_pipe::pipe() {
+            Ok((r, w)) => (ChildStdio::Handle(r.into_file()), Some((w, slice))),
+            Err(e) => {
+                ctx.routes.push("spawn-error".to_string());
+                stderr.write_all_ignore_broken_pipe(
+                    format!("[AXI: spawn_error] {program}: {e}\n").as_bytes(),
+                );
+                return 127;
+            }
+        },
+    };
+
+    // Wire stdout directly through OS handles when file-backed, or drain into memory when buffered.
+    let (out_stdio, out_reader) = match stdout.try_clone_file() {
+        Ok(Some(f)) => (ChildStdio::Handle(f), None),
+        Ok(None) => match os_pipe::pipe() {
+            Ok((r, w)) => (ChildStdio::Handle(w.into_file()), Some(r)),
+            Err(e) => {
+                ctx.routes.push("spawn-error".to_string());
+                stderr.write_all_ignore_broken_pipe(
+                    format!("[AXI: spawn_error] {program}: {e}\n").as_bytes(),
+                );
+                return 127;
+            }
+        },
+        Err(e) => {
+            ctx.routes.push("spawn-error".to_string());
+            stderr.write_all_ignore_broken_pipe(
+                format!("[AXI: spawn_error] {program}: {e}\n").as_bytes(),
+            );
+            return 127;
+        }
+    };
+
+    // Wire stderr directly through OS handles when file-backed, or drain into memory when buffered.
+    let (err_stdio, err_reader) = match stderr.try_clone_file() {
+        Ok(Some(f)) => (ChildStdio::Handle(f), None),
+        Ok(None) => match os_pipe::pipe() {
+            Ok((r, w)) => (ChildStdio::Handle(w.into_file()), Some(r)),
+            Err(e) => {
+                ctx.routes.push("spawn-error".to_string());
+                stderr.write_all_ignore_broken_pipe(
+                    format!("[AXI: spawn_error] {program}: {e}\n").as_bytes(),
+                );
+                return 127;
+            }
+        },
+        Err(e) => {
+            ctx.routes.push("spawn-error".to_string());
+            stderr.write_all_ignore_broken_pipe(
+                format!("[AXI: spawn_error] {program}: {e}\n").as_bytes(),
+            );
+            return 127;
+        }
+    };
+
+    let child = match spawn_with_stdio_in_job(
         &program,
         args,
         Some(&ctx.cwd),
         Some(env),
-        stdin,
-        budget,
-        ctx.cancel_flag(),
+        in_stdio,
+        out_stdio,
+        err_stdio,
+        None,
     ) {
-        Ok(res) => {
-            ctx.routes.push(if ctx.fallback_used {
-                "fallback".to_string()
-            } else {
-                "external".to_string()
-            });
-            ctx.timed_out |= res.timed_out;
-            ctx.cancelled |= res.cancelled;
-            (res.exit_code, res.stdout, res.stderr)
-        }
+        Ok(c) => c,
         Err(e) => {
             ctx.routes.push("spawn-error".to_string());
-            (
-                127,
-                Vec::new(),
-                format!("[AXI: spawn_error] {program}: {e}\n").into_bytes(),
-            )
+            stderr.write_all_ignore_broken_pipe(
+                format!("[AXI: spawn_error] {program}: {e}\n").as_bytes(),
+            );
+            return 127;
         }
-    }
+    };
+
+    let cancel_flag = ctx.cancel_flag();
+    let (exit_code, timed_out, cancelled) = thread::scope(|s| {
+        let in_handle = in_feeder.map(|(mut w, slice)| {
+            s.spawn(move || {
+                let _ = w.write_all(slice);
+                let _ = w.flush();
+            })
+        });
+        let out_handle = out_reader.map(|mut r| {
+            s.spawn(move || {
+                let _ = io::copy(&mut r, stdout.as_writer());
+            })
+        });
+        let err_handle = err_reader.map(|mut r| {
+            s.spawn(move || {
+                let _ = io::copy(&mut r, stderr.as_writer());
+            })
+        });
+
+        let (exit_code, timed_out, cancelled) =
+            match wait_or_kill(&child.process, &child.job, budget, cancel_flag) {
+                WaitOutcome::Exited(code) => (code, false, false),
+                WaitOutcome::TimedOut => (124, true, false),
+                WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+            };
+
+        drop(child.process);
+        drop(child.job);
+
+        if let Some(h) = in_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = out_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = err_handle {
+            let _ = h.join();
+        }
+        (exit_code, timed_out, cancelled)
+    });
+
+    ctx.routes.push(if ctx.fallback_used {
+        "fallback".to_string()
+    } else {
+        "external".to_string()
+    });
+    ctx.timed_out |= timed_out;
+    ctx.cancelled |= cancelled;
+    exit_code
 }
 
 fn is_python(name: &str) -> bool {
@@ -1565,7 +2216,15 @@ fn plan_direct(
     for step in prefix {
         match step {
             Sequence::ShellVar(_) => {
-                eval_sequence(step, &mut ctx, None);
+                let mut sink_out = Vec::new();
+                let mut sink_err = Vec::new();
+                eval_sequence_io(
+                    step,
+                    &mut ctx,
+                    CommandInput::None,
+                    &mut CommandOutput::Buffer(&mut sink_out),
+                    &mut CommandOutput::Buffer(&mut sink_err),
+                );
             }
             Sequence::Pipeline(p) => {
                 let simple = single_simple_command(p)?;
@@ -1576,7 +2235,15 @@ fn plan_direct(
                 if !matches!(name.as_str(), "cd" | "export" | "unset") {
                     return None;
                 }
-                let (code, _, _) = eval_simple_command(simple, &mut ctx, None);
+                let mut sink_out = Vec::new();
+                let mut sink_err = Vec::new();
+                let code = eval_simple_command_io(
+                    simple,
+                    &mut ctx,
+                    CommandInput::None,
+                    &mut CommandOutput::Buffer(&mut sink_out),
+                    &mut CommandOutput::Buffer(&mut sink_err),
+                );
                 if code != 0 {
                     return None;
                 }
@@ -1983,6 +2650,38 @@ mod tests {
     }
 
     #[test]
+    fn explicit_cmd_and_pwsh_run_pipelines() {
+        let cwd = std::env::temp_dir();
+        let vars: BTreeMap<String, String> = std::env::vars().collect();
+        for (shell, command, expected, route) in [
+            (ShellKind::Cmd, "echo alpha | findstr alpha", "alpha", "cmd"),
+            (
+                ShellKind::Pwsh,
+                "'alpha','beta' | Where-Object { $_ -eq 'beta' }",
+                "beta",
+                "pwsh",
+            ),
+        ] {
+            let out = eval_posix_command(
+                command,
+                &cwd,
+                vars.clone(),
+                Duration::from_secs(15),
+                None,
+                None,
+                &RuntimeConfig::default(),
+                shell,
+            );
+            assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.route, route);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        }
+        let out = run("echo alpha | cat | wc -l", &cwd);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+    }
+
+    #[test]
     fn explicit_shell_enforces_guardrails_and_fails_fast_when_missing() {
         let tmp = std::env::temp_dir();
         let mut cfg = RuntimeConfig::default();
@@ -2119,5 +2818,360 @@ mod tests {
             .as_deref()
             .expect("cmd background plan sets raw_cmdline");
         assert!(raw.contains(r#"/D /S /C "set X=1 && echo %X%""#), "{raw}");
+    }
+
+    #[test]
+    fn pipeline_handles_pipe_ops_redirections_negation_and_subshell_isolation() {
+        let dir = std::env::temp_dir().join(format!("axish-pipe-sem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("in.txt"), "alpha\nbeta\ngamma\n").unwrap();
+
+        // |& routes upstream stderr into downstream stdin.
+        let out = run("ls axish-nope-xyz |& wc -l", &dir);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+        assert!(out.stderr.is_empty());
+
+        // 2>&1 merges stderr into stdout within a stage; 1>&2 sends stdout to stderr.
+        let out = run("ls axish-nope-xyz 2>&1 | wc -l", &dir);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+        let out = run("echo to-err 1>&2", &dir);
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.is_empty());
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "to-err");
+
+        // Negation flips rightmost stage exit code.
+        assert_eq!(run("! false | true", &dir).exit_code, 1);
+        assert_eq!(run("! true | false", &dir).exit_code, 0);
+
+        // Subshell isolation: cd, var assignment, and exit inside a pipeline do not mutate parent.
+        let out = run(
+            "X=parent; cd sub | cat; X=child | cat; exit 7 | cat; echo \"$X $?\"",
+            &dir,
+        );
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "parent 0");
+        let pwd_out = run("cd sub | cat; cat in.txt | head -n 1", &dir);
+        assert_eq!(pwd_out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&pwd_out.stdout).trim(), "alpha");
+
+        // Streaming file redirections: <, >, >>, &>, and mixed builtin + external pipelines.
+        let out = run(
+            "grep a < in.txt > out.txt && echo delta >> out.txt && cat out.txt | findstr a | wc -l",
+            &dir,
+        );
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4");
+
+        let out = run("ls axish-nope-xyz &> merged.txt; wc -l < merged.txt", &dir);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+
+        // External-to-builtin and external-to-external pipelines complete cleanly without EOF deadlock.
+        let out = run("cmd //c 'echo ext-ok' | findstr ext | wc -l", &dir);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+
+        // Verify last_pipestatus records per-stage exit codes in pipeline order.
+        let list = parse_line("false | true | false").unwrap_or_else(|e| panic!("{e}"));
+        let mut ctx = ShellEnv::new(&dir, std::env::vars().collect(), Duration::from_secs(10));
+        let (code, _, _) = eval_list(&list, &mut ctx, None);
+        assert_eq!(code, 1);
+        assert_eq!(ctx.last_pipestatus, vec![1, 0, 1]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirected_write_errors_are_reported() {
+        let dir = std::env::temp_dir().join(format!("axish-redirect-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locked.txt");
+        let held = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        held.lock().unwrap();
+        for command in [
+            "echo hello > locked.txt",
+            "echo hello >> locked.txt",
+            "cd missing 2> locked.txt",
+            "cd missing 2>> locked.txt",
+            r#"python -c 'import sys; sys.stdout.write("hello")' > locked.txt"#,
+            r#"python -c 'import sys; sys.stderr.write("hello")' 2>> locked.txt"#,
+        ] {
+            let out = run(command, &dir);
+            assert_ne!(out.exit_code, 0, "{command}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("locked.txt"),
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        held.unlock().unwrap();
+        drop(held);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn substitution_stderr_keeps_prior_command_order() {
+        let dir = std::env::temp_dir();
+        let mut ctx = ShellEnv::new(&dir, std::env::vars().collect(), Duration::from_secs(5));
+        let list =
+            parse_line("ls nope1; echo $(ls nope2)").unwrap_or_else(|err| panic!("parse: {err}"));
+        let (code, _, stderr) = eval_list(&list, &mut ctx, None);
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, 0);
+        assert!(
+            stderr.find("nope1").unwrap() < stderr.find("nope2").unwrap(),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn file_search_output_is_sorted() {
+        let dir = std::env::temp_dir().join(format!("axish-search-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["zeta.txt", "alpha.txt", "middle.txt"] {
+            fs::write(dir.join(name), b"needle\n").unwrap();
+        }
+        for command in [
+            "fd -t f .",
+            "rg needle .",
+            "rg -l needle .",
+            "rg -c needle .",
+            "rg --files .",
+        ] {
+            let out = run(command, &dir);
+            assert_eq!(
+                out.exit_code,
+                0,
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            let alpha = text.find("alpha.txt").unwrap();
+            let middle = text.find("middle.txt").unwrap();
+            let zeta = text.find("zeta.txt").unwrap();
+            assert!(alpha < middle && middle < zeta, "{command}: {text}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binary_grep_stdin_matches_git() {
+        let dir = std::env::temp_dir().join(format!("axish-binary-grep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), b"match\nzero\0tail\n").unwrap();
+        // GNU grep 3.5 moved this notice from stdout to stderr, so the installed grep is the reference.
+        let grep = gitbash::git_root().unwrap().join("usr/bin/grep.exe");
+        for args in ["match", "-v nomatch"] {
+            let expected = std::process::Command::new(&grep)
+                .args(args.split(' '))
+                .stdin(fs::File::open(dir.join("data")).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                !expected.stdout.is_empty() || !expected.stderr.is_empty(),
+                "{args}"
+            );
+            let out = run(&format!("cat data | grep {args}"), &dir);
+            assert_eq!(out.exit_code, 0, "{args}");
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(text(&out.stdout), text(&expected.stdout), "{args}");
+            assert_eq!(
+                text(&out.stderr).contains("binary file matches"),
+                text(&expected.stderr).contains("binary file matches"),
+                "{args}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pipeline_preserves_neighbor_and_unblocks_builtins() {
+        let dir = std::env::temp_dir();
+        let started = Instant::now();
+        let out = run(
+            r#"timeout 0.2 python -c 'import time; time.sleep(3)' | python -c 'import time; time.sleep(.5); print("neighbor")'"#,
+            &dir,
+        );
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "neighbor");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let started = Instant::now();
+        let out = run(
+            "timeout 0.2 python -c 'import time; time.sleep(3)' | cat",
+            &dir,
+        );
+        assert_eq!(out.exit_code, 0);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let dir = dir.join(format!("axish-blocked-writer-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("large.dat"), vec![b'x'; 1_000_000]).unwrap();
+        let started = Instant::now();
+        let out = run("cat large.dat | python -c 'pass'", &dir);
+        assert_eq!(out.exit_code, 0);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pipeline_pool_fallback_keeps_stdin() {
+        let dir = std::env::temp_dir();
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).unwrap();
+        let out = eval_posix_command(
+            r#"echo alpha | python -c 'import sys; print(sys.stdin.read().strip())'"#,
+            &dir,
+            std::env::vars().collect(),
+            Duration::from_secs(5),
+            Some(&pool),
+            None,
+            &RuntimeConfig::default(),
+            ShellKind::Auto,
+        );
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "alpha");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.total_warm_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pool.total_warm_count() > 0, "worker did not warm");
+        let out = eval_posix_command(
+            r#"echo alpha | python -c 'import sys; print(sys.stdin.read().strip())'"#,
+            &dir,
+            std::env::vars().collect(),
+            Duration::from_secs(5),
+            Some(&pool),
+            None,
+            &RuntimeConfig::default(),
+            ShellKind::Auto,
+        );
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "alpha");
+        // The summary collapses the builtin and python-warm routes into pipeline-inproc.
+        assert_eq!(out.route, "pipeline-inproc");
+    }
+
+    #[test]
+    fn pipeline_timeout_and_cancellation_terminate_process_trees() {
+        let dir = std::env::temp_dir();
+
+        // Timeout on a multi-stage pipeline returns 124 even though downstream `cat` sees EOF.
+        let out = eval_posix_command(
+            "sleep 5 | cat",
+            &dir,
+            std::env::vars().collect(),
+            Duration::from_millis(250),
+            None,
+            None,
+            &RuntimeConfig::default(),
+            ShellKind::Auto,
+        );
+        assert_eq!(out.exit_code, 124);
+        assert!(out.timed_out);
+
+        // The parent exits while its grandchild keeps the pipeline's stdout open.
+        let started = Instant::now();
+        let out = eval_posix_command(
+            r#"python -c 'import subprocess,sys; p=subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout, stderr=sys.stderr); print(p.pid,flush=True)' | cat"#,
+            &dir,
+            std::env::vars().collect(),
+            Duration::from_secs(2),
+            None,
+            None,
+            &RuntimeConfig::default(),
+            ShellKind::Auto,
+        );
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!out.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pid: u32 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        if let Some(process) = axish_win32::runner::ProcessHandle::open_for_wait(pid) {
+            assert!(process.wait_ms(1_000), "grandchild remains alive");
+        }
+
+        // Cancellation on a multi-stage pipeline returns 130 promptly.
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let out = eval_posix_command(
+            "sleep 5 | cat",
+            &dir,
+            std::env::vars().collect(),
+            Duration::from_secs(10),
+            None,
+            Some(cancel),
+            &RuntimeConfig::default(),
+            ShellKind::Auto,
+        );
+        trigger.join().unwrap();
+        assert_eq!(out.exit_code, 130);
+        assert!(out.cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancelled pipeline took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pipeline_early_exit_head_and_large_stream_benchmark() {
+        let dir = std::env::temp_dir().join(format!("axish-pipe-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Generate a ~16 MiB log file (~256k lines).
+        let big = dir.join("big.log");
+        {
+            let mut f = File::create(&big).unwrap();
+            let block = "INFO 2026-01-01T00:00:00Z worker=1 payload=0123456789abcdef0123456789\n"
+                .repeat(1024);
+            for _ in 0..250 {
+                f.write_all(block.as_bytes()).unwrap();
+            }
+        }
+        let expected_lines = 1024 * 250;
+
+        // Early-exit pipeline: `cat big.log | head -n 5` stops `cat` on broken pipe immediately.
+        let t_head = Instant::now();
+        let out = run("cat big.log | head -n 5", &dir);
+        let head_elapsed = t_head.elapsed();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 5);
+
+        // Input-redirect + grep + early-exit head streams directly from file handle.
+        let out = run("grep worker=1 < big.log | head -n 5", &dir);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 5);
+
+        // Full streaming pipeline with output file redirection: `cat big.log | wc -l > count.txt`.
+        let t_full = Instant::now();
+        let out = run("cat big.log | wc -l > count.txt", &dir);
+        let full_elapsed = t_full.elapsed();
+        assert_eq!(out.exit_code, 0);
+        let count = fs::read_to_string(dir.join("count.txt")).unwrap();
+        assert_eq!(count.trim(), expected_lines.to_string());
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            head_elapsed < full_elapsed + Duration::from_millis(50)
+                && head_elapsed < Duration::from_secs(2),
+            "expected early-exit head ({head_elapsed:?}) to be fast compared to full stream ({full_elapsed:?})"
+        );
     }
 }

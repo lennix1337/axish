@@ -1,15 +1,18 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 use axish_win32::lock::describe_file_locks;
 use axish_win32::runner::resolve_program;
 use axish_win32::time::modified;
 use ignore::{WalkBuilder, WalkState};
 
-use crate::{msys_to_windows, BuiltinOutcome};
+use crate::{msys_to_windows, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
+
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
 fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     let normalized = msys_to_windows(raw).replace('/', "\\");
@@ -30,6 +33,35 @@ fn handled(code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> BuiltinOutcome {
     }
 }
 
+fn stream_handled(code: i32) -> StreamBuiltinOutcome {
+    StreamBuiltinOutcome::Handled {
+        exit_code: code,
+        route: "builtin",
+    }
+}
+
+fn emit_outcome(
+    outcome: BuiltinOutcome,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> StreamBuiltinOutcome {
+    match outcome {
+        BuiltinOutcome::Handled {
+            exit_code,
+            stdout: out,
+            stderr: err,
+            route,
+        } => {
+            let _ = write_all_checked(stdout, &out);
+            if !err.is_empty() {
+                let _ = stderr.write_all(&err);
+            }
+            StreamBuiltinOutcome::Handled { exit_code, route }
+        }
+        BuiltinOutcome::Fallback => StreamBuiltinOutcome::Fallback,
+    }
+}
+
 fn err_with_lock_hint(op: &str, path: &Path, err: &std::io::Error) -> String {
     if err.raw_os_error() == Some(32) {
         if let Some(locks) = describe_file_locks(path) {
@@ -47,34 +79,79 @@ pub fn run_fs_builtin(
     stdin: &[u8],
 ) -> BuiltinOutcome {
     match cmd {
-        "true" => handled(0, Vec::new(), Vec::new()),
-        "false" => handled(1, Vec::new(), Vec::new()),
-        "pwd" => handled(0, format!("{}\n", cwd.display()).into_bytes(), Vec::new()),
-        "echo" => cmd_echo(args),
+        "head" => return cmd_head(args, cwd, stdin),
+        "tail" => return cmd_tail(args, cwd, stdin),
+        "wc" => return cmd_wc(args, cwd, stdin),
+        _ => {}
+    }
+    let mut cursor = Cursor::new(stdin);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let never_stop = || false;
+    match run_fs_builtin_stream(
+        cmd,
+        args,
+        cwd,
+        env,
+        Some(&mut cursor),
+        &mut out,
+        &mut err,
+        &never_stop,
+    ) {
+        StreamBuiltinOutcome::Handled { exit_code, route } => BuiltinOutcome::Handled {
+            exit_code,
+            stdout: out,
+            stderr: err,
+            route,
+        },
+        StreamBuiltinOutcome::Fallback => BuiltinOutcome::Fallback,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_fs_builtin_stream(
+    cmd: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
+    match cmd {
+        "true" => stream_handled(0),
+        "false" => stream_handled(1),
+        "pwd" => {
+            let _ = write_all_checked(stdout, format!("{}\n", cwd.display()).as_bytes());
+            stream_handled(0)
+        }
+        "echo" => emit_outcome(cmd_echo(args), stdout, stderr),
         "env" => {
             if !args.is_empty() {
-                return BuiltinOutcome::Fallback;
+                return StreamBuiltinOutcome::Fallback;
             }
-            let mut out = String::new();
             for (k, v) in env {
-                out.push_str(&format!("{k}={v}\n"));
+                if stop() || !write_all_checked(stdout, format!("{k}={v}\n").as_bytes()) {
+                    break;
+                }
             }
-            handled(0, out.into_bytes(), Vec::new())
+            stream_handled(0)
         }
-        "which" | "where" => cmd_which(args, cwd, env),
-        "cat" => cmd_cat(args, cwd, stdin),
-        "head" => cmd_head(args, cwd, stdin),
-        "tail" => cmd_tail(args, cwd, stdin),
-        "wc" => cmd_wc(args, cwd, stdin),
-        "ls" | "dir" => cmd_ls(args, cwd),
-        "fd" => cmd_fd(args, cwd),
-        "stat" => cmd_stat(args, cwd),
-        "mkdir" => cmd_mkdir(args, cwd),
-        "touch" => cmd_touch(args, cwd),
-        "rm" => cmd_rm(args, cwd),
-        "cp" => cmd_cp(args, cwd),
-        "mv" => cmd_mv(args, cwd),
-        _ => BuiltinOutcome::Fallback,
+        "which" | "where" => emit_outcome(cmd_which(args, cwd, env), stdout, stderr),
+        "cat" => cmd_cat_stream(args, cwd, stdin, stdout, stderr, stop),
+        "head" => cmd_head_stream(args, cwd, stdin, stdout, stderr, stop),
+        "tail" => cmd_tail_stream(args, cwd, stdin, stdout, stderr, stop),
+        "wc" => cmd_wc_stream(args, cwd, stdin, stdout, stderr, stop),
+        "ls" | "dir" => cmd_ls_stream(args, cwd, stdout, stderr, stop),
+        "fd" => cmd_fd_stream(args, cwd, stdout, stderr, stop),
+        "stat" => emit_outcome(cmd_stat(args, cwd), stdout, stderr),
+        "mkdir" => emit_outcome(cmd_mkdir(args, cwd), stdout, stderr),
+        "touch" => emit_outcome(cmd_touch(args, cwd), stdout, stderr),
+        "rm" => emit_outcome(cmd_rm(args, cwd), stdout, stderr),
+        "cp" => emit_outcome(cmd_cp(args, cwd), stdout, stderr),
+        "mv" => emit_outcome(cmd_mv(args, cwd), stdout, stderr),
+        _ => StreamBuiltinOutcome::Fallback,
     }
 }
 
@@ -122,36 +199,14 @@ fn cmd_which(args: &[String], cwd: &Path, env: &BTreeMap<String, String>) -> Bui
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 
-type NamedInputs = Vec<(String, Vec<u8>)>;
-
-fn read_inputs(files: &[String], cwd: &Path, stdin: &[u8], cmd: &str) -> (NamedInputs, String) {
-    if files.is_empty() || (files.len() == 1 && files[0] == "-") {
-        return (vec![("-".to_string(), stdin.to_vec())], String::new());
-    }
-    let mut items = Vec::new();
-    let mut errs = String::new();
-    for f in files {
-        if f == "-" {
-            items.push(("-".to_string(), stdin.to_vec()));
-            continue;
-        }
-        let p = resolve_path(cwd, f);
-        match fs::read(&p) {
-            Ok(bytes) => items.push((f.clone(), bytes)),
-            Err(e) => errs.push_str(&err_with_lock_hint(cmd, &p, &e)),
-        }
-    }
-    (items, errs)
-}
-
-enum InputSource<'a> {
+enum BufferedInputSource<'a> {
     Stdin(&'a [u8]),
     File { file: fs::File, path: PathBuf },
 }
 
 struct OpenedInput<'a> {
     name: String,
-    source: InputSource<'a>,
+    source: BufferedInputSource<'a>,
 }
 
 fn open_inputs<'a>(
@@ -164,7 +219,7 @@ fn open_inputs<'a>(
         return (
             vec![OpenedInput {
                 name: "-".to_string(),
-                source: InputSource::Stdin(stdin),
+                source: BufferedInputSource::Stdin(stdin),
             }],
             String::new(),
         );
@@ -175,7 +230,7 @@ fn open_inputs<'a>(
         if f == "-" {
             items.push(OpenedInput {
                 name: "-".to_string(),
-                source: InputSource::Stdin(stdin),
+                source: BufferedInputSource::Stdin(stdin),
             });
             continue;
         }
@@ -183,72 +238,12 @@ fn open_inputs<'a>(
         match fs::File::open(&p) {
             Ok(file) => items.push(OpenedInput {
                 name: f.clone(),
-                source: InputSource::File { file, path: p },
+                source: BufferedInputSource::File { file, path: p },
             }),
             Err(e) => errs.push_str(&err_with_lock_hint(cmd, &p, &e)),
         }
     }
     (items, errs)
-}
-
-fn cmd_cat(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
-    let mut number = false;
-    let mut files = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-n" => number = true,
-            _ if a.starts_with('-') && a.len() > 1 => return BuiltinOutcome::Fallback,
-            _ => files.push(a.clone()),
-        }
-    }
-
-    let (items, errs) = read_inputs(&files, cwd, stdin, "cat");
-
-    let mut out = Vec::new();
-    let mut line_no = 1usize;
-    for (_, bytes) in items {
-        if !number {
-            out.extend_from_slice(&bytes);
-        } else {
-            let text = String::from_utf8_lossy(&bytes);
-            for line in text.split_inclusive('\n') {
-                let _ = write!(out, "{line_no:6}\t{line}");
-                line_no += 1;
-            }
-        }
-    }
-    let code = if errs.is_empty() { 0 } else { 1 };
-    handled(code, out, errs.into_bytes())
-}
-
-/// Digits only: `tail -n +3` starts at line 3, which the real tool must handle.
-fn parse_count(raw: &str) -> Option<usize> {
-    raw.bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| raw.parse().ok())?
-}
-
-fn parse_count_flag(args: &[String], default_n: usize) -> Option<(usize, Vec<String>)> {
-    let mut n = default_n;
-    let mut files = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "-n" {
-            i += 1;
-            n = parse_count(args.get(i)?)?;
-        } else if let Some(rest) = a.strip_prefix("-n") {
-            n = parse_count(rest)?;
-        } else if a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|b| b.is_ascii_digit()) {
-            n = a[1..].parse().ok()?;
-        } else if a.starts_with('-') && a.len() > 1 {
-            return None;
-        } else {
-            files.push(a.clone());
-        }
-        i += 1;
-    }
-    Some((n, files))
 }
 
 fn head_slice(bytes: &[u8], n: usize, out: &mut Vec<u8>) {
@@ -316,8 +311,8 @@ fn cmd_head(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
             let _ = writeln!(out, "==> {} <==", item.name);
         }
         match item.source {
-            InputSource::Stdin(bytes) => head_slice(bytes, n, &mut out),
-            InputSource::File { file, path } => {
+            BufferedInputSource::Stdin(bytes) => head_slice(bytes, n, &mut out),
+            BufferedInputSource::File { file, path } => {
                 if let Err(e) = head_reader(file, n, &mut out, STREAM_BUF_SIZE) {
                     errs.push_str(&err_with_lock_hint("head", &path, &e));
                 }
@@ -461,8 +456,8 @@ fn cmd_tail(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
             let _ = writeln!(out, "==> {} <==", item.name);
         }
         match item.source {
-            InputSource::Stdin(bytes) => tail_slice(bytes, n, &mut out),
-            InputSource::File { mut file, path } => {
+            BufferedInputSource::Stdin(bytes) => tail_slice(bytes, n, &mut out),
+            BufferedInputSource::File { mut file, path } => {
                 if let Err(e) = tail_file(&mut file, n, &mut out, STREAM_BUF_SIZE) {
                     errs.push_str(&err_with_lock_hint("tail", &path, &e));
                 }
@@ -687,8 +682,8 @@ fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
     let items_len = items.len();
     for item in items {
         let counts = match item.source {
-            InputSource::Stdin(bytes) => wc_slice(bytes, flags),
-            InputSource::File { mut file, path } => {
+            BufferedInputSource::Stdin(bytes) => wc_slice(bytes, flags),
+            BufferedInputSource::File { mut file, path } => {
                 match wc_file(&mut file, flags, STREAM_BUF_SIZE) {
                     Ok(c) => c,
                     Err(e) => {
@@ -716,6 +711,395 @@ fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
         format_wc_line(&mut out, flags, (tot_l, tot_w, tot_c), Some("total"));
     }
     handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
+}
+
+enum InputSource<'a> {
+    Stdin(&'a mut dyn Read),
+    File(File),
+}
+
+impl Read for InputSource<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            InputSource::Stdin(r) => r.read(buf),
+            InputSource::File(f) => f.read(buf),
+        }
+    }
+}
+
+struct CheckedInput<'a> {
+    source: InputSource<'a>,
+    error: Option<String>,
+}
+
+impl Read for CheckedInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.source.read(buf);
+        if let Err(err) = &result {
+            if err.kind() != io::ErrorKind::Interrupted {
+                self.error = Some(err.to_string());
+            }
+        }
+        result
+    }
+}
+
+fn for_each_input<F>(
+    files: &[String],
+    cwd: &Path,
+    mut stdin: Option<&mut dyn Read>,
+    cmd: &str,
+    stderr: &mut dyn Write,
+    mut visit: F,
+) -> bool
+where
+    F: FnMut(&str, &mut CheckedInput<'_>) -> bool,
+{
+    let mut had_err = false;
+    let default_input = ["-".to_string()];
+    let inputs = if files.is_empty() {
+        &default_input[..]
+    } else {
+        files
+    };
+    for name in inputs {
+        let mut empty = io::empty();
+        let source = if name == "-" {
+            InputSource::Stdin(stdin.take().unwrap_or(&mut empty))
+        } else {
+            let path = resolve_path(cwd, name);
+            match File::open(&path) {
+                Ok(file) => InputSource::File(file),
+                Err(err) => {
+                    had_err = true;
+                    let _ = stderr.write_all(err_with_lock_hint(cmd, &path, &err).as_bytes());
+                    continue;
+                }
+            }
+        };
+        let mut input = CheckedInput {
+            source,
+            error: None,
+        };
+        let keep_going = visit(name, &mut input);
+        if let Some(err) = input.error {
+            had_err = true;
+            let _ = writeln!(stderr, "{cmd}: {name}: {err}");
+        }
+        if !keep_going {
+            break;
+        }
+    }
+    had_err
+}
+
+fn cmd_cat_stream(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
+    let mut number = false;
+    let mut files = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-n" => number = true,
+            _ if a.starts_with('-') && a.len() > 1 => return StreamBuiltinOutcome::Fallback,
+            _ => files.push(a.clone()),
+        }
+    }
+
+    let mut line_no = 1usize;
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    let had_err = for_each_input(&files, cwd, stdin, "cat", stderr, |_, src| {
+        if !number {
+            loop {
+                if stop() {
+                    return false;
+                }
+                match src.read(&mut buf) {
+                    Ok(0) => return true,
+                    Ok(n) => {
+                        if !write_all_checked(stdout, &buf[..n]) {
+                            return false;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return true,
+                }
+            }
+        } else {
+            let mut reader = BufReader::new(src);
+            let mut line = Vec::new();
+            loop {
+                if stop() {
+                    return false;
+                }
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) => return true,
+                    Ok(_) => {
+                        let prefix = format!("{line_no:6}\t");
+                        if !write_all_checked(stdout, prefix.as_bytes())
+                            || !write_all_checked(stdout, &line)
+                        {
+                            return false;
+                        }
+                        line_no += 1;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return true,
+                }
+            }
+        }
+    });
+    stream_handled(i32::from(had_err))
+}
+
+/// Digits only: `tail -n +3` starts at line 3, which the real tool must handle.
+fn parse_count(raw: &str) -> Option<usize> {
+    raw.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| raw.parse().ok())?
+}
+
+fn parse_count_flag(args: &[String], default_n: usize) -> Option<(usize, Vec<String>)> {
+    let mut n = default_n;
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-n" {
+            i += 1;
+            n = parse_count(args.get(i)?)?;
+        } else if let Some(rest) = a.strip_prefix("-n") {
+            n = parse_count(rest)?;
+        } else if a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+            n = a[1..].parse().ok()?;
+        } else if a.starts_with('-') && a.len() > 1 {
+            return None;
+        } else {
+            files.push(a.clone());
+        }
+        i += 1;
+    }
+    Some((n, files))
+}
+
+fn cmd_head_stream(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
+    let Some((n, files)) = parse_count_flag(args, 10) else {
+        return StreamBuiltinOutcome::Fallback;
+    };
+    let multi = files.len() > 1;
+    let mut seen = 0usize;
+    let had_err = for_each_input(&files, cwd, stdin, "head", stderr, |name, src| {
+        if stop() {
+            return false;
+        }
+        if multi {
+            if seen > 0 && !write_all_checked(stdout, b"\n") {
+                return false;
+            }
+            if !write_all_checked(stdout, format!("==> {name} <==\n").as_bytes()) {
+                return false;
+            }
+        }
+        seen += 1;
+        if n == 0 {
+            return true;
+        }
+        let mut reader = BufReader::with_capacity(STREAM_CHUNK_SIZE, src);
+        let mut remaining = n;
+        while remaining > 0 && !stop() {
+            let chunk = match reader.fill_buf() {
+                Ok(chunk) if !chunk.is_empty() => chunk,
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let mut take = chunk.len();
+            for (index, byte) in chunk.iter().enumerate() {
+                if *byte == b'\n' {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        take = index + 1;
+                        break;
+                    }
+                }
+            }
+            if !write_all_checked(stdout, &chunk[..take]) {
+                return false;
+            }
+            reader.consume(take);
+        }
+        true
+    });
+    stream_handled(i32::from(had_err))
+}
+
+fn cmd_tail_stream(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
+    let Some((n, files)) = parse_count_flag(args, 10) else {
+        return StreamBuiltinOutcome::Fallback;
+    };
+    let multi = files.len() > 1;
+    let mut seen = 0usize;
+    let had_err = for_each_input(&files, cwd, stdin, "tail", stderr, |name, src| {
+        if stop() {
+            return false;
+        }
+        if multi {
+            if seen > 0 && !write_all_checked(stdout, b"\n") {
+                return false;
+            }
+            if !write_all_checked(stdout, format!("==> {name} <==\n").as_bytes()) {
+                return false;
+            }
+        }
+        seen += 1;
+        if let InputSource::File(file) = &mut src.source {
+            let mut output = Vec::new();
+            if let Err(err) = tail_file(file, n, &mut output, STREAM_BUF_SIZE) {
+                src.error = Some(err.to_string());
+                return true;
+            }
+            return !stop() && write_all_checked(stdout, &output);
+        }
+        if n == 0 {
+            return true;
+        }
+        let mut ring: VecDeque<Vec<u8>> = VecDeque::with_capacity(n.min(4096));
+        let mut reader = BufReader::new(src);
+        let mut line = Vec::new();
+        loop {
+            if stop() {
+                return false;
+            }
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if n > 0 {
+                        if ring.len() == n {
+                            ring.pop_front();
+                        }
+                        ring.push_back(std::mem::take(&mut line));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        for saved in ring {
+            if !write_all_checked(stdout, &saved) {
+                return false;
+            }
+        }
+        true
+    });
+    stream_handled(i32::from(had_err))
+}
+
+fn cmd_wc_stream(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
+    let mut show_l = false;
+    let mut show_w = false;
+    let mut show_c = false;
+    let mut files = Vec::new();
+    for a in args {
+        if a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].bytes() {
+                match ch {
+                    b'l' => show_l = true,
+                    b'w' => show_w = true,
+                    b'c' => show_c = true,
+                    _ => return StreamBuiltinOutcome::Fallback,
+                }
+            }
+        } else {
+            files.push(a.clone());
+        }
+    }
+    if !show_l && !show_w && !show_c {
+        show_l = true;
+        show_w = true;
+        show_c = true;
+    }
+
+    let flags = WcFlags {
+        lines: show_l,
+        words: show_w,
+        bytes: show_c,
+    };
+    let single_stdin = files.is_empty() || (files.len() == 1 && files[0] == "-");
+    let (mut tot_l, mut tot_w, mut tot_c) = (0usize, 0usize, 0usize);
+    let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
+    let mut stopped = false;
+
+    let had_err = for_each_input(&files, cwd, stdin, "wc", stderr, |name, src| {
+        let (mut l, mut c) = (0usize, 0usize);
+        let mut counter = WordCounter::default();
+        loop {
+            if stop() {
+                stopped = true;
+                return false;
+            }
+            match src.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    c += n;
+                    if show_l {
+                        l += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+                    }
+                    if show_w {
+                        counter.feed(&chunk[..n]);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let w = if show_w { counter.finish() } else { 0 };
+        tot_l += l;
+        tot_w += w;
+        tot_c += c;
+        let label = if name == "-" && single_stdin {
+            None
+        } else {
+            Some(name)
+        };
+        let mut line_out = Vec::new();
+        format_wc_line(&mut line_out, flags, (l, w, c), label);
+        write_all_checked(stdout, &line_out)
+    });
+
+    if !stopped && files.len() > 1 {
+        let mut total_out = Vec::new();
+        format_wc_line(&mut total_out, flags, (tot_l, tot_w, tot_c), Some("total"));
+        let _ = write_all_checked(stdout, &total_out);
+    }
+    stream_handled(i32::from(had_err))
 }
 
 #[derive(Clone, Copy)]
@@ -750,7 +1134,13 @@ fn format_wc_line(
 
 /// Marks folders with `/`, except with `-1`, which the evaluator adds when another program reads
 /// the names.
-fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_ls_stream(
+    args: &[String],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
     let mut long = false;
     let mut mark_folders = true;
     let mut all = false;
@@ -762,7 +1152,7 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
                     b'l' => long = true,
                     b'a' | b'A' => all = true,
                     b'1' => mark_folders = false,
-                    _ => return BuiltinOutcome::Fallback,
+                    _ => return StreamBuiltinOutcome::Fallback,
                 }
             }
         } else {
@@ -773,66 +1163,90 @@ fn cmd_ls(args: &[String], cwd: &Path) -> BuiltinOutcome {
         targets.push(".".to_string());
     }
 
-    let mut out = Vec::new();
-    let mut err = Vec::new();
+    let mut wrote_any = false;
     let mut code = 0;
 
     // Like GNU ls: files first, then the folders, each group sorted.
     targets.sort();
     let (files, folders): (Vec<_>, Vec<_>) =
         targets.iter().partition(|t| resolve_path(cwd, t).is_file());
-    for t in files.into_iter().chain(folders) {
+    'outer: for t in files.into_iter().chain(folders) {
+        if stop() {
+            break;
+        }
         let p = resolve_path(cwd, t);
         if p.is_file() {
-            if long {
+            let line = if long {
                 if let Ok(meta) = p.metadata() {
-                    let _ = writeln!(out, "{:>10}  {}  {t}", meta.len(), modified(&meta));
+                    format!("{:>10}  {}  {t}\n", meta.len(), modified(&meta))
+                } else {
+                    continue;
                 }
             } else {
-                let _ = writeln!(out, "{t}");
+                format!("{t}\n")
+            };
+            if !write_all_checked(stdout, line.as_bytes()) {
+                break;
             }
+            wrote_any = true;
             continue;
         }
         match fs::read_dir(&p) {
             Ok(rd) => {
                 if targets.len() > 1 {
-                    if !out.is_empty() {
-                        out.push(b'\n');
+                    if wrote_any && !write_all_checked(stdout, b"\n") {
+                        break;
                     }
-                    let _ = writeln!(out, "{t}:");
+                    if !write_all_checked(stdout, format!("{t}:\n").as_bytes()) {
+                        break;
+                    }
+                    wrote_any = true;
                 }
                 let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
                 entries.sort_by_key(|e| e.file_name());
                 for entry in entries {
+                    if stop() {
+                        break 'outer;
+                    }
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if !all && name.starts_with('.') {
                         continue;
                     }
                     let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
                     let mark = if is_dir && mark_folders { "/" } else { "" };
-                    if long {
+                    let line = if long {
                         let (size, time) = entry
                             .metadata()
                             .map(|m| (m.len(), modified(&m)))
                             .unwrap_or_default();
                         let kind = if is_dir { "DIR " } else { "FILE" };
-                        let _ = writeln!(out, "{kind}  {size:>10}  {time}  {name}{mark}");
+                        format!("{kind}  {size:>10}  {time}  {name}{mark}\n")
                     } else {
-                        let _ = writeln!(out, "{name}{mark}");
+                        format!("{name}{mark}\n")
+                    };
+                    if !write_all_checked(stdout, line.as_bytes()) {
+                        break 'outer;
                     }
+                    wrote_any = true;
                 }
             }
             Err(e) => {
                 code = 2;
-                err.extend_from_slice(format!("ls: {t}: {e}\n").as_bytes());
+                let _ = stderr.write_all(format!("ls: {t}: {e}\n").as_bytes());
             }
         }
     }
 
-    handled(code, out, err)
+    stream_handled(code)
 }
 
-fn cmd_fd(args: &[String], cwd: &Path) -> BuiltinOutcome {
+fn cmd_fd_stream(
+    args: &[String],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
     let mut hidden = false;
     let mut no_ignore = false;
     let mut ext_filter: Option<String> = None;
@@ -847,21 +1261,21 @@ fn cmd_fd(args: &[String], cwd: &Path) -> BuiltinOutcome {
             "-e" | "--extension" => {
                 i += 1;
                 let Some(e) = args.get(i) else {
-                    return BuiltinOutcome::Fallback;
+                    return StreamBuiltinOutcome::Fallback;
                 };
                 ext_filter = Some(e.trim_start_matches('.').to_ascii_lowercase());
             }
             "-t" | "--type" => {
                 i += 1;
                 let Some(t) = args.get(i).and_then(|s| s.chars().next()) else {
-                    return BuiltinOutcome::Fallback;
+                    return StreamBuiltinOutcome::Fallback;
                 };
                 if t != 'f' && t != 'd' {
-                    return BuiltinOutcome::Fallback;
+                    return StreamBuiltinOutcome::Fallback;
                 }
                 type_filter = Some(t);
             }
-            a if a.starts_with('-') => return BuiltinOutcome::Fallback,
+            a if a.starts_with('-') => return StreamBuiltinOutcome::Fallback,
             _ => positional.push(args[i].clone()),
         }
         i += 1;
@@ -874,11 +1288,9 @@ fn cmd_fd(args: &[String], cwd: &Path) -> BuiltinOutcome {
         .unwrap_or_else(|| cwd.to_path_buf());
 
     if !root.exists() {
-        return handled(
-            1,
-            Vec::new(),
-            format!("fd: {}: No such file or directory\n", root.display()).into_bytes(),
-        );
+        let _ = stderr
+            .write_all(format!("fd: {}: No such file or directory\n", root.display()).as_bytes());
+        return stream_handled(1);
     }
 
     let mut wb = WalkBuilder::new(&root);
@@ -890,57 +1302,85 @@ fn cmd_fd(args: &[String], cwd: &Path) -> BuiltinOutcome {
             .git_exclude(false);
     }
 
-    let (tx, rx) = mpsc::channel::<PathBuf>();
-    wb.build_parallel().run(|| {
-        let tx = tx.clone();
-        let pattern = pattern.clone();
-        let ext_filter = ext_filter.clone();
-        let root_ref = root.clone();
-        Box::new(move |entry| {
-            let Ok(dent) = entry else {
-                return WalkState::Continue;
-            };
-            if dent.path() == root_ref {
-                return WalkState::Continue;
-            }
-            let is_dir = dent.file_type().is_some_and(|ft| ft.is_dir());
-            let is_file = dent.file_type().is_some_and(|ft| ft.is_file());
-            if let Some(tf) = type_filter {
-                if (tf == 'f' && !is_file) || (tf == 'd' && !is_dir) {
-                    return WalkState::Continue;
-                }
-            }
-            if let Some(ref ext) = ext_filter {
-                let matches_ext = dent
-                    .path()
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case(ext));
-                if !matches_ext {
-                    return WalkState::Continue;
-                }
-            }
-            if let Some(ref pat) = pattern {
-                let rel = dent.path().strip_prefix(&root_ref).unwrap_or(dent.path());
-                if !rel.to_string_lossy().to_ascii_lowercase().contains(pat) {
-                    return WalkState::Continue;
-                }
-            }
-            let _ = tx.send(dent.path().to_path_buf());
-            WalkState::Continue
-        })
-    });
-    drop(tx);
+    let quit = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel::<PathBuf>(256);
+    let mut items = Vec::new();
+    std::thread::scope(|s| {
+        let quit_walk = quit.clone();
+        s.spawn(move || {
+            wb.build_parallel().run(|| {
+                let tx = tx.clone();
+                let pattern = pattern.clone();
+                let ext_filter = ext_filter.clone();
+                let root_ref = root.clone();
+                let quit_inner = quit_walk.clone();
+                Box::new(move |entry| {
+                    if quit_inner.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    let Ok(dent) = entry else {
+                        return WalkState::Continue;
+                    };
+                    if dent.path() == root_ref {
+                        return WalkState::Continue;
+                    }
+                    let is_dir = dent.file_type().is_some_and(|ft| ft.is_dir());
+                    let is_file = dent.file_type().is_some_and(|ft| ft.is_file());
+                    if let Some(tf) = type_filter {
+                        if (tf == 'f' && !is_file) || (tf == 'd' && !is_dir) {
+                            return WalkState::Continue;
+                        }
+                    }
+                    if let Some(ref ext) = ext_filter {
+                        let matches_ext = dent
+                            .path()
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+                        if !matches_ext {
+                            return WalkState::Continue;
+                        }
+                    }
+                    if let Some(ref pat) = pattern {
+                        let rel = dent.path().strip_prefix(&root_ref).unwrap_or(dent.path());
+                        if !rel.to_string_lossy().to_ascii_lowercase().contains(pat) {
+                            return WalkState::Continue;
+                        }
+                    }
+                    if tx.send(dent.path().to_path_buf()).is_err() {
+                        return WalkState::Quit;
+                    }
+                    WalkState::Continue
+                })
+            });
+        });
 
-    let mut items: Vec<PathBuf> = rx.into_iter().collect();
+        loop {
+            if stop() {
+                quit.store(true, Ordering::Relaxed);
+                break;
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(p) => items.push(p),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(rx);
+    });
     items.sort();
-    let mut out = Vec::new();
     for p in items {
+        if stop() {
+            break;
+        }
         let rel = p.strip_prefix(cwd).unwrap_or(&p);
-        out.extend_from_slice(rel.to_string_lossy().as_bytes());
-        out.push(b'\n');
+        if !write_all_checked(stdout, rel.to_string_lossy().as_bytes())
+            || !write_all_checked(stdout, b"\n")
+        {
+            break;
+        }
     }
-    handled(0, out, Vec::new())
+    stream_handled(0)
 }
 
 fn cmd_stat(args: &[String], cwd: &Path) -> BuiltinOutcome {
@@ -1269,6 +1709,178 @@ mod tests {
         }
     }
 
+    #[test]
+    fn streaming_head_closes_pipe_early_and_stops_producer_before_eof() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (r, mut w) = axish_win32::os_pipe::pipe().unwrap();
+        let bytes_written = Arc::new(AtomicUsize::new(0));
+        let saw_broken_pipe = Arc::new(AtomicBool::new(false));
+        let bw = bytes_written.clone();
+        let sbp = saw_broken_pipe.clone();
+
+        let producer = std::thread::spawn(move || {
+            let chunk = "line-payload-0123456789abcdef\n".repeat(128);
+            for _ in 0..4096 {
+                match w.write_all(chunk.as_bytes()) {
+                    Ok(()) => {
+                        bw.fetch_add(chunk.len(), Ordering::Relaxed);
+                    }
+                    Err(e) if crate::is_broken_pipe(&e) => {
+                        sbp.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(e) => panic!("unexpected pipe write error: {e}"),
+                }
+            }
+        });
+
+        let mut reader = r.into_file();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let outcome = run_fs_builtin_stream(
+            "head",
+            &["-n".into(), "5".into()],
+            Path::new("."),
+            &BTreeMap::new(),
+            Some(&mut reader),
+            &mut out,
+            &mut err,
+            &|| false,
+        );
+        // Drop the read end immediately after head finishes so the producer observes broken pipe.
+        drop(reader);
+        producer.join().unwrap();
+
+        assert!(matches!(
+            outcome,
+            StreamBuiltinOutcome::Handled { exit_code: 0, .. }
+        ));
+        assert!(err.is_empty());
+        assert_eq!(String::from_utf8_lossy(&out).lines().count(), 5);
+        assert!(
+            saw_broken_pipe.load(Ordering::Relaxed),
+            "expected producer to observe broken pipe before EOF"
+        );
+        // Total attempted stream is ~15 MiB; bounded pipe should stop producer well under 2 MiB.
+        assert!(
+            bytes_written.load(Ordering::Relaxed) < 2 * 1024 * 1024,
+            "producer wrote too much after head exited: {} bytes",
+            bytes_written.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn streaming_cat_to_wc_over_os_pipe_and_stop_callback() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (r1, mut w1) = axish_win32::os_pipe::pipe().unwrap();
+        let (r2, w2) = axish_win32::os_pipe::pipe().unwrap();
+
+        let line_count = 20_000usize;
+        let t_feed = std::thread::spawn(move || {
+            let block = "alpha beta gamma\n".repeat(100);
+            for _ in 0..(line_count / 100) {
+                w1.write_all(block.as_bytes()).unwrap();
+            }
+        });
+        let t_cat = std::thread::spawn(move || {
+            let mut r = r1.into_file();
+            let mut w = w2.into_file();
+            let mut err = Vec::new();
+            let outcome = run_fs_builtin_stream(
+                "cat",
+                &[],
+                Path::new("."),
+                &BTreeMap::new(),
+                Some(&mut r),
+                &mut w,
+                &mut err,
+                &|| false,
+            );
+            assert!(matches!(
+                outcome,
+                StreamBuiltinOutcome::Handled { exit_code: 0, .. }
+            ));
+            assert!(err.is_empty());
+        });
+
+        let mut r = r2.into_file();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let outcome = run_fs_builtin_stream(
+            "wc",
+            &["-l".into()],
+            Path::new("."),
+            &BTreeMap::new(),
+            Some(&mut r),
+            &mut out,
+            &mut err,
+            &|| false,
+        );
+        t_feed.join().unwrap();
+        t_cat.join().unwrap();
+        assert!(matches!(
+            outcome,
+            StreamBuiltinOutcome::Handled { exit_code: 0, .. }
+        ));
+        assert_eq!(String::from_utf8_lossy(&out).trim(), line_count.to_string());
+
+        // Verify stop callback interrupts streaming cat cleanly.
+        let stop_flag = AtomicBool::new(true);
+        let mut big = std::io::Cursor::new(vec![b'x'; 256 * 1024]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let _ = run_fs_builtin_stream(
+            "cat",
+            &[],
+            Path::new("."),
+            &BTreeMap::new(),
+            Some(&mut big),
+            &mut out,
+            &mut err,
+            &|| stop_flag.load(Ordering::Relaxed),
+        );
+        assert!(out.is_empty());
+
+        struct BrokenReader(bool);
+        impl Read for BrokenReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Err(io::Error::other("fixture read failure"));
+                }
+                self.0 = true;
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        for cmd in ["cat", "head", "tail", "wc"] {
+            let mut input = BrokenReader(false);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let result = run_fs_builtin_stream(
+                cmd,
+                &[],
+                Path::new("."),
+                &BTreeMap::new(),
+                Some(&mut input),
+                &mut out,
+                &mut err,
+                &|| false,
+            );
+            assert!(
+                matches!(result, StreamBuiltinOutcome::Handled { exit_code: 1, .. }),
+                "{cmd}"
+            );
+            assert!(
+                String::from_utf8_lossy(&err).contains("fixture read failure"),
+                "{cmd}"
+            );
+        }
+    }
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("axish-fstest-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
