@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -69,43 +69,6 @@ fn err_with_lock_hint(op: &str, path: &Path, err: &std::io::Error) -> String {
         }
     }
     format!("{op}: {}: {err}\n", path.display())
-}
-
-pub fn run_fs_builtin(
-    cmd: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    stdin: &[u8],
-) -> BuiltinOutcome {
-    match cmd {
-        "head" => return cmd_head(args, cwd, stdin),
-        "tail" => return cmd_tail(args, cwd, stdin),
-        "wc" => return cmd_wc(args, cwd, stdin),
-        _ => {}
-    }
-    let mut cursor = Cursor::new(stdin);
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let never_stop = || false;
-    match run_fs_builtin_stream(
-        cmd,
-        args,
-        cwd,
-        env,
-        Some(&mut cursor),
-        &mut out,
-        &mut err,
-        &never_stop,
-    ) {
-        StreamBuiltinOutcome::Handled { exit_code, route } => BuiltinOutcome::Handled {
-            exit_code,
-            stdout: out,
-            stderr: err,
-            route,
-        },
-        StreamBuiltinOutcome::Fallback => BuiltinOutcome::Fallback,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,154 +158,6 @@ fn cmd_which(args: &[String], cwd: &Path, env: &BTreeMap<String, String>) -> Bui
         }
     }
     handled(code, out, err)
-}
-
-const STREAM_BUF_SIZE: usize = 64 * 1024;
-
-enum BufferedInputSource<'a> {
-    Stdin(&'a [u8]),
-    File { file: fs::File, path: PathBuf },
-}
-
-struct OpenedInput<'a> {
-    name: String,
-    source: BufferedInputSource<'a>,
-}
-
-fn open_inputs<'a>(
-    files: &[String],
-    cwd: &Path,
-    stdin: &'a [u8],
-    cmd: &str,
-) -> (Vec<OpenedInput<'a>>, String) {
-    if files.is_empty() || (files.len() == 1 && files[0] == "-") {
-        return (
-            vec![OpenedInput {
-                name: "-".to_string(),
-                source: BufferedInputSource::Stdin(stdin),
-            }],
-            String::new(),
-        );
-    }
-    let mut items = Vec::new();
-    let mut errs = String::new();
-    for f in files {
-        if f == "-" {
-            items.push(OpenedInput {
-                name: "-".to_string(),
-                source: BufferedInputSource::Stdin(stdin),
-            });
-            continue;
-        }
-        let p = resolve_path(cwd, f);
-        match fs::File::open(&p) {
-            Ok(file) => items.push(OpenedInput {
-                name: f.clone(),
-                source: BufferedInputSource::File { file, path: p },
-            }),
-            Err(e) => errs.push_str(&err_with_lock_hint(cmd, &p, &e)),
-        }
-    }
-    (items, errs)
-}
-
-fn head_slice(bytes: &[u8], n: usize, out: &mut Vec<u8>) {
-    if n == 0 || bytes.is_empty() {
-        return;
-    }
-    let mut lines_left = n;
-    let mut take = bytes.len();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            lines_left -= 1;
-            if lines_left == 0 {
-                take = i + 1;
-                break;
-            }
-        }
-    }
-    out.extend_from_slice(&bytes[..take]);
-}
-
-fn head_reader<R: Read>(
-    reader: R,
-    n: usize,
-    out: &mut Vec<u8>,
-    buf_size: usize,
-) -> std::io::Result<()> {
-    if n == 0 {
-        return Ok(());
-    }
-    let mut reader = BufReader::with_capacity(buf_size, reader);
-    let mut lines_left = n;
-    while lines_left > 0 {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            break;
-        }
-        let mut take = chunk.len();
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'\n' {
-                lines_left -= 1;
-                if lines_left == 0 {
-                    take = i + 1;
-                    break;
-                }
-            }
-        }
-        out.extend_from_slice(&chunk[..take]);
-        reader.consume(take);
-    }
-    Ok(())
-}
-
-fn cmd_head(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
-    let Some((n, files)) = parse_count_flag(args, 10) else {
-        return BuiltinOutcome::Fallback;
-    };
-    let (items, mut errs) = open_inputs(&files, cwd, stdin, "head");
-    let multi = items.len() > 1;
-    let mut out = Vec::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        if multi {
-            if idx > 0 {
-                out.push(b'\n');
-            }
-            let _ = writeln!(out, "==> {} <==", item.name);
-        }
-        match item.source {
-            BufferedInputSource::Stdin(bytes) => head_slice(bytes, n, &mut out),
-            BufferedInputSource::File { file, path } => {
-                if let Err(e) = head_reader(file, n, &mut out, STREAM_BUF_SIZE) {
-                    errs.push_str(&err_with_lock_hint("head", &path, &e));
-                }
-            }
-        }
-    }
-    handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
-}
-
-fn tail_slice(bytes: &[u8], n: usize, out: &mut Vec<u8>) {
-    if n == 0 || bytes.is_empty() {
-        return;
-    }
-    let scan_end = if bytes.last() == Some(&b'\n') {
-        bytes.len() - 1
-    } else {
-        bytes.len()
-    };
-    let mut found = 0usize;
-    let mut start = 0usize;
-    for i in (0..scan_end).rev() {
-        if bytes[i] == b'\n' {
-            found += 1;
-            if found == n {
-                start = i + 1;
-                break;
-            }
-        }
-    }
-    out.extend_from_slice(&bytes[start..]);
 }
 
 fn tail_non_seekable<R: Read>(
@@ -439,32 +254,6 @@ fn tail_file(
         out.extend_from_slice(&buf[..read]);
     }
     Ok(())
-}
-
-fn cmd_tail(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
-    let Some((n, files)) = parse_count_flag(args, 10) else {
-        return BuiltinOutcome::Fallback;
-    };
-    let (items, mut errs) = open_inputs(&files, cwd, stdin, "tail");
-    let multi = items.len() > 1;
-    let mut out = Vec::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        if multi {
-            if idx > 0 {
-                out.push(b'\n');
-            }
-            let _ = writeln!(out, "==> {} <==", item.name);
-        }
-        match item.source {
-            BufferedInputSource::Stdin(bytes) => tail_slice(bytes, n, &mut out),
-            BufferedInputSource::File { mut file, path } => {
-                if let Err(e) = tail_file(&mut file, n, &mut out, STREAM_BUF_SIZE) {
-                    errs.push_str(&err_with_lock_hint("tail", &path, &e));
-                }
-            }
-        }
-    }
-    handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
 }
 
 #[derive(Default)]
@@ -580,137 +369,6 @@ impl WordCounter {
         }
         self.words
     }
-}
-
-fn wc_slice(bytes: &[u8], flags: WcFlags) -> (usize, usize, usize) {
-    let l = if flags.lines {
-        bytes.iter().filter(|&&b| b == b'\n').count()
-    } else {
-        0
-    };
-    let w = if flags.words {
-        let mut counter = WordCounter::default();
-        counter.feed(bytes);
-        counter.finish()
-    } else {
-        0
-    };
-    let c = if flags.bytes { bytes.len() } else { 0 };
-    (l, w, c)
-}
-
-fn wc_reader<R: Read>(
-    mut reader: R,
-    flags: WcFlags,
-    buf_size: usize,
-) -> std::io::Result<(usize, usize, usize)> {
-    let mut buf = vec![0u8; buf_size];
-    let mut lines = 0usize;
-    let mut bytes = 0usize;
-    let mut words = WordCounter::default();
-
-    loop {
-        let read = reader.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        let chunk = &buf[..read];
-        if flags.lines {
-            lines += chunk.iter().filter(|&&b| b == b'\n').count();
-        }
-        if flags.words {
-            words.feed(chunk);
-        }
-        if flags.bytes {
-            bytes += read;
-        }
-    }
-
-    let word_count = if flags.words { words.finish() } else { 0 };
-    Ok((lines, word_count, bytes))
-}
-
-fn wc_file(
-    file: &mut fs::File,
-    flags: WcFlags,
-    buf_size: usize,
-) -> std::io::Result<(usize, usize, usize)> {
-    if flags.bytes && !flags.lines && !flags.words {
-        let meta = file.metadata()?;
-        if meta.is_file() {
-            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-            return Ok((0, 0, len));
-        }
-    }
-    wc_reader(file, flags, buf_size)
-}
-
-fn cmd_wc(args: &[String], cwd: &Path, stdin: &[u8]) -> BuiltinOutcome {
-    let mut show_l = false;
-    let mut show_w = false;
-    let mut show_c = false;
-    let mut files = Vec::new();
-    for a in args {
-        if a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].bytes() {
-                match ch {
-                    b'l' => show_l = true,
-                    b'w' => show_w = true,
-                    b'c' => show_c = true,
-                    _ => return BuiltinOutcome::Fallback,
-                }
-            }
-        } else {
-            files.push(a.clone());
-        }
-    }
-    if !show_l && !show_w && !show_c {
-        show_l = true;
-        show_w = true;
-        show_c = true;
-    }
-
-    let (items, mut errs) = open_inputs(&files, cwd, stdin, "wc");
-
-    let flags = WcFlags {
-        lines: show_l,
-        words: show_w,
-        bytes: show_c,
-    };
-    let mut out = Vec::new();
-    let (mut tot_l, mut tot_w, mut tot_c) = (0usize, 0usize, 0usize);
-    let items_len = items.len();
-    for item in items {
-        let counts = match item.source {
-            BufferedInputSource::Stdin(bytes) => wc_slice(bytes, flags),
-            BufferedInputSource::File { mut file, path } => {
-                match wc_file(&mut file, flags, STREAM_BUF_SIZE) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        errs.push_str(&err_with_lock_hint("wc", &path, &e));
-                        continue;
-                    }
-                }
-            }
-        };
-        tot_l += counts.0;
-        tot_w += counts.1;
-        tot_c += counts.2;
-        format_wc_line(
-            &mut out,
-            flags,
-            counts,
-            if item.name == "-" && items_len == 1 {
-                None
-            } else {
-                Some(item.name.as_str())
-            },
-        );
-    }
-    if files.len() > 1 {
-        format_wc_line(&mut out, flags, (tot_l, tot_w, tot_c), Some("total"));
-    }
-    handled(if errs.is_empty() { 0 } else { 1 }, out, errs.into_bytes())
 }
 
 enum InputSource<'a> {
@@ -974,7 +632,7 @@ fn cmd_tail_stream(
         seen += 1;
         if let InputSource::File(file) = &mut src.source {
             let mut output = Vec::new();
-            if let Err(err) = tail_file(file, n, &mut output, STREAM_BUF_SIZE) {
+            if let Err(err) = tail_file(file, n, &mut output, STREAM_CHUNK_SIZE) {
                 src.error = Some(err.to_string());
                 return true;
             }
@@ -1660,16 +1318,18 @@ mod tests {
             .open(&path)
             .unwrap();
 
-        let BuiltinOutcome::Handled {
-            exit_code, stderr, ..
-        } = run_fs_builtin(
+        let mut out = Vec::new();
+        let mut stderr = Vec::new();
+        let StreamBuiltinOutcome::Handled { exit_code, .. } = run_fs_builtin_stream(
             "cat",
             &[path.to_string_lossy().into_owned()],
             &dir,
             &BTreeMap::new(),
-            &[],
-        )
-        else {
+            None,
+            &mut out,
+            &mut stderr,
+            &|| false,
+        ) else {
             panic!("expected cat builtin to handle path");
         };
 
@@ -1890,14 +1550,21 @@ mod tests {
 
     fn run_handled(cmd: &str, args: &[&str], cwd: &Path, stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
         let arg_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        match run_fs_builtin(cmd, &arg_vec, cwd, &BTreeMap::new(), stdin) {
-            BuiltinOutcome::Handled {
-                exit_code,
-                stdout,
-                stderr,
-                ..
-            } => (exit_code, stdout, stderr),
-            BuiltinOutcome::Fallback => panic!("expected {cmd} {args:?} to be handled"),
+        let mut cursor = std::io::Cursor::new(stdin);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        match run_fs_builtin_stream(
+            cmd,
+            &arg_vec,
+            cwd,
+            &BTreeMap::new(),
+            Some(&mut cursor),
+            &mut stdout,
+            &mut stderr,
+            &|| false,
+        ) {
+            StreamBuiltinOutcome::Handled { exit_code, .. } => (exit_code, stdout, stderr),
+            StreamBuiltinOutcome::Fallback => panic!("expected {cmd} {args:?} to be handled"),
         }
     }
 
@@ -2127,10 +1794,21 @@ mod tests {
             ("wc", vec!["-m", "a.txt"]),
         ] {
             let arg_vec: Vec<String> = args.into_iter().map(str::to_string).collect();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
             assert!(
                 matches!(
-                    run_fs_builtin(cmd, &arg_vec, cwd, &BTreeMap::new(), &[]),
-                    BuiltinOutcome::Fallback
+                    run_fs_builtin_stream(
+                        cmd,
+                        &arg_vec,
+                        cwd,
+                        &BTreeMap::new(),
+                        None,
+                        &mut out,
+                        &mut err,
+                        &|| false,
+                    ),
+                    StreamBuiltinOutcome::Fallback
                 ),
                 "expected fallback for {cmd}"
             );
@@ -2176,25 +1854,23 @@ mod tests {
         }
 
         // Also test U+00A0 and U+3000 and invalid UTF-8 directly crossing the 64 KiB boundary.
-        let mut boundary_data = vec![b'a'; STREAM_BUF_SIZE - 1];
+        let mut boundary_data = vec![b'a'; STREAM_CHUNK_SIZE - 1];
         boundary_data.extend_from_slice("\u{00A0}b".as_bytes());
-        boundary_data.resize(2 * STREAM_BUF_SIZE - 2, b'c');
+        boundary_data.resize(2 * STREAM_CHUNK_SIZE - 2, b'c');
         boundary_data.extend_from_slice("\u{3000}d".as_bytes());
-        boundary_data.resize(3 * STREAM_BUF_SIZE - 1, b' ');
+        boundary_data.resize(3 * STREAM_CHUNK_SIZE - 1, b' ');
         boundary_data.extend_from_slice(&[0xF0, 0x90, 0x80, b' ', b'e']);
 
         let expected = String::from_utf8_lossy(&boundary_data)
             .split_whitespace()
             .count();
-        let flags = WcFlags {
-            lines: true,
-            words: true,
-            bytes: true,
-        };
-        let (l, w, c) = wc_reader(boundary_data.as_slice(), flags, STREAM_BUF_SIZE).unwrap();
-        assert_eq!(l, 0);
-        assert_eq!(w, expected);
-        assert_eq!(c, boundary_data.len());
+        let (code, stdout, stderr) = run_handled("wc", &[], Path::new("."), &boundary_data);
+        assert_eq!(code, 0);
+        assert!(stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            format!("0 {expected} {}\n", boundary_data.len())
+        );
     }
 
     #[test]
@@ -2220,11 +1896,13 @@ mod tests {
                 let skip = lines.len().saturating_sub(n);
                 let expected: Vec<u8> = lines[skip..].iter().copied().flatten().copied().collect();
 
-                let mut slice_out = Vec::new();
-                tail_slice(data, n, &mut slice_out);
-                assert_eq!(slice_out, expected, "tail_slice n={n} data={data:?}");
+                let n_str = n.to_string();
+                let (code, stdin_out, stderr) = run_handled("tail", &["-n", &n_str], &dir, data);
+                assert_eq!(code, 0, "tail stdin n={n} data={data:?}");
+                assert!(stderr.is_empty(), "tail stdin stderr n={n} data={data:?}");
+                assert_eq!(stdin_out, expected, "tail stdin n={n} data={data:?}");
 
-                for chunk_size in [1, 2, 3, 7, 16, STREAM_BUF_SIZE] {
+                for chunk_size in [1, 2, 3, 7, 16, STREAM_CHUNK_SIZE] {
                     let mut file = fs::File::open(&path).unwrap();
                     let mut file_out = Vec::new();
                     tail_file(&mut file, n, &mut file_out, chunk_size).unwrap();
