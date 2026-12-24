@@ -674,10 +674,40 @@ fn exec_yield_ms_promotes_to_job_streams_output_and_reports_exit_code() {
     assert!(finished, "job did not finish with exit 4: {final_out}");
     assert!(final_out.contains("part1"), "{final_out}");
     assert!(final_out.contains("part2"), "{final_out}");
+    // The job header echoes the command, so count whole output lines only.
     assert_eq!(
-        final_out.matches("part1").count(),
+        final_out.lines().filter(|l| *l == "part1").count(),
         1,
         "duplicated line: {final_out}"
+    );
+}
+
+#[test]
+fn exec_yield_ms_runs_the_rest_of_the_command_line_after_promotion() {
+    let sb = Sandbox::new("yield-chain");
+    let mut mcp = sb.mcp();
+    let py = "import time; time.sleep(1.5)";
+    let (handed, is_err) = mcp.call(
+        "exec",
+        json!({
+            "command": format!("python -c \"{py}\" && echo after-handoff"),
+            "yield_ms": 500
+        }),
+    );
+    assert!(!is_err, "{handed}");
+    assert!(handed.contains("[AXI: job j1 · running"), "{handed}");
+
+    let mut final_out = String::new();
+    let finished = wait_until(Duration::from_secs(10), || {
+        let (out, err) = mcp.call("job", json!({"action": "output", "id": "j1"}));
+        assert!(!err, "{out}");
+        final_out = out;
+        final_out.contains("· exited 0 ·")
+    });
+    assert!(finished, "job did not finish: {final_out}");
+    assert!(
+        final_out.lines().any(|l| l == "after-handoff"),
+        "rest of the line was dropped: {final_out}"
     );
 }
 
