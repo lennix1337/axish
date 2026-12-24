@@ -233,6 +233,11 @@ fn bash_exe(root: &Path) -> PathBuf {
     root.join(r"usr\bin\bash.exe")
 }
 
+/// Path to Git for Windows `usr\bin\bash.exe` when installed.
+pub fn bash_path() -> Option<PathBuf> {
+    git_root().map(|root| bash_exe(&root))
+}
+
 /// One Git Bash process that runs a script.
 pub struct BashCall {
     pub program: String,

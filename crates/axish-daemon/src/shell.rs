@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 use crate::gitbash;
 use crate::heredoc;
 use axish_builtins::{command_name, msys_to_windows, text, try_run_builtin, BuiltinOutcome};
-use axish_core::config::{format_blocked_command_error, RuntimeConfig};
+use axish_core::config::{format_blocked_command_error, RuntimeConfig, ShellKind};
 use axish_pypool::{parse_python_fastpath, PythonPool};
 use axish_win32::lock::describe_file_locks;
-use axish_win32::runner::{resolve_program, run_command_with_cancel, CANCELLED_EXIT_CODE};
+use axish_win32::runner::{
+    build_verbatim_cmd_command_line, resolve_program, run_cmd_verbatim_with_cancel,
+    run_command_with_cancel, CANCELLED_EXIT_CODE,
+};
 use deno_task_shell::parser::{
     self, BooleanListOperator, Command, CommandInner, EnvVar, IoFile, PipeSequenceOperator,
     Pipeline, PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
@@ -35,6 +38,9 @@ pub type CancelFlag = Arc<AtomicBool>;
 
 /// Non-zero exit code returned when a command or working directory is blocked by safety config.
 pub const BLOCKED_EXIT_CODE: i32 = 126;
+
+/// Non-zero exit code returned when an explicitly requested shell binary is not installed.
+pub const SHELL_NOT_FOUND_EXIT_CODE: i32 = 127;
 
 struct ShellEnv {
     cwd: PathBuf,
@@ -180,6 +186,7 @@ fn parse_line(command: &str) -> Result<SequentialList, impl std::fmt::Display> {
     parser::parse(&gitbash::with_bash_quotes(command).unwrap_or(command.into()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn eval_posix_command(
     command: &str,
     cwd: &Path,
@@ -188,12 +195,57 @@ pub fn eval_posix_command(
     pypool: Option<&PythonPool>,
     cancel: Option<CancelFlag>,
     config: &RuntimeConfig,
+    shell: ShellKind,
 ) -> ShellExecOutput {
     if let Err(msg) = config.check_allowed_directory(cwd) {
         return blocked_shell_output(msg);
     }
     if let Some(matched) = config.find_blocked_in_command_line(command) {
         return blocked_shell_output(format_blocked_command_error(&matched));
+    }
+
+    match shell {
+        ShellKind::Auto => {}
+        ShellKind::Bash => {
+            let Some(root) = gitbash::git_root() else {
+                return shell_not_found_output("Git Bash (usr\\bin\\bash.exe) not found");
+            };
+            return run_git_bash(&root, command, cwd, &vars, timeout, cancel.as_deref());
+        }
+        ShellKind::Pwsh => {
+            let Some(exe) = resolve_program("pwsh", None, Some(&vars)) else {
+                return shell_not_found_output("pwsh not found on PATH");
+            };
+            return run_explicit_powershell(
+                &exe,
+                "pwsh",
+                command,
+                cwd,
+                &vars,
+                timeout,
+                cancel.as_deref(),
+            );
+        }
+        ShellKind::PowerShell => {
+            let Some(exe) = resolve_program("powershell", None, Some(&vars)) else {
+                return shell_not_found_output("powershell not found on PATH");
+            };
+            return run_explicit_powershell(
+                &exe,
+                "powershell",
+                command,
+                cwd,
+                &vars,
+                timeout,
+                cancel.as_deref(),
+            );
+        }
+        ShellKind::Cmd => {
+            let Some(exe) = resolve_program("cmd", None, Some(&vars)) else {
+                return shell_not_found_output("cmd.exe not found on PATH");
+            };
+            return run_cmd_explicit(&exe, command, cwd, &vars, timeout, cancel.as_deref());
+        }
     }
 
     // `cd` leaves the allowed directories unchecked inside bash, so a restricted daemon delegates
@@ -272,6 +324,96 @@ fn blocked_shell_output(stderr: String) -> ShellExecOutput {
         timed_out: false,
         cancelled: false,
         route: "blocked".to_string(),
+    }
+}
+
+fn shell_not_found_output(detail: &str) -> ShellExecOutput {
+    ShellExecOutput {
+        exit_code: SHELL_NOT_FOUND_EXIT_CODE,
+        stdout: Vec::new(),
+        stderr: format!("[AXI: shell_not_found] {detail}\n").into_bytes(),
+        timed_out: false,
+        cancelled: false,
+        route: "shell-not-found".to_string(),
+    }
+}
+
+/// Runs a whole line in an explicitly selected PowerShell (`pwsh` or `powershell`) binary.
+fn run_explicit_powershell(
+    exe: &Path,
+    route: &str,
+    command: &str,
+    cwd: &Path,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> ShellExecOutput {
+    let script = pwsh_script(command);
+    let args: Vec<String> = [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &script,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let program = exe.to_string_lossy();
+    match run_command_with_cancel(
+        &program,
+        &args,
+        Some(cwd),
+        Some(vars),
+        None,
+        timeout,
+        cancel,
+    ) {
+        Ok(res) => ShellExecOutput {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            timed_out: res.timed_out,
+            cancelled: res.cancelled,
+            route: route.to_string(),
+        },
+        Err(e) => ShellExecOutput {
+            exit_code: SHELL_NOT_FOUND_EXIT_CODE,
+            stdout: Vec::new(),
+            stderr: format!("[AXI: spawn_error] {program}: {e}\n").into_bytes(),
+            timed_out: false,
+            cancelled: false,
+            route: "spawn-error".to_string(),
+        },
+    }
+}
+
+/// Runs a whole line verbatim in `cmd.exe /D /S /C "<command>"`.
+fn run_cmd_explicit(
+    exe: &Path,
+    command: &str,
+    cwd: &Path,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> ShellExecOutput {
+    match run_cmd_verbatim_with_cancel(exe, command, Some(cwd), Some(vars), timeout, cancel) {
+        Ok(res) => ShellExecOutput {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            timed_out: res.timed_out,
+            cancelled: res.cancelled,
+            route: "cmd".to_string(),
+        },
+        Err(e) => ShellExecOutput {
+            exit_code: SHELL_NOT_FOUND_EXIT_CODE,
+            stdout: Vec::new(),
+            stderr: format!("[AXI: spawn_error] {}: {e}\n", exe.display()).into_bytes(),
+            timed_out: false,
+            cancelled: false,
+            route: "spawn-error".to_string(),
+        },
     }
 }
 
@@ -1221,6 +1363,9 @@ pub struct BackgroundPlan {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// When set, the job supervisor spawns `program` with this exact command line instead of
+    /// `CommandLineToArgvW` quoting (used for explicit `cmd.exe /D /S /C`).
+    pub raw_cmdline: Option<String>,
 }
 
 /// Returns the command without its trailing `&` when the whole line is one async item
@@ -1241,16 +1386,84 @@ pub fn strip_single_async(command: &str) -> Option<String> {
     Some(stripped.trim_end().to_string())
 }
 
-/// Plans a background launch. `cd dir && export K=V && K2=V2 program args` spawns `program`
-/// directly (so its output streams and its tree is killable); any other shape runs in Git Bash, or
-/// via pwsh when it is PowerShell.
+/// Plans a background launch. When `shell` is `ShellKind::Auto`, `cd dir && export K=V && K2=V2
+/// program args` spawns `program` directly (so its output streams and its tree is killable); any
+/// other shape runs in Git Bash, or via pwsh when it is PowerShell. Explicit shells (`bash`,
+/// `pwsh`, `powershell`, `cmd`) dispatch directly to the requested binary without fallback.
 pub fn plan_background(
     command: &str,
     cwd: &Path,
     vars: BTreeMap<String, String>,
-) -> BackgroundPlan {
+    shell: ShellKind,
+) -> Result<BackgroundPlan, String> {
+    match shell {
+        ShellKind::Auto => {}
+        ShellKind::Bash => {
+            let Some(root) = gitbash::git_root() else {
+                return Err(
+                    "[AXI: shell_not_found] Git Bash (usr\\bin\\bash.exe) not found\n".to_string(),
+                );
+            };
+            let call = gitbash::bash_call(&root, command, &vars);
+            if call.stdin.is_some() {
+                return Err(
+                    "[AXI: spawn_error] bash background script exceeds environment size limit\n"
+                        .to_string(),
+                );
+            }
+            return Ok(BackgroundPlan {
+                program: call.program,
+                args: call.args,
+                cwd: cwd.to_path_buf(),
+                env: call.env,
+                raw_cmdline: None,
+            });
+        }
+        ShellKind::Pwsh | ShellKind::PowerShell => {
+            let name = shell.as_str();
+            let Some(exe) = resolve_program(name, None, Some(&vars)) else {
+                return Err(format!("[AXI: shell_not_found] {name} not found on PATH\n"));
+            };
+            return Ok(BackgroundPlan {
+                program: exe.to_string_lossy().into_owned(),
+                args: [
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &pwsh_script(command),
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                cwd: cwd.to_path_buf(),
+                env: vars,
+                raw_cmdline: None,
+            });
+        }
+        ShellKind::Cmd => {
+            let Some(exe) = resolve_program("cmd", None, Some(&vars)) else {
+                return Err("[AXI: shell_not_found] cmd.exe not found on PATH\n".to_string());
+            };
+            let raw_cmdline = build_verbatim_cmd_command_line(&exe, command)
+                .map_err(|e| format!("[AXI: spawn_error] cmd: {e}\n"))?;
+            return Ok(BackgroundPlan {
+                program: exe.to_string_lossy().into_owned(),
+                args: vec![
+                    "/D".to_string(),
+                    "/S".to_string(),
+                    "/C".to_string(),
+                    command.to_string(),
+                ],
+                cwd: cwd.to_path_buf(),
+                env: vars,
+                raw_cmdline: Some(raw_cmdline),
+            });
+        }
+    }
+
     if let Some(plan) = plan_direct(command, cwd, vars.clone()) {
-        return plan;
+        return Ok(plan);
     }
     let powershell = match parse_line(command) {
         Ok(list) => invokes_unresolved_cmdlet(&list, cwd, &vars),
@@ -1259,19 +1472,20 @@ pub fn plan_background(
     if let Some(root) = (!powershell).then(gitbash::git_root).flatten() {
         let call = gitbash::bash_call(&root, command, &vars);
         if call.stdin.is_none() {
-            return BackgroundPlan {
+            return Ok(BackgroundPlan {
                 program: call.program,
                 args: call.args,
                 cwd: cwd.to_path_buf(),
                 env: call.env,
-            };
+                raw_cmdline: None,
+            });
         }
     }
     let program = ["pwsh", "powershell"]
         .into_iter()
         .find(|p| resolve_program(p, None, Some(&vars)).is_some())
         .unwrap_or("pwsh");
-    BackgroundPlan {
+    Ok(BackgroundPlan {
         program: program.to_string(),
         args: [
             "-NoLogo",
@@ -1285,7 +1499,8 @@ pub fn plan_background(
         .collect(),
         cwd: cwd.to_path_buf(),
         env: vars,
-    }
+        raw_cmdline: None,
+    })
 }
 
 fn plan_direct(
@@ -1367,6 +1582,7 @@ fn plan_direct(
         args: args.to_vec(),
         cwd: ctx.cwd,
         env,
+        raw_cmdline: None,
     })
 }
 
@@ -1412,6 +1628,7 @@ mod tests {
             None,
             None,
             &cfg,
+            ShellKind::Auto,
         )
     }
 
@@ -1671,6 +1888,7 @@ mod tests {
             None,
             None,
             &RuntimeConfig::default(),
+            ShellKind::Auto,
         );
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(
@@ -1679,5 +1897,163 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn explicit_cmd_executes_batch_chains_and_percent_vars_verbatim() {
+        let dir = std::env::temp_dir().join(format!("axish-cmd-verbatim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("setup env.bat"),
+            "@echo off\r\nset GREETING=hello world\r\n",
+        )
+        .unwrap();
+
+        let vars: BTreeMap<String, String> = std::env::vars().collect();
+        let cfg = RuntimeConfig::default();
+
+        let out1 = eval_posix_command(
+            "set VAR=1 && echo %VAR%",
+            &dir,
+            vars.clone(),
+            Duration::from_secs(15),
+            None,
+            None,
+            &cfg,
+            ShellKind::Cmd,
+        );
+        assert_eq!(
+            out1.exit_code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        assert_eq!(out1.route, "cmd");
+        assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "1");
+
+        let out2 = eval_posix_command(
+            r#"call "setup env.bat" && echo "%GREETING%""#,
+            &dir,
+            vars,
+            Duration::from_secs(15),
+            None,
+            None,
+            &cfg,
+            ShellKind::Cmd,
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            out2.exit_code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        assert_eq!(out2.route, "cmd");
+        assert_eq!(
+            String::from_utf8_lossy(&out2.stdout).trim(),
+            "\"hello world\""
+        );
+    }
+
+    #[test]
+    fn explicit_shell_enforces_guardrails_and_fails_fast_when_missing() {
+        let tmp = std::env::temp_dir();
+        let mut cfg = RuntimeConfig::default();
+
+        // Blocked command is rejected before any explicit shell dispatch
+        for shell in [
+            ShellKind::Bash,
+            ShellKind::Pwsh,
+            ShellKind::PowerShell,
+            ShellKind::Cmd,
+        ] {
+            let out = eval_posix_command(
+                "diskpart /s script.txt",
+                &tmp,
+                BTreeMap::new(),
+                Duration::from_secs(5),
+                None,
+                None,
+                &cfg,
+                shell,
+            );
+            assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
+            assert_eq!(out.route, "blocked", "shell={shell:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_command]"),
+                "shell={shell:?}"
+            );
+        }
+
+        // Disallowed cwd is rejected before any explicit shell dispatch
+        cfg.allowed_directories = vec![tmp
+            .join("nonexistent-allowed-dir-only")
+            .to_string_lossy()
+            .into_owned()];
+        for shell in [
+            ShellKind::Bash,
+            ShellKind::Pwsh,
+            ShellKind::PowerShell,
+            ShellKind::Cmd,
+        ] {
+            let out = eval_posix_command(
+                "echo ok",
+                &tmp,
+                BTreeMap::new(),
+                Duration::from_secs(5),
+                None,
+                None,
+                &cfg,
+                shell,
+            );
+            assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
+            assert_eq!(out.route, "blocked", "shell={shell:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_directory]"),
+                "shell={shell:?}"
+            );
+        }
+
+        // Missing binary on PATH fails fast with [AXI: shell_not_found] and never falls back
+        let clean_cfg = RuntimeConfig::default();
+        let empty_path: BTreeMap<String, String> = [("PATH".to_string(), String::new())].into();
+        for shell in [ShellKind::Pwsh, ShellKind::PowerShell, ShellKind::Cmd] {
+            let out = eval_posix_command(
+                "echo hi",
+                &tmp,
+                empty_path.clone(),
+                Duration::from_secs(5),
+                None,
+                None,
+                &clean_cfg,
+                shell,
+            );
+            assert_eq!(out.exit_code, SHELL_NOT_FOUND_EXIT_CODE, "shell={shell:?}");
+            assert_eq!(out.route, "shell-not-found", "shell={shell:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("[AXI: shell_not_found]"),
+                "shell={shell:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            let bg_err = plan_background("echo hi", &tmp, empty_path.clone(), shell).unwrap_err();
+            assert!(
+                bg_err.contains("[AXI: shell_not_found]"),
+                "shell={shell:?}: {bg_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_background_supports_explicit_cmd_verbatim() {
+        let tmp = std::env::temp_dir();
+        let vars: BTreeMap<String, String> = std::env::vars().collect();
+        let plan = plan_background("set X=1 && echo %X%", &tmp, vars, ShellKind::Cmd).unwrap();
+        let raw = plan
+            .raw_cmdline
+            .as_deref()
+            .expect("cmd background plan sets raw_cmdline");
+        assert!(raw.contains(r#"/D /S /C "set X=1 && echo %X%""#), "{raw}");
     }
 }
