@@ -591,6 +591,7 @@ pub fn run_rg_stream(
     let quit = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>, u64)>(64);
     let mut matched_any = false;
+    let mut results = Vec::new();
 
     std::thread::scope(|s| {
         let quit_walk = quit.clone();
@@ -633,41 +634,19 @@ pub fn run_rg_stream(
             });
         });
 
-        let mut seen = BTreeSet::new();
         loop {
             if stop() {
                 quit.store(true, Ordering::Relaxed);
                 break;
             }
             match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok((path, buf, count)) => {
+                Ok(result) => {
                     matched_any = true;
                     if opts.quiet {
                         quit.store(true, Ordering::Relaxed);
                         break;
                     }
-                    let rel = display_path(&path, cwd, opts.explicit_dot);
-                    let ok = if opts.files_with_matches {
-                        if seen.insert(rel.clone()) {
-                            write_all_checked(stdout, rel.to_string_lossy().as_bytes())
-                                && write_all_checked(stdout, b"\n")
-                        } else {
-                            true
-                        }
-                    } else if opts.count {
-                        let line = if show_path {
-                            format!("{}:{count}\n", rel.to_string_lossy())
-                        } else {
-                            format!("{count}\n")
-                        };
-                        write_all_checked(stdout, line.as_bytes())
-                    } else {
-                        write_all_checked(stdout, &buf)
-                    };
-                    if !ok {
-                        quit.store(true, Ordering::Relaxed);
-                        break;
-                    }
+                    results.push(result);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -675,6 +654,35 @@ pub fn run_rg_stream(
         }
         drop(rx);
     });
+
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut seen = BTreeSet::new();
+    for (path, buf, count) in results {
+        if stop() {
+            break;
+        }
+        let rel = display_path(&path, cwd, opts.explicit_dot);
+        let ok = if opts.files_with_matches {
+            if seen.insert(rel.clone()) {
+                write_all_checked(stdout, rel.to_string_lossy().as_bytes())
+                    && write_all_checked(stdout, b"\n")
+            } else {
+                true
+            }
+        } else if opts.count {
+            let line = if show_path {
+                format!("{}:{count}\n", rel.to_string_lossy())
+            } else {
+                format!("{count}\n")
+            };
+            write_all_checked(stdout, line.as_bytes())
+        } else {
+            write_all_checked(stdout, &buf)
+        };
+        if !ok {
+            break;
+        }
+    }
 
     if !matched_any {
         let _ = stderr.write_all(errors.as_bytes());
@@ -712,6 +720,7 @@ fn run_files_only_stream(
     let quit = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel::<PathBuf>(256);
     let mut found_any = false;
+    let mut files = Vec::new();
 
     std::thread::scope(|s| {
         let quit_walk = quit.clone();
@@ -743,13 +752,7 @@ fn run_files_only_stream(
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(f) => {
                     found_any = true;
-                    let rel = display_path(&f, cwd, explicit_dot);
-                    if !write_all_checked(stdout, rel.to_string_lossy().as_bytes())
-                        || !write_all_checked(stdout, b"\n")
-                    {
-                        quit.store(true, Ordering::Relaxed);
-                        break;
-                    }
+                    files.push(f);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -758,6 +761,18 @@ fn run_files_only_stream(
         drop(rx);
     });
 
+    files.sort();
+    for f in files {
+        if stop() {
+            break;
+        }
+        let rel = display_path(&f, cwd, explicit_dot);
+        if !write_all_checked(stdout, rel.to_string_lossy().as_bytes())
+            || !write_all_checked(stdout, b"\n")
+        {
+            break;
+        }
+    }
     if !errors.is_empty() {
         let _ = stderr.write_all(errors.as_bytes());
     }

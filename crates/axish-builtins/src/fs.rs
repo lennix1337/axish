@@ -1304,6 +1304,7 @@ fn cmd_fd_stream(
 
     let quit = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel::<PathBuf>(256);
+    let mut items = Vec::new();
     std::thread::scope(|s| {
         let quit_walk = quit.clone();
         s.spawn(move || {
@@ -1360,21 +1361,25 @@ fn cmd_fd_stream(
                 break;
             }
             match rx.recv_timeout(std::time::Duration::from_millis(25)) {
-                Ok(p) => {
-                    let rel = p.strip_prefix(cwd).unwrap_or(&p);
-                    if !write_all_checked(stdout, rel.to_string_lossy().as_bytes())
-                        || !write_all_checked(stdout, b"\n")
-                    {
-                        quit.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
+                Ok(p) => items.push(p),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         drop(rx);
     });
+    items.sort();
+    for p in items {
+        if stop() {
+            break;
+        }
+        let rel = p.strip_prefix(cwd).unwrap_or(&p);
+        if !write_all_checked(stdout, rel.to_string_lossy().as_bytes())
+            || !write_all_checked(stdout, b"\n")
+        {
+            break;
+        }
+    }
     stream_handled(0)
 }
 

@@ -30,6 +30,14 @@ pub fn supports(cmd: &str, args: &[String]) -> bool {
     }
 }
 
+/// Whether a supported grep invocation consumes stdin rather than named files.
+pub fn grep_reads_stdin(cmd: &str, args: &[String]) -> bool {
+    matches!(cmd, "grep" | "egrep" | "fgrep")
+        && GrepOpts::parse(cmd, args).is_some_and(|opts| {
+            (opts.files.is_empty() && !opts.recursive) || opts.files.iter().any(|f| f == "-")
+        })
+}
+
 /// Runs the command. `stop` is asked before each file and ends a long search early; the caller
 /// then reports the timeout or the cancellation.
 pub fn run(

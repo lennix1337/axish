@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,6 @@ use axish_builtins::{
 };
 use axish_core::config::{format_blocked_command_error, RuntimeConfig, ShellKind};
 use axish_pypool::{parse_python_fastpath, PythonPool};
-use axish_win32::job::JobGuard;
 use axish_win32::lock::describe_file_locks;
 use axish_win32::os_pipe;
 use axish_win32::runner::{
@@ -75,10 +74,6 @@ struct ShellEnv {
     last_exit: i32,
     /// Per-stage exit codes of the last executed pipeline in left-to-right order (for `pipefail`).
     last_pipestatus: Vec<i32>,
-    /// Shared JobGuard coordinating all external processes in a multi-stage pipeline.
-    shared_job: Option<Arc<JobGuard>>,
-    /// True when executing as a stage inside a concurrent multi-stage pipeline.
-    in_pipeline: bool,
 }
 
 impl ShellEnv {
@@ -115,8 +110,6 @@ impl ShellEnv {
             captured: false,
             last_exit: 0,
             last_pipestatus: Vec::new(),
-            shared_job: None,
-            in_pipeline: false,
         }
     }
 
@@ -125,7 +118,7 @@ impl ShellEnv {
     }
 
     /// Creates an isolated subshell environment for a concurrent pipeline stage.
-    fn fork_subshell(&self, shared_job: Arc<JobGuard>, captured: bool) -> Self {
+    fn fork_subshell(&self, captured: bool) -> Self {
         Self {
             cwd: self.cwd.clone(),
             vars: self.vars.clone(),
@@ -145,8 +138,6 @@ impl ShellEnv {
             captured,
             last_exit: self.last_exit,
             last_pipestatus: Vec::new(),
-            shared_job: Some(shared_job),
-            in_pipeline: true,
         }
     }
 
@@ -692,10 +683,6 @@ impl<'a> CommandInput<'a> {
         !matches!(self, Self::None)
     }
 
-    fn is_file(&self) -> bool {
-        matches!(self, Self::File(_))
-    }
-
     fn try_clone(&self) -> Self {
         match self {
             Self::None => Self::None,
@@ -774,10 +761,6 @@ impl Write for CommandOutput<'_> {
 }
 
 impl CommandOutput<'_> {
-    fn is_file(&self) -> bool {
-        matches!(self, Self::File(_) | Self::Redirect { .. })
-    }
-
     fn write_all_ignore_broken_pipe(&mut self, data: &[u8]) {
         let _ = self.write_all(data);
     }
@@ -921,20 +904,6 @@ fn eval_pipeline_io(
         return code;
     }
 
-    let pipeline_job = match ctx.shared_job.clone() {
-        Some(existing) => existing,
-        None => match JobGuard::new() {
-            Ok(j) => Arc::new(j),
-            Err(e) => {
-                stderr.write_all_ignore_broken_pipe(
-                    format!("axish: failed to create pipeline job: {e}\n").as_bytes(),
-                );
-                ctx.last_exit = 1;
-                return 1;
-            }
-        },
-    };
-
     let num_stages = stages.len();
     let mut inter_pipes = Vec::with_capacity(num_stages - 1);
     for _ in 0..(num_stages - 1) {
@@ -1061,7 +1030,7 @@ fn eval_pipeline_io(
         };
 
         let captured = ctx.captured || !is_last || writes_to_file(cmd);
-        let sub = ctx.fork_subshell(pipeline_job.clone(), captured);
+        let sub = ctx.fork_subshell(captured);
         stage_specs.push((cmd, sub, cur_in, stage_out, stage_err));
         cur_in = next_in.unwrap_or(CommandInput::None);
     }
@@ -1070,28 +1039,7 @@ fn eval_pipeline_io(
     // stderr drainer observes EOF as soon as all stages finish.
     drop(shared_err_file);
 
-    let (outcomes, collected_out, collected_err, timeout_state) = thread::scope(|s| {
-        let (done_tx, done_rx) = mpsc::channel();
-        let deadline = ctx.deadline;
-        let cancel = ctx.cancel.clone();
-        let watchdog_job = pipeline_job.clone();
-        let watchdog = s.spawn(move || loop {
-            if cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::SeqCst))
-            {
-                let _ = watchdog_job.terminate_tree(CANCELLED_EXIT_CODE as u32);
-                return (false, true);
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                let _ = watchdog_job.terminate_tree(124);
-                return (true, false);
-            };
-            match done_rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return (false, false),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        });
+    let (outcomes, collected_out, collected_err) = thread::scope(|s| {
         let feeder_handle = stdin_feeder.map(|(mut w, slice)| {
             s.spawn(move || {
                 let _ = w.write_all(slice);
@@ -1151,25 +1099,13 @@ fn eval_pipeline_io(
             }
         }
 
-        // Only terminate the pipeline job when this pipeline owns it (not nested inside another
-        // pipeline) so any lingering grandchildren are cleaned up before draining completes.
-        if ctx.shared_job.is_none() {
-            let _ = pipeline_job.terminate_tree(1);
-        }
-
         if let Some(h) = feeder_handle {
             let _ = h.join();
         }
         let out_buf = out_handle.and_then(|h| h.join().ok());
         let err_buf = err_handle.and_then(|h| h.join().ok());
-        let _ = done_tx.send(());
-        let timeout_state = watchdog.join().unwrap_or((false, false));
-        (outcomes, out_buf, err_buf, timeout_state)
+        (outcomes, out_buf, err_buf)
     });
-
-    ctx.timed_out |= timeout_state.0;
-    ctx.cancelled |= timeout_state.1;
-    drop(pipeline_job);
 
     if let Some(buf) = collected_out {
         stdout.write_all_ignore_broken_pipe(&buf);
@@ -1255,6 +1191,10 @@ fn eval_command_io<'o, 'e>(
     stdout: &mut CommandOutput<'o>,
     stderr: &mut CommandOutput<'e>,
 ) -> i32 {
+    let stderr_start = match stderr {
+        CommandOutput::Buffer(buf) => buf.len(),
+        CommandOutput::File(_) | CommandOutput::Redirect { .. } => 0,
+    };
     if let Some(ref redir) = cmd.redirect {
         if let RedirectOp::Input(RedirectOpInput::Redirect) = redir.op {
             if let IoFile::Word(ref w) = redir.io_file {
@@ -1390,9 +1330,7 @@ fn eval_command_io<'o, 'e>(
         let sub_err = std::mem::take(&mut ctx.substitution_stderr);
         match stderr {
             CommandOutput::Buffer(buf) => {
-                let mut all = sub_err;
-                all.extend_from_slice(buf);
-                **buf = all;
+                buf.splice(stderr_start..stderr_start, sub_err);
             }
             CommandOutput::File(_) | CommandOutput::Redirect { .. } => {
                 stderr.write_all_ignore_broken_pipe(&sub_err);
@@ -1637,35 +1575,52 @@ fn run_words_io(
             } else {
                 cmd
             };
-            // Inside a streaming pipeline or with file-handle stdio, run external python.exe
-            // directly on the OS pipe/file handles so data streams without buffering.
-            let can_use_pool =
-                !ctx.in_pipeline && !stdin.is_file() && !stdout.is_file() && !stderr.is_file();
-            if can_use_pool {
-                if let Some(pool) = ctx.pypool.clone() {
-                    if let Some(job_spec) = parse_python_fastpath(python, args, stdin.is_some()) {
-                        let Some(budget) = ctx.budget() else {
-                            return ctx.stop_code();
-                        };
-                        let stdin_slice = match &stdin {
-                            CommandInput::Bytes(b) => Some(*b),
-                            _ => None,
-                        };
-                        if let Some(res) = pool.try_execute(
-                            &job_spec,
-                            &ctx.cwd,
-                            env,
-                            stdin_slice,
-                            budget,
-                            ctx.cancel_flag(),
-                        ) {
-                            ctx.routes.push("python-warm".to_string());
-                            ctx.timed_out |= res.timed_out;
-                            ctx.cancelled |= res.cancelled;
-                            stdout.write_all_ignore_broken_pipe(&res.stdout);
-                            stderr.write_all_ignore_broken_pipe(&res.stderr);
-                            return res.exit_code;
+            if let Some(pool) = ctx.pypool.clone() {
+                if let Some(job_spec) = parse_python_fastpath(python, args, stdin.is_some()) {
+                    let mut buffered = Vec::new();
+                    let was_file = matches!(&stdin, CommandInput::File(_));
+                    if let CommandInput::File(file) = &mut stdin {
+                        if let Err(err) = file.read_to_end(&mut buffered) {
+                            stderr.write_all_ignore_broken_pipe(
+                                format!("axish: python stdin: {err}\n").as_bytes(),
+                            );
+                            return 1;
                         }
+                    }
+                    let Some(budget) = ctx.budget() else {
+                        return ctx.stop_code();
+                    };
+                    let stdin_slice = match &stdin {
+                        CommandInput::Bytes(b) => Some(*b),
+                        CommandInput::File(_) => Some(buffered.as_slice()),
+                        CommandInput::None => None,
+                    };
+                    if let Some(res) = pool.try_execute(
+                        &job_spec,
+                        &ctx.cwd,
+                        env,
+                        stdin_slice,
+                        budget,
+                        ctx.cancel_flag(),
+                    ) {
+                        ctx.routes.push("python-warm".to_string());
+                        ctx.timed_out |= res.timed_out;
+                        ctx.cancelled |= res.cancelled;
+                        stdout.write_all_ignore_broken_pipe(&res.stdout);
+                        stderr.write_all_ignore_broken_pipe(&res.stderr);
+                        return res.exit_code;
+                    }
+                    if was_file {
+                        ctx.fallback_used = true;
+                        return run_external_with_job_io(
+                            python,
+                            args,
+                            env,
+                            CommandInput::Bytes(&buffered),
+                            stdout,
+                            stderr,
+                            ctx,
+                        );
                     }
                 }
             }
@@ -1673,6 +1628,11 @@ fn run_words_io(
             run_external_with_job_io(python, args, env, stdin, stdout, stderr, ctx)
         }
         _ if is_text_tool(cmd) => {
+            // GNU grep decides binary handling from buffered input, including bytes after a
+            // matching line. Delegate before reading so the real tool receives every byte.
+            if stdin.is_some() && text::grep_reads_stdin(cmd, args) {
+                return run_external_with_job_io(cmd, args, env, stdin, stdout, stderr, ctx);
+            }
             let stop = ctx.stop_fn();
             let outcome = {
                 let mut reader = stdin.as_reader();
@@ -1824,7 +1784,7 @@ fn run_external_with_job_io(
         in_stdio,
         out_stdio,
         err_stdio,
-        ctx.shared_job.clone(),
+        None,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -1836,7 +1796,6 @@ fn run_external_with_job_io(
         }
     };
 
-    let owns_job = ctx.shared_job.is_none();
     let cancel_flag = ctx.cancel_flag();
     let (exit_code, timed_out, cancelled) = thread::scope(|s| {
         let in_handle = in_feeder.map(|(mut w, slice)| {
@@ -1864,9 +1823,7 @@ fn run_external_with_job_io(
             };
 
         drop(child.process);
-        if owns_job {
-            drop(child.job);
-        }
+        drop(child.job);
 
         if let Some(h) = in_handle {
             let _ = h.join();
@@ -2962,7 +2919,136 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_timeout_and_cancellation_terminate_shared_process_tree() {
+    fn substitution_stderr_keeps_prior_command_order() {
+        let dir = std::env::temp_dir();
+        let mut ctx = ShellEnv::new(&dir, std::env::vars().collect(), Duration::from_secs(5));
+        let list =
+            parse_line("ls nope1; echo $(ls nope2)").unwrap_or_else(|err| panic!("parse: {err}"));
+        let (code, _, stderr) = eval_list(&list, &mut ctx, None);
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, 0);
+        assert!(
+            stderr.find("nope1").unwrap() < stderr.find("nope2").unwrap(),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn file_search_output_is_sorted() {
+        let dir = std::env::temp_dir().join(format!("axish-search-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["zeta.txt", "alpha.txt", "middle.txt"] {
+            fs::write(dir.join(name), b"needle\n").unwrap();
+        }
+        for command in [
+            "fd -t f .",
+            "rg needle .",
+            "rg -l needle .",
+            "rg -c needle .",
+            "rg --files .",
+        ] {
+            let out = run(command, &dir);
+            assert_eq!(
+                out.exit_code,
+                0,
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            let alpha = text.find("alpha.txt").unwrap();
+            let middle = text.find("middle.txt").unwrap();
+            let zeta = text.find("zeta.txt").unwrap();
+            assert!(alpha < middle && middle < zeta, "{command}: {text}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binary_grep_stdin_matches_git() {
+        let dir = std::env::temp_dir().join(format!("axish-binary-grep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), b"match\nzero\0tail\n").unwrap();
+        for command in ["cat data | grep match", "cat data | grep -v nomatch"] {
+            let out = run(command, &dir);
+            assert_eq!(out.exit_code, 0, "{command}");
+            assert_eq!(
+                out.stdout, b"Binary file (standard input) matches\n",
+                "{command}"
+            );
+            assert!(out.stderr.is_empty(), "{command}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pipeline_preserves_neighbor_and_unblocks_builtins() {
+        let dir = std::env::temp_dir();
+        let started = Instant::now();
+        let out = run(
+            r#"timeout 0.2 python -c 'import time; time.sleep(3)' | python -c 'import time; time.sleep(.5); print("neighbor")'"#,
+            &dir,
+        );
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "neighbor");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let started = Instant::now();
+        let out = run(
+            "timeout 0.2 python -c 'import time; time.sleep(3)' | cat",
+            &dir,
+        );
+        assert_eq!(out.exit_code, 0);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let dir = dir.join(format!("axish-blocked-writer-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("large.dat"), vec![b'x'; 1_000_000]).unwrap();
+        let started = Instant::now();
+        let out = run("cat large.dat | python -c 'pass'", &dir);
+        assert_eq!(out.exit_code, 0);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pipeline_pool_fallback_keeps_stdin() {
+        let dir = std::env::temp_dir();
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).unwrap();
+        let out = eval_posix_command(
+            r#"echo alpha | python -c 'import sys; print(sys.stdin.read().strip())'"#,
+            &dir,
+            std::env::vars().collect(),
+            Duration::from_secs(5),
+            Some(&pool),
+            None,
+            &RuntimeConfig::default(),
+            ShellKind::Auto,
+        );
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "alpha");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.total_warm_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pool.total_warm_count() > 0, "worker did not warm");
+        let out = eval_posix_command(
+            r#"echo alpha | python -c 'import sys; print(sys.stdin.read().strip())'"#,
+            &dir,
+            std::env::vars().collect(),
+            Duration::from_secs(5),
+            Some(&pool),
+            None,
+            &RuntimeConfig::default(),
+            ShellKind::Auto,
+        );
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "alpha");
+        // The summary collapses the builtin and python-warm routes into pipeline-inproc.
+        assert_eq!(out.route, "pipeline-inproc");
+    }
+
+    #[test]
+    fn pipeline_timeout_and_cancellation_terminate_process_trees() {
         let dir = std::env::temp_dir();
 
         // Timeout on a multi-stage pipeline returns 124 even though downstream `cat` sees EOF.
@@ -2982,7 +3068,7 @@ mod tests {
         // The parent exits while its grandchild keeps the pipeline's stdout open.
         let started = Instant::now();
         let out = eval_posix_command(
-            r#"python -c 'import subprocess,sys; subprocess.Popen([sys.executable, "-c", "import os,time; print(os.getpid(),flush=True); time.sleep(30)"], stdout=sys.stdout, stderr=sys.stderr)' | cat"#,
+            r#"python -c 'import subprocess,sys; p=subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout, stderr=sys.stderr); print(p.pid,flush=True)' | cat"#,
             &dir,
             std::env::vars().collect(),
             Duration::from_secs(2),
@@ -2991,14 +3077,9 @@ mod tests {
             &RuntimeConfig::default(),
             ShellKind::Auto,
         );
-        assert_eq!(
-            out.exit_code,
-            124,
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.timed_out);
-        assert!(started.elapsed() < Duration::from_secs(6));
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!out.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(2));
         let pid: u32 = String::from_utf8_lossy(&out.stdout)
             .trim()
             .parse()
