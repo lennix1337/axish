@@ -4,6 +4,7 @@ pub mod rg;
 pub mod text;
 
 use std::collections::BTreeMap;
+use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,52 @@ pub enum BuiltinOutcome {
     Fallback,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamBuiltinOutcome {
+    Handled { exit_code: i32, route: &'static str },
+    Fallback,
+}
+
+/// Returns `true` when an I/O error indicates the downstream pipe reader has closed.
+pub fn is_broken_pipe(err: &io::Error) -> bool {
+    axish_win32::os_pipe::is_broken_pipe(err)
+}
+
+/// Writes `buf` to `w`, returning `Ok(false)` on a broken pipe (clean early stop) and
+/// `Ok(true)` otherwise.
+pub(crate) fn write_all_checked(w: &mut dyn Write, buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    match w.write_all(buf) {
+        Ok(()) => true,
+        Err(e) if is_broken_pipe(&e) => false,
+        Err(_) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_run_builtin_stream(
+    cmd: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
+    let name = command_name(cmd);
+    match name.as_str() {
+        "rg" => rg::run_rg_stream(args, cwd, stdin, stdout, stderr, stop),
+        "cat" | "head" | "tail" | "wc" | "ls" | "dir" | "fd" | "pwd" | "which" | "where"
+        | "stat" | "mkdir" | "rm" | "cp" | "mv" | "touch" | "echo" | "true" | "false" | "env" => {
+            fs::run_fs_builtin_stream(&name, args, cwd, env, stdin, stdout, stderr, stop)
+        }
+        _ => StreamBuiltinOutcome::Fallback,
+    }
+}
+
 pub fn try_run_builtin(
     cmd: &str,
     args: &[String],
@@ -24,14 +71,27 @@ pub fn try_run_builtin(
     env: &BTreeMap<String, String>,
     stdin: Option<&[u8]>,
 ) -> BuiltinOutcome {
-    let name = command_name(cmd);
-    match name.as_str() {
-        "rg" => rg::run_rg(args, cwd, stdin),
-        "cat" | "head" | "tail" | "wc" | "ls" | "dir" | "fd" | "pwd" | "which" | "where"
-        | "stat" | "mkdir" | "rm" | "cp" | "mv" | "touch" | "echo" | "true" | "false" | "env" => {
-            fs::run_fs_builtin(&name, args, cwd, env, stdin.unwrap_or_default())
-        }
-        _ => BuiltinOutcome::Fallback,
+    let mut cursor = stdin.map(Cursor::new);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let never_stop = || false;
+    match try_run_builtin_stream(
+        cmd,
+        args,
+        cwd,
+        env,
+        cursor.as_mut().map(|c| c as &mut dyn Read),
+        &mut out,
+        &mut err,
+        &never_stop,
+    ) {
+        StreamBuiltinOutcome::Handled { exit_code, route } => BuiltinOutcome::Handled {
+            exit_code,
+            stdout: out,
+            stderr: err,
+            route,
+        },
+        StreamBuiltinOutcome::Fallback => BuiltinOutcome::Fallback,
     }
 }
 

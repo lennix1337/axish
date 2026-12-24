@@ -3,9 +3,23 @@ use std::os::windows::ffi::OsStrExt;
 
 pub mod job;
 pub mod lock;
+pub mod os_pipe;
 pub mod pipe;
 pub mod runner;
 pub mod time;
+
+pub fn close_file(file: std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+
+    let handle = file.into_raw_handle();
+    // SAFETY: into_raw_handle transfers ownership of this valid file handle.
+    if unsafe { CloseHandle(handle) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
 
 pub(crate) fn to_wide_null(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
