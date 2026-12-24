@@ -4,12 +4,14 @@
 //! the real tool. Both checks matter: `supports` decides from the arguments alone, before the line
 //! starts, and `run` can still decline when a file has content that the real tool treats specially.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::Matcher;
@@ -19,6 +21,8 @@ use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use crate::{msys_to_windows, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
 
 const ROUTE: &str = "text-inproc";
+const GREP_BATCH_SIZE: usize = 8;
+const GREP_WINDOW_BATCHES: usize = 16;
 
 /// True when `run` handles this command, judging by its name and arguments only.
 pub fn supports(cmd: &str, args: &[String]) -> bool {
@@ -97,6 +101,7 @@ fn full_path(cwd: &Path, raw: &str) -> PathBuf {
 /// Largest file that is read into memory. The real tool streams a larger one.
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
+#[cfg(test)]
 fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
     if fs::metadata(path)?.len() > MAX_FILE_BYTES {
         return Err(io::Error::other("file too large to read into memory"));
@@ -916,14 +921,27 @@ fn run_grep_stream(
     stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<i32> {
-    let mut err_buf = String::new();
-    let mut targets = Vec::new();
-    let mut failed = false;
-    let mut searched_dir = false;
+    run_grep_stream_inner(opts, cwd, stdin, stdout, stderr, stop, None)
+}
 
+fn run_grep_stream_inner(
+    opts: &GrepOpts,
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+    visited: Option<&AtomicUsize>,
+) -> Option<i32> {
     if opts.files.is_empty() && !opts.recursive {
         return Some(run_grep_stdin_stream(opts, stdin, stdout, stop));
     }
+
+    let mut err_buf = String::new();
+    let mut initial_items = VecDeque::new();
+    let mut failed = false;
+    let mut searched_dir = false;
+
     let operands = if opts.files.is_empty() {
         vec![String::new()]
     } else {
@@ -944,15 +962,18 @@ fn run_grep_stream(
                     return None;
                 }
                 searched_dir = true;
-                walk(opts, &path, operand, &mut targets, stop)?;
+                initial_items.push_back(WalkItem::Dir {
+                    path,
+                    shown: operand.clone(),
+                });
             }
             Ok(_) => {
                 let name = path.file_name()?.to_owned();
                 if selects_file(opts, Path::new(&name)) {
-                    targets.push(GrepFile {
+                    initial_items.push_back(WalkItem::File(GrepFile {
                         shown: operand.clone(),
                         path,
-                    });
+                    }));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -964,33 +985,250 @@ fn run_grep_stream(
             Err(_) => return None,
         }
     }
+
     let show_name = opts
         .with_name
         .unwrap_or(searched_dir || opts.files.len() > 1);
-    let results = search_files(opts, &targets, show_name, stop)?;
-
-    if !err_buf.is_empty() {
-        let _ = stderr.write_all(err_buf.as_bytes());
-    }
     let context = opts.before > 0 || opts.after > 0;
-    let mut wrote_any = false;
-    let mut selected = false;
-    for result in results {
-        selected |= result.selected > 0;
-        if result.stdout.is_empty() {
-            continue;
+    let workers = thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8);
+    let single_file = !searched_dir && initial_items.len() <= 1;
+
+    let mut state = GrepEmitState {
+        err_buf: &mut err_buf,
+        err_flushed: false,
+        failed: &mut failed,
+        wrote_any: false,
+        selected: false,
+    };
+
+    if workers == 1 || single_file {
+        let walker = LazyGrepWalk::new(opts, initial_items);
+        for item in walker {
+            if stop() {
+                break;
+            }
+            let outcome = match item {
+                Ok(file) => {
+                    if let Some(c) = visited {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    search_one_grep_file(opts, file, show_name)
+                }
+                Err(we) => GrepFileOutcome::WalkError(we),
+            };
+            match handle_grep_outcome(
+                opts, show_name, context, outcome, &mut state, stdout, stderr, stop,
+            ) {
+                EmitAction::Continue => {}
+                EmitAction::Stop => break,
+                EmitAction::Fallback => return None,
+            }
         }
-        if stop() {
-            break;
+    } else {
+        let quit = AtomicBool::new(false);
+        let (permit_tx, permit_rx) = mpsc::sync_channel::<()>(GREP_WINDOW_BATCHES);
+        for _ in 0..GREP_WINDOW_BATCHES {
+            let _ = permit_tx.send(());
         }
-        if context && wrote_any && !write_all_checked(stdout, b"--\n") {
-            break;
+        let queue = (
+            Mutex::new((
+                VecDeque::<(usize, Vec<Result<GrepFile, WalkError>>)>::with_capacity(
+                    GREP_WINDOW_BATCHES,
+                ),
+                false,
+            )),
+            Condvar::new(),
+        );
+        let (result_tx, result_rx) = mpsc::channel::<(usize, Vec<GrepFileOutcome>)>();
+        let mut should_fallback = false;
+
+        thread::scope(|s| {
+            let quit_ref = &quit;
+            let queue_ref = &queue;
+
+            s.spawn(move || {
+                let mut seq = 0usize;
+                let mut batch = Vec::with_capacity(GREP_BATCH_SIZE);
+                let walker = LazyGrepWalk::new(opts, initial_items);
+                for item in walker {
+                    if quit_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if batch.is_empty()
+                        && (permit_rx.recv().is_err() || quit_ref.load(Ordering::Relaxed))
+                    {
+                        break;
+                    }
+                    if item.is_ok() {
+                        if let Some(c) = visited {
+                            c.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    batch.push(item);
+                    if batch.len() >= GREP_BATCH_SIZE {
+                        let send_batch =
+                            std::mem::replace(&mut batch, Vec::with_capacity(GREP_BATCH_SIZE));
+                        if let Ok(mut guard) = queue_ref.0.lock() {
+                            guard.0.push_back((seq, send_batch));
+                            queue_ref.1.notify_one();
+                        } else {
+                            break;
+                        }
+                        seq += 1;
+                    }
+                }
+                if !batch.is_empty() && !quit_ref.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = queue_ref.0.lock() {
+                        guard.0.push_back((seq, batch));
+                        queue_ref.1.notify_one();
+                    }
+                }
+                if let Ok(mut guard) = queue_ref.0.lock() {
+                    guard.1 = true;
+                    queue_ref.1.notify_all();
+                }
+            });
+
+            for _ in 0..workers {
+                let res_tx = result_tx.clone();
+                s.spawn(move || loop {
+                    if quit_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let task = {
+                        let Ok(mut guard) = queue_ref.0.lock() else {
+                            break;
+                        };
+                        loop {
+                            if quit_ref.load(Ordering::Relaxed) {
+                                break None;
+                            }
+                            if let Some(item) = guard.0.pop_front() {
+                                break Some(item);
+                            }
+                            if guard.1 {
+                                break None;
+                            }
+                            guard = match queue_ref.1.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => break None,
+                            };
+                        }
+                    };
+                    let Some((seq, items)) = task else {
+                        break;
+                    };
+                    let mut outcomes = Vec::new();
+                    for item in items {
+                        if quit_ref.load(Ordering::Relaxed) || stop() {
+                            outcomes.push(GrepFileOutcome::Stopped);
+                            break;
+                        }
+                        let outcome = match item {
+                            Ok(file) => search_one_grep_file(opts, file, show_name),
+                            Err(we) => GrepFileOutcome::WalkError(we),
+                        };
+                        if opts.output == Output::Quiet && outcome.has_match() {
+                            quit_ref.store(true, Ordering::Relaxed);
+                            outcomes.push(outcome);
+                            break;
+                        }
+                        if matches!(
+                            &outcome,
+                            GrepFileOutcome::Result(res)
+                                if res.selected == 0 && res.stdout.is_empty()
+                        ) {
+                            continue;
+                        }
+                        outcomes.push(outcome);
+                    }
+                    if res_tx.send((seq, outcomes)).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(result_tx);
+
+            let mut pending: BTreeMap<usize, Vec<GrepFileOutcome>> = BTreeMap::new();
+            let mut next_seq = 0usize;
+            let mut halted = false;
+
+            loop {
+                if stop() {
+                    quit_ref.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let first = match result_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(msg) => msg,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let mut batch_msg = Some(first);
+                while let Some((seq, outcomes)) =
+                    batch_msg.take().or_else(|| result_rx.try_recv().ok())
+                {
+                    if opts.output == Output::Quiet
+                        && outcomes.iter().any(GrepFileOutcome::has_match)
+                    {
+                        state.selected = true;
+                        quit_ref.store(true, Ordering::Relaxed);
+                        halted = true;
+                        break;
+                    }
+                    pending.insert(seq, outcomes);
+                    while let Some(batch_outcomes) = pending.remove(&next_seq) {
+                        next_seq += 1;
+                        for item in batch_outcomes {
+                            match handle_grep_outcome(
+                                opts, show_name, context, item, &mut state, stdout, stderr, stop,
+                            ) {
+                                EmitAction::Continue => {}
+                                EmitAction::Stop => {
+                                    quit_ref.store(true, Ordering::Relaxed);
+                                    halted = true;
+                                    break;
+                                }
+                                EmitAction::Fallback => {
+                                    should_fallback = true;
+                                    quit_ref.store(true, Ordering::Relaxed);
+                                    halted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if halted {
+                            break;
+                        }
+                        let _ = permit_tx.send(());
+                    }
+                    if halted {
+                        break;
+                    }
+                }
+                if halted {
+                    break;
+                }
+            }
+
+            if let Ok(mut guard) = queue_ref.0.lock() {
+                guard.1 = true;
+                queue_ref.1.notify_all();
+            }
+            drop(permit_tx);
+            drop(result_rx);
+        });
+
+        if should_fallback {
+            return None;
         }
-        if !write_all_checked(stdout, &result.stdout) {
-            break;
-        }
-        wrote_any = true;
     }
+
+    if !state.err_flushed && !state.err_buf.is_empty() {
+        let _ = stderr.write_all(state.err_buf.as_bytes());
+    }
+    let selected = state.selected;
     let code = if failed && !(opts.output == Output::Quiet && selected) {
         2
     } else if selected {
@@ -1006,97 +1244,474 @@ fn selects_file(opts: &GrepOpts, name: &Path) -> bool {
         && !opts.exclude.iter().any(|g| g.is_match(name))
 }
 
-/// Lists the files below `dir` in directory order, as `grep -r` does. It does not follow links.
-fn walk(
+enum WalkItem {
+    File(GrepFile),
+    Dir { path: PathBuf, shown: String },
+}
+
+struct WalkError {
+    shown: String,
+    err: Option<io::Error>,
+}
+
+/// Lazy directory-order iterator yielding files below target directories in `fs::read_dir` DFS order.
+struct LazyGrepWalk<'a> {
+    opts: &'a GrepOpts,
+    stack: Vec<VecDeque<WalkItem>>,
+}
+
+impl<'a> LazyGrepWalk<'a> {
+    fn new(opts: &'a GrepOpts, initial: VecDeque<WalkItem>) -> Self {
+        let mut stack = Vec::new();
+        if !initial.is_empty() {
+            stack.push(initial);
+        }
+        Self { opts, stack }
+    }
+}
+
+impl Iterator for LazyGrepWalk<'_> {
+    type Item = Result<GrepFile, WalkError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(top) = self.stack.last_mut() {
+            if let Some(item) = top.pop_front() {
+                match item {
+                    WalkItem::File(file) => return Some(Ok(file)),
+                    WalkItem::Dir { path, shown } => match read_dir_frame(self.opts, &path, &shown)
+                    {
+                        Ok(frame) => {
+                            if !frame.is_empty() {
+                                self.stack.push(frame);
+                            }
+                        }
+                        Err(err) => return Some(Err(err)),
+                    },
+                }
+            } else {
+                self.stack.pop();
+            }
+        }
+        None
+    }
+}
+
+fn read_dir_frame(
     opts: &GrepOpts,
     dir: &Path,
     shown: &str,
-    out: &mut Vec<GrepFile>,
-    stop: &(dyn Fn() -> bool + Sync),
-) -> Option<()> {
-    if stop() {
-        return Some(());
-    }
+) -> Result<VecDeque<WalkItem>, WalkError> {
     let mut pending = VecDeque::new();
-    for entry in fs::read_dir(dir).ok()? {
-        let entry = entry.ok()?;
+    let rd = fs::read_dir(dir).map_err(|err| WalkError {
+        shown: shown.to_string(),
+        err: Some(err),
+    })?;
+    for entry in rd {
+        let entry = entry.map_err(|err| WalkError {
+            shown: shown.to_string(),
+            err: Some(err),
+        })?;
         let name = entry.file_name();
-        let kind = entry.file_type().ok()?;
-        let text = name.to_str()?;
-        let shown = if shown.is_empty() {
+        let kind = entry.file_type().map_err(|err| WalkError {
+            shown: shown.to_string(),
+            err: Some(err),
+        })?;
+        let Some(text) = name.to_str() else {
+            return Err(WalkError {
+                shown: shown.to_string(),
+                err: None,
+            });
+        };
+        let child_shown = if shown.is_empty() {
             text.to_string()
         } else {
             format!("{}/{text}", shown.trim_end_matches('/'))
         };
         if kind.is_dir() {
             if !opts.exclude_dir.iter().any(|g| g.is_match(&name)) {
-                pending.push_back((entry.path(), shown, true));
+                pending.push_back(WalkItem::Dir {
+                    path: entry.path(),
+                    shown: child_shown,
+                });
             }
         } else if kind.is_file() && selects_file(opts, Path::new(&name)) {
-            pending.push_back((entry.path(), shown, false));
+            pending.push_back(WalkItem::File(GrepFile {
+                shown: child_shown,
+                path: entry.path(),
+            }));
         }
     }
-    for (path, shown, is_dir) in pending {
-        if is_dir {
-            walk(opts, &path, &shown, out, stop)?;
-        } else {
-            out.push(GrepFile { shown, path });
-        }
-    }
-    Some(())
+    Ok(pending)
 }
 
-/// Searches the files on a few threads and returns the results in file order.
+enum GrepFileOutcome {
+    Result(FileResult),
+    BinaryMatch { shown: String },
+    TooLarge { path: PathBuf, shown: String },
+    IoError { shown: String, err: io::Error },
+    WalkError(WalkError),
+    Stopped,
+}
+
+impl GrepFileOutcome {
+    fn has_match(&self) -> bool {
+        match self {
+            Self::Result(res) => res.selected > 0,
+            Self::BinaryMatch { .. } => true,
+            Self::TooLarge { .. } | Self::IoError { .. } | Self::WalkError(_) | Self::Stopped => {
+                false
+            }
+        }
+    }
+}
+
+struct GrepEmitState<'a> {
+    err_buf: &'a mut String,
+    err_flushed: bool,
+    failed: &'a mut bool,
+    wrote_any: bool,
+    selected: bool,
+}
+
+impl GrepEmitState<'_> {
+    fn flush_err(&mut self, stderr: &mut dyn Write) {
+        if !self.err_flushed && !self.err_buf.is_empty() {
+            let _ = stderr.write_all(self.err_buf.as_bytes());
+            self.err_flushed = true;
+        }
+    }
+}
+
+enum EmitAction {
+    Continue,
+    Stop,
+    Fallback,
+}
+
+fn search_one_grep_file(opts: &GrepOpts, file: GrepFile, show_name: bool) -> GrepFileOutcome {
+    match fs::metadata(&file.path) {
+        Ok(meta) if meta.len() > MAX_FILE_BYTES => {
+            return GrepFileOutcome::TooLarge {
+                path: file.path,
+                shown: file.shown,
+            };
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return GrepFileOutcome::IoError {
+                shown: file.shown,
+                err,
+            };
+        }
+    }
+    let bytes = match fs::read(&file.path) {
+        Ok(b) => b,
+        Err(err) => {
+            return GrepFileOutcome::IoError {
+                shown: file.shown,
+                err,
+            };
+        }
+    };
+    let text = without_cr(bytes);
+    match search(opts, &text, &file.shown, show_name) {
+        Some(res) => GrepFileOutcome::Result(res),
+        None => {
+            if text.contains(&0) {
+                GrepFileOutcome::BinaryMatch { shown: file.shown }
+            } else {
+                GrepFileOutcome::IoError {
+                    shown: file.shown,
+                    err: io::Error::other("search failed"),
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_grep_outcome(
+    opts: &GrepOpts,
+    show_name: bool,
+    context: bool,
+    outcome: GrepFileOutcome,
+    state: &mut GrepEmitState<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> EmitAction {
+    match outcome {
+        GrepFileOutcome::Stopped => EmitAction::Stop,
+        GrepFileOutcome::Result(result) => {
+            if result.selected > 0 {
+                state.selected = true;
+                if opts.output == Output::Quiet {
+                    return EmitAction::Stop;
+                }
+            }
+            if result.stdout.is_empty() {
+                return EmitAction::Continue;
+            }
+            if stop() {
+                return EmitAction::Stop;
+            }
+            state.flush_err(stderr);
+            if context && state.wrote_any && !write_all_checked(stdout, b"--\n") {
+                return EmitAction::Stop;
+            }
+            if !write_all_checked(stdout, &result.stdout) {
+                return EmitAction::Stop;
+            }
+            state.wrote_any = true;
+            EmitAction::Continue
+        }
+        GrepFileOutcome::BinaryMatch { shown } => {
+            if opts.output == Output::Quiet {
+                state.selected = true;
+                return EmitAction::Stop;
+            }
+            if !state.wrote_any {
+                return EmitAction::Fallback;
+            }
+            if stop() {
+                return EmitAction::Stop;
+            }
+            state.selected = true;
+            state.flush_err(stderr);
+            let notice = format!("Binary file {shown} matches\n");
+            if !write_all_checked(stdout, notice.as_bytes()) {
+                return EmitAction::Stop;
+            }
+            EmitAction::Continue
+        }
+        GrepFileOutcome::TooLarge { path, shown } => {
+            if !state.wrote_any {
+                return EmitAction::Fallback;
+            }
+            state.flush_err(stderr);
+            let (file_selected, broken_pipe, io_err) = stream_large_grep_file(
+                opts,
+                &path,
+                &shown,
+                show_name,
+                context,
+                &mut state.wrote_any,
+                stdout,
+                stop,
+            );
+            state.selected |= file_selected;
+            if let Some(err) = io_err {
+                *state.failed = true;
+                if !opts.silent {
+                    let _ = stderr.write_all(format!("grep: {shown}: {err}\n").as_bytes());
+                }
+            }
+            if broken_pipe || (opts.output == Output::Quiet && state.selected) {
+                EmitAction::Stop
+            } else {
+                EmitAction::Continue
+            }
+        }
+        GrepFileOutcome::IoError { shown, err } => {
+            if !state.wrote_any {
+                return EmitAction::Fallback;
+            }
+            *state.failed = true;
+            state.flush_err(stderr);
+            if !opts.silent {
+                let _ = stderr.write_all(format!("grep: {shown}: {err}\n").as_bytes());
+            }
+            EmitAction::Continue
+        }
+        GrepFileOutcome::WalkError(we) => {
+            if !state.wrote_any {
+                return EmitAction::Fallback;
+            }
+            *state.failed = true;
+            state.flush_err(stderr);
+            if !opts.silent {
+                if let Some(err) = we.err {
+                    let _ = stderr.write_all(format!("grep: {}: {err}\n", we.shown).as_bytes());
+                }
+            }
+            EmitAction::Continue
+        }
+    }
+}
+
+/// Streams a >32 MiB file line-by-line after stdout has already been emitted so we never
+/// fall back to external `grep` and duplicate output.
+#[allow(clippy::too_many_arguments)]
+fn stream_large_grep_file(
+    opts: &GrepOpts,
+    path: &Path,
+    shown: &str,
+    show_name: bool,
+    context: bool,
+    wrote_any: &mut bool,
+    stdout: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> (bool, bool, Option<io::Error>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return (false, false, Some(e)),
+    };
+    let label = show_name.then_some(shown);
+    let stop_after_first = matches!(opts.output, Output::Files | Output::Quiet);
+    let max = if stop_after_first { Some(1) } else { opts.max };
+
+    let mut br = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut line_no = 0u64;
+    let mut selected = 0u64;
+    let mut before_buf: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+    let mut after_remaining = 0usize;
+    let mut last_printed_line: Option<u64> = None;
+    let mut wrote_in_file = false;
+    let mut broken_pipe = false;
+
+    loop {
+        if stop() {
+            break;
+        }
+        line.clear();
+        match br.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return (selected > 0, broken_pipe, Some(e)),
+        }
+        strip_line_cr(&mut line);
+        line_no += 1;
+        let body = line.strip_suffix(b"\n").unwrap_or(&line);
+        let raw_match = opts.matcher.is_match(body).unwrap_or(false);
+        let is_selected = if opts.invert { !raw_match } else { raw_match };
+
+        if is_selected {
+            selected += 1;
+            if matches!(opts.output, Output::Lines | Output::OnlyMatching) && line.contains(&0) {
+                let notice = format!("Binary file {shown} matches\n");
+                if !write_all_checked(stdout, notice.as_bytes()) {
+                    broken_pipe = true;
+                }
+                break;
+            }
+            match opts.output {
+                Output::Lines => {
+                    let first_ctx_line = before_buf.front().map_or(line_no, |(n, _)| *n);
+                    let need_sep = if !wrote_in_file {
+                        context && *wrote_any
+                    } else {
+                        context && last_printed_line.is_some_and(|prev| first_ctx_line > prev + 1)
+                    };
+                    if need_sep && !write_all_checked(stdout, b"--\n") {
+                        broken_pipe = true;
+                        break;
+                    }
+                    while let Some((ctx_no, ctx_line)) = before_buf.pop_front() {
+                        if !emit_grep_line(opts, label, ctx_no, '-', &ctx_line, stdout) {
+                            return (true, true, None);
+                        }
+                        *wrote_any = true;
+                    }
+                    if !emit_grep_line(opts, label, line_no, ':', &line, stdout) {
+                        broken_pipe = true;
+                        break;
+                    }
+                    wrote_in_file = true;
+                    *wrote_any = true;
+                    last_printed_line = Some(line_no);
+                    after_remaining = opts.after;
+                }
+                Output::OnlyMatching => {
+                    let mut spans = Vec::new();
+                    let _ = opts.matcher.find_iter(body, |m| {
+                        if m.end() > m.start() {
+                            spans.push((m.start(), m.end()));
+                        }
+                        true
+                    });
+                    for (start, end) in spans {
+                        if !emit_grep_line(opts, label, line_no, ':', &body[start..end], stdout) {
+                            return (true, true, None);
+                        }
+                        wrote_in_file = true;
+                        *wrote_any = true;
+                    }
+                }
+                Output::Count | Output::Files | Output::Quiet => {}
+            }
+            if max.is_some_and(|m| selected >= m) {
+                break;
+            }
+        } else if matches!(opts.output, Output::Lines) {
+            if after_remaining > 0 {
+                if !emit_grep_line(opts, label, line_no, '-', &line, stdout) {
+                    broken_pipe = true;
+                    break;
+                }
+                wrote_in_file = true;
+                *wrote_any = true;
+                last_printed_line = Some(line_no);
+                after_remaining -= 1;
+            } else if opts.before > 0 {
+                if before_buf.len() == opts.before {
+                    before_buf.pop_front();
+                }
+                before_buf.push_back((line_no, line.clone()));
+            }
+        }
+    }
+
+    if !broken_pipe {
+        match opts.output {
+            Output::Count => {
+                let out = if show_name {
+                    format!("{shown}:{selected}\n")
+                } else {
+                    format!("{selected}\n")
+                };
+                if !write_all_checked(stdout, out.as_bytes()) {
+                    broken_pipe = true;
+                } else {
+                    *wrote_any = true;
+                }
+            }
+            Output::Files if selected > 0 => {
+                let out = format!("{shown}\n");
+                if !write_all_checked(stdout, out.as_bytes()) {
+                    broken_pipe = true;
+                } else {
+                    *wrote_any = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (selected > 0, broken_pipe, None)
+}
+
+/// Test-only helper kept for `a_stopped_search_reads_no_file`.
+#[cfg(test)]
 fn search_files(
     opts: &GrepOpts,
     files: &[GrepFile],
     show_name: bool,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<FileResult>> {
-    let one = |file: &GrepFile| {
-        if stop() {
-            return Some(FileResult {
-                stdout: Vec::new(),
-                selected: 0,
-            });
-        }
-        let text = without_cr(read_bytes(&file.path).ok()?);
-        search(opts, &text, &file.shown, show_name)
-    };
-    let workers = thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8)
-        .min(files.len() / 8 + 1);
-    if workers == 1 {
-        return files.iter().map(one).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<FileResult>> = Vec::new();
-    results.resize_with(files.len(), || None);
-    let batches = thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut batch = Vec::new();
-                    loop {
-                        let at = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(file) = files.get(at) else {
-                            return Some(batch);
-                        };
-                        batch.push((at, one(file)?));
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok().flatten())
-            .collect::<Option<Vec<_>>>()
-    })?;
-    for (at, result) in batches.into_iter().flatten() {
-        results[at] = Some(result);
-    }
-    results.into_iter().collect()
+    files
+        .iter()
+        .map(|file| {
+            if stop() {
+                return Some(FileResult {
+                    stdout: Vec::new(),
+                    selected: 0,
+                });
+            }
+            let text = without_cr(read_bytes(&file.path).ok()?);
+            search(opts, &text, &file.shown, show_name)
+        })
+        .collect()
 }
 
 /// `None` when the file has a selected line and a NUL byte: the real grep then prints
@@ -1371,5 +1986,118 @@ mod tests {
         assert!(err.is_empty());
         // Grep must stop well before consuming the entire input buffer.
         assert!((cursor.position() as usize) < input.len());
+    }
+
+    fn make_many_grep_files(tag: &str, dirs: usize, files_per_dir: usize) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("axish-grep-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for d in 0..dirs {
+            let sub = root.join(format!("d{d:03}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..files_per_dir {
+                fs::write(
+                    sub.join(format!("f{f:03}.txt")),
+                    format!("needle in d{d:03}/f{f:03}\n"),
+                )
+                .unwrap();
+            }
+        }
+        root
+    }
+
+    #[test]
+    fn streaming_grep_recursive_stops_early_on_broken_pipe() {
+        let dir = make_many_grep_files("rec-bp", 40, 50); // 2,000 files
+        let (out_r, out_w) = axish_win32::os_pipe::pipe().unwrap();
+        drop(out_r);
+
+        let opts = GrepOpts::parse("grep", &words(&["-r", "needle", "."])).unwrap();
+        let visited = AtomicUsize::new(0);
+        let mut writer = out_w.into_file();
+        let mut err = Vec::new();
+        let code = run_grep_stream_inner(
+            &opts,
+            &dir,
+            None,
+            &mut writer,
+            &mut err,
+            &|| false,
+            Some(&visited),
+        );
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(code, Some(0));
+        assert!(err.is_empty());
+        let seen = visited.load(Ordering::Relaxed);
+        assert!(
+            seen > 0 && seen < 256,
+            "expected grep -r to stop early on broken pipe, visited {seen} / 2000 files"
+        );
+    }
+
+    #[test]
+    fn grep_recursive_quiet_stops_after_first_match() {
+        let dir = make_many_grep_files("rec-quiet", 40, 50); // 2,000 files
+        let opts = GrepOpts::parse("grep", &words(&["-rq", "needle", "."])).unwrap();
+        let visited = AtomicUsize::new(0);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_grep_stream_inner(
+            &opts,
+            &dir,
+            None,
+            &mut out,
+            &mut err,
+            &|| false,
+            Some(&visited),
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(code, Some(0));
+        assert!(out.is_empty());
+        assert!(err.is_empty());
+        let seen = visited.load(Ordering::Relaxed);
+        assert!(
+            seen > 0 && seen < 256,
+            "expected grep -rq to stop after first match, visited {seen} / 2000 files"
+        );
+    }
+
+    #[test]
+    fn grep_recursive_binary_after_text_match_does_not_fallback_or_duplicate() {
+        let dir = std::env::temp_dir().join(format!("axish-grep-bin-after-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("first")).unwrap();
+        fs::create_dir_all(dir.join("second")).unwrap();
+        fs::write(dir.join("first/a.txt"), "needle text line\n").unwrap();
+        fs::write(dir.join("second/b.bin"), b"needle\0binary\n").unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let outcome = run_stream(
+            "grep",
+            &words(&["-r", "needle", "first", "second"]),
+            &dir,
+            None,
+            &mut out,
+            &mut err,
+            &|| false,
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            outcome,
+            StreamBuiltinOutcome::Handled {
+                exit_code: 0,
+                route: ROUTE,
+            }
+        );
+        assert!(err.is_empty());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "first/a.txt:needle text line\nBinary file second/b.bin matches\n"
+        );
     }
 }
