@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +20,6 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
     InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess,
@@ -32,6 +31,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::job::JobGuard;
+use crate::os_pipe::{self, PipeReader, PipeWriter};
 
 /// Spawns a detached background process with `bInheritHandles = FALSE` so it never holds the
 /// caller's stdout/stderr pipes open, attempting `CREATE_BREAKAWAY_FROM_JOB` when permitted.
@@ -214,6 +214,21 @@ pub struct SpawnedProcess {
     pub stdin: Option<File>,
     pub stdout: File,
     pub stderr: Option<File>,
+}
+
+/// Caller-supplied standard I/O handle configuration for [`spawn_with_stdio_in_job`].
+pub enum ChildStdio {
+    /// Connect the child stream to Windows `NUL`.
+    Null,
+    /// Pass an owned OS file or pipe handle directly to the child process.
+    /// The parent's copy of this handle is closed immediately after `CreateProcessW`.
+    Handle(File),
+}
+
+/// Handle to a child process spawned with custom stdio handles inside a `JobGuard`.
+pub struct SpawnedChild {
+    pub process: ProcessHandle,
+    pub job: Arc<JobGuard>,
 }
 
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
@@ -705,21 +720,7 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-unsafe fn create_inheritable_pipe() -> io::Result<(HANDLE, HANDLE)> {
-    let mut read_h: HANDLE = ptr::null_mut();
-    let mut write_h: HANDLE = ptr::null_mut();
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
-        bInheritHandle: 1,
-    };
-    if CreatePipe(&mut read_h, &mut write_h, &sa, 0) == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((read_h, write_h))
-}
-
-unsafe fn open_inheritable_nul(write_access: bool) -> io::Result<HANDLE> {
+unsafe fn open_inheritable_nul(write_access: bool) -> io::Result<File> {
     let nul = to_wide_null(OsStr::new("NUL"));
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -743,20 +744,31 @@ unsafe fn open_inheritable_nul(write_access: bool) -> io::Result<HANDLE> {
     if h == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    Ok(h)
+    Ok(File::from_raw_handle(h as _))
 }
 
-/// Spawns a child process suspended with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing
-/// cross-thread pipe handle leaks), assigns it to a fresh `JobGuard`, and resumes execution.
-pub fn spawn_piped_in_job(
+/// Spawns a child process suspended with caller-supplied stdio handles and
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing cross-thread handle leaks),
+/// assigns it to `job` (or a fresh `JobGuard` when `None`), and resumes execution.
+///
+/// The parent's copies of the supplied stdio handles are closed immediately after
+/// `CreateProcessW` returns so downstream readers observe EOF and upstream writers
+/// observe broken pipe without leaking handles in the parent.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_with_stdio_in_job(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
     env: Option<&BTreeMap<String, String>>,
-    pipe_stdin: bool,
-    pipe_stderr: bool,
-) -> io::Result<SpawnedProcess> {
-    let job = Arc::new(JobGuard::new()?);
+    stdin: ChildStdio,
+    stdout: ChildStdio,
+    stderr: ChildStdio,
+    job: Option<Arc<JobGuard>>,
+) -> io::Result<SpawnedChild> {
+    let job = match job {
+        Some(existing) => existing,
+        None => Arc::new(JobGuard::new()?),
+    };
     let resolved = resolve_program(program, cwd, env);
     let target_path = resolved.clone().unwrap_or_else(|| PathBuf::from(program));
 
@@ -783,105 +795,59 @@ pub fn spawn_piped_in_job(
     let wide_cwd = cwd.map(|d| to_wide_null(d.as_os_str()));
 
     unsafe {
-        let (out_read, out_write) = create_inheritable_pipe()?;
-        let (err_read_opt, err_write) = if pipe_stderr {
-            match create_inheritable_pipe() {
-                Ok((r, w)) => (Some(r), w),
-                Err(e) => {
-                    CloseHandle(out_read);
-                    CloseHandle(out_write);
-                    return Err(e);
-                }
-            }
-        } else {
-            match open_inheritable_nul(true) {
-                Ok(h) => (None, h),
-                Err(e) => {
-                    CloseHandle(out_read);
-                    CloseHandle(out_write);
-                    return Err(e);
-                }
-            }
+        let in_file = match stdin {
+            ChildStdio::Handle(f) => f,
+            ChildStdio::Null => open_inheritable_nul(false)?,
         };
-        let (in_read, in_write_opt) = if pipe_stdin {
-            match create_inheritable_pipe() {
-                Ok((r, w)) => (r, Some(w)),
-                Err(e) => {
-                    CloseHandle(out_read);
-                    CloseHandle(out_write);
-                    if let Some(er) = err_read_opt {
-                        CloseHandle(er);
-                    }
-                    CloseHandle(err_write);
-                    return Err(e);
-                }
-            }
-        } else {
-            match open_inheritable_nul(false) {
-                Ok(h) => (h, None),
-                Err(e) => {
-                    CloseHandle(out_read);
-                    CloseHandle(out_write);
-                    if let Some(er) = err_read_opt {
-                        CloseHandle(er);
-                    }
-                    CloseHandle(err_write);
-                    return Err(e);
-                }
-            }
+        let out_file = match stdout {
+            ChildStdio::Handle(f) => f,
+            ChildStdio::Null => open_inheritable_nul(true)?,
+        };
+        let err_file = match stderr {
+            ChildStdio::Handle(f) => f,
+            ChildStdio::Null => open_inheritable_nul(true)?,
         };
 
-        SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
-        if let Some(er) = err_read_opt {
-            SetHandleInformation(er, HANDLE_FLAG_INHERIT, 0);
-        }
-        if let Some(in_w) = in_write_opt {
-            SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+        let in_read = in_file.as_raw_handle() as HANDLE;
+        let out_write = out_file.as_raw_handle() as HANDLE;
+        let err_write = err_file.as_raw_handle() as HANDLE;
+
+        // Mark only the child's stdio handles as inheritable right before CreateProcessW.
+        for h in [in_read, out_write, err_write] {
+            if SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
 
-        // Restrict inherited handles exclusively to the child's 3 stdio handles
+        // Restrict inherited handles exclusively to the child's stdio handles.
+        // Deduplicate raw handles because PROC_THREAD_ATTRIBUTE_HANDLE_LIST rejects duplicates.
+        let mut inherit_handles: Vec<HANDLE> = Vec::with_capacity(3);
+        for h in [in_read, out_write, err_write] {
+            if !inherit_handles.contains(&h) {
+                inherit_handles.push(h);
+            }
+        }
+
         let mut attr_size: usize = 0;
         InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
         let mut attr_buf = vec![0u8; attr_size];
         let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
         if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
-            let err = io::Error::last_os_error();
-            CloseHandle(in_read);
-            CloseHandle(out_write);
-            CloseHandle(err_write);
-            CloseHandle(out_read);
-            if let Some(er) = err_read_opt {
-                CloseHandle(er);
-            }
-            if let Some(in_w) = in_write_opt {
-                CloseHandle(in_w);
-            }
-            return Err(err);
+            return Err(io::Error::last_os_error());
         }
 
-        let inherit_handles = [in_read, out_write, err_write];
         if UpdateProcThreadAttribute(
             attr_list,
             0,
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
             inherit_handles.as_ptr() as *const _,
-            std::mem::size_of_val(&inherit_handles),
+            inherit_handles.len() * std::mem::size_of::<HANDLE>(),
             ptr::null_mut(),
             ptr::null(),
         ) == 0
         {
             let err = io::Error::last_os_error();
             DeleteProcThreadAttributeList(attr_list);
-            CloseHandle(in_read);
-            CloseHandle(out_write);
-            CloseHandle(err_write);
-            CloseHandle(out_read);
-            if let Some(er) = err_read_opt {
-                CloseHandle(er);
-            }
-            if let Some(in_w) = in_write_opt {
-                CloseHandle(in_w);
-            }
             return Err(err);
         }
 
@@ -911,47 +877,74 @@ pub fn spawn_piped_in_job(
         );
 
         DeleteProcThreadAttributeList(attr_list);
-        CloseHandle(in_read);
-        CloseHandle(out_write);
-        CloseHandle(err_write);
+        // Immediately close the parent's copies of the child stdio handles.
+        drop(in_file);
+        drop(out_file);
+        drop(err_file);
 
         if ok == 0 {
-            let err = io::Error::last_os_error();
-            CloseHandle(out_read);
-            if let Some(er) = err_read_opt {
-                CloseHandle(er);
-            }
-            if let Some(in_w) = in_write_opt {
-                CloseHandle(in_w);
-            }
-            return Err(err);
+            return Err(io::Error::last_os_error());
         }
 
         if let Err(err) = job.assign_raw_handle(pi.hProcess) {
             TerminateProcess(pi.hProcess, 1);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
-            CloseHandle(out_read);
-            if let Some(er) = err_read_opt {
-                CloseHandle(er);
-            }
-            if let Some(in_w) = in_write_opt {
-                CloseHandle(in_w);
-            }
             return Err(err);
         }
 
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
 
-        Ok(SpawnedProcess {
+        Ok(SpawnedChild {
             process: ProcessHandle { raw: pi.hProcess },
             job,
-            stdin: in_write_opt.map(|h| File::from_raw_handle(h as _)),
-            stdout: File::from_raw_handle(out_read as _),
-            stderr: err_read_opt.map(|h| File::from_raw_handle(h as _)),
         })
     }
+}
+
+/// Spawns a child process suspended with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing
+/// cross-thread pipe handle leaks), assigns it to a fresh `JobGuard`, and resumes execution.
+pub fn spawn_piped_in_job(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    pipe_stdin: bool,
+    pipe_stderr: bool,
+) -> io::Result<SpawnedProcess> {
+    let (out_read, out_write) = os_pipe::pipe()?;
+    let (err_read_opt, err_stdio) = if pipe_stderr {
+        let (r, w) = os_pipe::pipe()?;
+        (Some(r), ChildStdio::Handle(w.into_file()))
+    } else {
+        (None, ChildStdio::Null)
+    };
+    let (in_write_opt, in_stdio) = if pipe_stdin {
+        let (r, w) = os_pipe::pipe()?;
+        (Some(w), ChildStdio::Handle(r.into_file()))
+    } else {
+        (None, ChildStdio::Null)
+    };
+
+    let child = spawn_with_stdio_in_job(
+        program,
+        args,
+        cwd,
+        env,
+        in_stdio,
+        ChildStdio::Handle(out_write.into_file()),
+        err_stdio,
+        None,
+    )?;
+
+    Ok(SpawnedProcess {
+        process: child.process,
+        job: child.job,
+        stdin: in_write_opt.map(PipeWriter::into_file),
+        stdout: out_read.into_file(),
+        stderr: err_read_opt.map(PipeReader::into_file),
+    })
 }
 
 pub fn run_command(
@@ -987,44 +980,47 @@ pub fn finish_process(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> ExecResult {
-    let in_handle = spawned.stdin.take().map(|mut in_file| {
-        let owned = stdin_data.unwrap_or(&[]).to_vec();
-        thread::spawn(move || {
-            let _ = in_file.write_all(&owned);
-            let _ = in_file.flush();
-        })
-    });
+    let stdin_slice = stdin_data.unwrap_or(&[]);
+    let (exit_code, timed_out, cancelled, stdout, stderr) = thread::scope(|s| {
+        let in_handle = spawned.stdin.take().map(|mut in_file| {
+            s.spawn(move || {
+                let _ = in_file.write_all(stdin_slice);
+                let _ = in_file.flush();
+            })
+        });
 
-    let mut out_file = spawned.stdout;
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_file.read_to_end(&mut buf);
-        buf
-    });
-
-    let err_handle = spawned.stderr.take().map(|mut err_file| {
-        thread::spawn(move || {
+        let mut out_file = spawned.stdout;
+        let out_handle = s.spawn(move || {
             let mut buf = Vec::new();
-            let _ = err_file.read_to_end(&mut buf);
+            let _ = out_file.read_to_end(&mut buf);
             buf
-        })
+        });
+
+        let err_handle = spawned.stderr.take().map(|mut err_file| {
+            s.spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err_file.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let (exit_code, timed_out, cancelled) =
+            match wait_or_kill(&spawned.process, &spawned.job, timeout, cancel) {
+                WaitOutcome::Exited(code) => (code, false, false),
+                WaitOutcome::TimedOut => (124, true, false),
+                WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+            };
+
+        drop(spawned.process);
+        drop(spawned.job);
+
+        if let Some(h) = in_handle {
+            let _ = h.join();
+        }
+        let stdout = out_handle.join().unwrap_or_default();
+        let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        (exit_code, timed_out, cancelled, stdout, stderr)
     });
-
-    let (exit_code, timed_out, cancelled) =
-        match wait_or_kill(&spawned.process, &spawned.job, timeout, cancel) {
-            WaitOutcome::Exited(code) => (code, false, false),
-            WaitOutcome::TimedOut => (124, true, false),
-            WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
-        };
-
-    drop(spawned.process);
-    drop(spawned.job);
-
-    if let Some(h) = in_handle {
-        let _ = h.join();
-    }
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
     ExecResult {
         exit_code,
@@ -1628,5 +1624,53 @@ mod tests {
             cached_elapsed * 2 < uncached_elapsed,
             "expected cached ({cached_elapsed:?}) to be >2x faster than uncached ({uncached_elapsed:?})"
         );
+    }
+
+    #[test]
+    fn spawn_with_stdio_in_job_chains_two_processes_over_os_pipe() {
+        use std::io::Read;
+        use std::sync::Arc;
+
+        let job = Arc::new(JobGuard::new().unwrap());
+        let (mid_r, mid_w) = crate::os_pipe::pipe().unwrap();
+        let (out_r, out_w) = crate::os_pipe::pipe().unwrap();
+
+        let p1 = spawn_with_stdio_in_job(
+            "cmd.exe",
+            &["/D".into(), "/C".into(), "echo hello-pipe".into()],
+            None,
+            None,
+            ChildStdio::Null,
+            ChildStdio::Handle(mid_w.into_file()),
+            ChildStdio::Null,
+            Some(job.clone()),
+        )
+        .unwrap();
+
+        let p2 = spawn_with_stdio_in_job(
+            "findstr.exe",
+            &["hello".into()],
+            None,
+            None,
+            ChildStdio::Handle(mid_r.into_file()),
+            ChildStdio::Handle(out_w.into_file()),
+            ChildStdio::Null,
+            Some(job.clone()),
+        )
+        .unwrap();
+
+        let mut reader = out_r.into_file();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+
+        assert!(matches!(
+            wait_or_kill(&p1.process, &p1.job, Duration::from_secs(10), None),
+            WaitOutcome::Exited(0)
+        ));
+        assert!(matches!(
+            wait_or_kill(&p2.process, &p2.job, Duration::from_secs(10), None),
+            WaitOutcome::Exited(0)
+        ));
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "hello-pipe");
     }
 }

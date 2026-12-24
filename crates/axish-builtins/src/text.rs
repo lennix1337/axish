@@ -5,8 +5,8 @@
 //! starts, and `run` can still decline when a file has content that the real tool treats specially.
 
 use std::collections::VecDeque;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -16,7 +16,7 @@ use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 
-use crate::{msys_to_windows, BuiltinOutcome};
+use crate::{msys_to_windows, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
 
 const ROUTE: &str = "text-inproc";
 
@@ -39,33 +39,47 @@ pub fn run(
     stdin: &[u8],
     stop: &(dyn Fn() -> bool + Sync),
 ) -> BuiltinOutcome {
-    let done = match cmd {
-        "grep" | "egrep" | "fgrep" => {
-            GrepOpts::parse(cmd, args).and_then(|opts| run_grep(&opts, cwd, stdin, stop))
-        }
-        "sed" => parse_sed(args).and_then(|(ranges, files)| run_sed(&ranges, &files, cwd, stdin)),
-        "cut" => parse_cut(args).and_then(|(range, files)| run_cut(range, &files, cwd, stdin)),
-        _ => None,
-    };
-    match done {
-        Some(Done {
-            code,
-            stdout,
-            stderr,
-        }) => BuiltinOutcome::Handled {
-            exit_code: code,
-            stdout,
-            stderr: stderr.into_bytes(),
-            route: ROUTE,
+    let mut cursor = Cursor::new(stdin);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    match run_stream(cmd, args, cwd, Some(&mut cursor), &mut out, &mut err, stop) {
+        StreamBuiltinOutcome::Handled { exit_code, route } => BuiltinOutcome::Handled {
+            exit_code,
+            stdout: out,
+            stderr: err,
+            route,
         },
-        None => BuiltinOutcome::Fallback,
+        StreamBuiltinOutcome::Fallback => BuiltinOutcome::Fallback,
     }
 }
 
-struct Done {
-    code: i32,
-    stdout: Vec<u8>,
-    stderr: String,
+/// Streaming variant of [`run`] that reads from `stdin` and writes incrementally to `stdout`/`stderr`.
+pub fn run_stream(
+    cmd: &str,
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
+    let code = match cmd {
+        "grep" | "egrep" | "fgrep" => GrepOpts::parse(cmd, args)
+            .and_then(|opts| run_grep_stream(&opts, cwd, stdin, stdout, stderr, stop)),
+        "sed" => parse_sed(args).and_then(|(ranges, files)| {
+            run_sed_stream(&ranges, &files, cwd, stdin, stdout, stderr, stop)
+        }),
+        "cut" => parse_cut(args)
+            .and_then(|(range, files)| run_cut_stream(range, &files, cwd, stdin, stdout, stop)),
+        _ => None,
+    };
+    match code {
+        Some(exit_code) => StreamBuiltinOutcome::Handled {
+            exit_code,
+            route: ROUTE,
+        },
+        None => StreamBuiltinOutcome::Fallback,
+    }
 }
 
 fn full_path(cwd: &Path, raw: &str) -> PathBuf {
@@ -138,45 +152,110 @@ fn parse_context(raw: &str) -> Option<usize> {
     parse_number(raw).filter(|&n| n > 0)
 }
 
-fn run_sed(ranges: &[LineRange], files: &[String], cwd: &Path, stdin: &[u8]) -> Option<Done> {
-    let mut stderr = String::new();
-    let mut inputs = Vec::new();
-    if files.is_empty() {
-        inputs.push(without_cr(stdin.to_vec()));
+fn strip_line_cr(line: &mut Vec<u8>) {
+    if line.ends_with(b"\r\n") {
+        line.pop();
+        line.pop();
+        line.push(b'\n');
     }
+}
+
+fn run_sed_stream(
+    ranges: &[LineRange],
+    files: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<i32> {
+    // Open files upfront so non-NotFound errors fall back before writing any output.
+    let mut opened: Vec<Option<File>> = Vec::with_capacity(files.len());
+    let mut missing_msgs: Vec<String> = Vec::new();
     for file in files {
-        match read_bytes(&full_path(cwd, file)) {
-            Ok(bytes) => inputs.push(without_cr(bytes)),
+        match File::open(full_path(cwd, file)) {
+            Ok(f) => opened.push(Some(f)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                stderr.push_str(&format!(
+                missing_msgs.push(format!(
                     "sed: can't read {file}: No such file or directory\n"
                 ));
+                opened.push(None);
             }
             Err(_) => return None,
         }
     }
-    let mut stdout = Vec::new();
-    let mut number = 0;
-    for line in inputs
-        .iter()
-        .flat_map(|text| text.split_inclusive(|&b| b == b'\n'))
-    {
-        number += 1;
-        for &(from, to) in ranges {
-            // `9,3p` prints only line 9.
-            if number >= from && (number <= to || number == from) {
-                if stdout.last().is_some_and(|&b| b != b'\n') {
-                    stdout.push(b'\n');
+    let had_missing = !missing_msgs.is_empty();
+    for msg in missing_msgs {
+        let _ = stderr.write_all(msg.as_bytes());
+    }
+
+    let max_finite_line = if ranges.iter().all(|&(_, to)| to != usize::MAX) {
+        Some(
+            ranges
+                .iter()
+                .map(|&(from, to)| from.max(to))
+                .max()
+                .unwrap_or(0),
+        )
+    } else {
+        None
+    };
+
+    let mut number = 0usize;
+    let mut last_ended_nl = true;
+    let mut process_reader = |reader: &mut dyn Read| -> bool {
+        let mut br = BufReader::new(reader);
+        let mut line = Vec::new();
+        loop {
+            if stop() {
+                return false;
+            }
+            line.clear();
+            match br.read_until(b'\n', &mut line) {
+                Ok(0) => return true,
+                Ok(_) => {
+                    strip_line_cr(&mut line);
+                    number += 1;
+                    if let Some(max_l) = max_finite_line {
+                        if number > max_l {
+                            return false;
+                        }
+                    }
+                    for &(from, to) in ranges {
+                        // `9,3p` prints only line 9.
+                        if number >= from && (number <= to || number == from) {
+                            if !last_ended_nl && !write_all_checked(stdout, b"\n") {
+                                return false;
+                            }
+                            if !write_all_checked(stdout, &line) {
+                                return false;
+                            }
+                            last_ended_nl = line.ends_with(b"\n");
+                        }
+                    }
                 }
-                stdout.extend_from_slice(line);
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return true,
+            }
+        }
+    };
+
+    if files.is_empty() {
+        let mut empty = io::empty();
+        let reader: &mut dyn Read = match stdin {
+            Some(r) => r,
+            None => &mut empty,
+        };
+        let _ = process_reader(reader);
+    } else {
+        for mut file in opened.into_iter().flatten() {
+            if !process_reader(&mut file) {
+                break;
             }
         }
     }
-    Some(Done {
-        code: if stderr.is_empty() { 0 } else { 2 },
-        stdout,
-        stderr,
-    })
+
+    Some(if had_missing { 2 } else { 0 })
 }
 
 /// `cut -cN-M`: a byte range, because `cut` of coreutils counts bytes even in UTF-8.
@@ -206,30 +285,62 @@ fn parse_cut(args: &[String]) -> Option<(LineRange, Vec<String>)> {
     (list != "-" && from > 0 && to >= from).then(|| ((from, to), files.to_vec()))
 }
 
-fn run_cut((from, to): LineRange, files: &[String], cwd: &Path, stdin: &[u8]) -> Option<Done> {
-    let mut inputs = Vec::new();
-    if files.is_empty() {
-        inputs.push(stdin.to_vec());
-    }
+fn run_cut_stream(
+    (from, to): LineRange,
+    files: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<i32> {
+    // Open all files before writing so a missing/unreadable file still falls back cleanly.
+    let mut opened = Vec::with_capacity(files.len());
     for file in files {
-        // The real tool reports a missing file.
-        inputs.push(read_bytes(&full_path(cwd, file)).ok()?);
+        opened.push(File::open(full_path(cwd, file)).ok()?);
     }
-    let mut stdout = Vec::new();
-    for line in inputs
-        .iter()
-        .flat_map(|text| text.split_inclusive(|&b| b == b'\n'))
-    {
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        let start = (from - 1).min(line.len());
-        stdout.extend_from_slice(&line[start..to.min(line.len()).max(start)]);
-        stdout.push(b'\n');
+
+    let mut process_reader = |reader: &mut dyn Read| -> bool {
+        let mut br = BufReader::new(reader);
+        let mut line = Vec::new();
+        loop {
+            if stop() {
+                return false;
+            }
+            line.clear();
+            match br.read_until(b'\n', &mut line) {
+                Ok(0) => return true,
+                Ok(_) => {
+                    let body = line.strip_suffix(b"\n").unwrap_or(&line);
+                    let start = (from - 1).min(body.len());
+                    let end = to.min(body.len()).max(start);
+                    if !write_all_checked(stdout, &body[start..end])
+                        || !write_all_checked(stdout, b"\n")
+                    {
+                        return false;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return true,
+            }
+        }
+    };
+
+    if files.is_empty() {
+        let mut empty = io::empty();
+        let reader: &mut dyn Read = match stdin {
+            Some(r) => r,
+            None => &mut empty,
+        };
+        let _ = process_reader(reader);
+    } else {
+        for mut file in opened {
+            if !process_reader(&mut file) {
+                break;
+            }
+        }
     }
-    Some(Done {
-        code: 0,
-        stdout,
-        stderr: String::new(),
-    })
+
+    Some(0)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -642,26 +753,168 @@ struct FileResult {
     selected: u64,
 }
 
-fn run_grep(
+fn emit_grep_line(
+    opts: &GrepOpts,
+    name: Option<&str>,
+    number: u64,
+    separator: char,
+    text: &[u8],
+    stdout: &mut dyn Write,
+) -> bool {
+    let mut line_buf = Vec::new();
+    if let Some(name) = name {
+        line_buf.extend_from_slice(name.as_bytes());
+        line_buf.push(separator as u8);
+    }
+    if opts.numbers {
+        line_buf.extend_from_slice(format!("{number}{separator}").as_bytes());
+    }
+    line_buf.extend_from_slice(text);
+    if !text.ends_with(b"\n") {
+        line_buf.push(b'\n');
+    }
+    write_all_checked(stdout, &line_buf)
+}
+
+fn run_grep_stdin_stream(
+    opts: &GrepOpts,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> i32 {
+    let mut empty = io::empty();
+    let reader: &mut dyn Read = match stdin {
+        Some(r) => r,
+        None => &mut empty,
+    };
+    let mut br = BufReader::new(reader);
+    let mut line = Vec::new();
+    let show_name = opts.with_name == Some(true);
+    let label = show_name.then_some("(standard input)");
+    let stop_after_first = matches!(opts.output, Output::Files | Output::Quiet);
+    let max = if stop_after_first { Some(1) } else { opts.max };
+
+    let mut selected = 0u64;
+    let mut line_no = 0u64;
+    let mut before_buf: VecDeque<(u64, Vec<u8>)> = VecDeque::with_capacity(opts.before);
+    let mut after_remaining = 0usize;
+    let mut last_printed_line: Option<u64> = None;
+
+    loop {
+        if stop() {
+            break;
+        }
+        line.clear();
+        match br.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        strip_line_cr(&mut line);
+        line_no += 1;
+        let body = line.strip_suffix(b"\n").unwrap_or(&line);
+        let raw_match = opts.matcher.is_match(body).unwrap_or(false);
+        let is_selected = if opts.invert { !raw_match } else { raw_match };
+
+        if is_selected {
+            selected += 1;
+            if matches!(opts.output, Output::Lines | Output::OnlyMatching) && line.contains(&0) {
+                let _ = write_all_checked(stdout, b"Binary file (standard input) matches\n");
+                break;
+            }
+            match opts.output {
+                Output::Lines => {
+                    let first_ctx_line = before_buf.front().map_or(line_no, |(n, _)| *n);
+                    if (opts.before > 0 || opts.after > 0)
+                        && last_printed_line.is_some_and(|prev| first_ctx_line > prev + 1)
+                        && !write_all_checked(stdout, b"--\n")
+                    {
+                        break;
+                    }
+                    while let Some((ctx_no, ctx_line)) = before_buf.pop_front() {
+                        if !emit_grep_line(opts, label, ctx_no, '-', &ctx_line, stdout) {
+                            return 0;
+                        }
+                    }
+                    if !emit_grep_line(opts, label, line_no, ':', &line, stdout) {
+                        break;
+                    }
+                    last_printed_line = Some(line_no);
+                    after_remaining = opts.after;
+                }
+                Output::OnlyMatching => {
+                    let mut spans = Vec::new();
+                    let _ = opts.matcher.find_iter(body, |m| {
+                        if m.end() > m.start() {
+                            spans.push((m.start(), m.end()));
+                        }
+                        true
+                    });
+                    for (start, end) in spans {
+                        if !emit_grep_line(opts, label, line_no, ':', &body[start..end], stdout) {
+                            return 0;
+                        }
+                    }
+                }
+                Output::Count | Output::Files | Output::Quiet => {}
+            }
+            if max.is_some_and(|m| selected >= m) {
+                break;
+            }
+        } else if matches!(opts.output, Output::Lines) {
+            if after_remaining > 0 {
+                if !emit_grep_line(opts, label, line_no, '-', &line, stdout) {
+                    break;
+                }
+                last_printed_line = Some(line_no);
+                after_remaining -= 1;
+            } else if opts.before > 0 {
+                if before_buf.len() == opts.before {
+                    before_buf.pop_front();
+                }
+                before_buf.push_back((line_no, line.clone()));
+            }
+        }
+    }
+
+    match opts.output {
+        Output::Count => {
+            let out = if show_name {
+                format!("(standard input):{selected}\n")
+            } else {
+                format!("{selected}\n")
+            };
+            let _ = write_all_checked(stdout, out.as_bytes());
+        }
+        Output::Files if selected > 0 => {
+            let _ = write_all_checked(stdout, b"(standard input)\n");
+        }
+        _ => {}
+    }
+
+    if selected > 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn run_grep_stream(
     opts: &GrepOpts,
     cwd: &Path,
-    stdin: &[u8],
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
-) -> Option<Done> {
-    let mut stderr = String::new();
+) -> Option<i32> {
+    let mut err_buf = String::new();
     let mut targets = Vec::new();
     let mut failed = false;
     let mut searched_dir = false;
 
     if opts.files.is_empty() && !opts.recursive {
-        let text = without_cr(stdin.to_vec());
-        let result = search(
-            opts,
-            &text,
-            "(standard input)",
-            opts.with_name == Some(true),
-        )?;
-        return Some(finish(opts, vec![result], stderr, false));
+        return Some(run_grep_stdin_stream(opts, stdin, stdout, stop));
     }
     let operands = if opts.files.is_empty() {
         vec![String::new()]
@@ -697,7 +950,7 @@ fn run_grep(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 failed = true;
                 if !opts.silent {
-                    stderr.push_str(&format!("grep: {operand}: No such file or directory\n"));
+                    err_buf.push_str(&format!("grep: {operand}: No such file or directory\n"));
                 }
             }
             Err(_) => return None,
@@ -707,19 +960,28 @@ fn run_grep(
         .with_name
         .unwrap_or(searched_dir || opts.files.len() > 1);
     let results = search_files(opts, &targets, show_name, stop)?;
-    Some(finish(opts, results, stderr, failed))
-}
 
-fn finish(opts: &GrepOpts, results: Vec<FileResult>, stderr: String, failed: bool) -> Done {
+    if !err_buf.is_empty() {
+        let _ = stderr.write_all(err_buf.as_bytes());
+    }
     let context = opts.before > 0 || opts.after > 0;
-    let mut stdout = Vec::new();
+    let mut wrote_any = false;
     let mut selected = false;
     for result in results {
         selected |= result.selected > 0;
-        if context && !stdout.is_empty() && !result.stdout.is_empty() {
-            stdout.extend_from_slice(b"--\n");
+        if result.stdout.is_empty() {
+            continue;
         }
-        stdout.extend_from_slice(&result.stdout);
+        if stop() {
+            break;
+        }
+        if context && wrote_any && !write_all_checked(stdout, b"--\n") {
+            break;
+        }
+        if !write_all_checked(stdout, &result.stdout) {
+            break;
+        }
+        wrote_any = true;
     }
     let code = if failed && !(opts.output == Output::Quiet && selected) {
         2
@@ -728,11 +990,7 @@ fn finish(opts: &GrepOpts, results: Vec<FileResult>, stderr: String, failed: boo
     } else {
         1
     };
-    Done {
-        code,
-        stdout,
-        stderr,
-    }
+    Some(code)
 }
 
 fn selects_file(opts: &GrepOpts, name: &Path) -> bool {
@@ -1078,5 +1336,32 @@ mod tests {
             path: missing.join("f"),
         };
         assert!(search_files(&opts, &[file], false, &|| true).is_some());
+    }
+
+    #[test]
+    fn streaming_grep_stops_cleanly_on_broken_pipe() {
+        let (r, w) = axish_win32::os_pipe::pipe().unwrap();
+        // Close reader immediately so the first write sees BrokenPipe.
+        drop(r);
+        let mut writer = w.into_file();
+        let input = "match-line\n".repeat(10_000);
+        let mut cursor = std::io::Cursor::new(input.as_bytes());
+        let mut err = Vec::new();
+        let outcome = run_stream(
+            "grep",
+            &words(&["match"]),
+            Path::new("."),
+            Some(&mut cursor),
+            &mut writer,
+            &mut err,
+            &|| false,
+        );
+        assert!(matches!(
+            outcome,
+            StreamBuiltinOutcome::Handled { exit_code: 0, .. }
+        ));
+        assert!(err.is_empty());
+        // Grep must stop well before consuming the entire input buffer.
+        assert!((cursor.position() as usize) < input.len());
     }
 }

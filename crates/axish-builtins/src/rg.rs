@@ -1,16 +1,19 @@
 use std::collections::BTreeSet;
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use grep_printer::StandardBuilder;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::sinks::UTF8;
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder};
 use ignore::overrides::OverrideBuilder;
 use ignore::types::TypesBuilder;
 use ignore::{WalkBuilder, WalkState};
 
-use crate::BuiltinOutcome;
+use crate::{is_broken_pipe, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
 
 #[derive(Debug, Default)]
 struct RgOpts {
@@ -252,28 +255,13 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
     Some(Ok(opts))
 }
 
-/// What one search reads.
-#[derive(Clone, Copy)]
-enum Source<'a> {
-    File(&'a Path),
-    Text(&'a [u8]),
-}
-
-fn search<S: Sink>(searcher: &mut Searcher, matcher: &RegexMatcher, source: Source, sink: S) {
-    // Like rg without messages: a file that cannot be read has no matches.
-    let _ = match source {
-        Source::File(path) => searcher.search_path(matcher, path, sink),
-        Source::Text(text) => searcher.search_slice(matcher, text, sink),
-    };
-}
-
 /// Output and number of matches of one file, or `None` without a match. With `-c`, `-l` and `-q`
 /// the output is empty.
 fn search_one(
     searcher: &mut Searcher,
     matcher: &RegexMatcher,
     opts: &RgOpts,
-    source: Source,
+    path: &Path,
     label: Option<&Path>,
 ) -> Option<(Vec<u8>, u64)> {
     let mut out = Vec::new();
@@ -284,7 +272,7 @@ fn search_one(
             count += 1;
             Ok(limit.is_none_or(|limit| count < limit))
         });
-        search(searcher, matcher, source, sink);
+        let _ = searcher.search_path(matcher, path, sink);
     } else {
         let mut printer = StandardBuilder::new()
             .path(label.is_some())
@@ -292,36 +280,107 @@ fn search_one(
         match label {
             Some(label) => {
                 let sink = printer.sink_with_path(matcher, label);
-                search(searcher, matcher, source, sink);
+                let _ = searcher.search_path(matcher, path, sink);
             }
             None => {
                 let sink = printer.sink(matcher);
-                search(searcher, matcher, source, sink);
+                let _ = searcher.search_path(matcher, path, sink);
             }
         }
     }
     (count > 0 || !out.is_empty()).then_some((out, count))
 }
 
+/// Writer wrapper for `grep-printer` that stops on broken pipe or stop callback.
+struct StreamingRgWriter<'a> {
+    inner: &'a mut dyn Write,
+    stop: &'a (dyn Fn() -> bool + Sync),
+    wrote_any: bool,
+    stopped: bool,
+}
+
+impl Write for StreamingRgWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if (self.stop)() {
+            self.stopped = true;
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stopped"));
+        }
+        match self.inner.write(buf) {
+            Ok(n) => {
+                if n > 0 {
+                    self.wrote_any = true;
+                }
+                Ok(n)
+            }
+            Err(e) if is_broken_pipe(&e) => {
+                self.stopped = true;
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(e) if is_broken_pipe(&e) => {
+                self.stopped = true;
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// `stdin` is what a pipe or a file gives to the command. Like rg, it is what a search without
 /// paths reads.
 pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutcome {
+    let mut cursor = stdin.map(Cursor::new);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let never_stop = || false;
+    match run_rg_stream(
+        args,
+        cwd,
+        cursor.as_mut().map(|c| c as &mut dyn Read),
+        &mut out,
+        &mut err,
+        &never_stop,
+    ) {
+        StreamBuiltinOutcome::Handled { exit_code, route } => BuiltinOutcome::Handled {
+            exit_code,
+            stdout: out,
+            stderr: err,
+            route,
+        },
+        StreamBuiltinOutcome::Fallback => BuiltinOutcome::Fallback,
+    }
+}
+
+/// Streaming ripgrep implementation accepting `Read`/`Write` streams and a stop callback.
+pub fn run_rg_stream(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
     let mut opts = match parse_rg_args(args) {
-        None => return BuiltinOutcome::Fallback,
+        None => return StreamBuiltinOutcome::Fallback,
         Some(Err(msg)) => {
-            return BuiltinOutcome::Handled {
+            let _ = stderr.write_all(format!("rg: {msg}\n").as_bytes());
+            return StreamBuiltinOutcome::Handled {
                 exit_code: 2,
-                stdout: Vec::new(),
-                stderr: format!("rg: {msg}\n").into_bytes(),
                 route: "rg-inproc",
-            }
+            };
         }
         Some(Ok(o)) => o,
     };
-    let piped = match (opts.paths.as_slice(), stdin) {
-        ([], Some(text)) if !opts.files_only => Some(text),
-        ([dash], text) if dash == Path::new("-") => Some(text.unwrap_or_default()),
-        _ => None,
+    let use_stdin = match (opts.paths.as_slice(), stdin.is_some()) {
+        ([], true) if !opts.files_only => true,
+        ([dash], _) if dash == Path::new("-") => true,
+        _ => false,
     };
     if opts.paths.is_empty() {
         opts.paths.push(PathBuf::from("."));
@@ -342,16 +401,15 @@ pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutco
     // Like rg: report the missing paths and search the others.
     let (resolved_paths, missing): (Vec<PathBuf>, Vec<PathBuf>) = resolved_paths
         .into_iter()
-        .partition(|p| piped.is_some() || p.exists());
+        .partition(|p| use_stdin || p.exists());
     let errors: String = missing
         .iter()
         .map(|p| format!("rg: {}: No such file or directory\n", p.display()))
         .collect();
     if resolved_paths.is_empty() {
-        return BuiltinOutcome::Handled {
+        let _ = stderr.write_all(errors.as_bytes());
+        return StreamBuiltinOutcome::Handled {
             exit_code: 2,
-            stdout: Vec::new(),
-            stderr: errors.into_bytes(),
             route: "rg-inproc",
         };
     }
@@ -376,10 +434,9 @@ pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutco
         let mut ov = OverrideBuilder::new(cwd);
         for g in &opts.globs {
             if let Err(e) = ov.add(g) {
-                return BuiltinOutcome::Handled {
+                let _ = stderr.write_all(format!("rg: invalid glob '{g}': {e}\n").as_bytes());
+                return StreamBuiltinOutcome::Handled {
                     exit_code: 2,
-                    stdout: Vec::new(),
-                    stderr: format!("rg: invalid glob '{g}': {e}\n").into_bytes(),
                     route: "rg-inproc",
                 };
             }
@@ -389,10 +446,9 @@ pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutco
                 walk_builder.overrides(built);
             }
             Err(e) => {
-                return BuiltinOutcome::Handled {
+                let _ = stderr.write_all(format!("rg: glob build error: {e}\n").as_bytes());
+                return StreamBuiltinOutcome::Handled {
                     exit_code: 2,
-                    stdout: Vec::new(),
-                    stderr: format!("rg: glob build error: {e}\n").into_bytes(),
                     route: "rg-inproc",
                 };
             }
@@ -413,10 +469,9 @@ pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutco
                 walk_builder.types(types);
             }
             Err(e) => {
-                return BuiltinOutcome::Handled {
+                let _ = stderr.write_all(format!("rg: type error: {e}\n").as_bytes());
+                return StreamBuiltinOutcome::Handled {
                     exit_code: 2,
-                    stdout: Vec::new(),
-                    stderr: format!("rg: type error: {e}\n").into_bytes(),
                     route: "rg-inproc",
                 };
             }
@@ -424,7 +479,15 @@ pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutco
     }
 
     if opts.files_only {
-        return run_files_only(walk_builder, cwd, opts.explicit_dot, errors);
+        return run_files_only_stream(
+            walk_builder,
+            cwd,
+            opts.explicit_dot,
+            errors,
+            stdout,
+            stderr,
+            stop,
+        );
     }
 
     let mut regex_builder = RegexMatcherBuilder::new();
@@ -437,10 +500,9 @@ pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutco
     let matcher = match regex_builder.build_many(&opts.patterns) {
         Ok(m) => m,
         Err(e) => {
-            return BuiltinOutcome::Handled {
+            let _ = stderr.write_all(format!("rg: regex error: {e}\n").as_bytes());
+            return StreamBuiltinOutcome::Handled {
                 exit_code: 2,
-                stdout: Vec::new(),
-                stderr: format!("rg: regex error: {e}\n").into_bytes(),
                 route: "rg-inproc",
             };
         }
@@ -462,146 +524,249 @@ pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutco
         .after_context(opts.after_context)
         .max_matches(opts.max_count);
 
-    if let Some(text) = piped {
+    if use_stdin {
         let label = Path::new("<stdin>");
         let shown = (opts.with_filename == Some(true)).then_some(label);
         let mut searcher = searcher_builder.build();
-        let found = search_one(&mut searcher, &matcher, &opts, Source::Text(text), shown);
-        let stdout = match &found {
-            Some(_) if opts.quiet => Vec::new(),
-            Some(_) if opts.files_with_matches => b"<stdin>\n".to_vec(),
-            Some((_, count)) if opts.count => match shown {
-                Some(_) => format!("<stdin>:{count}\n").into_bytes(),
-                None => format!("{count}\n").into_bytes(),
-            },
-            Some((out, _)) => out.clone(),
-            None => Vec::new(),
+        let mut empty = io::empty();
+        let reader: &mut dyn Read = match stdin {
+            Some(r) => r,
+            None => &mut empty,
         };
-        return BuiltinOutcome::Handled {
-            exit_code: i32::from(found.is_none()),
-            stdout,
-            stderr: Vec::new(),
+        let found = if opts.count || opts.files_with_matches || opts.quiet {
+            let limit = if opts.count { opts.max_count } else { Some(1) };
+            let mut count = 0u64;
+            let sink = UTF8(|_, _| {
+                if stop() {
+                    return Ok(false);
+                }
+                count += 1;
+                Ok(limit.is_none_or(|limit| count < limit))
+            });
+            let _ = searcher.search_reader(&matcher, reader, sink);
+            if count > 0 {
+                if opts.files_with_matches {
+                    let _ = write_all_checked(stdout, b"<stdin>\n");
+                } else if opts.count {
+                    let line = match shown {
+                        Some(_) => format!("<stdin>:{count}\n"),
+                        None => format!("{count}\n"),
+                    };
+                    let _ = write_all_checked(stdout, line.as_bytes());
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            let mut adapter = StreamingRgWriter {
+                inner: stdout,
+                stop,
+                wrote_any: false,
+                stopped: false,
+            };
+            {
+                let mut printer = StandardBuilder::new()
+                    .path(shown.is_some())
+                    .build_no_color(&mut adapter);
+                match shown {
+                    Some(label) => {
+                        let sink = printer.sink_with_path(&matcher, label);
+                        let _ = searcher.search_reader(&matcher, reader, sink);
+                    }
+                    None => {
+                        let sink = printer.sink(&matcher);
+                        let _ = searcher.search_reader(&matcher, reader, sink);
+                    }
+                }
+            }
+            adapter.wrote_any
+        };
+        return StreamBuiltinOutcome::Handled {
+            exit_code: i32::from(!found),
             route: "rg-inproc",
         };
     }
 
-    let (tx, rx) = mpsc::channel::<(PathBuf, Vec<u8>, u64)>();
-    walk_builder.build_parallel().run(|| {
-        let tx = tx.clone();
-        let matcher = matcher.clone();
-        let mut searcher = searcher_builder.build();
-        let opts = &opts;
+    let quit = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>, u64)>(64);
+    let mut matched_any = false;
 
-        Box::new(move |entry| {
-            let Ok(dent) = entry else {
-                return WalkState::Continue;
-            };
-            if !dent.file_type().is_some_and(|ft| ft.is_file()) {
-                return WalkState::Continue;
+    std::thread::scope(|s| {
+        let quit_walk = quit.clone();
+        let opts_ref = &opts;
+        let matcher_ref = &matcher;
+        let searcher_builder_ref = &searcher_builder;
+        s.spawn(move || {
+            walk_builder.build_parallel().run(|| {
+                let tx = tx.clone();
+                let matcher = matcher_ref.clone();
+                let mut searcher = searcher_builder_ref.build();
+                let quit_inner = quit_walk.clone();
+                let explicit_dot = opts_ref.explicit_dot;
+                let quiet = opts_ref.quiet;
+
+                Box::new(move |entry| {
+                    if quit_inner.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    let Ok(dent) = entry else {
+                        return WalkState::Continue;
+                    };
+                    if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+                        return WalkState::Continue;
+                    }
+                    let path = dent.path();
+                    let label = show_path.then(|| display_path(path, cwd, explicit_dot));
+                    if let Some((out, count)) =
+                        search_one(&mut searcher, &matcher, opts_ref, path, label.as_deref())
+                    {
+                        if tx.send((path.to_path_buf(), out, count)).is_err() {
+                            return WalkState::Quit;
+                        }
+                        if quiet {
+                            return WalkState::Quit;
+                        }
+                    }
+                    WalkState::Continue
+                })
+            });
+        });
+
+        let mut seen = BTreeSet::new();
+        loop {
+            if stop() {
+                quit.store(true, Ordering::Relaxed);
+                break;
             }
-            let path = dent.path();
-            let label = show_path.then(|| display_path(path, cwd, opts.explicit_dot));
-            let source = Source::File(path);
-            if let Some((out, count)) =
-                search_one(&mut searcher, &matcher, opts, source, label.as_deref())
-            {
-                let _ = tx.send((path.to_path_buf(), out, count));
-                if opts.quiet {
-                    return WalkState::Quit;
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok((path, buf, count)) => {
+                    matched_any = true;
+                    if opts.quiet {
+                        quit.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let rel = display_path(&path, cwd, opts.explicit_dot);
+                    let ok = if opts.files_with_matches {
+                        if seen.insert(rel.clone()) {
+                            write_all_checked(stdout, rel.to_string_lossy().as_bytes())
+                                && write_all_checked(stdout, b"\n")
+                        } else {
+                            true
+                        }
+                    } else if opts.count {
+                        let line = if show_path {
+                            format!("{}:{count}\n", rel.to_string_lossy())
+                        } else {
+                            format!("{count}\n")
+                        };
+                        write_all_checked(stdout, line.as_bytes())
+                    } else {
+                        write_all_checked(stdout, &buf)
+                    };
+                    if !ok {
+                        quit.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            WalkState::Continue
-        })
+        }
+        drop(rx);
     });
-    drop(tx);
 
-    let mut results: Vec<(PathBuf, Vec<u8>, u64)> = rx.into_iter().collect();
-    if results.is_empty() {
-        return BuiltinOutcome::Handled {
+    if !matched_any {
+        let _ = stderr.write_all(errors.as_bytes());
+        return StreamBuiltinOutcome::Handled {
             exit_code: if errors.is_empty() { 1 } else { 2 },
-            stdout: Vec::new(),
-            stderr: errors.into_bytes(),
             route: "rg-inproc",
         };
     }
 
     if opts.quiet {
-        return BuiltinOutcome::Handled {
+        return StreamBuiltinOutcome::Handled {
             exit_code: 0,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
             route: "rg-inproc",
         };
     }
 
-    results.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut stdout = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (path, buf, count) in results {
-        let rel = display_path(&path, cwd, opts.explicit_dot);
-        if opts.files_with_matches {
-            if seen.insert(rel.clone()) {
-                stdout.extend_from_slice(rel.to_string_lossy().as_bytes());
-                stdout.push(b'\n');
-            }
-        } else if opts.count {
-            if show_path {
-                stdout.extend_from_slice(rel.to_string_lossy().as_bytes());
-                stdout.push(b':');
-            }
-            stdout.extend_from_slice(count.to_string().as_bytes());
-            stdout.push(b'\n');
-        } else {
-            stdout.extend_from_slice(&buf);
-        }
+    if !errors.is_empty() {
+        let _ = stderr.write_all(errors.as_bytes());
     }
-
-    BuiltinOutcome::Handled {
+    StreamBuiltinOutcome::Handled {
         exit_code: if errors.is_empty() { 0 } else { 2 },
-        stdout,
-        stderr: errors.into_bytes(),
         route: "rg-inproc",
     }
 }
 
-fn run_files_only(
+fn run_files_only_stream(
     walk_builder: WalkBuilder,
     cwd: &Path,
     explicit_dot: bool,
     errors: String,
-) -> BuiltinOutcome {
-    let (tx, rx) = mpsc::channel::<PathBuf>();
-    walk_builder.build_parallel().run(|| {
-        let tx = tx.clone();
-        Box::new(move |entry| {
-            if let Ok(dent) = entry {
-                if dent.file_type().is_some_and(|ft| ft.is_file()) {
-                    let _ = tx.send(dent.path().to_path_buf());
-                }
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> StreamBuiltinOutcome {
+    let quit = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel::<PathBuf>(256);
+    let mut found_any = false;
+
+    std::thread::scope(|s| {
+        let quit_walk = quit.clone();
+        s.spawn(move || {
+            walk_builder.build_parallel().run(|| {
+                let tx = tx.clone();
+                let quit_inner = quit_walk.clone();
+                Box::new(move |entry| {
+                    if quit_inner.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    if let Ok(dent) = entry {
+                        if dent.file_type().is_some_and(|ft| ft.is_file())
+                            && tx.send(dent.path().to_path_buf()).is_err()
+                        {
+                            return WalkState::Quit;
+                        }
+                    }
+                    WalkState::Continue
+                })
+            });
+        });
+
+        loop {
+            if stop() {
+                quit.store(true, Ordering::Relaxed);
+                break;
             }
-            WalkState::Continue
-        })
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(f) => {
+                    found_any = true;
+                    let rel = display_path(&f, cwd, explicit_dot);
+                    if !write_all_checked(stdout, rel.to_string_lossy().as_bytes())
+                        || !write_all_checked(stdout, b"\n")
+                    {
+                        quit.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(rx);
     });
-    drop(tx);
 
-    let mut files: Vec<PathBuf> = rx.into_iter().collect();
-    files.sort();
-    let mut stdout = Vec::new();
-    for f in &files {
-        let rel = display_path(f, cwd, explicit_dot);
-        stdout.extend_from_slice(rel.to_string_lossy().as_bytes());
-        stdout.push(b'\n');
+    if !errors.is_empty() {
+        let _ = stderr.write_all(errors.as_bytes());
     }
-
-    BuiltinOutcome::Handled {
-        exit_code: match (errors.is_empty(), files.is_empty()) {
+    StreamBuiltinOutcome::Handled {
+        exit_code: match (errors.is_empty(), !found_any) {
             (false, _) => 2,
             (true, true) => 1,
             (true, false) => 0,
         },
-        stdout,
-        stderr: errors.into_bytes(),
         route: "rg-inproc",
     }
 }
@@ -731,6 +896,56 @@ mod tests {
                 (0, "a.txt\n".to_string()),
                 (0, String::new())
             ]
+        );
+    }
+
+    #[test]
+    fn streaming_rg_stdin_stops_early_on_broken_pipe() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let (in_r, mut in_w) = axish_win32::os_pipe::pipe().unwrap();
+        let (out_r, out_w) = axish_win32::os_pipe::pipe().unwrap();
+        // Close downstream reader right away so rg observes broken pipe.
+        drop(out_r);
+
+        let saw_bp = Arc::new(AtomicBool::new(false));
+        let saw_bp_c = saw_bp.clone();
+        let feeder = std::thread::spawn(move || {
+            let chunk = "needle-hit-0123456789\n".repeat(256);
+            for _ in 0..4096 {
+                match in_w.write_all(chunk.as_bytes()) {
+                    Ok(()) => {}
+                    Err(e) if crate::is_broken_pipe(&e) => {
+                        saw_bp_c.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(e) => panic!("unexpected write error: {e}"),
+                }
+            }
+        });
+
+        let mut reader = in_r.into_file();
+        let mut writer = out_w.into_file();
+        let mut err = Vec::new();
+        let outcome = run_rg_stream(
+            &["needle".into()],
+            Path::new("."),
+            Some(&mut reader),
+            &mut writer,
+            &mut err,
+            &|| false,
+        );
+        drop(reader);
+        drop(writer);
+        feeder.join().unwrap();
+
+        assert!(matches!(outcome, StreamBuiltinOutcome::Handled { .. }));
+        assert!(err.is_empty());
+        assert!(
+            saw_bp.load(Ordering::Relaxed),
+            "expected rg stdin feeder to observe broken pipe early"
         );
     }
 }
