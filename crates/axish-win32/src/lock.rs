@@ -1,5 +1,3 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
@@ -15,10 +13,6 @@ pub struct FileLocker {
     pub app_name: String,
 }
 
-fn to_wide_null(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
-}
-
 /// Queries the Windows Restart Manager for processes currently locking `path`.
 pub fn find_file_lockers(path: &Path) -> Vec<FileLocker> {
     unsafe {
@@ -29,7 +23,7 @@ pub fn find_file_lockers(path: &Path) -> Vec<FileLocker> {
             return Vec::new();
         }
 
-        let wide_path = to_wide_null(path.as_os_str());
+        let wide_path = crate::to_wide_null(path);
         let file_ptrs = [wide_path.as_ptr()];
         let reg_status = RmRegisterResources(
             session,

@@ -217,7 +217,7 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
         eprint!("{msg}");
         return ExitCode::from(shell::BLOCKED_EXIT_CODE as u8);
     }
-    if let Some(matched) = cfg.find_blocked_in_command_line(cmd_line) {
+    if let Some(matched) = cfg.find_blocked_in_raw_command_line(cmd_line) {
         eprint!("{}", format_blocked_command_error(&matched));
         return ExitCode::from(shell::BLOCKED_EXIT_CODE as u8);
     }

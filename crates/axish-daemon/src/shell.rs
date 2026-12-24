@@ -382,7 +382,7 @@ fn run_pwsh_fallback(
     if let Err(msg) = config.check_allowed_directory(cwd) {
         return blocked_shell_output(msg);
     }
-    if let Some(matched) = config.find_blocked_in_command_line(command) {
+    if let Some(matched) = config.find_blocked_in_raw_command_line(command) {
         return blocked_shell_output(format_blocked_command_error(&matched));
     }
 

@@ -183,30 +183,349 @@ const SHELL_PREFIXES: &[&str] = &[
     "&", ".", "!", "{", "(", "do", "then", "else", "elif", "if", "while", "until", "time",
 ];
 
-/// Removes the bodies of heredocs: they are data, not commands.
+#[derive(Debug)]
+struct PendingHeredoc {
+    delimiter: String,
+    quoted: bool,
+    strip_tabs: bool,
+}
+
+/// Removes the literal bodies of valid POSIX heredocs: they are data, not commands.
+///
+/// Tracks single quotes, double quotes, backslash escapes, `#` comments, `$((...))` / `((...))`
+/// arithmetic expressions, and `<<<` here-strings so non-heredoc `<<` tokens never suppress
+/// subsequent lines. Unterminated heredocs fail closed (remaining lines are preserved). For
+/// unquoted heredocs, active `$(...)` and backtick command substitutions are extracted onto their
+/// own lines so blocked-command scanning still inspects them.
 pub fn without_heredoc_bodies(command: &str) -> String {
-    let mut out = Vec::new();
-    let mut end_tag: Option<String> = None;
-    for line in command.lines() {
-        if let Some(tag) = &end_tag {
-            if line.trim() == tag {
-                end_tag = None;
+    if !command.contains("<<") {
+        return command.to_string();
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut pending: Vec<PendingHeredoc> = Vec::new();
+    let mut rest = command;
+
+    while let Some(c) = rest.chars().next() {
+        let mut taken = c.len_utf8();
+        match c {
+            '\\' => {
+                if rest.starts_with("\\\r\n") {
+                    taken = 3;
+                } else {
+                    taken += rest[1..].chars().next().map_or(0, char::len_utf8);
+                }
+            }
+            '\'' => {
+                taken = rest[1..].find('\'').map_or(rest.len(), |i| i + 2);
+            }
+            '"' => {
+                taken = consume_double_quoted(rest);
+            }
+            '#' if out.is_empty()
+                || out.ends_with([' ', '\t', '\n', '\r', ';', '(', ')', '&', '|', '{', '}']) =>
+            {
+                taken = rest.find('\n').unwrap_or(rest.len());
+            }
+            '$' if rest.starts_with("$((") => {
+                taken = consume_arithmetic(rest, 3);
+            }
+            '(' if rest.starts_with("((") => {
+                taken = consume_arithmetic(rest, 2);
+            }
+            '<' if rest.starts_with("<<<") => {
+                taken = 3;
+            }
+            '<' if rest.starts_with("<<") => {
+                if let Some((doc, len)) = parse_heredoc_delimiter(rest) {
+                    pending.push(doc);
+                    out.push_str(&rest[..len]);
+                    rest = &rest[len..];
+                    continue;
+                }
+                taken = 2;
+            }
+            '\n' if !pending.is_empty() => {
+                out.push('\n');
+                rest = &rest[1..];
+                for doc in pending.drain(..) {
+                    match read_heredoc_body(rest, &doc) {
+                        Some((body, after)) => {
+                            if !doc.quoted {
+                                for sub in extract_heredoc_substitutions(&body) {
+                                    out.push_str(&sub);
+                                    out.push('\n');
+                                }
+                            }
+                            rest = after;
+                        }
+                        None => {
+                            // Unterminated heredoc: fail closed and keep remaining lines scanned.
+                            out.push_str(rest);
+                            rest = "";
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+    }
+    out
+}
+
+fn consume_double_quoted(text: &str) -> usize {
+    let mut chars = text.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => return at + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+fn consume_arithmetic(text: &str, start: usize) -> usize {
+    let mut depth = 2usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = text[start..].char_indices();
+    while let Some((rel, c)) = chars.next() {
+        let at = start + rel;
+        if in_single {
+            if c == '\'' {
+                in_single = false;
             }
             continue;
         }
-        out.push(line);
-        if let Some((_, rest)) = line.split_once("<<") {
-            let tag: String = rest
-                .trim_start_matches('-')
-                .trim_start()
-                .trim_start_matches(['\'', '"', '\\'])
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            end_tag = (!tag.is_empty() && !rest.starts_with('<')).then_some(tag);
+        if in_double {
+            if c == '\\' {
+                chars.next();
+            } else if c == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at + 1;
+                }
+            }
+            _ => {}
         }
     }
-    out.join("\n")
+    text.len()
+}
+
+/// Parses `<<'E'`, `<<-"E"`, `<<\E`, or `<<E`, matching `heredoc.rs` delimiter rules.
+fn parse_heredoc_delimiter(text: &str) -> Option<(PendingHeredoc, usize)> {
+    let after = &text[2..];
+    let strip_tabs = after.starts_with('-');
+    let word = after[usize::from(strip_tabs)..].trim_start_matches([' ', '\t']);
+    let (open, close) = match word.chars().next()? {
+        q @ ('\'' | '"') => (1, Some(q)),
+        '\\' => (1, None),
+        _ => (0, None),
+    };
+    let name = &word[open..];
+    let len = match close {
+        Some(quote) => name.find(quote)?,
+        None => name
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(name.len()),
+    };
+    if len == 0 || name[..len].contains(['\n', '\r']) {
+        return None;
+    }
+    let end = text.len() - name.len() + len + usize::from(close.is_some());
+    let ends_word = text[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_whitespace() || ";&|<>)".contains(c));
+    ends_word.then(|| {
+        let pending = PendingHeredoc {
+            delimiter: name[..len].to_string(),
+            quoted: open == 1,
+            strip_tabs,
+        };
+        (pending, end)
+    })
+}
+
+fn read_heredoc_body<'a>(text: &'a str, doc: &PendingHeredoc) -> Option<(String, &'a str)> {
+    let mut body = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (full, after) = rest.split_at(rest.find('\n').map_or(rest.len(), |at| at + 1));
+        rest = after;
+        let shown = if doc.strip_tabs {
+            full.trim_start_matches('\t')
+        } else {
+            full
+        };
+        let line_text = shown
+            .strip_suffix('\n')
+            .unwrap_or(shown)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| shown.strip_suffix('\n').unwrap_or(shown));
+        if line_text == doc.delimiter {
+            return Some((body, rest));
+        }
+        body.push_str(shown);
+    }
+    None
+}
+
+/// Extracts active `$(...)` and `` `...` `` command substitutions from an unquoted POSIX heredoc
+/// body. Per POSIX, `'` and `"` are not quote delimiters at top level of an unquoted heredoc, while
+/// `\` escapes `$`, `` ` ``, `\`, and newline.
+fn extract_heredoc_substitutions(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '\\' => {
+                let skip = if rest.starts_with("\\\r\n") {
+                    3
+                } else {
+                    1 + rest[1..].chars().next().map_or(0, char::len_utf8)
+                };
+                rest = &rest[skip..];
+            }
+            '$' if rest.starts_with("$(") => {
+                let (inner, consumed) = consume_command_subst(rest);
+                if !inner.trim().is_empty() {
+                    out.push(inner);
+                }
+                rest = &rest[consumed..];
+            }
+            '`' => {
+                let (inner, consumed) = consume_backtick_subst(rest);
+                if !inner.trim().is_empty() {
+                    out.push(inner);
+                }
+                rest = &rest[consumed..];
+            }
+            _ => {
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+fn consume_command_subst(text: &str) -> (String, usize) {
+    let start = 2;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_is_delim = true;
+    let mut chars = text[start..].char_indices();
+    while let Some((rel, c)) = chars.next() {
+        let at = start + rel;
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            prev_is_delim = false;
+            continue;
+        }
+        if in_double {
+            if c == '\\' {
+                chars.next();
+            } else if c == '"' {
+                in_double = false;
+            }
+            prev_is_delim = false;
+            continue;
+        }
+        match c {
+            '\\' => {
+                chars.next();
+                prev_is_delim = false;
+            }
+            '\'' => {
+                in_single = true;
+                prev_is_delim = false;
+            }
+            '"' => {
+                in_double = true;
+                prev_is_delim = false;
+            }
+            '#' if prev_is_delim => {
+                for (_, ch) in chars.by_ref() {
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+                prev_is_delim = true;
+            }
+            '(' => {
+                depth += 1;
+                prev_is_delim = true;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (text[start..at].to_string(), at + 1);
+                }
+                prev_is_delim = true;
+            }
+            _ => {
+                prev_is_delim = matches!(c, ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '{' | '}');
+            }
+        }
+    }
+    // Unclosed `$(`: fail closed and scan the remainder.
+    (text[start..].to_string(), text.len())
+}
+
+fn consume_backtick_subst(text: &str) -> (String, usize) {
+    let mut inner = String::new();
+    let mut chars = text[1..].char_indices().peekable();
+    while let Some((rel, c)) = chars.next() {
+        let at = 1 + rel;
+        match c {
+            '\\' => match chars.peek().copied() {
+                Some((_, next @ ('`' | '$' | '\\'))) => {
+                    chars.next();
+                    inner.push(next);
+                }
+                Some((_, '\n')) => {
+                    chars.next();
+                }
+                Some((_, '\r')) => {
+                    chars.next();
+                    if matches!(chars.peek(), Some((_, '\n'))) {
+                        chars.next();
+                    }
+                }
+                Some((_, next)) => {
+                    chars.next();
+                    inner.push('\\');
+                    inner.push(next);
+                }
+                None => inner.push('\\'),
+            },
+            '`' => return (inner, at + 1),
+            _ => inner.push(c),
+        }
+    }
+    // Unclosed backtick: fail closed and scan the remainder.
+    (inner, text.len())
 }
 
 impl RuntimeConfig {
@@ -483,6 +802,15 @@ impl RuntimeConfig {
             return None;
         }
         self.scan_command_line(&without_heredoc_bodies(command), 0)
+    }
+
+    /// Inspects a raw command line without POSIX `<<` heredoc stripping (used for PowerShell
+    /// fallback, where `<<` is not a heredoc operator).
+    pub fn find_blocked_in_raw_command_line(&self, command: &str) -> Option<String> {
+        if self.blocked_commands.is_empty() {
+            return None;
+        }
+        self.scan_command_line(command, 0)
     }
 
     /// Checks a parsed simple command (`program` + `args`) after word expansion, including common
@@ -1181,6 +1509,63 @@ mod tests {
             None
         );
         assert_eq!(cfg.find_blocked_in_command_line("echo 'reg delete'"), None);
+    }
+
+    #[test]
+    fn blocklist_heredoc_stripping_blocks_fake_unterminated_and_unquoted_substitutions() {
+        let cfg = RuntimeConfig::default();
+
+        // Non-heredoc `<<` tokens must never drop subsequent lines
+        for cmd in [
+            "echo $((1<<2))\ndiskpart",
+            "((1<<2))\ndiskpart",
+            "printf '<<EOF'\ndiskpart",
+            "# <<EOF\ndiskpart",
+            "$x = \"<<EOF\"\ndiskpart",
+            "cat <<<EOF\ndiskpart",
+            "echo \\<<EOF\ndiskpart",
+            // Unterminated heredoc must fail closed
+            "cat <<'EOF'\ndiskpart",
+            "cat <<'A' && cat <<'B'\nformat\nA\ndiskpart",
+            // Unquoted heredocs with active command substitutions must be blocked
+            "cat <<EOF\n$(diskpart)\nEOF",
+            "cat <<EOF\n'$(diskpart)'\nEOF",
+            "cat <<EOF\n\\\\$(diskpart)\nEOF",
+            "cat <<EOF\n`diskpart /s script.txt`\nEOF",
+            "cat <<'A' && cat <<B\nformat\nA\n$(diskpart)\nB",
+            // Commands after a valid quoted heredoc must still be scanned
+            "cat <<'EOF'\nformat\nEOF\ndiskpart",
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line(cmd),
+                Some("diskpart".into()),
+                "expected block for {cmd:?}"
+            );
+        }
+
+        // PowerShell raw scanning must not strip POSIX `<<` heredocs
+        assert_eq!(
+            cfg.find_blocked_in_raw_command_line("Write-Output <<'EOF'\ndiskpart\nEOF"),
+            Some("diskpart".into())
+        );
+
+        // Legitimate quoted heredocs and unquoted heredocs with only literal/escaped data pass
+        for cmd in [
+            "cat <<'EOF'\nformat\nshutdown\n$(diskpart)\n`reg delete`\nEOF",
+            "cat <<\"EOF\"\n$(diskpart)\nEOF",
+            "cat <<\\EOF\n$(diskpart)\nEOF",
+            "cat <<-'EOF'\n\tformat\n\tshutdown\n\tEOF",
+            "cat <<'EOF' # trailing comment\nformat\nEOF",
+            "cat <<'EOF'\r\nformat\r\nEOF\r\n",
+            "cat <<'A' && cat <<'B'\nformat\nA\nshutdown\nB",
+            "cat <<EOF\nformat\n\\$(diskpart)\n\\`diskpart\\`\nEOF",
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line(cmd),
+                None,
+                "expected allow for {cmd:?}"
+            );
+        }
     }
 
     #[test]

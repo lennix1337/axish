@@ -61,15 +61,8 @@ pub fn spawn_detached_with_env(
         cmdline.push_str(&quote_win32_arg(a));
     }
 
-    let mut wide_cmd: Vec<u16> = OsStr::new(&cmdline)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let wide_exe: Vec<u16> = exe
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let mut wide_cmd = crate::to_wide_null(cmdline);
+    let wide_exe = crate::to_wide_null(exe);
 
     unsafe {
         let mut si: STARTUPINFOW = std::mem::zeroed();
@@ -716,12 +709,8 @@ fn build_unicode_env_block(env: Option<&BTreeMap<String, String>>) -> Vec<u16> {
     block
 }
 
-fn to_wide_null(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
-}
-
 unsafe fn open_inheritable_nul(write_access: bool) -> io::Result<File> {
-    let nul = to_wide_null(OsStr::new("NUL"));
+    let nul = crate::to_wide_null("NUL");
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: ptr::null_mut(),
@@ -787,12 +776,9 @@ pub fn spawn_with_stdio_in_job(
     };
 
     let env_block = build_unicode_env_block(env);
-    let mut wide_cmd: Vec<u16> = OsStr::new(&cmdline)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let wide_app = app_path.as_ref().map(|p| to_wide_null(p.as_os_str()));
-    let wide_cwd = cwd.map(|d| to_wide_null(d.as_os_str()));
+    let mut wide_cmd = crate::to_wide_null(cmdline);
+    let wide_app = app_path.as_ref().map(crate::to_wide_null);
+    let wide_cwd = cwd.map(crate::to_wide_null);
 
     unsafe {
         let in_file = match stdin {
