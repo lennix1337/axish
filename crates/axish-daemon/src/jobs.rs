@@ -13,7 +13,7 @@
 //! - `<id>.lock`: held exclusively by a live supervisor; an openable lock means it is gone.
 //! - `<id>.kill`: kill request the supervisor polls for.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -114,6 +114,12 @@ struct JobRecord {
     /// Initial ConPTY height in rows (when `tty` is true).
     #[serde(default)]
     rows: Option<u16>,
+    /// Final cleaned line count persisted when the job finishes.
+    #[serde(default)]
+    line_count: Option<usize>,
+    /// Final `<id>.log` byte length matching `line_count`.
+    #[serde(default)]
+    log_bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -175,6 +181,29 @@ fn host_alive(dir: &Path, id: &str) -> bool {
     }
 }
 
+/// Resolves the live/finished status of `rec`, returning the refreshed record if the supervisor
+/// wrote its final state while releasing `<id>.lock`.
+fn resolve_status(dir: &Path, mut rec: JobRecord) -> (JobRecord, JobStatus) {
+    if !rec.status.is_live() || host_alive(dir, &rec.id) {
+        let status = rec.status;
+        return (rec, status);
+    }
+    // Re-read: the supervisor may have written its end state and released the lock meanwhile.
+    if let Some(fresh) = read_record(dir, &rec.id) {
+        if !fresh.status.is_live() {
+            let status = fresh.status;
+            return (fresh, status);
+        }
+    }
+    let age = Duration::from_millis(now_ms().saturating_sub(rec.started_ms));
+    if rec.status == JobStatus::Starting && age < START_GRACE {
+        (rec, JobStatus::Starting)
+    } else {
+        rec.status = JobStatus::Lost;
+        (rec, JobStatus::Lost)
+    }
+}
+
 /// Status as seen now: a live status without a live supervisor becomes `Lost`.
 fn effective_status(dir: &Path, rec: &JobRecord) -> JobStatus {
     if !rec.status.is_live() || host_alive(dir, &rec.id) {
@@ -202,12 +231,15 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// Incremental byte-offset index for a single job's `<id>.log`.
+/// Incremental line counter and on-demand byte-offset index for a single job's `<id>.log`.
 #[derive(Debug)]
 struct LogIndex {
-    /// Start byte offset of each line. Always starts with `0`; each `\n` at byte `pos` appends
-    /// `pos + 1`. Completed line count is `line_offsets.len() - 1`.
-    line_offsets: Vec<u64>,
+    /// Start byte offset of each line when byte spans have been requested.
+    /// `None` while only line counts have been tracked (avoids allocating `Vec<u64>`).
+    /// When `Some(offsets)`, always starts with `0`; each `\n` at byte `pos` appends `pos + 1`.
+    line_offsets: Option<Vec<u64>>,
+    /// Number of `\n`-terminated lines observed so far.
+    completed_lines: usize,
     /// Byte offset immediately after the final `\n` observed.
     committed_offset: u64,
     /// Total file length covered by the most recent scan.
@@ -225,7 +257,8 @@ impl Default for LogIndex {
 impl LogIndex {
     fn new() -> Self {
         Self {
-            line_offsets: vec![0],
+            line_offsets: None,
+            completed_lines: 0,
             committed_offset: 0,
             scanned_len: 0,
             trailing_non_empty: false,
@@ -233,54 +266,79 @@ impl LogIndex {
     }
 
     fn reset(&mut self) {
-        self.line_offsets.clear();
-        self.line_offsets.push(0);
+        self.line_offsets = None;
+        self.completed_lines = 0;
         self.committed_offset = 0;
         self.scanned_len = 0;
         self.trailing_non_empty = false;
     }
 
     fn completed_lines(&self) -> usize {
-        self.line_offsets.len() - 1
+        self.completed_lines
     }
 
     fn total_lines(&self) -> usize {
-        self.completed_lines() + usize::from(self.trailing_non_empty)
+        self.completed_lines + usize::from(self.trailing_non_empty)
     }
 
     fn byte_span(&self, start: usize, end: usize) -> Option<(u64, u64)> {
+        let offsets = self.line_offsets.as_ref()?;
         if start >= end || end > self.total_lines() {
             return None;
         }
-        let start_byte = self.line_offsets[start];
-        let end_byte = if end <= self.completed_lines() {
-            self.line_offsets[end]
+        let start_byte = offsets[start];
+        let end_byte = if end <= self.completed_lines {
+            offsets[end]
         } else {
             self.scanned_len
         };
         Some((start_byte, end_byte))
     }
 
-    /// Advances the index on demand to match `<id>.log` on disk.
+    /// Advances line counts without allocating a `Vec<u64>` offset table (if one is already built,
+    /// keeps it in sync). Returns the number of bytes read from disk.
+    fn advance_count_only(&mut self, path: &Path) -> u64 {
+        self.advance_inner(path, false)
+    }
+
+    /// Advances the index and ensures the `Vec<u64>` byte-offset table is populated.
     /// Returns the number of bytes read from disk.
-    fn advance(&mut self, path: &Path) -> u64 {
+    fn advance_with_offsets(&mut self, path: &Path) -> u64 {
+        self.advance_inner(path, true)
+    }
+
+    fn advance_inner(&mut self, path: &Path, need_offsets: bool) -> u64 {
         let meta_len = match fs::metadata(path) {
             Ok(m) => m.len(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.reset();
+                if need_offsets {
+                    self.line_offsets = Some(vec![0]);
+                }
                 return 0;
             }
             Err(_) => return 0,
         };
-        if meta_len == self.scanned_len {
-            return 0;
-        }
         if meta_len < self.scanned_len {
             self.reset();
+        }
+        if need_offsets && self.line_offsets.is_none() {
+            // Promote from count-only mode to full offset indexing from byte 0.
+            self.reset();
+            self.line_offsets = Some(vec![0]);
             if meta_len == 0 {
                 return 0;
             }
+        } else if meta_len == self.scanned_len {
+            return 0;
+        } else if meta_len == 0 {
+            self.reset();
+            if need_offsets {
+                self.line_offsets = Some(vec![0]);
+            }
+            return 0;
         }
+
         let Ok(mut f) = File::open(path) else {
             return 0;
         };
@@ -303,7 +361,10 @@ impl LogIndex {
                     for (i, &b) in chunk.iter().enumerate() {
                         if b == b'\n' {
                             let next = pos + i as u64 + 1;
-                            self.line_offsets.push(next);
+                            if let Some(offsets) = self.line_offsets.as_mut() {
+                                offsets.push(next);
+                            }
+                            self.completed_lines += 1;
                             self.committed_offset = next;
                             last_nl_end = Some(i + 1);
                         }
@@ -327,6 +388,30 @@ impl LogIndex {
     }
 }
 
+/// Computes exact `(line_count, log_bytes)` for `<id>.log` using the same `clean_output`
+/// trailing-line rule as `LogIndex` without allocating a byte-offset table.
+fn measure_log_metrics(path: &Path) -> (usize, u64) {
+    let mut idx = LogIndex::new();
+    let _ = idx.advance_count_only(path);
+    (idx.total_lines(), idx.scanned_len)
+}
+
+/// Returns the persisted `line_count` when the job is finished and `<id>.log` still matches
+/// `rec.log_bytes` on disk.
+fn persisted_line_count(log_path: &Path, rec: &JobRecord, status: JobStatus) -> Option<usize> {
+    if status.is_live() {
+        return None;
+    }
+    let line_count = rec.line_count?;
+    let expected_bytes = rec.log_bytes?;
+    let actual_bytes = match fs::metadata(log_path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(_) => return None,
+    };
+    (actual_bytes == expected_bytes).then_some(line_count)
+}
+
 fn read_byte_range(path: &Path, start: u64, end: u64) -> io::Result<Vec<u8>> {
     if end <= start {
         return Ok(Vec::new());
@@ -339,6 +424,86 @@ fn read_byte_range(path: &Path, start: u64, end: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Cached immutable finished job metadata, known live job IDs, and job-number watermark.
+#[derive(Debug, Default)]
+struct JobMetaCache {
+    finished: HashMap<String, JobRecord>,
+    live: HashSet<String>,
+    max_job_num: u64,
+    watermark_seeded: bool,
+}
+
+fn ids_in_dir(dir: &Path) -> Vec<String> {
+    let mut nums: Vec<u64> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            job_number(name.strip_suffix(".json")?)
+        })
+        .collect();
+    nums.sort_unstable();
+    nums.into_iter().map(|n| format!("j{n}")).collect()
+}
+
+fn remove_files_in(
+    dir: &Path,
+    log_index: &Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>,
+    meta: &Mutex<JobMetaCache>,
+    id: &str,
+) {
+    for ext in ["log", "kill", "lock", "spec.json", "json.tmp", "json"] {
+        let _ = fs::remove_file(file(dir, id, ext));
+    }
+    log_index.lock().unwrap().remove(id);
+    let mut cache = meta.lock().unwrap();
+    cache.finished.remove(id);
+    cache.live.remove(id);
+}
+
+/// Removes finished jobs past the TTL and the oldest beyond `MAX_FINISHED_JOBS`.
+fn run_gc(
+    dir: &Path,
+    log_index: &Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>,
+    meta: &Mutex<JobMetaCache>,
+) {
+    let disk_ids = ids_in_dir(dir);
+    let mut finished: Vec<JobRecord> = Vec::new();
+    for id in disk_ids {
+        let cached = { meta.lock().unwrap().finished.get(&id).cloned() };
+        let rec = if let Some(rec) = cached {
+            rec
+        } else {
+            let Some(rec) = read_record(dir, &id) else {
+                continue;
+            };
+            let (rec, status) = resolve_status(dir, rec);
+            if status.is_live() {
+                continue;
+            }
+            {
+                let mut cache = meta.lock().unwrap();
+                cache.live.remove(&id);
+                cache.finished.insert(id.clone(), rec.clone());
+            }
+            rec
+        };
+        let ended = rec.ended_ms.unwrap_or(rec.started_ms);
+        if Duration::from_millis(now_ms().saturating_sub(ended)) > FINISHED_JOB_TTL {
+            remove_files_in(dir, log_index, meta, &rec.id);
+        } else {
+            finished.push(rec);
+        }
+    }
+    if finished.len() > MAX_FINISHED_JOBS {
+        finished.sort_by_key(|r| r.ended_ms.unwrap_or(r.started_ms));
+        for rec in &finished[..finished.len() - MAX_FINISHED_JOBS] {
+            remove_files_in(dir, log_index, meta, &rec.id);
+        }
+    }
+}
+
 pub struct JobRegistry {
     dir: PathBuf,
     /// Serializes id allocation within this daemon; `create_new` guards across processes.
@@ -347,11 +512,17 @@ pub struct JobRegistry {
     ///
     /// Sharded with per-job mutexes so scanning one job's log never blocks unrelated jobs
     /// or garbage collection. Never nest the outer map lock with a per-job mutex.
-    log_index: Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>,
+    log_index: Arc<Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>>,
+    /// Cached immutable finished job metadata, known live job IDs, and allocation watermark.
+    meta: Arc<Mutex<JobMetaCache>>,
+    /// Coalesces concurrent background GC triggers into at most one in-flight pass.
+    gc_in_flight: Arc<AtomicBool>,
     /// Number of promoted foreground jobs currently supervised by in-daemon threads.
     in_daemon_jobs: Arc<AtomicUsize>,
     #[cfg(test)]
     bytes_read: AtomicU64,
+    #[cfg(test)]
+    json_reads: AtomicU64,
 }
 
 struct InDaemonJobGuard(Arc<AtomicUsize>);
@@ -371,10 +542,14 @@ impl JobRegistry {
         Self {
             dir,
             alloc: Mutex::new(()),
-            log_index: Mutex::new(HashMap::new()),
+            log_index: Arc::new(Mutex::new(HashMap::new())),
+            meta: Arc::new(Mutex::new(JobMetaCache::default())),
+            gc_in_flight: Arc::new(AtomicBool::new(false)),
             in_daemon_jobs: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             bytes_read: AtomicU64::new(0),
+            #[cfg(test)]
+            json_reads: AtomicU64::new(0),
         }
     }
 
@@ -396,42 +571,64 @@ impl JobRegistry {
         self.bytes_read.swap(0, Ordering::Relaxed)
     }
 
-    fn ids(&self) -> Vec<String> {
-        let mut nums: Vec<u64> = fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                job_number(name.strip_suffix(".json")?)
-            })
-            .collect();
-        nums.sort_unstable();
-        nums.into_iter().map(|n| format!("j{n}")).collect()
+    #[cfg(test)]
+    fn record_json_read(&self) {
+        self.json_reads.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Removes finished jobs past the TTL and the oldest beyond `MAX_FINISHED_JOBS`.
-    fn gc(&self) {
-        let mut finished: Vec<JobRecord> = Vec::new();
-        for id in self.ids() {
-            let Some(rec) = read_record(&self.dir, &id) else {
-                continue;
-            };
-            if effective_status(&self.dir, &rec).is_live() {
-                continue;
-            }
-            let ended = rec.ended_ms.unwrap_or(rec.started_ms);
-            if Duration::from_millis(now_ms().saturating_sub(ended)) > FINISHED_JOB_TTL {
-                self.remove_files(&rec.id);
-            } else {
-                finished.push(rec);
-            }
+    #[cfg(not(test))]
+    fn record_json_read(&self) {}
+
+    #[cfg(test)]
+    fn take_json_reads(&self) -> u64 {
+        self.json_reads.swap(0, Ordering::Relaxed)
+    }
+
+    fn read_record_tracked(&self, id: &str) -> Option<JobRecord> {
+        self.record_json_read();
+        read_record(&self.dir, id)
+    }
+
+    fn cache_finished_record(&self, rec: JobRecord) {
+        let mut cache = self.meta.lock().unwrap();
+        if let Some(n) = job_number(&rec.id) {
+            cache.max_job_num = cache.max_job_num.max(n);
         }
-        if finished.len() > MAX_FINISHED_JOBS {
-            finished.sort_by_key(|r| r.ended_ms.unwrap_or(r.started_ms));
-            for rec in &finished[..finished.len() - MAX_FINISHED_JOBS] {
-                self.remove_files(&rec.id);
-            }
+        cache.live.remove(&rec.id);
+        cache.finished.insert(rec.id.clone(), rec);
+    }
+
+    fn ids(&self) -> Vec<String> {
+        ids_in_dir(&self.dir)
+    }
+
+    /// Triggers a deduplicated background GC pass without blocking the caller.
+    fn trigger_gc(&self) {
+        if self
+            .gc_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let dir = self.dir.clone();
+        let log_index = Arc::clone(&self.log_index);
+        let meta = Arc::clone(&self.meta);
+        let gc_in_flight = Arc::clone(&self.gc_in_flight);
+        let spawned = thread::Builder::new()
+            .name("axish-job-gc".to_string())
+            .spawn(move || {
+                struct GcGuard(Arc<AtomicBool>);
+                impl Drop for GcGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = GcGuard(gc_in_flight);
+                run_gc(&dir, &log_index, &meta);
+            });
+        if spawned.is_err() {
+            self.gc_in_flight.store(false, Ordering::Release);
         }
     }
 
@@ -445,11 +642,9 @@ impl JobRegistry {
         entry
     }
 
+    #[cfg(test)]
     fn remove_files(&self, id: &str) {
-        for ext in ["log", "kill", "lock", "spec.json", "json.tmp", "json"] {
-            let _ = fs::remove_file(file(&self.dir, id, ext));
-        }
-        self.log_index.lock().unwrap().remove(id);
+        remove_files_in(&self.dir, &self.log_index, &self.meta, id);
     }
 
     /// Claims the next free id by creating its record with `create_new`.
@@ -465,7 +660,18 @@ impl JobRegistry {
         rows: Option<u16>,
     ) -> Result<JobRecord, String> {
         let _guard = self.alloc.lock().unwrap();
-        let mut n = self.ids().last().and_then(|id| job_number(id)).unwrap_or(0) + 1;
+        let mut n = {
+            let seeded = self.meta.lock().unwrap().watermark_seeded;
+            if !seeded {
+                let disk_max = self.ids().last().and_then(|id| job_number(id)).unwrap_or(0);
+                let mut cache = self.meta.lock().unwrap();
+                cache.max_job_num = cache.max_job_num.max(disk_max);
+                cache.watermark_seeded = true;
+                cache.max_job_num + 1
+            } else {
+                self.meta.lock().unwrap().max_job_num + 1
+            }
+        };
         loop {
             let id = format!("j{n}");
             match OpenOptions::new()
@@ -489,8 +695,14 @@ impl JobRegistry {
                         tty,
                         cols,
                         rows,
+                        line_count: None,
+                        log_bytes: None,
                     };
                     write_record(&self.dir, &rec).map_err(|e| format!("write job record: {e}"))?;
+                    let mut cache = self.meta.lock().unwrap();
+                    cache.max_job_num = cache.max_job_num.max(n);
+                    cache.finished.remove(&rec.id);
+                    cache.live.insert(rec.id.clone());
                     return Ok(rec);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
@@ -530,7 +742,7 @@ impl JobRegistry {
         };
         let effective_interactive = interactive || tty;
         fs::create_dir_all(&self.dir).map_err(|e| format!("create {}: {e}", self.dir.display()))?;
-        self.gc();
+        self.trigger_gc();
 
         let mut rec = self.claim(
             command,
@@ -567,7 +779,10 @@ impl JobRegistry {
             let _ = fs::remove_file(file(&self.dir, &id, "spec.json"));
             rec.status = JobStatus::Failed;
             rec.ended_ms = Some(now_ms());
+            rec.line_count = Some(0);
+            rec.log_bytes = Some(0);
             let _ = write_record(&self.dir, &rec);
+            self.cache_finished_record(rec);
             return Err(e);
         }
 
@@ -649,7 +864,7 @@ impl JobRegistry {
             abort_yielded(yielded);
             return Err(format!("create {}: {e}", self.dir.display()));
         }
-        self.gc();
+        self.trigger_gc();
 
         let mut rec = match self.claim(command, cwd, owner_pid, interactive, false, None, None) {
             Ok(r) => r,
@@ -672,18 +887,25 @@ impl JobRegistry {
                 abort_yielded(yielded);
                 rec.status = JobStatus::Failed;
                 rec.ended_ms = Some(now_ms());
+                rec.line_count = Some(0);
+                rec.log_bytes = Some(0);
                 let _ = write_record(&self.dir, &rec);
+                self.cache_finished_record(rec);
                 return Err(format!("lock promoted job {id}: {e}"));
             }
         };
 
-        let log = match File::create(file(&self.dir, &id, "log")) {
+        let log_path = file(&self.dir, &id, "log");
+        let log = match File::create(&log_path) {
             Ok(f) => Arc::new(Mutex::new(f)),
             Err(e) => {
                 abort_yielded(yielded);
                 rec.status = JobStatus::Failed;
                 rec.ended_ms = Some(now_ms());
+                rec.line_count = Some(0);
+                rec.log_bytes = Some(0);
                 let _ = write_record(&self.dir, &rec);
+                self.cache_finished_record(rec);
                 return Err(format!("create log for promoted job {id}: {e}"));
             }
         };
@@ -696,11 +918,16 @@ impl JobRegistry {
                     let take =
                         (slice.len() as u64).min(MAX_JOB_LOG_BYTES - initial_written) as usize;
                     if let Err(e) = f.write_all(&slice[..take]) {
+                        let _ = f.flush();
                         drop(f);
                         abort_yielded(yielded);
+                        let (lines, bytes) = measure_log_metrics(&log_path);
                         rec.status = JobStatus::Failed;
                         rec.ended_ms = Some(now_ms());
+                        rec.line_count = Some(lines);
+                        rec.log_bytes = Some(bytes);
                         let _ = write_record(&self.dir, &rec);
+                        self.cache_finished_record(rec);
                         return Err(format!("write prefix log for promoted job {id}: {e}"));
                     }
                     initial_written += take as u64;
@@ -715,9 +942,14 @@ impl JobRegistry {
                 .switch_to_log(log.clone(), initial_written, MAX_JOB_LOG_BYTES)
         {
             abort_yielded(yielded);
+            let _ = log.lock().unwrap().flush();
+            let (lines, bytes) = measure_log_metrics(&log_path);
             rec.status = JobStatus::Failed;
             rec.ended_ms = Some(now_ms());
+            rec.line_count = Some(lines);
+            rec.log_bytes = Some(bytes);
             let _ = write_record(&self.dir, &rec);
+            self.cache_finished_record(rec);
             return Err(format!("flush promoted job {id} log: {e}"));
         }
 
@@ -726,10 +958,15 @@ impl JobRegistry {
                 Some(handle) => Some(handle),
                 None => {
                     abort_yielded(yielded);
+                    let _ = log.lock().unwrap().flush();
+                    let (lines, bytes) = measure_log_metrics(&log_path);
                     rec.status = JobStatus::Killed;
                     rec.reason = Some("session ended".to_string());
                     rec.ended_ms = Some(now_ms());
+                    rec.line_count = Some(lines);
+                    rec.log_bytes = Some(bytes);
                     let _ = write_record(&self.dir, &rec);
+                    self.cache_finished_record(rec);
                     return self.render(&id, None, DEFAULT_TAIL_LINES, caller);
                 }
             },
@@ -741,12 +978,20 @@ impl JobRegistry {
             match start_input_pipe_server(pipe, yielded.stdin.take(), None) {
                 Ok(srv) => Some(srv),
                 Err(e) => {
-                    let _ = writeln!(log.lock().unwrap(), "[AXI: pipe_error] {e}");
+                    {
+                        let mut f = log.lock().unwrap();
+                        let _ = writeln!(f, "[AXI: pipe_error] {e}");
+                        let _ = f.flush();
+                    }
                     abort_yielded(yielded);
+                    let (lines, bytes) = measure_log_metrics(&log_path);
                     rec.status = JobStatus::Failed;
                     rec.exit_code = Some(1);
                     rec.ended_ms = Some(now_ms());
+                    rec.line_count = Some(lines);
+                    rec.log_bytes = Some(bytes);
                     let _ = write_record(&self.dir, &rec);
+                    self.cache_finished_record(rec);
                     return Err(format!("start stdin pipe for promoted job {id}: {e}"));
                 }
             }
@@ -766,6 +1011,7 @@ impl JobRegistry {
         }
 
         let dir = self.dir.clone();
+        let meta = Arc::clone(&self.meta);
         let mut supervisor_rec = rec;
         self.in_daemon_jobs.fetch_add(1, Ordering::SeqCst);
         let in_daemon_guard = InDaemonJobGuard(Arc::clone(&self.in_daemon_jobs));
@@ -818,8 +1064,19 @@ impl JobRegistry {
             for h in yielded.io_threads {
                 let _ = h.join();
             }
+            let _ = log.lock().unwrap().flush();
+            let (lines, bytes) = measure_log_metrics(&file(&dir, &supervisor_rec.id, "log"));
             supervisor_rec.ended_ms = Some(now_ms());
+            supervisor_rec.line_count = Some(lines);
+            supervisor_rec.log_bytes = Some(bytes);
             let _ = write_record(&dir, &supervisor_rec);
+            {
+                let mut cache = meta.lock().unwrap();
+                cache.live.remove(&supervisor_rec.id);
+                cache
+                    .finished
+                    .insert(supervisor_rec.id.clone(), supervisor_rec);
+            }
             let _ = fs::remove_file(kill_path);
         });
 
@@ -844,11 +1101,38 @@ impl JobRegistry {
         clean_output(&raw).lines().map(str::to_string).collect()
     }
 
+    fn line_count_for_record(&self, rec: &JobRecord, status: JobStatus) -> usize {
+        let log_path = file(&self.dir, &rec.id, "log");
+        if let Some(lines) = persisted_line_count(&log_path, rec, status) {
+            return lines;
+        }
+        let entry = self.log_index_for(&rec.id);
+        let mut idx = entry.lock().unwrap();
+        let read = idx.advance_count_only(&log_path);
+        let total = idx.total_lines();
+        drop(idx);
+        self.record_bytes_read(read);
+        total
+    }
+
+    #[cfg(test)]
     fn line_count(&self, id: &str) -> usize {
+        if let Ok(rec) = self.record(id) {
+            let status = if !rec.status.is_live() {
+                rec.status
+            } else {
+                let (resolved, status) = resolve_status(&self.dir, rec);
+                if !status.is_live() {
+                    self.cache_finished_record(resolved.clone());
+                }
+                return self.line_count_for_record(&resolved, status);
+            };
+            return self.line_count_for_record(&rec, status);
+        }
         let log_path = file(&self.dir, id, "log");
         let entry = self.log_index_for(id);
         let mut idx = entry.lock().unwrap();
-        let read = idx.advance(&log_path);
+        let read = idx.advance_count_only(&log_path);
         let total = idx.total_lines();
         drop(idx);
         self.record_bytes_read(read);
@@ -866,7 +1150,7 @@ impl JobRegistry {
         let (span, index_read) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
-            let read = idx.advance(&log_path);
+            let read = idx.advance_with_offsets(&log_path);
             let completed = idx.completed_lines();
             let total = idx.total_lines();
             let scanned_len = idx.scanned_len;
@@ -894,9 +1178,25 @@ impl JobRegistry {
 
     fn record(&self, id: &str) -> Result<JobRecord, String> {
         let id = id.trim();
-        job_number(id)
-            .and_then(|_| read_record(&self.dir, id))
-            .ok_or_else(|| format!("unknown job id: {id} (see job list)"))
+        let Some(_) = job_number(id) else {
+            return Err(format!("unknown job id: {id} (see job list)"));
+        };
+        if let Some(cached) = self.meta.lock().unwrap().finished.get(id).cloned() {
+            if file(&self.dir, id, "json").exists() {
+                return Ok(cached);
+            }
+            let mut cache = self.meta.lock().unwrap();
+            cache.finished.remove(id);
+            cache.live.remove(id);
+            return Err(format!("unknown job id: {id} (see job list)"));
+        }
+        let rec = self
+            .read_record_tracked(id)
+            .ok_or_else(|| format!("unknown job id: {id} (see job list)"))?;
+        if !rec.status.is_live() {
+            self.cache_finished_record(rec.clone());
+        }
+        Ok(rec)
     }
 
     pub fn output(
@@ -962,7 +1262,7 @@ impl JobRegistry {
         let (baseline_line, mut checked_lines, mut last_scanned_len) = {
             let entry = self.log_index_for(&rec.id);
             let mut idx = entry.lock().unwrap();
-            let read = idx.advance(&log_path);
+            let read = idx.advance_with_offsets(&log_path);
             let completed = idx.completed_lines();
             let scanned = idx.scanned_len;
             drop(idx);
@@ -1106,7 +1406,7 @@ impl JobRegistry {
         let log_path = file(&self.dir, id, "log");
         let entry = self.log_index_for(id);
         let mut idx = entry.lock().unwrap();
-        let read = idx.advance(&log_path);
+        let read = idx.advance_count_only(&log_path);
         let len = idx.scanned_len;
         drop(idx);
         self.record_bytes_read(read);
@@ -1118,10 +1418,16 @@ impl JobRegistry {
         if id.trim() == "all" {
             let mut out = String::new();
             for jid in self.ids() {
-                if let Some(rec) = read_record(&self.dir, &jid) {
-                    if effective_status(&self.dir, &rec).is_live() {
+                if self.meta.lock().unwrap().finished.contains_key(&jid) {
+                    continue;
+                }
+                if let Some(rec) = self.read_record_tracked(&jid) {
+                    let (resolved, status) = resolve_status(&self.dir, rec);
+                    if status.is_live() {
                         out.push_str(self.kill(&jid, caller)?.lines().next().unwrap_or_default());
                         out.push('\n');
+                    } else {
+                        self.cache_finished_record(resolved);
                     }
                 }
             }
@@ -1150,29 +1456,116 @@ impl JobRegistry {
 
     /// Number of jobs whose supervisor is alive.
     pub fn live_count(&self) -> usize {
-        self.ids()
-            .iter()
-            .filter_map(|id| read_record(&self.dir, id))
-            .filter(|r| effective_status(&self.dir, r).is_live())
-            .count()
+        let disk_ids = self.ids();
+        let disk_set: HashSet<&str> = disk_ids.iter().map(String::as_str).collect();
+        let to_check: Vec<String> = {
+            let mut cache = self.meta.lock().unwrap();
+            if let Some(max_n) = disk_ids.last().and_then(|id| job_number(id)) {
+                cache.max_job_num = cache.max_job_num.max(max_n);
+            }
+            cache.watermark_seeded = true;
+            cache
+                .finished
+                .retain(|id, _| disk_set.contains(id.as_str()));
+            cache.live.retain(|id| disk_set.contains(id.as_str()));
+            disk_ids
+                .iter()
+                .filter(|id| !cache.finished.contains_key(id.as_str()))
+                .cloned()
+                .collect()
+        };
+
+        let mut live_count = 0usize;
+        let mut newly_finished: Vec<JobRecord> = Vec::new();
+        let mut still_live: Vec<String> = Vec::new();
+        for id in to_check {
+            let Some(rec) = self.read_record_tracked(&id) else {
+                continue;
+            };
+            let (resolved, status) = resolve_status(&self.dir, rec);
+            if status.is_live() {
+                live_count += 1;
+                still_live.push(id);
+            } else {
+                newly_finished.push(resolved);
+            }
+        }
+
+        if !newly_finished.is_empty() || !still_live.is_empty() {
+            let mut cache = self.meta.lock().unwrap();
+            for rec in newly_finished {
+                cache.live.remove(&rec.id);
+                cache.finished.insert(rec.id.clone(), rec);
+            }
+            for id in still_live {
+                cache.live.insert(id);
+            }
+        }
+
+        live_count
     }
 
     pub fn list(&self) -> String {
+        let disk_ids = self.ids();
+        let disk_set: HashSet<&str> = disk_ids.iter().map(String::as_str).collect();
+        let entries: Vec<(String, Option<JobRecord>)> = {
+            let mut cache = self.meta.lock().unwrap();
+            if let Some(max_n) = disk_ids.last().and_then(|id| job_number(id)) {
+                cache.max_job_num = cache.max_job_num.max(max_n);
+            }
+            cache.watermark_seeded = true;
+            cache
+                .finished
+                .retain(|id, _| disk_set.contains(id.as_str()));
+            cache.live.retain(|id| disk_set.contains(id.as_str()));
+            disk_ids
+                .iter()
+                .map(|id| (id.clone(), cache.finished.get(id).cloned()))
+                .collect()
+        };
+
         let mut out = String::new();
-        for id in self.ids() {
-            if let Some(rec) = read_record(&self.dir, &id) {
-                out.push_str(&self.header(&rec, self.line_count(&id)));
-                out.push_str(&format!(" cwd={}\n", rec.cwd));
+        let mut newly_finished: Vec<JobRecord> = Vec::new();
+        let mut still_live: Vec<String> = Vec::new();
+        for (id, cached) in entries {
+            let (rec, status) = if let Some(rec) = cached {
+                let status = rec.status;
+                (rec, status)
+            } else {
+                let Some(rec) = self.read_record_tracked(&id) else {
+                    continue;
+                };
+                let (resolved, status) = resolve_status(&self.dir, rec);
+                if status.is_live() {
+                    still_live.push(id);
+                } else {
+                    newly_finished.push(resolved.clone());
+                }
+                (resolved, status)
+            };
+            let lines = self.line_count_for_record(&rec, status);
+            out.push_str(&self.header_with_status(&rec, status, lines));
+            out.push_str(&format!(" cwd={}\n", rec.cwd));
+        }
+
+        if !newly_finished.is_empty() || !still_live.is_empty() {
+            let mut cache = self.meta.lock().unwrap();
+            for rec in newly_finished {
+                cache.live.remove(&rec.id);
+                cache.finished.insert(rec.id.clone(), rec);
+            }
+            for id in still_live {
+                cache.live.insert(id);
             }
         }
+
         if out.is_empty() {
             out.push_str("(no background jobs)\n");
         }
         out
     }
 
-    fn header(&self, rec: &JobRecord, line_count: usize) -> String {
-        let status = effective_status(&self.dir, rec);
+    fn header_with_status(&self, rec: &JobRecord, status: JobStatus, line_count: usize) -> String {
         let state = format_job_status(rec, status);
         let end = if status.is_live() {
             now_ms()
@@ -1197,11 +1590,21 @@ impl JobRegistry {
         caller: CallerInterface,
     ) -> Result<String, String> {
         let rec = self.record(id)?;
+        let (rec, status) = if !rec.status.is_live() {
+            let status = rec.status;
+            (rec, status)
+        } else {
+            let (resolved, status) = resolve_status(&self.dir, rec);
+            if !status.is_live() {
+                self.cache_finished_record(resolved.clone());
+            }
+            (resolved, status)
+        };
         let log_path = file(&self.dir, id, "log");
         let (total, start, end, span, index_read) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
-            let read = idx.advance(&log_path);
+            let read = idx.advance_with_offsets(&log_path);
             let total = idx.total_lines();
             let (start, end) = match since_line {
                 Some(n) => {
@@ -1223,7 +1626,7 @@ impl JobRegistry {
             None => Vec::new(),
         };
         let cleaned = clean_output(&raw);
-        let mut out = self.header(&rec, total);
+        let mut out = self.header_with_status(&rec, status, total);
         out.push('\n');
         if start > 0 && since_line.is_none() {
             out.push_str(&format!("[AXI: showing lines {}..{total}]\n", start + 1));
@@ -1306,16 +1709,20 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
     let _ = fs::remove_file(&spec_path);
     let mut rec = read_record(dir, id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("job record {id}")))?;
-    let log = Arc::new(Mutex::new(File::create(file(dir, id, "log"))?));
+    let log_path = file(dir, id, "log");
+    let log = Arc::new(Mutex::new(File::create(&log_path)?));
 
     // A job owned by an agent session ends with it, so a forgotten dev server cannot leak.
     let owner = match rec.owner_pid {
         Some(pid) => match ProcessHandle::open_for_wait(pid) {
             Some(handle) => Some(handle),
             None => {
+                drop(log);
                 rec.status = JobStatus::Killed;
                 rec.reason = Some("session ended".to_string());
                 rec.ended_ms = Some(now_ms());
+                rec.line_count = Some(0);
+                rec.log_bytes = Some(0);
                 return write_record(dir, &rec);
             }
         },
@@ -1366,14 +1773,18 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
     let mut spawned = match spawn_result {
         Ok(s) => s,
         Err(e) => {
-            let _ = writeln!(
-                log.lock().unwrap(),
-                "[AXI: spawn_error] {}: {e}",
-                spec.program
-            );
+            {
+                let mut f = log.lock().unwrap();
+                let _ = writeln!(f, "[AXI: spawn_error] {}: {e}", spec.program);
+                let _ = f.flush();
+            }
+            drop(log);
+            let (lines, bytes) = measure_log_metrics(&log_path);
             rec.status = JobStatus::Failed;
             rec.exit_code = Some(127);
             rec.ended_ms = Some(now_ms());
+            rec.line_count = Some(lines);
+            rec.log_bytes = Some(bytes);
             return write_record(dir, &rec);
         }
     };
@@ -1385,7 +1796,12 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
         match start_input_pipe_server(pipe, spawned.stdin.take(), spawned.pty.clone()) {
             Ok(srv) => Some(srv),
             Err(e) => {
-                let _ = writeln!(log.lock().unwrap(), "[AXI: pipe_error] {e}");
+                {
+                    let mut f = log.lock().unwrap();
+                    let _ = writeln!(f, "[AXI: pipe_error] {e}");
+                    let _ = f.flush();
+                }
+                drop(log);
                 drop(spawned.stdin.take());
                 drop(spawned.stdout);
                 let _ = spawned.job.terminate_tree(1);
@@ -1393,9 +1809,12 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
                     pty.close();
                 }
                 let _ = spawned.process.wait_ms(2000);
+                let (lines, bytes) = measure_log_metrics(&log_path);
                 rec.status = JobStatus::Failed;
                 rec.exit_code = Some(1);
                 rec.ended_ms = Some(now_ms());
+                rec.line_count = Some(lines);
+                rec.log_bytes = Some(bytes);
                 return write_record(dir, &rec);
             }
         }
@@ -1447,7 +1866,10 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
     for r in readers {
         let _ = r.join();
     }
+    let (lines, bytes) = measure_log_metrics(&log_path);
     rec.ended_ms = Some(now_ms());
+    rec.line_count = Some(lines);
+    rec.log_bytes = Some(bytes);
     write_record(dir, &rec)?;
     let _ = fs::remove_file(kill_path);
     Ok(())
@@ -1736,9 +2158,36 @@ mod tests {
             tty: false,
             cols: None,
             rows: None,
+            line_count: None,
+            log_bytes: None,
         };
         write_record(dir, &rec).unwrap();
         fs::write(file(dir, id, "log"), content).unwrap();
+    }
+
+    fn seed_job_with_metrics(dir: &Path, id: &str, content: &[u8], ended_ms: u64) {
+        let log_path = file(dir, id, "log");
+        fs::write(&log_path, content).unwrap();
+        let (lines, bytes) = measure_log_metrics(&log_path);
+        let rec = JobRecord {
+            id: id.to_string(),
+            command: "echo test".to_string(),
+            cwd: dir.display().to_string(),
+            pid: 1234,
+            started_ms: ended_ms.saturating_sub(1_000),
+            status: JobStatus::Exited,
+            exit_code: Some(0),
+            ended_ms: Some(ended_ms),
+            owner_pid: None,
+            reason: None,
+            interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
+            line_count: Some(lines),
+            log_bytes: Some(bytes),
+        };
+        write_record(dir, &rec).unwrap();
     }
 
     fn render_body_lines(rendered: &str) -> Vec<&str> {
@@ -1945,11 +2394,16 @@ mod tests {
         assert!(file_len > 3 * 1024 * 1024);
         seed_job(&dir, id, &raw);
 
-        // Cold list builds index via a single streaming scan.
+        // Cold list on a legacy record scans once via the lightweight line counter without
+        // allocating a Vec<u64> offset table.
         reg.take_bytes_read();
         let list_out = reg.list();
         assert!(list_out.contains("60000 lines"), "{list_out}");
         assert_eq!(reg.take_bytes_read(), file_len);
+        assert!(
+            reg.log_index_for(id).lock().unwrap().line_offsets.is_none(),
+            "list() must not allocate line_offsets table"
+        );
 
         // Warm list performs zero reads.
         let list_out_warm = reg.list();
@@ -1960,10 +2414,20 @@ mod tests {
             "cached list must perform zero file reads"
         );
 
-        // Render tail=40 reads only the last 40 lines (~3 KiB), far below file_len.
+        // First render builds line_offsets on demand; subsequent render(tail=40) reads only the
+        // last 40 lines (~3 KiB), far below file_len.
+        let first_tail_out = reg
+            .render(id, None, DEFAULT_TAIL_LINES, CallerInterface::Cli)
+            .unwrap();
+        let _ = reg.take_bytes_read();
+        assert!(
+            reg.log_index_for(id).lock().unwrap().line_offsets.is_some(),
+            "render() must populate line_offsets on demand"
+        );
         let tail_out = reg
             .render(id, None, DEFAULT_TAIL_LINES, CallerInterface::Cli)
             .unwrap();
+        assert_eq!(first_tail_out, tail_out);
         let tail_read = reg.take_bytes_read();
         assert!(
             tail_read < 16 * 1024,
@@ -2212,6 +2676,306 @@ mod tests {
              baseline 20-tick poll: {base_poll_20:?}\n  \
              indexed  20-tick poll: {indexed_poll_20:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // 32-job cold list, live_count, and gc-loaded start/claim benchmark.
+        let dir32 = temp_job_dir("bench32");
+        let per_job_bytes = 4 * 1024 * 1024;
+        let lines_per_job = per_job_bytes / line.len();
+        let mut raw4m = Vec::with_capacity(lines_per_job * line.len());
+        for _ in 0..lines_per_job {
+            raw4m.extend_from_slice(line);
+        }
+        let now = now_ms();
+        for i in 1..=MAX_FINISHED_JOBS {
+            let jid = format!("j{i}");
+            seed_job_with_metrics(&dir32, &jid, &raw4m, now - 1_000);
+        }
+
+        let mut cold_list_times = Vec::new();
+        let mut cold_list_bytes = 0u64;
+        for _ in 0..5 {
+            let fresh_reg = JobRegistry::with_dir(dir32.clone());
+            fresh_reg.take_bytes_read();
+            let t = Instant::now();
+            let out = fresh_reg.list();
+            cold_list_times.push(t.elapsed());
+            assert!(out.contains(&format!("{lines_per_job} lines")));
+            cold_list_bytes = fresh_reg.take_bytes_read();
+        }
+        cold_list_times.sort();
+
+        let reg32 = JobRegistry::with_dir(dir32.clone());
+        assert_eq!(reg32.live_count(), 0);
+        reg32.take_json_reads();
+        let t_live = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(reg32.live_count(), 0);
+        }
+        let live_100 = t_live.elapsed();
+        let live_json_reads = reg32.take_json_reads();
+
+        // Seed 48 expired jobs to compare sync gc+claim vs async trigger_gc+claim.
+        let expired_ms = now.saturating_sub(FINISHED_JOB_TTL.as_millis() as u64 + 60_000);
+        for i in (MAX_FINISHED_JOBS + 1)..=(MAX_FINISHED_JOBS + 48) {
+            let jid = format!("j{i}");
+            seed_job_with_metrics(&dir32, &jid, b"expired log\n", expired_ms);
+        }
+        let t_async_start = Instant::now();
+        reg32.trigger_gc();
+        let claimed = reg32
+            .claim("echo bench", &dir32, None, false, false, None, None)
+            .unwrap();
+        let async_start_elapsed = t_async_start.elapsed();
+        assert!(job_number(&claimed.id).is_some());
+
+        eprintln!(
+            "32x4MiB job registry benchmark:\n  \
+             cold list median (5 runs): {:?} (bytes_read={cold_list_bytes})\n  \
+             warm live_count x100:      {live_100:?} ({:?}/call, json_reads={live_json_reads})\n  \
+             async trigger_gc + claim:  {async_start_elapsed:?}",
+            cold_list_times[2],
+            live_100 / 100
+        );
+
+        // Wait briefly for background GC to finish before removing temp dir.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reg32.gc_in_flight.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_dir_all(&dir32);
+    }
+
+    #[test]
+    fn cold_list_uses_persisted_line_counts_with_zero_log_reads_and_detects_truncation() {
+        let dir = temp_job_dir("persisted");
+        let now = now_ms();
+
+        seed_job_with_metrics(&dir, "j1", b"alpha\nbeta\ngamma\n", now - 2_000);
+        seed_job_with_metrics(&dir, "j2", b"visible\n\x1b[32m\x1b[0m", now - 1_500);
+        seed_job_with_metrics(&dir, "j3", b"", now - 1_000);
+        seed_job_with_metrics(&dir, "j4", b"line1\npartial tail", now - 500);
+
+        let reg = JobRegistry::with_dir(dir.clone());
+        reg.take_bytes_read();
+        let listed = reg.list();
+        assert_eq!(
+            reg.take_bytes_read(),
+            0,
+            "cold list over persisted finished jobs must perform zero log byte reads"
+        );
+        assert!(
+            listed.contains("j1 · exited 0") && listed.contains("3 lines"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("j2 · exited 0") && listed.contains("1 lines"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("j3 · exited 0") && listed.contains("0 lines"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("j4 · exited 0") && listed.contains("2 lines"),
+            "{listed}"
+        );
+        assert_eq!(reg.line_count("j1"), 3);
+        assert_eq!(reg.line_count("j2"), 1);
+        assert_eq!(reg.line_count("j3"), 0);
+        assert_eq!(reg.line_count("j4"), 2);
+        assert_eq!(reg.take_bytes_read(), 0);
+
+        // External truncation changes file length -> persisted log_bytes mismatch triggers rescan.
+        fs::write(file(&dir, "j1", "log"), b"only one\n").unwrap();
+        assert_eq!(reg.line_count("j1"), 1);
+        assert!(reg.take_bytes_read() > 0);
+        let listed_after = reg.list();
+        assert!(
+            listed_after
+                .lines()
+                .find(|l| l.contains("job j1 ·"))
+                .unwrap()
+                .contains("1 lines"),
+            "{listed_after}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_count_caches_finished_records_and_tracks_supervisor_exit_and_external_seeding() {
+        let dir = temp_job_dir("livecache");
+        let now = now_ms();
+
+        for i in 1..=6 {
+            seed_job_with_metrics(&dir, &format!("j{i}"), b"done\n", now - 5_000);
+        }
+
+        // Seed live job j7 with an exclusively held lock file (simulating detached supervisor).
+        let j7_lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(file(&dir, "j7", "lock"))
+            .unwrap();
+        let mut j7_rec = JobRecord {
+            id: "j7".to_string(),
+            command: "sleep 60".to_string(),
+            cwd: dir.display().to_string(),
+            pid: 7777,
+            started_ms: now - 1_000,
+            status: JobStatus::Running,
+            exit_code: None,
+            ended_ms: None,
+            owner_pid: None,
+            reason: None,
+            interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
+            line_count: None,
+            log_bytes: None,
+        };
+        write_record(&dir, &j7_rec).unwrap();
+
+        let reg = JobRegistry::with_dir(dir.clone());
+        assert_eq!(reg.live_count(), 1);
+        assert_eq!(reg.take_json_reads(), 7);
+
+        // Subsequent live_count only checks live job j7, never re-reading cached j1..j6.
+        assert_eq!(reg.live_count(), 1);
+        assert_eq!(
+            reg.take_json_reads(),
+            1,
+            "warm live_count must not re-read cached finished JSON records"
+        );
+
+        // Simulate detached supervisor exit: write final record and release lock.
+        j7_rec.status = JobStatus::Exited;
+        j7_rec.exit_code = Some(0);
+        j7_rec.ended_ms = Some(now_ms());
+        j7_rec.line_count = Some(0);
+        j7_rec.log_bytes = Some(0);
+        write_record(&dir, &j7_rec).unwrap();
+        drop(j7_lock);
+
+        assert_eq!(reg.live_count(), 0);
+        assert_eq!(reg.take_json_reads(), 1);
+
+        // Now all 7 are cached finished -> zero JSON reads.
+        assert_eq!(reg.live_count(), 0);
+        assert_eq!(reg.take_json_reads(), 0);
+
+        // External seeding of a new live job j8 and finished job j9.
+        let _j8_lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(file(&dir, "j8", "lock"))
+            .unwrap();
+        let j8_rec = JobRecord {
+            id: "j8".to_string(),
+            command: "dev server".to_string(),
+            cwd: dir.display().to_string(),
+            pid: 8888,
+            started_ms: now_ms(),
+            status: JobStatus::Running,
+            exit_code: None,
+            ended_ms: None,
+            owner_pid: None,
+            reason: None,
+            interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
+            line_count: None,
+            log_bytes: None,
+        };
+        write_record(&dir, &j8_rec).unwrap();
+        seed_job_with_metrics(&dir, "j9", b"ext\n", now_ms());
+
+        assert_eq!(reg.live_count(), 1);
+        assert_eq!(
+            reg.take_json_reads(),
+            2,
+            "live_count must only read newly seeded j8 and j9, not cached j1..j7"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_gc_coalesces_and_enforces_ttl_and_max_finished_jobs() {
+        let dir = temp_job_dir("asyncgc");
+        let now = now_ms();
+        let expired_ms = now.saturating_sub(FINISHED_JOB_TTL.as_millis() as u64 + 60_000);
+
+        // Seed 5 expired jobs (j1..j5) and 38 recent finished jobs (j6..j43).
+        for i in 1..=5 {
+            seed_job_with_metrics(&dir, &format!("j{i}"), b"expired\n", expired_ms + i as u64);
+        }
+        for i in 6..=43 {
+            seed_job_with_metrics(
+                &dir,
+                &format!("j{i}"),
+                b"recent\n",
+                now.saturating_sub(10_000) + i as u64,
+            );
+        }
+
+        let reg = JobRegistry::with_dir(dir.clone());
+        // Populate log_index and meta cache so we verify eviction.
+        let _ = reg.list();
+        let _ = reg.log_index_for("j1");
+        assert!(reg.meta.lock().unwrap().finished.contains_key("j1"));
+        assert!(reg.log_index.lock().unwrap().contains_key("j1"));
+
+        // Verify in-flight guard coalesces triggers when already active.
+        reg.gc_in_flight.store(true, Ordering::Release);
+        reg.trigger_gc();
+        assert!(file(&dir, "j1", "json").exists());
+        reg.gc_in_flight.store(false, Ordering::Release);
+
+        // Trigger async GC and immediately claim a new job without waiting for deletion.
+        reg.trigger_gc();
+        let claimed = reg
+            .claim("echo fast", &dir, None, false, false, None, None)
+            .unwrap();
+        assert_eq!(claimed.id, "j44");
+
+        // Wait for background GC thread to complete.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reg.gc_in_flight.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !reg.gc_in_flight.load(Ordering::Acquire),
+            "background GC did not complete within 5s"
+        );
+
+        // All 5 expired jobs and the 6 oldest recent finished jobs (j6..j11) must be removed,
+        // leaving 32 recent finished jobs (j12..j43) plus the live claimed job j44.
+        for i in 1..=11 {
+            let id = format!("j{i}");
+            assert!(
+                !file(&dir, &id, "json").exists(),
+                "{id}.json should be deleted"
+            );
+            assert!(!reg.log_index.lock().unwrap().contains_key(&id));
+            assert!(!reg.meta.lock().unwrap().finished.contains_key(&id));
+        }
+        for i in 12..=43 {
+            let id = format!("j{i}");
+            assert!(
+                file(&dir, &id, "json").exists(),
+                "{id}.json should be retained"
+            );
+        }
+        assert!(file(&dir, "j44", "json").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
