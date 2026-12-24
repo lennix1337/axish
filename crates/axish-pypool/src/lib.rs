@@ -342,9 +342,7 @@ impl PythonPool {
         *self.inner.last_used.lock().unwrap() = Instant::now();
         // The first byte of stdout tells that the program started. A worker that died before that
         // did nothing; any other outcome is the outcome of the program.
-        if result.stdout.first() == Some(&b'S') {
-            result.stdout.remove(0);
-        } else if !result.timed_out && !result.cancelled {
+        if !result.stdout.strip_leading_byte(b'S') && !result.timed_out && !result.cancelled {
             return None;
         }
         Some(result)
@@ -416,9 +414,8 @@ impl PythonPool {
         *self.inner.last_used.lock().unwrap() = Instant::now();
         match outcome {
             ProcessOutcome::Finished(mut result) => {
-                if result.stdout.first() == Some(&b'S') {
-                    result.stdout.remove(0);
-                } else if !result.timed_out && !result.cancelled {
+                if !result.stdout.strip_leading_byte(b'S') && !result.timed_out && !result.cancelled
+                {
                     return None;
                 }
                 Some(ProcessOutcome::Finished(result))
@@ -611,9 +608,9 @@ mod tests {
             (&["-c", "import sys; sys.exit(3)"], None, 3, ""),
         ];
         for (args, stdin, code, stdout) in cases {
-            let res = run_warm(&pool, &dir, args, *stdin, Duration::from_secs(10));
-            let out = String::from_utf8_lossy(&res.stdout).replace('\r', "");
-            let err = String::from_utf8_lossy(&res.stderr);
+            let mut res = run_warm(&pool, &dir, args, *stdin, Duration::from_secs(10));
+            let out = res.stdout.to_string_lossy().replace('\r', "");
+            let err = res.stderr.to_string_lossy();
             assert_eq!(
                 (res.exit_code, out.trim_end()),
                 (*code, *stdout),
@@ -621,8 +618,8 @@ mod tests {
             );
         }
 
-        let res = run_warm(&pool, &dir, &["-c", "1/0"], None, Duration::from_secs(10));
-        let err = String::from_utf8_lossy(&res.stderr);
+        let mut res = run_warm(&pool, &dir, &["-c", "1/0"], None, Duration::from_secs(10));
+        let err = res.stderr.to_string_lossy();
         assert_eq!(res.exit_code, 1);
         assert!(
             !err.contains("worker.py") && err.contains("ZeroDivisionError"),
@@ -639,7 +636,7 @@ mod tests {
         );
 
         let slow = "import time; print('partial', flush=True); time.sleep(30)";
-        let res = run_warm(
+        let mut res = run_warm(
             &pool,
             &dir,
             &["-c", slow],
@@ -647,7 +644,7 @@ mod tests {
             Duration::from_millis(1500),
         );
         assert!(res.timed_out);
-        assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "partial");
+        assert_eq!(res.stdout.to_string_lossy().trim(), "partial");
         drop(pool);
         let _ = fs::remove_dir_all(&dir);
     }

@@ -7,7 +7,10 @@ pub mod lock;
 pub mod os_pipe;
 pub mod pipe;
 pub mod runner;
+pub mod spill;
 pub mod time;
+
+pub use spill::{SpillBuffer, SpillReader, DEFAULT_SPILL_MAX_BYTES, DEFAULT_SPILL_RAM_THRESHOLD};
 
 pub fn close_file(file: std::fs::File) -> std::io::Result<()> {
     use std::os::windows::io::IntoRawHandle;

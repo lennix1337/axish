@@ -22,17 +22,18 @@ use axish_win32::runner::{
     run_command_or_yield, spawn_with_stdio_in_job, wait_or_kill, wait_or_yield, ChildStdio,
     OutputCapture, ProcessOutcome, WaitOutcome, YieldedProcess, CANCELLED_EXIT_CODE,
 };
+use axish_win32::SpillBuffer;
 use deno_task_shell::parser::{
     self, BooleanListOperator, Command, CommandInner, EnvVar, IoFile, PipeSequenceOperator,
     Pipeline, PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
     SequentialList, SimpleCommand, Word, WordPart,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ShellExecOutput {
     pub exit_code: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+    pub stdout: SpillBuffer,
+    pub stderr: SpillBuffer,
     pub timed_out: bool,
     pub cancelled: bool,
     pub route: String,
@@ -54,8 +55,8 @@ pub enum ShellExecOutcome {
     Finished(ShellExecOutput),
     Yielded {
         yielded: YieldedProcess,
-        prefix_stdout: Vec<u8>,
-        prefix_stderr: Vec<u8>,
+        prefix_stdout: SpillBuffer,
+        prefix_stderr: SpillBuffer,
         route: String,
     },
 }
@@ -487,7 +488,7 @@ pub fn eval_posix_command_with_options(
         };
     }
     if ctx.timed_out && options.detach_on_timeout && !ctx.cancelled {
-        stderr.extend_from_slice(
+        stderr.write_bytes(
             b"[AXI: detach_unsupported] in-process builtin or pipeline cannot be detached on timeout; use background=true or an explicit shell\n",
         );
         return ShellExecOutcome::Finished(ShellExecOutput {
@@ -512,8 +513,8 @@ pub fn eval_posix_command_with_options(
 fn blocked_shell_output(stderr: String) -> ShellExecOutput {
     ShellExecOutput {
         exit_code: BLOCKED_EXIT_CODE,
-        stdout: Vec::new(),
-        stderr: stderr.into_bytes(),
+        stdout: SpillBuffer::new(),
+        stderr: SpillBuffer::from(stderr),
         timed_out: false,
         cancelled: false,
         route: "blocked".to_string(),
@@ -523,8 +524,8 @@ fn blocked_shell_output(stderr: String) -> ShellExecOutput {
 fn shell_not_found_output(detail: &str) -> ShellExecOutput {
     ShellExecOutput {
         exit_code: SHELL_NOT_FOUND_EXIT_CODE,
-        stdout: Vec::new(),
-        stderr: format!("[AXI: shell_not_found] {detail}\n").into_bytes(),
+        stdout: SpillBuffer::new(),
+        stderr: SpillBuffer::from(format!("[AXI: shell_not_found] {detail}\n")),
         timed_out: false,
         cancelled: false,
         route: "shell-not-found".to_string(),
@@ -572,14 +573,14 @@ fn run_explicit_powershell(
         }),
         Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
             yielded,
-            prefix_stdout: Vec::new(),
-            prefix_stderr: Vec::new(),
+            prefix_stdout: SpillBuffer::new(),
+            prefix_stderr: SpillBuffer::new(),
             route: route.to_string(),
         },
         Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: SHELL_NOT_FOUND_EXIT_CODE,
-            stdout: Vec::new(),
-            stderr: format!("[AXI: spawn_error] {program}: {e}\n").into_bytes(),
+            stdout: SpillBuffer::new(),
+            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {program}: {e}\n")),
             timed_out: false,
             cancelled: false,
             route: "spawn-error".to_string(),
@@ -617,14 +618,14 @@ fn run_cmd_explicit(
         }),
         Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
             yielded,
-            prefix_stdout: Vec::new(),
-            prefix_stderr: Vec::new(),
+            prefix_stdout: SpillBuffer::new(),
+            prefix_stderr: SpillBuffer::new(),
             route: "cmd".to_string(),
         },
         Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: SHELL_NOT_FOUND_EXIT_CODE,
-            stdout: Vec::new(),
-            stderr: format!("[AXI: spawn_error] {}: {e}\n", exe.display()).into_bytes(),
+            stdout: SpillBuffer::new(),
+            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {}: {e}\n", exe.display())),
             timed_out: false,
             cancelled: false,
             route: "spawn-error".to_string(),
@@ -665,14 +666,14 @@ fn run_git_bash(
         }),
         Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
             yielded,
-            prefix_stdout: Vec::new(),
-            prefix_stderr: Vec::new(),
+            prefix_stdout: SpillBuffer::new(),
+            prefix_stderr: SpillBuffer::new(),
             route: "git-bash".to_string(),
         },
         Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: 127,
-            stdout: Vec::new(),
-            stderr: format!("[AXI: spawn_error] {}: {e}\n", call.program).into_bytes(),
+            stdout: SpillBuffer::new(),
+            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {}: {e}\n", call.program)),
             timed_out: false,
             cancelled: false,
             route: "spawn-error".to_string(),
@@ -708,8 +709,8 @@ fn run_pwsh_fallback(
     let not_run = |stderr: String| {
         ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: 2,
-            stdout: Vec::new(),
-            stderr: stderr.into_bytes(),
+            stdout: SpillBuffer::new(),
+            stderr: SpillBuffer::from(stderr),
             timed_out: false,
             cancelled: false,
             route: "parse-error".to_string(),
@@ -745,8 +746,8 @@ fn run_pwsh_fallback(
             let mut stderr = res.stderr;
             if res.exit_code != 0 {
                 if let Some(e) = parse_error {
-                    stderr.extend_from_slice(b"[AXI: not POSIX-lite, ran via pwsh] ");
-                    stderr.extend_from_slice(e.as_bytes());
+                    stderr.write_bytes(b"[AXI: not POSIX-lite, ran via pwsh] ");
+                    stderr.write_bytes(e.as_bytes());
                 }
             }
             ShellExecOutcome::Finished(ShellExecOutput {
@@ -760,8 +761,8 @@ fn run_pwsh_fallback(
         }
         Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
             yielded,
-            prefix_stdout: Vec::new(),
-            prefix_stderr: Vec::new(),
+            prefix_stdout: SpillBuffer::new(),
+            prefix_stderr: SpillBuffer::new(),
             route: "fallback".to_string(),
         },
         Err(e) => not_run(format!("[AXI: spawn_error] {program}: {e}\n")),
@@ -894,7 +895,7 @@ impl Read for InputReader<'_> {
 }
 
 enum CommandOutput<'a> {
-    Buffer(&'a mut Vec<u8>),
+    Spill(&'a mut SpillBuffer),
     File(File),
     Redirect {
         file: File,
@@ -905,7 +906,7 @@ enum CommandOutput<'a> {
 impl Write for CommandOutput<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Buffer(buf) => buf.write(data),
+            Self::Spill(buf) => buf.write(data),
             Self::File(file) => file.write(data),
             Self::Redirect { file, error } => {
                 let result = match file.write(data) {
@@ -924,7 +925,7 @@ impl Write for CommandOutput<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Buffer(buf) => buf.flush(),
+            Self::Spill(buf) => buf.flush(),
             Self::File(file) => file.flush(),
             Self::Redirect { file, error } => match file.flush() {
                 Err(err) => {
@@ -944,6 +945,21 @@ impl CommandOutput<'_> {
         let _ = self.write_all(data);
     }
 
+    /// Moves `src` in O(1) when this sink is an empty [`CommandOutput::Spill`], otherwise streams
+    /// its bytes in 8 KiB chunks without loading spilled output into RAM.
+    fn consume_spill_ignore_broken_pipe(&mut self, mut src: SpillBuffer) {
+        if src.is_empty() {
+            return;
+        }
+        if let Self::Spill(dst) = self {
+            if dst.is_empty() {
+                **dst = src;
+                return;
+            }
+        }
+        let _ = src.copy_to(self);
+    }
+
     fn as_writer(&mut self) -> &mut dyn Write {
         self
     }
@@ -951,7 +967,7 @@ impl CommandOutput<'_> {
     fn try_clone_file(&self) -> io::Result<Option<File>> {
         match self {
             Self::File(f) => f.try_clone().map(Some),
-            Self::Buffer(_) | Self::Redirect { .. } => Ok(None),
+            Self::Spill(_) | Self::Redirect { .. } => Ok(None),
         }
     }
 
@@ -970,15 +986,15 @@ fn eval_list(
     list: &SequentialList,
     ctx: &mut ShellEnv,
     stdin: Option<&[u8]>,
-) -> (i32, Vec<u8>, Vec<u8>) {
-    let mut out_all = Vec::new();
-    let mut err_all = Vec::new();
+) -> (i32, SpillBuffer, SpillBuffer) {
+    let mut out_all = SpillBuffer::new();
+    let mut err_all = SpillBuffer::new();
     let code = eval_list_io(
         list,
         ctx,
         CommandInput::from_slice(stdin),
-        &mut CommandOutput::Buffer(&mut out_all),
-        &mut CommandOutput::Buffer(&mut err_all),
+        &mut CommandOutput::Spill(&mut out_all),
+        &mut CommandOutput::Spill(&mut err_all),
     );
     (code, out_all, err_all)
 }
@@ -1228,16 +1244,16 @@ fn eval_pipeline_io(
 
         let out_handle = out_reader_opt.map(|mut r| {
             s.spawn(move || {
-                let mut buf = Vec::new();
-                let _ = r.read_to_end(&mut buf);
+                let mut buf = SpillBuffer::new();
+                let _ = buf.drain_reader(&mut r);
                 buf
             })
         });
 
         let err_handle = err_reader_opt.map(|mut r| {
             s.spawn(move || {
-                let mut buf = Vec::new();
-                let _ = r.read_to_end(&mut buf);
+                let mut buf = SpillBuffer::new();
+                let _ = buf.drain_reader(&mut r);
                 buf
             })
         });
@@ -1287,10 +1303,10 @@ fn eval_pipeline_io(
     });
 
     if let Some(buf) = collected_out {
-        stdout.write_all_ignore_broken_pipe(&buf);
+        stdout.consume_spill_ignore_broken_pipe(buf);
     }
     if let Some(buf) = collected_err {
-        stderr.write_all_ignore_broken_pipe(&buf);
+        stderr.consume_spill_ignore_broken_pipe(buf);
     }
 
     let mut stage_codes = Vec::with_capacity(outcomes.len());
@@ -1371,7 +1387,7 @@ fn eval_command_io<'o, 'e>(
     stderr: &mut CommandOutput<'e>,
 ) -> i32 {
     let stderr_start = match stderr {
-        CommandOutput::Buffer(buf) => buf.len(),
+        CommandOutput::Spill(buf) => buf.len(),
         CommandOutput::File(_) | CommandOutput::Redirect { .. } => 0,
     };
     if let Some(ref redir) = cmd.redirect {
@@ -1398,7 +1414,7 @@ fn eval_command_io<'o, 'e>(
     let mut redir_path = None;
     let mut merge_err_to_out = false;
     let mut merge_out_to_err = false;
-    let mut temp_buf = Vec::new();
+    let mut temp_buf = SpillBuffer::new();
 
     if let Some(ref redir) = cmd.redirect {
         if let RedirectOp::Output(ref out_op) = redir.op {
@@ -1473,11 +1489,11 @@ fn eval_command_io<'o, 'e>(
     }
 
     let mut code = if merge_err_to_out {
-        let mut temp_err = CommandOutput::Buffer(&mut temp_buf);
+        let mut temp_err = CommandOutput::Spill(&mut temp_buf);
         let eff_out = redir_out_file.as_mut().unwrap_or(stdout);
         run_command_inner(&cmd.inner, ctx, effective_stdin, eff_out, &mut temp_err)
     } else if merge_out_to_err {
-        let mut temp_out = CommandOutput::Buffer(&mut temp_buf);
+        let mut temp_out = CommandOutput::Spill(&mut temp_buf);
         let eff_err = redir_err_file.as_mut().unwrap_or(stderr);
         run_command_inner(&cmd.inner, ctx, effective_stdin, &mut temp_out, eff_err)
     } else {
@@ -1499,17 +1515,17 @@ fn eval_command_io<'o, 'e>(
     }
 
     if merge_err_to_out && !temp_buf.is_empty() {
-        stdout.write_all_ignore_broken_pipe(&temp_buf);
+        stdout.consume_spill_ignore_broken_pipe(temp_buf);
     } else if merge_out_to_err && !temp_buf.is_empty() {
-        stderr.write_all_ignore_broken_pipe(&temp_buf);
+        stderr.consume_spill_ignore_broken_pipe(temp_buf);
     }
 
     // Bash expands the words before it redirects the command.
     if !ctx.substitution_stderr.is_empty() {
         let sub_err = std::mem::take(&mut ctx.substitution_stderr);
         match stderr {
-            CommandOutput::Buffer(buf) => {
-                buf.splice(stderr_start..stderr_start, sub_err);
+            CommandOutput::Spill(buf) => {
+                buf.insert_or_append(stderr_start, &sub_err);
             }
             CommandOutput::File(_) | CommandOutput::Redirect { .. } => {
                 stderr.write_all_ignore_broken_pipe(&sub_err);
@@ -1790,8 +1806,8 @@ fn run_words_io(
                                 ProcessOutcome::Finished(res) => {
                                     ctx.timed_out |= res.timed_out;
                                     ctx.cancelled |= res.cancelled;
-                                    stdout.write_all_ignore_broken_pipe(&res.stdout);
-                                    stderr.write_all_ignore_broken_pipe(&res.stderr);
+                                    stdout.consume_spill_ignore_broken_pipe(res.stdout);
+                                    stderr.consume_spill_ignore_broken_pipe(res.stderr);
                                     return res.exit_code;
                                 }
                                 ProcessOutcome::Yielded(yielded) => {
@@ -2048,9 +2064,9 @@ fn run_external_with_job_io(
                 for h in io_threads {
                     let _ = h.join();
                 }
-                let (out_bytes, err_bytes) = capture.take_buffers();
-                stdout.write_all_ignore_broken_pipe(&out_bytes);
-                stderr.write_all_ignore_broken_pipe(&err_bytes);
+                let (out_buf, err_buf) = capture.take_spill_buffers();
+                stdout.consume_spill_ignore_broken_pipe(out_buf);
+                stderr.consume_spill_ignore_broken_pipe(err_buf);
                 ctx.timed_out |= timed_out;
                 ctx.cancelled |= cancelled;
                 exit_code
@@ -2224,11 +2240,11 @@ fn expand_part(part: &WordPart, ctx: &mut ShellEnv) -> String {
         WordPart::Quoted(inner) => expand_text(inner, ctx),
         WordPart::Command(list) => {
             let outer = std::mem::replace(&mut ctx.captured, true);
-            let (code, out, err) = ctx.subshell(|sub| eval_list(list, sub, None));
+            let (code, mut out, mut err) = ctx.subshell(|sub| eval_list(list, sub, None));
             ctx.captured = outer;
             ctx.last_exit = code;
-            ctx.substitution_stderr.extend_from_slice(&err);
-            String::from_utf8_lossy(&out)
+            let _ = err.copy_to(&mut ctx.substitution_stderr);
+            out.to_string_lossy()
                 .trim_end_matches(['\r', '\n'])
                 .to_string()
         }
@@ -2478,14 +2494,14 @@ fn plan_direct(
     for step in prefix {
         match step {
             Sequence::ShellVar(_) => {
-                let mut sink_out = Vec::new();
-                let mut sink_err = Vec::new();
+                let mut sink_out = SpillBuffer::new();
+                let mut sink_err = SpillBuffer::new();
                 eval_sequence_io(
                     step,
                     &mut ctx,
                     CommandInput::None,
-                    &mut CommandOutput::Buffer(&mut sink_out),
-                    &mut CommandOutput::Buffer(&mut sink_err),
+                    &mut CommandOutput::Spill(&mut sink_out),
+                    &mut CommandOutput::Spill(&mut sink_err),
                 );
             }
             Sequence::Pipeline(p) => {
@@ -2497,14 +2513,14 @@ fn plan_direct(
                 if !matches!(name.as_str(), "cd" | "export" | "unset") {
                     return None;
                 }
-                let mut sink_out = Vec::new();
-                let mut sink_err = Vec::new();
+                let mut sink_out = SpillBuffer::new();
+                let mut sink_err = SpillBuffer::new();
                 let code = eval_simple_command_io(
                     simple,
                     &mut ctx,
                     CommandInput::None,
-                    &mut CommandOutput::Buffer(&mut sink_out),
-                    &mut CommandOutput::Buffer(&mut sink_err),
+                    &mut CommandOutput::Spill(&mut sink_out),
+                    &mut CommandOutput::Spill(&mut sink_err),
                 );
                 if code != 0 {
                     return None;
@@ -2558,8 +2574,31 @@ fn single_simple_command(p: &Pipeline) -> Option<&SimpleCommand> {
 mod tests {
     use super::*;
 
+    #[allow(dead_code)]
+    struct TestShellOutput {
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        timed_out: bool,
+        cancelled: bool,
+        route: String,
+    }
+
+    impl From<ShellExecOutput> for TestShellOutput {
+        fn from(mut out: ShellExecOutput) -> Self {
+            Self {
+                exit_code: out.exit_code,
+                stdout: out.stdout.to_vec(),
+                stderr: out.stderr.to_vec(),
+                timed_out: out.timed_out,
+                cancelled: out.cancelled,
+                route: out.route,
+            }
+        }
+    }
+
     /// Runs with the PATH of a process that Windows starts, not of a Git Bash session.
-    fn run(command: &str, cwd: &Path) -> ShellExecOutput {
+    fn run(command: &str, cwd: &Path) -> TestShellOutput {
         let mut vars: BTreeMap<String, String> = std::env::vars().collect();
         vars.retain(|k, _| !matches!(k.as_str(), "MSYSTEM" | "LANG" | "LC_ALL" | "LC_CTYPE"));
         for (key, value) in &mut vars {
@@ -2582,6 +2621,7 @@ mod tests {
             &cfg,
             ShellKind::Auto,
         )
+        .into()
     }
 
     #[test]
@@ -2832,7 +2872,7 @@ mod tests {
             "Path".into(),
             format!("{};{path}", dir.join("bin").display()),
         );
-        let out = eval_posix_command(
+        let mut out = eval_posix_command(
             "axishlab; cmd //c 'echo %CARGO_MANIFEST_DIR%'",
             &dir,
             vars,
@@ -2844,10 +2884,10 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(
-            String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+            out.stdout.to_string_lossy().replace('\r', ""),
             "found\n%CARGO_MANIFEST_DIR%\n",
             "{}",
-            String::from_utf8_lossy(&out.stderr)
+            out.stderr.to_string_lossy()
         );
     }
 
@@ -2868,7 +2908,7 @@ mod tests {
         });
         let cfg = RuntimeConfig::default();
 
-        let out1 = eval_posix_command(
+        let mut out1 = eval_posix_command(
             "set VAR=1 && echo %VAR%",
             &dir,
             vars.clone(),
@@ -2878,16 +2918,11 @@ mod tests {
             &cfg,
             ShellKind::Cmd,
         );
-        assert_eq!(
-            out1.exit_code,
-            0,
-            "{}",
-            String::from_utf8_lossy(&out1.stderr)
-        );
+        assert_eq!(out1.exit_code, 0, "{}", out1.stderr.to_string_lossy());
         assert_eq!(out1.route, "cmd");
-        assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "%VAR%");
+        assert_eq!(out1.stdout.to_string_lossy().trim(), "%VAR%");
 
-        let out2 = eval_posix_command(
+        let mut out2 = eval_posix_command(
             r#"call "setup env.bat" && echo "%GREETING%""#,
             &dir,
             vars,
@@ -2898,17 +2933,9 @@ mod tests {
             ShellKind::Cmd,
         );
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(
-            out2.exit_code,
-            0,
-            "{}",
-            String::from_utf8_lossy(&out2.stderr)
-        );
+        assert_eq!(out2.exit_code, 0, "{}", out2.stderr.to_string_lossy());
         assert_eq!(out2.route, "cmd");
-        assert_eq!(
-            String::from_utf8_lossy(&out2.stdout).trim(),
-            "\"%GREETING%\""
-        );
+        assert_eq!(out2.stdout.to_string_lossy().trim(), "\"%GREETING%\"");
     }
 
     #[test]
@@ -2924,7 +2951,7 @@ mod tests {
                 "pwsh",
             ),
         ] {
-            let out = eval_posix_command(
+            let mut out = eval_posix_command(
                 command,
                 &cwd,
                 vars.clone(),
@@ -2934,9 +2961,9 @@ mod tests {
                 &RuntimeConfig::default(),
                 shell,
             );
-            assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.exit_code, 0, "{}", out.stderr.to_string_lossy());
             assert_eq!(out.route, route);
-            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+            assert_eq!(out.stdout.to_string_lossy().trim(), expected);
         }
         let out = run("echo alpha | cat | wc -l", &cwd);
         assert_eq!(out.exit_code, 0);
@@ -2955,7 +2982,7 @@ mod tests {
             ShellKind::PowerShell,
             ShellKind::Cmd,
         ] {
-            let out = eval_posix_command(
+            let mut out = eval_posix_command(
                 "diskpart /s script.txt",
                 &tmp,
                 BTreeMap::new(),
@@ -2968,14 +2995,16 @@ mod tests {
             assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
             assert_eq!(out.route, "blocked", "shell={shell:?}");
             assert!(
-                String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_command]"),
+                out.stderr
+                    .to_string_lossy()
+                    .contains("[AXI: blocked_command]"),
                 "shell={shell:?}"
             );
         }
 
         // Non-POSIX shells must inspect the raw line, not strip heredoc-shaped text.
         for shell in [ShellKind::Pwsh, ShellKind::PowerShell, ShellKind::Cmd] {
-            let out = eval_posix_command(
+            let mut out = eval_posix_command(
                 "echo <<'EOF'\ndiskpart\nEOF",
                 &tmp,
                 BTreeMap::new(),
@@ -2986,7 +3015,10 @@ mod tests {
                 shell,
             );
             assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
-            assert!(String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_command]"));
+            assert!(out
+                .stderr
+                .to_string_lossy()
+                .contains("[AXI: blocked_command]"));
         }
 
         // Explicit shells cannot enforce directory changes, even from an allowed cwd.
@@ -2997,7 +3029,7 @@ mod tests {
             ShellKind::PowerShell,
             ShellKind::Cmd,
         ] {
-            let out = eval_posix_command(
+            let mut out = eval_posix_command(
                 "cd ..",
                 &tmp,
                 BTreeMap::new(),
@@ -3008,7 +3040,10 @@ mod tests {
                 shell,
             );
             assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
-            assert!(String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_directory]"));
+            assert!(out
+                .stderr
+                .to_string_lossy()
+                .contains("[AXI: blocked_directory]"));
         }
 
         // Disallowed cwd is rejected before any explicit shell dispatch
@@ -3022,7 +3057,7 @@ mod tests {
             ShellKind::PowerShell,
             ShellKind::Cmd,
         ] {
-            let out = eval_posix_command(
+            let mut out = eval_posix_command(
                 "echo ok",
                 &tmp,
                 BTreeMap::new(),
@@ -3035,7 +3070,9 @@ mod tests {
             assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
             assert_eq!(out.route, "blocked", "shell={shell:?}");
             assert!(
-                String::from_utf8_lossy(&out.stderr).contains("[AXI: blocked_directory]"),
+                out.stderr
+                    .to_string_lossy()
+                    .contains("[AXI: blocked_directory]"),
                 "shell={shell:?}"
             );
         }
@@ -3044,7 +3081,7 @@ mod tests {
         let clean_cfg = RuntimeConfig::default();
         let empty_path: BTreeMap<String, String> = [("PATH".to_string(), String::new())].into();
         for shell in [ShellKind::Pwsh, ShellKind::PowerShell, ShellKind::Cmd] {
-            let out = eval_posix_command(
+            let mut out = eval_posix_command(
                 "echo hi",
                 &tmp,
                 empty_path.clone(),
@@ -3056,10 +3093,10 @@ mod tests {
             );
             assert_eq!(out.exit_code, SHELL_NOT_FOUND_EXIT_CODE, "shell={shell:?}");
             assert_eq!(out.route, "shell-not-found", "shell={shell:?}");
+            let err_text = out.stderr.to_string_lossy();
             assert!(
-                String::from_utf8_lossy(&out.stderr).contains("[AXI: shell_not_found]"),
-                "shell={shell:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
+                err_text.contains("[AXI: shell_not_found]"),
+                "shell={shell:?}: {err_text}"
             );
 
             let bg_err = plan_background("echo hi", &tmp, empty_path.clone(), shell).unwrap_err();
@@ -3186,8 +3223,8 @@ mod tests {
         let mut ctx = ShellEnv::new(&dir, std::env::vars().collect(), Duration::from_secs(5));
         let list =
             parse_line("ls nope1; echo $(ls nope2)").unwrap_or_else(|err| panic!("parse: {err}"));
-        let (code, _, stderr) = eval_list(&list, &mut ctx, None);
-        let stderr = String::from_utf8_lossy(&stderr);
+        let (code, _, mut stderr) = eval_list(&list, &mut ctx, None);
+        let stderr = stderr.to_string_lossy();
         assert_eq!(code, 0);
         assert!(
             stderr.find("nope1").unwrap() < stderr.find("nope2").unwrap(),
@@ -3289,7 +3326,7 @@ mod tests {
     fn pipeline_pool_fallback_keeps_stdin() {
         let dir = std::env::temp_dir();
         let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).unwrap();
-        let out = eval_posix_command(
+        let mut out = eval_posix_command(
             r#"echo alpha | python -c 'import sys; print(sys.stdin.read().strip())'"#,
             &dir,
             std::env::vars().collect(),
@@ -3299,14 +3336,14 @@ mod tests {
             &RuntimeConfig::default(),
             ShellKind::Auto,
         );
-        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "alpha");
+        assert_eq!(out.exit_code, 0, "{}", out.stderr.to_string_lossy());
+        assert_eq!(out.stdout.to_string_lossy().trim(), "alpha");
         let deadline = Instant::now() + Duration::from_secs(5);
         while pool.total_warm_count() == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(pool.total_warm_count() > 0, "worker did not warm");
-        let out = eval_posix_command(
+        let mut out = eval_posix_command(
             r#"echo alpha | python -c 'import sys; print(sys.stdin.read().strip())'"#,
             &dir,
             std::env::vars().collect(),
@@ -3316,8 +3353,8 @@ mod tests {
             &RuntimeConfig::default(),
             ShellKind::Auto,
         );
-        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "alpha");
+        assert_eq!(out.exit_code, 0, "{}", out.stderr.to_string_lossy());
+        assert_eq!(out.stdout.to_string_lossy().trim(), "alpha");
         // The summary collapses the builtin and python-warm routes into pipeline-inproc.
         assert_eq!(out.route, "pipeline-inproc");
     }
@@ -3342,7 +3379,7 @@ mod tests {
 
         // The parent exits while its grandchild keeps the pipeline's stdout open.
         let started = Instant::now();
-        let out = eval_posix_command(
+        let mut out = eval_posix_command(
             r#"python -c 'import subprocess,sys; p=subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=sys.stdout, stderr=sys.stderr); print(p.pid,flush=True)' | cat"#,
             &dir,
             std::env::vars().collect(),
@@ -3352,10 +3389,12 @@ mod tests {
             &RuntimeConfig::default(),
             ShellKind::Auto,
         );
-        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.exit_code, 0, "{}", out.stderr.to_string_lossy());
         assert!(!out.timed_out);
         assert!(started.elapsed() < Duration::from_secs(2));
-        let pid: u32 = String::from_utf8_lossy(&out.stdout)
+        let pid: u32 = out
+            .stdout
+            .to_string_lossy()
             .trim()
             .parse()
             .expect("grandchild pid");
@@ -3435,5 +3474,54 @@ mod tests {
                 && head_elapsed < Duration::from_secs(2),
             "expected early-exit head ({head_elapsed:?}) to be fast compared to full stream ({full_elapsed:?})"
         );
+    }
+
+    #[test]
+    fn pipeline_passes_complete_data_over_64kib_and_spills_foreground_stdout() {
+        let dir = std::env::temp_dir().join(format!("axish-pipe-spill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create a 128 KiB file (> 64 KiB SpillBuffer RAM threshold) and pipe it through cat | wc -c
+        // as well as cat | cat to verify both intermediate pipes and spilled foreground capture.
+        let payload = "0123456789abcdef\n".repeat(8192); // 139,264 bytes (> 64 KiB)
+        let input_path = dir.join("payload.txt");
+        fs::write(&input_path, &payload).unwrap();
+
+        let vars: BTreeMap<String, String> = std::env::vars().collect();
+        let cfg = RuntimeConfig::default();
+
+        // Intermediate pipe must pass complete unmodified bytes to downstream stage
+        let mut count_out = eval_posix_command(
+            "cat payload.txt | wc -l",
+            &dir,
+            vars.clone(),
+            Duration::from_secs(10),
+            None,
+            None,
+            &cfg,
+            ShellKind::Auto,
+        );
+        assert_eq!(count_out.exit_code, 0);
+        assert_eq!(count_out.stdout.to_string_lossy().trim(), "8192");
+
+        // Final foreground pipeline output > 64 KiB must spill to disk instead of holding >64 KiB in RAM
+        let mut full_out = eval_posix_command(
+            "cat payload.txt | cat",
+            &dir,
+            vars,
+            Duration::from_secs(10),
+            None,
+            None,
+            &cfg,
+            ShellKind::Auto,
+        );
+        assert_eq!(full_out.exit_code, 0);
+        assert!(full_out.stdout.is_spilled());
+        assert_eq!(full_out.stdout.in_memory_bytes(), 0);
+        assert_eq!(full_out.stdout.len(), payload.len() as u64);
+        assert_eq!(full_out.stdout.to_vec(), payload.as_bytes());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

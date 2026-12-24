@@ -995,7 +995,7 @@ mod tests {
             panic!("expected in-process rg to handle args");
         };
 
-        let real = run_command(
+        let mut real = run_command(
             &real_rg.to_string_lossy(),
             &args,
             Some(&dir),
@@ -1011,7 +1011,9 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect();
-        let mut real_lines: Vec<String> = String::from_utf8_lossy(&real.stdout)
+        let mut real_lines: Vec<String> = real
+            .stdout
+            .to_string_lossy()
             .replace("\r\n", "\n")
             .lines()
             .map(str::to_string)
@@ -1033,7 +1035,7 @@ mod tests {
         else {
             panic!("expected in-process rg");
         };
-        let real_nm = run_command(
+        let mut real_nm = run_command(
             &real_rg.to_string_lossy(),
             &nomatch_args,
             Some(&dir),
@@ -1045,7 +1047,7 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(our_nm_code, real_nm.exit_code);
-        assert_eq!(our_nm_out, real_nm.stdout);
+        assert_eq!(our_nm_out, real_nm.stdout.to_vec());
     }
 
     #[test]

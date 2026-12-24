@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
-    cleanup_spill_logs, default_data_dir, format_axi_output, format_rg_axi_output, AxiPolicy,
-    DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
+    cleanup_spill_logs, default_data_dir, format_axi_output_reader, format_rg_axi_output_reader,
+    AxiPolicy, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -34,6 +34,7 @@ use axish_win32::pipe::{
     wait_for_client,
 };
 use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
+use axish_win32::SpillBuffer;
 use jobs::JobRegistry;
 pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
 use shell::{
@@ -461,11 +462,11 @@ impl DaemonCore {
                     self.inflight.lock().unwrap().remove(key);
                 }
                 match outcome {
-                    ShellExecOutcome::Finished(out) => {
+                    ShellExecOutcome::Finished(mut out) => {
                         let mut resp = self.finalize_response(
                             out.exit_code,
-                            &out.stdout,
-                            &out.stderr,
+                            &mut out.stdout,
+                            &mut out.stderr,
                             out.timed_out,
                             &out.route,
                             raw_output,
@@ -477,8 +478,8 @@ impl DaemonCore {
                     }
                     ShellExecOutcome::Yielded {
                         yielded,
-                        prefix_stdout,
-                        prefix_stderr,
+                        mut prefix_stdout,
+                        mut prefix_stderr,
                         ..
                     } => {
                         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -488,8 +489,8 @@ impl DaemonCore {
                             &command,
                             &cwd_path,
                             yielded,
-                            &prefix_stdout,
-                            &prefix_stderr,
+                            &mut prefix_stdout,
+                            &mut prefix_stderr,
                             owner_pid,
                             effective_interactive,
                             elapsed_ms,
@@ -586,16 +587,20 @@ impl DaemonCore {
                         stdout,
                         stderr,
                         route,
-                    } => self.finalize_response(
-                        exit_code,
-                        &stdout,
-                        &stderr,
-                        false,
-                        route,
-                        raw_output,
-                        start.elapsed().as_millis() as u64,
-                        caller,
-                    ),
+                    } => {
+                        let mut out_buf = SpillBuffer::from_vec(stdout);
+                        let mut err_buf = SpillBuffer::from_vec(stderr);
+                        self.finalize_response(
+                            exit_code,
+                            &mut out_buf,
+                            &mut err_buf,
+                            false,
+                            route,
+                            raw_output,
+                            start.elapsed().as_millis() as u64,
+                            caller,
+                        )
+                    }
                     BuiltinOutcome::Fallback => {
                         match run_command(
                             "rg",
@@ -605,10 +610,10 @@ impl DaemonCore {
                             None,
                             Duration::from_secs(120),
                         ) {
-                            Ok(r) => self.finalize_response(
+                            Ok(mut r) => self.finalize_response(
                                 r.exit_code,
-                                &r.stdout,
-                                &r.stderr,
+                                &mut r.stdout,
+                                &mut r.stderr,
                                 r.timed_out,
                                 "fallback",
                                 raw_output,
@@ -659,7 +664,7 @@ impl DaemonCore {
                     if let Some(job_spec) =
                         parse_python_fastpath("python", &args, stdin_data.is_some())
                     {
-                        if let Some(res) = pool.try_execute(
+                        if let Some(mut res) = pool.try_execute(
                             &job_spec,
                             &cwd_path,
                             &env,
@@ -669,8 +674,8 @@ impl DaemonCore {
                         ) {
                             return self.finalize_response(
                                 res.exit_code,
-                                &res.stdout,
-                                &res.stderr,
+                                &mut res.stdout,
+                                &mut res.stderr,
                                 res.timed_out,
                                 "python-warm",
                                 raw_output,
@@ -689,10 +694,10 @@ impl DaemonCore {
                     stdin_data.as_deref(),
                     timeout,
                 ) {
-                    Ok(r) => self.finalize_response(
+                    Ok(mut r) => self.finalize_response(
                         r.exit_code,
-                        &r.stdout,
-                        &r.stderr,
+                        &mut r.stdout,
+                        &mut r.stderr,
                         r.timed_out,
                         "fallback",
                         raw_output,
@@ -784,8 +789,8 @@ impl DaemonCore {
     fn finalize_response(
         &self,
         exit_code: i32,
-        raw_out: &[u8],
-        raw_err: &[u8],
+        raw_out: &mut SpillBuffer,
+        raw_err: &mut SpillBuffer,
         timed_out: bool,
         route: &str,
         raw_output: bool,
@@ -794,19 +799,21 @@ impl DaemonCore {
     ) -> DaemonResponse {
         let policy = self.active_policy();
         let (stdout, out_raw_b, out_emit_b, out_trunc) = if raw_output {
-            let s = String::from_utf8_lossy(raw_out).into_owned();
+            let s = raw_out.to_string_lossy();
             let len = s.len();
             (s, len, len, false)
         } else {
-            let fmt_res = if route == "rg-inproc" {
-                format_rg_axi_output(raw_out, &policy, caller)
-            } else {
-                format_axi_output(raw_out, &policy, caller)
-            };
+            let fmt_res = raw_out.reader().and_then(|mut reader| {
+                if route == "rg-inproc" {
+                    format_rg_axi_output_reader(&mut reader, &policy, caller)
+                } else {
+                    format_axi_output_reader(&mut reader, &policy, caller)
+                }
+            });
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
                 Err(_) => {
-                    let s = String::from_utf8_lossy(raw_out).into_owned();
+                    let s = raw_out.to_string_lossy_capped(policy.max_bytes.max(64 * 1024));
                     let len = s.len();
                     (s, len, len, false)
                 }
@@ -814,14 +821,17 @@ impl DaemonCore {
         };
 
         let (stderr, err_raw_b, err_emit_b, err_trunc) = if raw_output {
-            let s = String::from_utf8_lossy(raw_err).into_owned();
+            let s = raw_err.to_string_lossy();
             let len = s.len();
             (s, len, len, false)
         } else {
-            match format_axi_output(raw_err, &policy, caller) {
+            let fmt_res = raw_err
+                .reader()
+                .and_then(|mut reader| format_axi_output_reader(&mut reader, &policy, caller));
+            match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
                 Err(_) => {
-                    let s = String::from_utf8_lossy(raw_err).into_owned();
+                    let s = raw_err.to_string_lossy_capped(policy.max_bytes.max(64 * 1024));
                     let len = s.len();
                     (s, len, len, false)
                 }
