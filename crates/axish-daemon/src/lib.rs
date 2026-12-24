@@ -365,6 +365,9 @@ impl DaemonCore {
                         DEFAULT_JOB_WAIT_MS,
                         owner_pid,
                         false,
+                        false,
+                        None,
+                        None,
                         caller,
                     );
                 }
@@ -441,6 +444,9 @@ impl DaemonCore {
                 wait_ms,
                 owner_pid,
                 interactive,
+                tty,
+                cols,
+                rows,
                 shell,
             } => self.start_job(
                 &command,
@@ -451,6 +457,9 @@ impl DaemonCore {
                 wait_ms,
                 owner_pid,
                 interactive,
+                tty,
+                cols,
+                rows,
                 caller,
             ),
             DaemonRequest::JobOutput {
@@ -472,6 +481,9 @@ impl DaemonCore {
                 Duration::from_millis(wait_ms.unwrap_or(DEFAULT_JOB_INPUT_WAIT_MS)),
                 caller,
             )),
+            DaemonRequest::JobResize { id, cols, rows } => {
+                job_response(self.jobs.resize(&id, cols, rows, caller))
+            }
             DaemonRequest::JobKill { id } => job_response(self.jobs.kill(&id, caller)),
             DaemonRequest::JobList => DaemonResponse::ok_msg("job", self.jobs.list()),
             DaemonRequest::ExecRg {
@@ -637,6 +649,9 @@ impl DaemonCore {
         wait_ms: u64,
         owner_pid: Option<u32>,
         interactive: bool,
+        tty: bool,
+        cols: Option<u16>,
+        rows: Option<u16>,
         caller: CallerInterface,
     ) -> DaemonResponse {
         let cfg = self.config.read().unwrap().clone();
@@ -681,6 +696,9 @@ impl DaemonCore {
             Duration::from_millis(wait_ms),
             owner_pid,
             interactive,
+            tty,
+            cols,
+            rows,
             caller,
         ))
     }
@@ -1353,6 +1371,9 @@ mod tests {
                 wait_ms: 100,
                 owner_pid: None,
                 interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
                 shell: None,
             },
             CallerInterface::Mcp,

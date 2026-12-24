@@ -81,6 +81,12 @@ pub fn job_input_pipe_name(job_id: &str, started_ms: u64) -> String {
     )
 }
 
+/// Default ConPTY terminal dimensions when `tty=true` and `cols`/`rows` are omitted.
+pub const DEFAULT_TTY_COLS: u16 = 120;
+pub const DEFAULT_TTY_ROWS: u16 = 30;
+/// Maximum Win32 `COORD` dimension (`i16::MAX`).
+pub const MAX_TTY_DIM: u16 = i16::MAX as u16;
+
 /// Frame sent from the daemon to an interactive job supervisor's Named Pipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobInputFrame {
@@ -88,6 +94,9 @@ pub struct JobInputFrame {
     pub data: Vec<u8>,
     #[serde(default)]
     pub eof: bool,
+    /// Optional ConPTY resize request `(cols, rows)`.
+    #[serde(default)]
+    pub resize: Option<(u16, u16)>,
 }
 
 /// Acknowledgement returned by the interactive job supervisor after handling a `JobInputFrame`.
@@ -162,6 +171,15 @@ pub enum DaemonRequest {
         /// When true, attach a writable stdin pipe and per-job Named Pipe for `JobInput`.
         #[serde(default)]
         interactive: bool,
+        /// When true, allocate a native Windows ConPTY pseudoconsole for the background job.
+        #[serde(default)]
+        tty: bool,
+        /// Initial ConPTY width in columns (default 120 when `tty` is true).
+        #[serde(default)]
+        cols: Option<u16>,
+        /// Initial ConPTY height in rows (default 30 when `tty` is true).
+        #[serde(default)]
+        rows: Option<u16>,
         /// Optional per-call shell override (`auto`, `bash`, `pwsh`, `powershell`, `cmd`).
         #[serde(default)]
         shell: Option<String>,
@@ -184,6 +202,12 @@ pub enum DaemonRequest {
         wait_for: Option<String>,
         #[serde(default)]
         wait_ms: Option<u64>,
+    },
+    /// Resizes the ConPTY pseudoconsole of a running `tty=true` background job.
+    JobResize {
+        id: String,
+        cols: u16,
+        rows: u16,
     },
     JobKill {
         id: String,
@@ -384,11 +408,28 @@ mod tests {
         let frame = JobInputFrame {
             data: b"hello\n".to_vec(),
             eof: false,
+            resize: None,
         };
         let mut wire = Vec::new();
         write_frame(&mut wire, &frame).unwrap();
         let decoded_frame: JobInputFrame = read_frame(&mut wire.as_slice()).unwrap();
         assert_eq!(decoded_frame, frame);
+
+        let resize_frame = JobInputFrame {
+            data: Vec::new(),
+            eof: false,
+            resize: Some((120, 40)),
+        };
+        let mut resize_wire = Vec::new();
+        write_frame(&mut resize_wire, &resize_frame).unwrap();
+        let decoded_resize: JobInputFrame = read_frame(&mut resize_wire.as_slice()).unwrap();
+        assert_eq!(decoded_resize, resize_frame);
+
+        let legacy_frame: JobInputFrame =
+            serde_json::from_str(r#"{"data":[3],"eof":false}"#).unwrap();
+        assert_eq!(legacy_frame.data, vec![0x03]);
+        assert!(!legacy_frame.eof);
+        assert_eq!(legacy_frame.resize, None);
 
         let ack = JobInputAck {
             ok: false,
@@ -450,7 +491,65 @@ mod tests {
             r#"{"kind":"job_start","command":"echo hi","cwd":".","env":{},"wait_ms":1000}"#;
         let req: DaemonRequest = serde_json::from_str(legacy_job).unwrap();
         match req {
-            DaemonRequest::JobStart { shell, .. } => assert_eq!(shell, None),
+            DaemonRequest::JobStart {
+                shell,
+                tty,
+                cols,
+                rows,
+                ..
+            } => {
+                assert_eq!(shell, None);
+                assert!(!tty);
+                assert_eq!(cols, None);
+                assert_eq!(rows, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let tty_job = DaemonRequest::JobStart {
+            command: "python".into(),
+            cwd: ".".into(),
+            env: BTreeMap::new(),
+            wait_for: None,
+            wait_ms: 1000,
+            owner_pid: None,
+            interactive: true,
+            tty: true,
+            cols: Some(100),
+            rows: Some(40),
+            shell: None,
+        };
+        let decoded_tty: DaemonRequest =
+            serde_json::from_str(&serde_json::to_string(&tty_job).unwrap()).unwrap();
+        match decoded_tty {
+            DaemonRequest::JobStart {
+                interactive,
+                tty,
+                cols,
+                rows,
+                ..
+            } => {
+                assert!(interactive);
+                assert!(tty);
+                assert_eq!(cols, Some(100));
+                assert_eq!(rows, Some(40));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let resize_req = DaemonRequest::JobResize {
+            id: "j1".into(),
+            cols: 132,
+            rows: 45,
+        };
+        let decoded_resize: DaemonRequest =
+            serde_json::from_str(&serde_json::to_string(&resize_req).unwrap()).unwrap();
+        match decoded_resize {
+            DaemonRequest::JobResize { id, cols, rows } => {
+                assert_eq!(id, "j1");
+                assert_eq!(cols, 132);
+                assert_eq!(rows, 45);
+            }
             other => panic!("unexpected: {other:?}"),
         }
 

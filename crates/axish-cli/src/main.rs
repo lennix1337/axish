@@ -466,6 +466,7 @@ fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
                 wait_ms,
             }
         }
+        JobCmd::Resize { id, cols, rows } => DaemonRequest::JobResize { id, cols, rows },
         JobCmd::Kill { id } => DaemonRequest::JobKill { id },
     };
     match send_or_autostart(&req) {
