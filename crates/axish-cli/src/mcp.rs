@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::thread;
 
 use axish_core::axi::AxiPolicy;
+use axish_core::config::{ShellKind, VALID_SHELLS};
 use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_daemon::{
     current_cwd_string, current_env_map, send_or_autostart_as, send_rpc_on_conn_as, RpcError,
@@ -240,12 +241,13 @@ fn tool_definitions() -> Value {
         {
             "name": "exec",
             "title": "Run shell command",
-            "description": "Run a command on Windows. Accepts bash (loops, heredocs and GNU tools run in Git Bash when Git is installed) or PowerShell (cmdlets run in real pwsh). In-process rg and coreutils, warm Python pool, whole process tree killed on timeout or cancel. Output is ANSI-stripped and truncated with a run_id for read_log. Non-zero exit codes are reported as [AXI: exit N]. Set background=true for dev servers and watchers (or end the command with &).",
+            "description": "Run a command on Windows. Defaults to config.default_shell (\"auto\": bash in-process/Git Bash, PowerShell in pwsh), or pass shell=auto|bash|pwsh|powershell|cmd to target a specific shell directly. In-process rg and coreutils, warm Python pool, whole process tree killed on timeout or cancel. Output is ANSI-stripped and truncated with a run_id for read_log. Non-zero exit codes are reported as [AXI: exit N]. Set background=true for dev servers and watchers (or end the command with &).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Command line to run." },
                     "cwd": { "type": "string", "description": "Working directory. Default: the MCP server's directory." },
+                    "shell": { "type": "string", "enum": ["auto", "bash", "pwsh", "powershell", "cmd"], "description": "Shell to run the command in. Default: active config.default_shell (\"auto\")." },
                     "timeout_ms": { "type": "integer", "description": "Total time budget for the whole command line. Default: AXISH_TIMEOUT_MS or 120000." },
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
@@ -318,7 +320,7 @@ fn tool_definitions() -> Value {
         {
             "name": "get_config",
             "title": "Get configuration and diagnostics",
-            "description": "Read active axish runtime configuration (truncation limits, timeouts, blocked_commands, allowed_directories) and live daemon diagnostics (PythonPool health, active background jobs, detected fallback shells).",
+            "description": "Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories) and live daemon diagnostics (PythonPool health, active background jobs, detected shells).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -342,6 +344,7 @@ fn tool_definitions() -> Value {
                             "max_bytes",
                             "default_timeout_ms",
                             "idle_secs",
+                            "default_shell",
                             "blocked_commands",
                             "allowed_directories",
                             "allow_mcp_security_edits"
@@ -349,7 +352,7 @@ fn tool_definitions() -> Value {
                         "description": "Configuration key to update."
                     },
                     "value": {
-                        "description": "New value for the key (integer, boolean, or array of strings depending on key)."
+                        "description": "New value for the key (string, integer, boolean, or array of strings depending on key)."
                     }
                 },
                 "required": ["key", "value"]
@@ -407,6 +410,19 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     let cwd = str_arg(args, "cwd")
         .map(str::to_string)
         .unwrap_or_else(current_cwd_string);
+    let shell = match args.get("shell") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match ShellKind::parse(raw) {
+            Ok(kind) => Some(kind.as_str().to_string()),
+            Err(err) => return tool_error(&err.format_axi()),
+        },
+        Some(_) => {
+            return tool_error(&format!(
+                "[AXI: invalid_config] 'shell' expects a string value ({})",
+                VALID_SHELLS.join(", ")
+            ));
+        }
+    };
 
     if bool_arg(args, "background") {
         let wait_for = str_arg(args, "wait_for").map(str::to_string);
@@ -423,6 +439,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             wait_ms: u64_arg(args, "wait_ms").unwrap_or(default_wait),
             owner_pid: session_owner(args),
             interactive: bool_arg(args, "interactive"),
+            shell,
         };
         return daemon_text_result(client.send(&req));
     }
@@ -437,6 +454,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         raw_output: bool_arg(args, "raw"),
         request_key: Some(request_key.to_string()),
         owner_pid: session_owner(args),
+        shell,
     }) {
         Ok(r) => r,
         Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
@@ -745,6 +763,14 @@ mod tests {
         let tools = v2["result"]["tools"].as_array().unwrap();
         let exec_props = &tools[0]["inputSchema"]["properties"];
         assert_eq!(exec_props["interactive"]["type"], "boolean");
+        assert_eq!(
+            exec_props["shell"]["enum"],
+            json!(["auto", "bash", "pwsh", "powershell", "cmd"])
+        );
+        let set_cfg_keys = tools[5]["inputSchema"]["properties"]["key"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(set_cfg_keys.contains(&json!("default_shell")));
         let job_props = &tools[3]["inputSchema"]["properties"];
         assert_eq!(
             job_props["action"]["enum"],
@@ -776,6 +802,26 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("eof=true"));
+    }
+
+    #[test]
+    fn exec_tool_rejects_invalid_shell_before_ipc() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+        for bad in [
+            json!({"command": "echo hi", "shell": "zsh"}),
+            json!({"command": "echo hi", "shell": r"C:\Windows\System32\cmd.exe"}),
+            json!({"command": "echo hi", "shell": 42}),
+        ] {
+            let res = exec_tool(&client, &bad, "req-bad-shell");
+            assert_eq!(res["isError"], true, "{bad:?}");
+            assert!(
+                res["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[AXI: invalid_config]"),
+                "{bad:?}: {res}"
+            );
+        }
     }
 
     #[test]
@@ -996,8 +1042,15 @@ mod tests {
         assert_eq!(res[&1]["result"]["isError"], false);
         let snap: Value = serde_json::from_str(&text(&res[&1])).expect("valid config JSON");
         assert!(snap["config"]["max_lines"].is_u64());
+        assert_eq!(snap["config"]["default_shell"], "auto");
         assert!(snap["diagnostics"]["pypool"]["status"].is_string());
         assert!(snap["diagnostics"]["shells"].is_object());
+        for s in ["pwsh", "powershell", "cmd", "bash"] {
+            assert!(
+                snap["diagnostics"]["shells"].get(s).is_some(),
+                "missing shell key {s} in diagnostics.shells"
+            );
+        }
 
         // 2. set_config rejects security keys over MCP by default
         let res = run_lines(

@@ -20,8 +20,8 @@ use axish_core::axi::{
     DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
 };
 use axish_core::config::{
-    format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
-    PyPoolDiagnostics, RuntimeConfig,
+    format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
+    DaemonDiagnostics, PyPoolDiagnostics, RuntimeConfig, ShellKind,
 };
 use axish_core::ipc::{
     pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
@@ -36,7 +36,7 @@ use axish_win32::pipe::{
 use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
 use jobs::JobRegistry;
 pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
-use shell::{CancelFlag, BLOCKED_EXIT_CODE};
+use shell::{CancelFlag, BLOCKED_EXIT_CODE, SHELL_NOT_FOUND_EXIT_CODE};
 
 pub struct DaemonCore {
     build_id: String,
@@ -65,16 +65,31 @@ pub struct DaemonCore {
 }
 
 /// Binaries probed at daemon startup for live diagnostics.
-const PROBED_BINARIES: &[&str] = &["pwsh", "powershell", "python", "rg"];
+const PROBED_BINARIES: &[&str] = &["pwsh", "powershell", "cmd", "python", "rg"];
 
 fn probe_shells() -> BTreeMap<String, Option<String>> {
-    PROBED_BINARIES
+    let mut shells: BTreeMap<String, Option<String>> = PROBED_BINARIES
         .iter()
         .map(|&name| {
             let found = resolve_real_binary(name).map(|p| p.to_string_lossy().into_owned());
             (name.to_string(), found)
         })
-        .collect()
+        .collect();
+    shells.insert(
+        "bash".to_string(),
+        gitbash::bash_path().map(|p| p.to_string_lossy().into_owned()),
+    );
+    shells
+}
+
+fn resolve_effective_shell(
+    requested: Option<&str>,
+    config: &RuntimeConfig,
+) -> Result<ShellKind, ConfigError> {
+    match requested {
+        Some(raw) => ShellKind::parse(raw),
+        None => ShellKind::parse(&config.default_shell),
+    }
 }
 
 /// How long a `Cancel` for a not-yet-started command stays armed.
@@ -337,6 +352,7 @@ impl DaemonCore {
                 raw_output,
                 request_key,
                 owner_pid,
+                shell,
             } => {
                 // `cmd &` asks for a background process: start a job instead of blocking.
                 if let Some(bg) = shell::strip_single_async(&command) {
@@ -344,6 +360,7 @@ impl DaemonCore {
                         &bg,
                         &cwd,
                         env,
+                        shell.as_deref(),
                         None,
                         DEFAULT_JOB_WAIT_MS,
                         owner_pid,
@@ -352,6 +369,15 @@ impl DaemonCore {
                     );
                 }
                 let cfg = self.config.read().unwrap().clone();
+                let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return DaemonResponse::error_msg(
+                            "config",
+                            format!("{}\n", err.format_axi()),
+                        );
+                    }
+                };
                 let effective_timeout_ms = if timeout_ms == 0 {
                     cfg.default_timeout_ms
                 } else {
@@ -377,6 +403,7 @@ impl DaemonCore {
                     self.pypool.as_ref(),
                     Some(cancel),
                     &cfg,
+                    effective_shell,
                 );
                 if let Some(ref key) = request_key {
                     self.inflight.lock().unwrap().remove(key);
@@ -414,10 +441,12 @@ impl DaemonCore {
                 wait_ms,
                 owner_pid,
                 interactive,
+                shell,
             } => self.start_job(
                 &command,
                 &cwd,
                 env,
+                shell.as_deref(),
                 wait_for.as_deref(),
                 wait_ms,
                 owner_pid,
@@ -603,6 +632,7 @@ impl DaemonCore {
         command: &str,
         cwd: &str,
         env: BTreeMap<String, String>,
+        shell: Option<&str>,
         wait_for: Option<&str>,
         wait_ms: u64,
         owner_pid: Option<u32>,
@@ -613,10 +643,31 @@ impl DaemonCore {
         if let Err(msg) = cfg.check_allowed_directory(Path::new(cwd)) {
             return blocked_daemon_response(msg, &self.build_id);
         }
-        if let Some(matched) = cfg.find_blocked_in_command_line(command) {
-            return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
+        let effective_shell = match resolve_effective_shell(shell, &cfg) {
+            Ok(s) => s,
+            Err(err) => {
+                return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
+            }
+        };
+        if let Err(msg) = shell::check_shell_guardrails(&cfg, command, effective_shell) {
+            return blocked_daemon_response(msg, &self.build_id);
         }
-        let plan = shell::plan_background(command, Path::new(cwd), env);
+        let plan = match shell::plan_background(command, Path::new(cwd), env, effective_shell) {
+            Ok(plan) => plan,
+            Err(stderr) => {
+                let route = if stderr.contains("[AXI: shell_not_found]") {
+                    "shell-not-found"
+                } else {
+                    "job"
+                };
+                return DaemonResponse {
+                    exit_code: SHELL_NOT_FOUND_EXIT_CODE,
+                    stderr,
+                    build_id: self.build_id.clone(),
+                    ..DaemonResponse::ok_msg(route, String::new())
+                };
+            }
+        };
         if let Err(msg) = cfg.check_allowed_directory(&plan.cwd) {
             return blocked_daemon_response(msg, &self.build_id);
         }
@@ -986,6 +1037,7 @@ mod tests {
                     raw_output: true,
                     request_key: None,
                     owner_pid: None,
+                    shell: None,
                 };
                 let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &req).unwrap();
                 assert_eq!(resp.exit_code, 0);
@@ -1080,6 +1132,7 @@ mod tests {
             raw_output: true,
             request_key: Some("early".into()),
             owner_pid: None,
+            shell: None,
         });
         assert!(
             resp.cancelled,
@@ -1185,6 +1238,73 @@ mod tests {
         for bin in PROBED_BINARIES {
             assert!(diag.shells.contains_key(*bin), "missing shell probe: {bin}");
         }
+        for shell_name in ["pwsh", "powershell", "cmd", "bash"] {
+            assert!(
+                diag.shells.contains_key(shell_name),
+                "missing selectable shell probe: {shell_name}"
+            );
+        }
+
+        // MCP can update default_shell and it persists and applies live without restart
+        let set_shell = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "default_shell".to_string(),
+                value: serde_json::json!("cmd"),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(set_shell.exit_code, 0, "{}", set_shell.stderr);
+        assert_eq!(RuntimeConfig::load(&cfg_path).default_shell, "cmd");
+
+        let mut cmd_env = current_env_map();
+        cmd_env.retain(|key, _| !key.eq_ignore_ascii_case("AX_TEST"));
+        let cmd_out = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "set AX_TEST=42 && echo %AX_TEST%".to_string(),
+                cwd: current_cwd_string(),
+                env: cmd_env,
+                timeout_ms: 15_000,
+                raw_output: true,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(cmd_out.exit_code, 0, "{}", cmd_out.stderr);
+        assert_eq!(cmd_out.route, "cmd");
+        assert_eq!(cmd_out.stdout.trim(), "%AX_TEST%");
+
+        // Unknown per-call shell returns [AXI: invalid_config]
+        let bad_shell = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "echo hi".to_string(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                timeout_ms: 5_000,
+                raw_output: true,
+                request_key: None,
+                owner_pid: None,
+                shell: Some("zsh".to_string()),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(bad_shell.exit_code, 0);
+        assert!(
+            bad_shell.stderr.contains("[AXI: invalid_config]"),
+            "{}",
+            bad_shell.stderr
+        );
+
+        // Restore default_shell to auto
+        let reset_shell = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "default_shell".to_string(),
+                value: serde_json::json!("auto"),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(reset_shell.exit_code, 0, "{}", reset_shell.stderr);
 
         // MCP cannot edit blocked_commands by default
         let deny = core.handle_for(
@@ -1233,6 +1353,7 @@ mod tests {
                 wait_ms: 100,
                 owner_pid: None,
                 interactive: false,
+                shell: None,
             },
             CallerInterface::Mcp,
         );

@@ -33,7 +33,9 @@ use axish_core::ipc::{
 use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
 };
-use axish_win32::runner::{spawn_detached_with_env, spawn_piped_in_job, ProcessHandle};
+use axish_win32::runner::{
+    spawn_detached_with_env, spawn_piped_in_job, spawn_verbatim_in_job, ProcessHandle,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::shell::BackgroundPlan;
@@ -109,6 +111,8 @@ struct JobSpec {
     cwd: PathBuf,
     #[serde(default)]
     interactive: bool,
+    #[serde(default)]
+    raw_cmdline: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -481,6 +485,7 @@ impl JobRegistry {
             args: plan.args.clone(),
             cwd: plan.cwd.clone(),
             interactive,
+            raw_cmdline: plan.raw_cmdline.clone(),
         };
         let spawn = fs::write(
             file(&self.dir, &id, "spec.json"),
@@ -963,14 +968,25 @@ pub fn run_job_host(dir: &Path, id: &str) -> io::Result<()> {
         None => None,
     };
 
-    let mut spawned = match spawn_piped_in_job(
-        &spec.program,
-        &spec.args,
-        Some(&spec.cwd),
-        None, // the supervisor's own environment is the job's environment
-        spec.interactive,
-        true,
-    ) {
+    let spawn_result = match spec.raw_cmdline.as_deref() {
+        Some(raw_cmdline) => spawn_verbatim_in_job(
+            Path::new(&spec.program),
+            raw_cmdline,
+            Some(&spec.cwd),
+            None, // the supervisor's own environment is the job's environment
+            spec.interactive,
+            true,
+        ),
+        None => spawn_piped_in_job(
+            &spec.program,
+            &spec.args,
+            Some(&spec.cwd),
+            None, // the supervisor's own environment is the job's environment
+            spec.interactive,
+            true,
+        ),
+    };
+    let mut spawned = match spawn_result {
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(
@@ -1208,6 +1224,7 @@ mod tests {
             args: vec!["-n".into(), "1".into(), "127.0.0.1".into()],
             cwd: std::env::temp_dir(),
             env: [("AXISH_SPEC_SECRET".to_string(), secret.to_string())].into(),
+            raw_cmdline: None,
         };
         // Here current_exe is the test harness: it rejects `--job-host` and exits, so the spec
         // file stays on disk exactly as `start` wrote it.
