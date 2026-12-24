@@ -216,7 +216,7 @@ args = ["--mcp"]
 
 | Tool | Purpose |
 | :--- | :--- |
-| `exec` | Run a command. Defaults to `config.default_shell` (`auto`: bash/PowerShell heuristics), or set `shell` to `auto`, `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `/D /S /C`). One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. `background=true` starts a job; `wait_for` (regex) and `wait_ms` control how long the call waits for readiness; `persist=true` keeps the job after the agent session ends. |
+| `exec` | Run a command. Defaults to `config.default_shell` (`auto`: bash/PowerShell heuristics), or set `shell` to `auto`, `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `/D /S /C`). One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. Set `yield_ms` or `on_timeout="detach"` (optionally with `interactive=true`, `persist=true`, and `timeout_ms` as a hard ceiling) to promote a long-running foreground command into a tracked background job instead of killing it when the wait window expires. `background=true` starts a job immediately; `wait_for` (regex) and `wait_ms` control how long the call waits for readiness. |
 | `search` | In-process ripgrep with `cwd`, `path`, `glob`, `type`, `fixed_strings`, `ignore_case`, `context`, `max_count`, `files_only`. |
 | `read_log` | Read a truncated output by `run_id`: a line range, or every line that matches `pattern`. |
 | `job` | `list`, `output` (`since_line` for new lines, or `tail`), `input` (text and `eof` for a job started with `interactive=true`), `kill` (whole process tree). |

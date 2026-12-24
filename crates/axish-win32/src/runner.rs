@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -125,27 +125,36 @@ pub const CANCELLED_EXIT_CODE: i32 = 130;
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// Outcome of waiting on a child until it exits, its deadline passes, or `cancel` is raised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
     Exited(i32),
     TimedOut,
     Cancelled,
+    /// The wait window expired while `kill_on_timeout` was false; the process tree is still alive.
+    Yielded,
 }
 
-/// Waits for `process` until `timeout` elapses or `cancel` becomes true. On timeout or cancel
-/// the whole Job Object tree is terminated before returning.
-pub fn wait_or_kill(
+/// Waits for `process` until `timeout` elapses or `cancel` becomes true.
+/// When `kill_on_timeout` is true, timeout terminates the whole Job Object tree and returns
+/// [`WaitOutcome::TimedOut`]. When false, timeout leaves the process tree running and returns
+/// [`WaitOutcome::Yielded`]. Explicit cancellation always terminates the process tree.
+pub fn wait_or_yield(
     process: &ProcessHandle,
     job: &JobGuard,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
 ) -> WaitOutcome {
     let deadline = Instant::now() + timeout;
     loop {
         let now = Instant::now();
         if now >= deadline {
-            let _ = job.terminate_tree(124);
-            let _ = process.wait_ms(1000);
-            return WaitOutcome::TimedOut;
+            if kill_on_timeout {
+                let _ = job.terminate_tree(124);
+                let _ = process.wait_ms(1000);
+                return WaitOutcome::TimedOut;
+            }
+            return WaitOutcome::Yielded;
         }
         let mut slice = deadline - now;
         if cancel.is_some() {
@@ -160,6 +169,17 @@ pub fn wait_or_kill(
             return WaitOutcome::Cancelled;
         }
     }
+}
+
+/// Waits for `process` until `timeout` elapses or `cancel` becomes true. On timeout or cancel
+/// the whole Job Object tree is terminated before returning.
+pub fn wait_or_kill(
+    process: &ProcessHandle,
+    job: &JobGuard,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> WaitOutcome {
+    wait_or_yield(process, job, timeout, cancel, true)
 }
 
 pub struct ProcessHandle {
@@ -207,6 +227,163 @@ pub struct SpawnedProcess {
     pub stdin: Option<File>,
     pub stdout: File,
     pub stderr: Option<File>,
+}
+
+enum CaptureState {
+    /// Collecting chronological `(is_stderr, chunk)` entries while waiting in the foreground.
+    Buffering(Vec<(bool, Vec<u8>)>),
+    /// Streaming directly into a promoted background job's `<id>.log` file.
+    Log {
+        file: Arc<Mutex<File>>,
+        written: u64,
+        max_bytes: u64,
+    },
+}
+
+/// Shared output sink for a detachable foreground process.
+///
+/// While waiting in the foreground, stdout and stderr reader threads append tagged chunks in
+/// arrival order. If the process exits before the wait window expires, [`take_buffers`] separates
+/// them into `(stdout, stderr)`. If the process yields, [`switch_to_log`] atomically flushes all
+/// buffered chunks in chronological order to `<id>.log` and redirects all subsequent chunks from
+/// the live reader threads directly to `<id>.log` with zero dropped or duplicated bytes.
+#[derive(Clone)]
+pub struct OutputCapture {
+    state: Arc<Mutex<CaptureState>>,
+}
+
+impl OutputCapture {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(CaptureState::Buffering(Vec::new()))),
+        }
+    }
+
+    pub fn push(&self, is_stderr: bool, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        match &mut *guard {
+            CaptureState::Buffering(chunks) => chunks.push((is_stderr, chunk.to_vec())),
+            CaptureState::Log {
+                file,
+                written,
+                max_bytes,
+            } => {
+                if *written < *max_bytes {
+                    let take = (chunk.len() as u64).min(*max_bytes - *written) as usize;
+                    if let Ok(mut f) = file.lock() {
+                        let _ = f.write_all(&chunk[..take]);
+                        let _ = f.flush();
+                    }
+                    *written += take as u64;
+                }
+            }
+        }
+    }
+
+    /// Spawns a background reader thread that drains `src` into this capture sink until EOF.
+    pub fn spawn_reader(&self, mut src: File, is_stderr: bool) -> thread::JoinHandle<()> {
+        let sink = self.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sink.push(is_stderr, &buf[..n]),
+                }
+            }
+        })
+    }
+
+    /// Removes a single leading marker byte (e.g. `PythonPool`'s `'S'` start byte) from the first
+    /// buffered stdout chunk if present.
+    pub fn strip_leading_stdout_byte(&self, expected: u8) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if let CaptureState::Buffering(chunks) = &mut *guard {
+            if let Some((_, data)) = chunks
+                .iter_mut()
+                .find(|(is_err, d)| !*is_err && !d.is_empty())
+            {
+                if data[0] == expected {
+                    data.remove(0);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Consumes buffered chunks into separate `(stdout, stderr)` vectors after the process exits.
+    pub fn take_buffers(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        if let CaptureState::Buffering(chunks) = &mut *guard {
+            for (is_err, data) in chunks.drain(..) {
+                if is_err {
+                    stderr.extend_from_slice(&data);
+                } else {
+                    stdout.extend_from_slice(&data);
+                }
+            }
+        }
+        (stdout, stderr)
+    }
+
+    /// Atomically flushes all buffered chunks in chronological order into `file` and switches all
+    /// live reader threads to stream subsequent bytes directly into `file`.
+    pub fn switch_to_log(
+        &self,
+        file: Arc<Mutex<File>>,
+        initial_written: u64,
+        max_bytes: u64,
+    ) -> io::Result<u64> {
+        let mut guard = self.state.lock().unwrap();
+        let mut written = initial_written;
+        if let CaptureState::Buffering(chunks) = &mut *guard {
+            let mut f = file.lock().unwrap();
+            for (_, data) in chunks.drain(..) {
+                if written < max_bytes {
+                    let take = (data.len() as u64).min(max_bytes - written) as usize;
+                    f.write_all(&data[..take])?;
+                    written += take as u64;
+                }
+            }
+            f.flush()?;
+        }
+        *guard = CaptureState::Log {
+            file,
+            written,
+            max_bytes,
+        };
+        Ok(written)
+    }
+}
+
+impl Default for OutputCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Live process tree returned when a foreground wait expires with `on_timeout = "detach"`.
+pub struct YieldedProcess {
+    pub process: ProcessHandle,
+    pub job: Arc<JobGuard>,
+    /// Writable stdin handle when the command was launched with `interactive = true`.
+    pub stdin: Option<File>,
+    /// Shared sink currently receiving bytes from the live stdout/stderr reader threads.
+    pub capture: OutputCapture,
+    /// Live background pipe reader/writer threads to join once the promoted job terminates.
+    pub io_threads: Vec<thread::JoinHandle<()>>,
+}
+
+/// Result of running a process that may either finish in the foreground or yield for promotion.
+pub enum ProcessOutcome {
+    Finished(ExecResult),
+    Yielded(YieldedProcess),
 }
 
 /// Caller-supplied standard I/O handle configuration for [`spawn_with_stdio_in_job`].
@@ -1045,6 +1222,125 @@ pub fn run_cmd_verbatim_with_cancel(
     Ok(finish_process(spawned, None, timeout, cancel))
 }
 
+/// Runs a command with optional non-destructive yield on timeout and optional interactive stdin.
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_or_yield(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
+    interactive: bool,
+) -> io::Result<ProcessOutcome> {
+    let keep_stdin = interactive && stdin_data.is_none();
+    let pipe_stdin = stdin_data.is_some() || keep_stdin;
+    let spawned = spawn_piped_in_job(program, args, cwd, env, pipe_stdin, true)?;
+    Ok(finish_process_or_yield(
+        spawned,
+        stdin_data,
+        timeout,
+        cancel,
+        kill_on_timeout,
+        keep_stdin,
+    ))
+}
+
+/// Runs `command` directly through `cmd_exe /D /S /C "<command>"` with optional yield on timeout.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cmd_verbatim_or_yield(
+    cmd_exe: &Path,
+    command: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
+    interactive: bool,
+) -> io::Result<ProcessOutcome> {
+    let cmdline = build_verbatim_cmd_command_line(cmd_exe, command)?;
+    let spawned = spawn_verbatim_in_job(cmd_exe, &cmdline, cwd, env, interactive, true)?;
+    Ok(finish_process_or_yield(
+        spawned,
+        None,
+        timeout,
+        cancel,
+        kill_on_timeout,
+        interactive,
+    ))
+}
+
+/// Feeds stdin to a running process, drains stdout/stderr concurrently, and waits up to `timeout`.
+/// When `kill_on_timeout` is false and the wait expires before exit or cancel, returns
+/// [`ProcessOutcome::Yielded`] with the live process tree, optional writable stdin handle, and
+/// live pipe reader threads ready for promotion to a background job.
+pub fn finish_process_or_yield(
+    mut spawned: SpawnedProcess,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
+    keep_stdin: bool,
+) -> ProcessOutcome {
+    if kill_on_timeout {
+        return ProcessOutcome::Finished(finish_process(spawned, stdin_data, timeout, cancel));
+    }
+
+    let mut io_threads = Vec::new();
+    let stdin_for_yield = if keep_stdin {
+        spawned.stdin.take()
+    } else {
+        if let Some(mut in_file) = spawned.stdin.take() {
+            let owned = stdin_data.unwrap_or(&[]).to_vec();
+            io_threads.push(thread::spawn(move || {
+                let _ = in_file.write_all(&owned);
+                let _ = in_file.flush();
+            }));
+        }
+        None
+    };
+
+    let capture = OutputCapture::new();
+    io_threads.push(capture.spawn_reader(spawned.stdout, false));
+    if let Some(err_file) = spawned.stderr.take() {
+        io_threads.push(capture.spawn_reader(err_file, true));
+    }
+
+    match wait_or_yield(&spawned.process, &spawned.job, timeout, cancel, false) {
+        WaitOutcome::Yielded => ProcessOutcome::Yielded(YieldedProcess {
+            process: spawned.process,
+            job: spawned.job,
+            stdin: stdin_for_yield,
+            capture,
+            io_threads,
+        }),
+        outcome => {
+            let (exit_code, timed_out, cancelled) = match outcome {
+                WaitOutcome::Exited(code) => (code, false, false),
+                WaitOutcome::TimedOut => (124, true, false),
+                WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+                WaitOutcome::Yielded => unreachable!(),
+            };
+            drop(stdin_for_yield);
+            drop(spawned.process);
+            drop(spawned.job);
+            for h in io_threads {
+                let _ = h.join();
+            }
+            let (stdout, stderr) = capture.take_buffers();
+            ProcessOutcome::Finished(ExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                timed_out,
+                cancelled,
+            })
+        }
+    }
+}
+
 /// Feeds stdin to a running process, collects its output and waits for its exit. Kills the whole
 /// process tree on timeout, on cancel and after the exit of the main process.
 pub fn finish_process(
@@ -1082,6 +1378,7 @@ pub fn finish_process(
                 WaitOutcome::Exited(code) => (code, false, false),
                 WaitOutcome::TimedOut => (124, true, false),
                 WaitOutcome::Cancelled => (CANCELLED_EXIT_CODE, false, true),
+                WaitOutcome::Yielded => unreachable!("wait_or_kill always kills on timeout"),
             };
 
         drop(spawned.process);
@@ -1766,5 +2063,65 @@ mod tests {
             WaitOutcome::Exited(0)
         ));
         assert_eq!(String::from_utf8_lossy(&out).trim(), "hello-pipe");
+    }
+
+    #[test]
+    fn wait_or_yield_keeps_process_alive_on_timeout_and_kills_on_cancel() {
+        let spawned = spawn_piped_in_job(
+            "ping",
+            &["-n".into(), "10".into(), "127.0.0.1".into()],
+            None,
+            None,
+            false,
+            true,
+        )
+        .expect("ping spawned");
+        let outcome = wait_or_yield(
+            &spawned.process,
+            &spawned.job,
+            Duration::from_millis(150),
+            None,
+            false,
+        );
+        assert_eq!(outcome, WaitOutcome::Yielded);
+        // Process must still be alive after a non-destructive yield.
+        assert!(!spawned.process.wait_ms(0));
+
+        // Explicit cancel must still kill the process tree immediately even with kill_on_timeout=false.
+        let cancel = AtomicBool::new(true);
+        let cancelled = wait_or_yield(
+            &spawned.process,
+            &spawned.job,
+            Duration::from_secs(10),
+            Some(&cancel),
+            false,
+        );
+        assert_eq!(cancelled, WaitOutcome::Cancelled);
+        assert!(spawned.process.wait_ms(1000));
+    }
+
+    #[test]
+    fn output_capture_flushes_buffered_bytes_and_streams_new_bytes_in_order() {
+        let dir = std::env::temp_dir().join(format!("axish-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("j1.log");
+
+        let capture = OutputCapture::new();
+        capture.push(false, b"Sline1\n");
+        capture.push(true, b"err1\n");
+        capture.push(false, b"line2\n");
+        assert!(capture.strip_leading_stdout_byte(b'S'));
+
+        let log = Arc::new(Mutex::new(File::create(&log_path).unwrap()));
+        let written = capture.switch_to_log(log, 0, 1024).unwrap();
+        assert_eq!(written, b"line1\nerr1\nline2\n".len() as u64);
+
+        capture.push(false, b"line3\n");
+        capture.push(true, b"err2\n");
+
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(content, "line1\nerr1\nline2\nline3\nerr2\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
