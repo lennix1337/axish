@@ -433,6 +433,16 @@ struct JobMetaCache {
     watermark_seeded: bool,
 }
 
+impl JobMetaCache {
+    fn remember_finished(&mut self, rec: JobRecord) {
+        self.live.remove(&rec.id);
+        // `Lost` is inferred, not recorded: a slow supervisor may still take the lock and run.
+        if rec.status != JobStatus::Lost {
+            self.finished.insert(rec.id.clone(), rec);
+        }
+    }
+}
+
 fn ids_in_dir(dir: &Path) -> Vec<String> {
     let mut nums: Vec<u64> = fs::read_dir(dir)
         .into_iter()
@@ -484,8 +494,7 @@ fn run_gc(
             }
             {
                 let mut cache = meta.lock().unwrap();
-                cache.live.remove(&id);
-                cache.finished.insert(id.clone(), rec.clone());
+                cache.remember_finished(rec.clone());
             }
             rec
         };
@@ -594,8 +603,7 @@ impl JobRegistry {
         if let Some(n) = job_number(&rec.id) {
             cache.max_job_num = cache.max_job_num.max(n);
         }
-        cache.live.remove(&rec.id);
-        cache.finished.insert(rec.id.clone(), rec);
+        cache.remember_finished(rec);
     }
 
     fn ids(&self) -> Vec<String> {
@@ -1181,7 +1189,9 @@ impl JobRegistry {
         let Some(_) = job_number(id) else {
             return Err(format!("unknown job id: {id} (see job list)"));
         };
-        if let Some(cached) = self.meta.lock().unwrap().finished.get(id).cloned() {
+        // Bound first: a guard inside the `if let` would still be held at the second lock below.
+        let cached = self.meta.lock().unwrap().finished.get(id).cloned();
+        if let Some(cached) = cached {
             if file(&self.dir, id, "json").exists() {
                 return Ok(cached);
             }
@@ -1494,8 +1504,7 @@ impl JobRegistry {
         if !newly_finished.is_empty() || !still_live.is_empty() {
             let mut cache = self.meta.lock().unwrap();
             for rec in newly_finished {
-                cache.live.remove(&rec.id);
-                cache.finished.insert(rec.id.clone(), rec);
+                cache.remember_finished(rec);
             }
             for id in still_live {
                 cache.live.insert(id);
@@ -1551,8 +1560,7 @@ impl JobRegistry {
         if !newly_finished.is_empty() || !still_live.is_empty() {
             let mut cache = self.meta.lock().unwrap();
             for rec in newly_finished {
-                cache.live.remove(&rec.id);
-                cache.finished.insert(rec.id.clone(), rec);
+                cache.remember_finished(rec);
             }
             for id in still_live {
                 cache.live.insert(id);
