@@ -1022,7 +1022,7 @@ pub fn spawn_verbatim_in_job(
 /// Spawns a child process inside a native Windows ConPTY (`PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`)
 /// attached to a fresh `JobGuard`.
 ///
-/// The child is created suspended without `CREATE_NO_WINDOW` or `STARTF_USESTDHANDLES`, assigned
+/// The child is created suspended without `CREATE_NO_WINDOW` and with null standard handles, assigned
 /// to the `JobGuard` before resuming, and exposes merged output on `stdout` with `stderr = None`.
 pub fn spawn_conpty_in_job(
     program: &str,
@@ -1109,6 +1109,9 @@ fn spawn_conpty_cmdline_in_job(
         let mut si_ex: STARTUPINFOEXW = std::mem::zeroed();
         si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         si_ex.lpAttributeList = attr_list;
+        // Null standard handles make the child use the pseudoconsole. Without this it takes over
+        // redirected handles of the parent and has no terminal.
+        si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
 
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let ok = CreateProcessW(
