@@ -269,7 +269,9 @@ pub fn without_heredoc_bodies(command: &str) -> String {
             {
                 taken = rest.find('\n').unwrap_or(rest.len());
             }
-            '$' if rest.starts_with("$'") => {
+            '$' if rest.starts_with("$'")
+                && dollar_is_active(&command[..command.len() - rest.len()]) =>
+            {
                 // Unterminated $'...' fails closed by preserving the remainder verbatim
                 // without stripping any subsequent lines as heredoc bodies.
                 taken = consume_ansi_c_quoted(rest).unwrap_or(rest.len());
@@ -339,6 +341,20 @@ fn consume_ansi_c_quoted(text: &str) -> Option<usize> {
     None
 }
 
+/// Whether a `$` that follows `before` starts its own expansion: in `\$'` and `$$'` the quote is
+/// a plain single quote.
+fn dollar_is_active(before: &str) -> bool {
+    let rest = before.trim_end_matches('$');
+    let dollars = before.len() - rest.len();
+    let escaped = (rest.len() - rest.trim_end_matches('\\').len()) % 2 == 1;
+    if escaped {
+        // The first `$` of the run (this one, if there is no run) is literal.
+        dollars > 0 && !dollars.is_multiple_of(2)
+    } else {
+        dollars.is_multiple_of(2)
+    }
+}
+
 fn find_ansi_c_quote_end(chars: &[char], start: usize) -> Option<usize> {
     debug_assert!(start + 1 < chars.len() && chars[start] == '$' && chars[start + 1] == '\'');
     let mut i = start + 2;
@@ -395,7 +411,7 @@ fn consume_arithmetic(text: &str, start: usize) -> usize {
             '\\' => {
                 chars.next();
             }
-            '$' if text[at..].starts_with("$'") => {
+            '$' if text[at..].starts_with("$'") && dollar_is_active(&text[..at]) => {
                 if let Some(len) = consume_ansi_c_quoted(&text[at..]) {
                     let target = at + len;
                     while let Some(&(next_rel, _)) = chars.peek() {
@@ -491,7 +507,7 @@ fn consume_command_subst(text: &str) -> (String, usize) {
                 chars.next();
                 prev_is_delim = false;
             }
-            '$' if text[at..].starts_with("$'") => {
+            '$' if text[at..].starts_with("$'") && dollar_is_active(&text[..at]) => {
                 if let Some(len) = consume_ansi_c_quoted(&text[at..]) {
                     let target = at + len;
                     while let Some(&(next_rel, _)) = chars.peek() {
@@ -878,7 +894,7 @@ impl RuntimeConfig {
         if self.blocked_commands.is_empty() {
             return None;
         }
-        self.scan_command_line_with_mode(command, 0, QuoteMode::Posix)
+        self.scan_command_line_with_mode(command, 0, QuoteMode::PowerShell)
     }
 
     /// Inspects a raw `cmd.exe` command line without POSIX `<<` heredoc stripping or single-quote
@@ -968,15 +984,15 @@ impl RuntimeConfig {
                 None
             }
             "pwsh" | "powershell" | "axish" | "sh" | "bash" => {
+                let mode = match stem.as_str() {
+                    "pwsh" | "powershell" => QuoteMode::PowerShell,
+                    _ => QuoteMode::Posix,
+                };
                 for (i, arg) in args.iter().enumerate() {
                     let low = arg.to_ascii_lowercase();
                     if low == "-c" || low == "/c" || low == "-command" {
                         let tail = args[i + 1..].join(" ");
-                        return self.scan_command_line_with_mode(
-                            &tail,
-                            depth + 1,
-                            QuoteMode::Posix,
-                        );
+                        return self.scan_command_line_with_mode(&tail, depth + 1, mode);
                     }
                 }
                 None
@@ -1118,8 +1134,10 @@ fn is_env_assignment(token: &str) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuoteMode {
-    /// POSIX / Bash / PowerShell quoting: supports `'...'`, `$'...'`, `"..."`, and `#` comments.
+    /// POSIX / Bash quoting: `'...'`, `$'...'`, `"..."`, and `#` comments.
     Posix,
+    /// PowerShell: `'...'` and `"..."`. `$'` is not ANSI-C quoting and `<#` opens a block comment.
+    PowerShell,
     /// Windows `cmd.exe` quoting: `'` is literal, `"..."` has no `\` escape, and `^` escapes
     /// non-newline characters outside double quotes.
     Cmd,
@@ -1134,6 +1152,8 @@ fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    // Comment text is still scanned, but its quotes must not reach the next line.
+    let mut in_comment = false;
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
 
@@ -1149,7 +1169,7 @@ fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
         }
         if in_double {
             cur.push(c);
-            if mode == QuoteMode::Posix && c == '\\' && i + 1 < chars.len() {
+            if mode != QuoteMode::Cmd && c == '\\' && i + 1 < chars.len() {
                 i += 1;
                 cur.push(chars[i]);
             } else if c == '"' {
@@ -1159,8 +1179,27 @@ fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
             continue;
         }
 
+        if matches!(c, '\n' | '\r') {
+            in_comment = false;
+        } else if in_comment && matches!(c, '\'' | '"') {
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+
         match c {
-            '$' if mode == QuoteMode::Posix && i + 1 < chars.len() && chars[i + 1] == '\'' => {
+            '\\' if mode == QuoteMode::Posix
+                && matches!(chars.get(i + 1), Some('\'' | '"' | '\\')) =>
+            {
+                cur.extend(&chars[i..i + 2]);
+                i += 2;
+            }
+            '$' if mode == QuoteMode::Posix
+                && i + 1 < chars.len()
+                && chars[i + 1] == '\''
+                && !in_comment
+                && dollar_is_active(&cur) =>
+            {
                 if let Some(end) = find_ansi_c_quote_end(&chars, i) {
                     cur.extend(&chars[i..end]);
                     i = end;
@@ -1171,7 +1210,7 @@ fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
                     i += 2;
                 }
             }
-            '\'' if mode == QuoteMode::Posix => {
+            '\'' if mode != QuoteMode::Cmd => {
                 in_single = true;
                 cur.push(c);
                 i += 1;
@@ -1192,9 +1231,9 @@ fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
             '#' if mode == QuoteMode::Posix
                 && (cur.is_empty() || cur.ends_with(char::is_whitespace)) =>
             {
-                while i < chars.len() && !matches!(chars[i], '\n' | '\r') {
-                    i += 1;
-                }
+                in_comment = true;
+                cur.push(c);
+                i += 1;
             }
             ';' | '\n' | '\r' | '(' | ')' | '{' | '}' => {
                 if !cur.trim().is_empty() {
@@ -1268,7 +1307,7 @@ fn tokenize_segment(seg: &str, mode: QuoteMode) -> Vec<String> {
         }
         if in_double {
             cur.push(c);
-            if mode == QuoteMode::Posix && c == '\\' && i + 1 < chars.len() {
+            if mode != QuoteMode::Cmd && c == '\\' && i + 1 < chars.len() {
                 i += 1;
                 cur.push(chars[i]);
             } else if c == '"' {
@@ -1279,7 +1318,17 @@ fn tokenize_segment(seg: &str, mode: QuoteMode) -> Vec<String> {
         }
 
         match c {
-            '$' if mode == QuoteMode::Posix && i + 1 < chars.len() && chars[i + 1] == '\'' => {
+            '\\' if mode == QuoteMode::Posix
+                && matches!(chars.get(i + 1), Some('\'' | '"' | '\\')) =>
+            {
+                cur.extend(&chars[i..i + 2]);
+                i += 2;
+            }
+            '$' if mode == QuoteMode::Posix
+                && i + 1 < chars.len()
+                && chars[i + 1] == '\''
+                && dollar_is_active(&cur) =>
+            {
                 if let Some(end) = find_ansi_c_quote_end(&chars, i) {
                     cur.extend(&chars[i..end]);
                     i = end;
@@ -1290,7 +1339,7 @@ fn tokenize_segment(seg: &str, mode: QuoteMode) -> Vec<String> {
                     i += 2;
                 }
             }
-            '\'' if mode == QuoteMode::Posix => {
+            '\'' if mode != QuoteMode::Cmd => {
                 in_single = true;
                 cur.push(c);
                 i += 1;
@@ -1365,13 +1414,21 @@ fn extract_substitutions(tok: &str, mode: QuoteMode) -> Vec<String> {
         }
 
         match c {
-            '$' if mode == QuoteMode::Posix && rest.starts_with("$'") => {
+            '\\' if mode == QuoteMode::Posix => {
+                let skip = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+                rest = &rest[skip..];
+            }
+            '$' if mode == QuoteMode::Posix
+                && rest.starts_with("$'")
+                && dollar_is_active(&tok.trim()[..tok.trim().len() - rest.len()]) =>
+            {
                 // Unterminated $'...': fail closed by stepping past `$'` and scanning the rest.
                 let skip = consume_ansi_c_quoted(rest).unwrap_or(2);
                 rest = &rest[skip..];
             }
-            '\'' if mode == QuoteMode::Posix => {
-                let skip = rest[1..].find('\'').map_or(rest.len(), |i| i + 2);
+            '\'' if mode != QuoteMode::Cmd => {
+                // Unterminated quote: fail closed by scanning what follows it.
+                let skip = rest[1..].find('\'').map_or(1, |i| i + 2);
                 rest = &rest[skip..];
             }
             '"' => {
