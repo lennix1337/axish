@@ -35,8 +35,8 @@ use axish_win32::pipe::{
 };
 use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
 use axish_win32::SpillBuffer;
-use jobs::JobRegistry;
-pub use jobs::DEFAULT_JOB_INPUT_WAIT_MS;
+use jobs::{JobOutputOptions, JobRegistry};
+pub use jobs::{DEFAULT_JOB_INPUT_WAIT_MS, DEFAULT_JOB_OUTPUT_WAIT_FOR_MS};
 use shell::{
     CancelFlag, EvalOptions, ShellExecOutcome, BLOCKED_EXIT_CODE, SHELL_NOT_FOUND_EXIT_CODE,
 };
@@ -596,7 +596,53 @@ impl DaemonCore {
                 id,
                 since_line,
                 tail,
-            } => job_response(self.jobs.output(&id, since_line, tail, caller)),
+                wait_for,
+                wait_ms,
+                pattern,
+                ignore_case,
+                request_key,
+            } => {
+                let will_wait = wait_for.is_some() || wait_ms.is_some_and(|ms| ms > 0);
+                let cancel: Option<CancelFlag> = if will_wait {
+                    request_key.as_ref().map(|key| {
+                        self.inflight
+                            .lock()
+                            .unwrap()
+                            .entry(key.clone())
+                            .or_insert_with(|| (Arc::new(AtomicBool::new(false)), Instant::now()))
+                            .0
+                            .clone()
+                    })
+                } else {
+                    None
+                };
+                let result = self.jobs.output_with_options(
+                    &id,
+                    JobOutputOptions {
+                        since_line,
+                        tail,
+                        wait_for: wait_for.as_deref(),
+                        wait_ms,
+                        pattern: pattern.as_deref(),
+                        ignore_case,
+                        cancel: cancel.as_deref(),
+                    },
+                    caller,
+                );
+                if will_wait {
+                    if let Some(ref key) = request_key {
+                        self.inflight.lock().unwrap().remove(key);
+                    }
+                }
+                match result {
+                    Ok(res) => {
+                        let mut resp = DaemonResponse::ok_msg("job", res.text);
+                        resp.cancelled = res.cancelled;
+                        resp
+                    }
+                    Err(e) => DaemonResponse::error_msg("job", format!("[AXI: job_error] {e}\n")),
+                }
+            }
             DaemonRequest::JobInput {
                 id,
                 input,

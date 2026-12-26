@@ -14,8 +14,9 @@
 //! - `<id>.kill`: kill request the supervisor polls for.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -59,6 +60,8 @@ pub const MAX_OUTPUT_LINES: usize = 200;
 pub const DEFAULT_TAIL_LINES: usize = 40;
 /// Default time `job input` waits for new output, `wait_for`, or job exit.
 pub const DEFAULT_JOB_INPUT_WAIT_MS: u64 = 1_000;
+/// Default time `job output` waits when `wait_for` is provided without `wait_ms`.
+pub const DEFAULT_JOB_OUTPUT_WAIT_FOR_MS: u64 = 30_000;
 /// Quiet period after new output arrives before `job input` settles and returns early.
 const INPUT_SETTLE_QUIET: Duration = Duration::from_millis(150);
 /// Poll interval while `job input` waits for output or exit.
@@ -1180,10 +1183,11 @@ impl JobRegistry {
         total
     }
 
-    fn find_match_since(
+    fn find_match_from_line(
         &self,
         id: &str,
         matcher: &LineMatcher,
+        min_line: usize,
         checked_lines: &mut usize,
         last_scanned_len: &mut u64,
     ) -> Option<String> {
@@ -1195,26 +1199,61 @@ impl JobRegistry {
             let completed = idx.completed_lines();
             let total = idx.total_lines();
             let scanned_len = idx.scanned_len;
-            if *checked_lines > completed {
-                *checked_lines = completed;
-            }
-            let span = if scanned_len == *last_scanned_len && *checked_lines == completed {
-                None
+            if total <= min_line {
+                *checked_lines = min_line;
+                *last_scanned_len = scanned_len;
+                (None, read)
             } else {
-                idx.byte_span(*checked_lines, total)
-            };
-            *checked_lines = completed;
-            *last_scanned_len = scanned_len;
-            (span, read)
+                let start_line = (*checked_lines).clamp(min_line, completed);
+                let span = if scanned_len == *last_scanned_len && start_line == completed {
+                    None
+                } else {
+                    idx.byte_span(start_line, total)
+                };
+                *checked_lines = completed.max(min_line);
+                *last_scanned_len = scanned_len;
+                (span, read)
+            }
         };
         self.record_bytes_read(index_read);
         let (start_byte, end_byte) = span?;
-        let raw = read_byte_range(&log_path, start_byte, end_byte).unwrap_or_default();
-        self.record_bytes_read(raw.len() as u64);
-        clean_output(&raw)
-            .lines()
-            .find(|l| matcher.is_match(l))
-            .map(str::to_string)
+        let Ok(mut f) = File::open(&log_path) else {
+            return None;
+        };
+        if f.seek(SeekFrom::Start(start_byte)).is_err() {
+            return None;
+        }
+        let mut reader = BufReader::new(f.take(end_byte.saturating_sub(start_byte)));
+        let mut line_buf = Vec::new();
+        let mut bytes_read = 0u64;
+        loop {
+            line_buf.clear();
+            match reader.read_until(b'\n', &mut line_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes_read += n as u64;
+                    let cleaned = clean_single_line(&line_buf);
+                    if matcher.is_match(&cleaned) {
+                        self.record_bytes_read(bytes_read);
+                        return Some(cleaned);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        self.record_bytes_read(bytes_read);
+        None
+    }
+
+    fn find_match_since(
+        &self,
+        id: &str,
+        matcher: &LineMatcher,
+        checked_lines: &mut usize,
+        last_scanned_len: &mut u64,
+    ) -> Option<String> {
+        self.find_match_from_line(id, matcher, 0, checked_lines, last_scanned_len)
     }
 
     fn record(&self, id: &str) -> Result<JobRecord, String> {
@@ -1249,13 +1288,151 @@ impl JobRegistry {
         tail: Option<usize>,
         caller: CallerInterface,
     ) -> Result<String, String> {
-        let rec = self.record(id)?;
-        self.render(
-            &rec.id,
-            since_line,
-            tail.unwrap_or(DEFAULT_TAIL_LINES),
+        self.output_with_options(
+            id,
+            JobOutputOptions {
+                since_line,
+                tail,
+                ..JobOutputOptions::default()
+            },
             caller,
         )
+        .map(|res| res.text)
+    }
+
+    /// Reads job output with optional blocking wait (`wait_ms` / `wait_for`), regex filtering
+    /// (`pattern` / `ignore_case`), and cooperative cancellation (`cancel`).
+    pub fn output_with_options(
+        &self,
+        id: &str,
+        opts: JobOutputOptions<'_>,
+        caller: CallerInterface,
+    ) -> Result<JobOutputResult, String> {
+        let wait_matcher = opts
+            .wait_for
+            .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
+            .transpose()?;
+        let filter_matcher = opts
+            .pattern
+            .map(|p| {
+                LineMatcher::new(p, opts.ignore_case).map_err(|e| format!("invalid pattern: {e}"))
+            })
+            .transpose()?;
+
+        let rec = self.record(id)?;
+        let should_wait = wait_matcher.is_some() || opts.wait_ms.is_some_and(|ms| ms > 0);
+        let mut ready_note = String::new();
+        let mut cancelled = false;
+
+        if should_wait {
+            let wait_ms = match (opts.wait_ms, wait_matcher.is_some()) {
+                (Some(ms), _) => ms,
+                (None, true) => DEFAULT_JOB_OUTPUT_WAIT_FOR_MS,
+                (None, false) => 0,
+            };
+            let wait = Duration::from_millis(wait_ms);
+            let deadline = Instant::now() + wait;
+            let min_line = opts.since_line.unwrap_or(0);
+            let log_path = file(&self.dir, &rec.id, "log");
+            let (initial_total, baseline_scanned_len) = {
+                let entry = self.log_index_for(&rec.id);
+                let mut idx = entry.lock().unwrap();
+                let read = idx.advance_with_offsets(&log_path);
+                let total = idx.total_lines();
+                let scanned = idx.scanned_len;
+                drop(idx);
+                self.record_bytes_read(read);
+                (total, scanned)
+            };
+
+            let mut checked_lines = min_line;
+            let mut last_scanned_len = 0u64;
+            let mut prev_len = baseline_scanned_len;
+            let mut last_change: Option<Instant> = None;
+
+            // If caller asked for unread lines after `since_line` without `wait_for` and unread
+            // lines already exist, return immediately without sleeping.
+            let unread_already_present = wait_matcher.is_none()
+                && opts.since_line.is_some_and(|since| initial_total > since);
+
+            if !unread_already_present {
+                loop {
+                    if opts.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        cancelled = true;
+                        break;
+                    }
+                    let fresh = read_record(&self.dir, &rec.id);
+                    let cur_status = fresh
+                        .as_ref()
+                        .map_or(JobStatus::Lost, |r| effective_status(&self.dir, r));
+                    if let Some(m) = &wait_matcher {
+                        if let Some(hit) = self.find_match_from_line(
+                            &rec.id,
+                            m,
+                            min_line,
+                            &mut checked_lines,
+                            &mut last_scanned_len,
+                        ) {
+                            ready_note =
+                                format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
+                            break;
+                        }
+                    }
+                    if !cur_status.is_live() {
+                        break;
+                    }
+                    if wait_matcher.is_none() {
+                        let (cur_total, cur_len) = {
+                            let entry = self.log_index_for(&rec.id);
+                            let mut idx = entry.lock().unwrap();
+                            let read = idx.advance_count_only(&log_path);
+                            let total = idx.total_lines();
+                            let len = idx.scanned_len;
+                            drop(idx);
+                            self.record_bytes_read(read);
+                            (total, len)
+                        };
+                        let has_new = match opts.since_line {
+                            Some(since) => cur_total > since || cur_len > prev_len,
+                            None => cur_len > prev_len,
+                        };
+                        if has_new && (cur_len > prev_len || last_change.is_none()) {
+                            prev_len = cur_len;
+                            last_change = Some(Instant::now());
+                        }
+                        if let Some(changed_at) = last_change {
+                            if changed_at.elapsed() >= INPUT_SETTLE_QUIET {
+                                break;
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        if let Some(p) = opts.wait_for {
+                            ready_note = format!(
+                                "[AXI: wait_for {p:?} not matched after {}ms; job still running]\n",
+                                wait.as_millis()
+                            );
+                        }
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(INPUT_POLL_INTERVAL.min(remaining));
+                }
+            }
+        }
+
+        let mut text = if let Some(m) = &filter_matcher {
+            self.render_filtered(&rec.id, opts.since_line, opts.tail, m, caller)?
+        } else {
+            self.render(
+                &rec.id,
+                opts.since_line,
+                opts.tail.unwrap_or(DEFAULT_TAIL_LINES),
+                caller,
+            )?
+        };
+        text.push_str(&ready_note);
+        Ok(JobOutputResult { text, cancelled })
     }
 
     /// Writes `input` bytes (and optionally closes stdin when `eof` is true) to an interactive
@@ -1681,6 +1858,123 @@ impl JobRegistry {
         }
         Ok(out)
     }
+
+    /// Streams the requested line range and returns up to `MAX_OUTPUT_LINES` matching lines with
+    /// 1-based line numbers and a summary hint when more matches exist.
+    fn render_filtered(
+        &self,
+        id: &str,
+        since_line: Option<usize>,
+        tail: Option<usize>,
+        matcher: &LineMatcher,
+        caller: CallerInterface,
+    ) -> Result<String, String> {
+        let rec = self.record(id)?;
+        let (rec, status) = if !rec.status.is_live() {
+            let status = rec.status;
+            (rec, status)
+        } else {
+            let (resolved, status) = resolve_status(&self.dir, rec);
+            if !status.is_live() {
+                self.cache_finished_record(resolved.clone());
+            }
+            (resolved, status)
+        };
+        let log_path = file(&self.dir, id, "log");
+        let (total, start, span, index_read) = {
+            let entry = self.log_index_for(id);
+            let mut idx = entry.lock().unwrap();
+            let read = idx.advance_with_offsets(&log_path);
+            let total = idx.total_lines();
+            let start = match (since_line, tail) {
+                (Some(n), _) => n.min(total),
+                (None, Some(t)) => total.saturating_sub(t),
+                (None, None) => 0,
+            };
+            let span = idx.byte_span(start, total);
+            (total, start, span, read)
+        };
+        self.record_bytes_read(index_read);
+
+        let mut matches_out = String::new();
+        let mut hits = 0usize;
+        let mut last_shown_line = start;
+        if let Some((start_byte, end_byte)) = span {
+            if let Ok(mut f) = File::open(&log_path) {
+                if f.seek(SeekFrom::Start(start_byte)).is_ok() {
+                    let mut reader = BufReader::new(f.take(end_byte.saturating_sub(start_byte)));
+                    let mut line_buf = Vec::new();
+                    let mut line_no = start + 1;
+                    let mut bytes_read = 0u64;
+                    loop {
+                        line_buf.clear();
+                        match reader.read_until(b'\n', &mut line_buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                bytes_read += n as u64;
+                                let cleaned = clean_single_line(&line_buf);
+                                if matcher.is_match(&cleaned) {
+                                    hits += 1;
+                                    if hits <= MAX_OUTPUT_LINES {
+                                        let _ = writeln!(matches_out, "{line_no}: {cleaned}");
+                                        last_shown_line = line_no;
+                                    }
+                                }
+                                line_no += 1;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    self.record_bytes_read(bytes_read);
+                }
+            }
+        }
+
+        let mut out = self.header_with_status(&rec, status, total);
+        out.push('\n');
+        if hits == 0 {
+            out.push_str("(no matches)\n");
+        } else {
+            out.push_str(&matches_out);
+            if hits > MAX_OUTPUT_LINES {
+                let range_hint = match caller {
+                    CallerInterface::Cli => format!("--since-line {last_shown_line}"),
+                    CallerInterface::Mcp => format!("since_line={last_shown_line}"),
+                };
+                let _ = writeln!(
+                    out,
+                    "[AXI: {hits} matches, first {MAX_OUTPUT_LINES} shown; narrow the pattern or use {range_hint}]"
+                );
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Options controlling `JobRegistry::output_with_options`.
+#[derive(Debug, Default)]
+pub struct JobOutputOptions<'a> {
+    pub since_line: Option<usize>,
+    pub tail: Option<usize>,
+    pub wait_for: Option<&'a str>,
+    pub wait_ms: Option<u64>,
+    pub pattern: Option<&'a str>,
+    pub ignore_case: bool,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Output returned by `JobRegistry::output_with_options`.
+#[derive(Debug)]
+pub struct JobOutputResult {
+    pub text: String,
+    pub cancelled: bool,
+}
+
+fn clean_single_line(raw_line: &[u8]) -> String {
+    let trimmed = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    clean_output(trimmed)
 }
 
 fn format_job_status(rec: &JobRecord, status: JobStatus) -> String {
@@ -1699,16 +1993,16 @@ fn format_job_status(rec: &JobRecord, status: JobStatus) -> String {
 fn format_job_start_hint(id: &str, caller: CallerInterface, interactive: bool) -> String {
     match (caller, interactive) {
         (CallerInterface::Cli, false) => format!(
-            "[AXI: poll with axish job output {id} --since-line <n>; stop with axish job kill {id}]\n"
+            "[AXI: wait for output with axish job output {id} --since-line <n> --wait-ms <ms> (or --wait-for <regex>); stop with axish job kill {id}]\n"
         ),
         (CallerInterface::Cli, true) => format!(
-            "[AXI: send input with axish job input {id} <text>; poll with axish job output {id} --since-line <n>; stop with axish job kill {id}]\n"
+            "[AXI: send input with axish job input {id} <text>; wait for output with axish job output {id} --since-line <n> --wait-ms <ms> (or --wait-for <regex>); stop with axish job kill {id}]\n"
         ),
         (CallerInterface::Mcp, false) => format!(
-            "[AXI: poll with job(action=\"output\", id=\"{id}\", since_line=<n>); stop with job(action=\"kill\", id=\"{id}\")]\n"
+            "[AXI: wait for output with job(action=\"output\", id=\"{id}\", since_line=<n>) using wait_ms=<ms> or wait_for=<regex>; stop with job(action=\"kill\", id=\"{id}\")]\n"
         ),
         (CallerInterface::Mcp, true) => format!(
-            "[AXI: send input with job(action=\"input\", id=\"{id}\", input=<text>); poll with job(action=\"output\", id=\"{id}\", since_line=<n>); stop with job(action=\"kill\", id=\"{id}\")]\n"
+            "[AXI: send input with job(action=\"input\", id=\"{id}\", input=<text>); wait for output with job(action=\"output\", id=\"{id}\", since_line=<n>) using wait_ms=<ms> or wait_for=<regex>; stop with job(action=\"kill\", id=\"{id}\")]\n"
         ),
     }
 }
@@ -3039,5 +3333,271 @@ mod tests {
         assert!(validate_tty_dims(0, 30).is_err());
         assert!(validate_tty_dims(120, 0).is_err());
         assert!(validate_tty_dims(MAX_TTY_DIM + 1, 30).is_err());
+    }
+
+    #[test]
+    fn output_with_options_rejects_invalid_regexes_before_waiting_or_scanning() {
+        let dir = temp_job_dir("outbadre");
+        let reg = JobRegistry::with_dir(dir.clone());
+        seed_job(&dir, "j1", b"hello\n");
+
+        let err_wait = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    wait_for: Some("[unclosed"),
+                    wait_ms: Some(5000),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap_err();
+        assert!(err_wait.contains("invalid wait_for"), "{err_wait}");
+
+        let err_pat = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("(unclosed"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap_err();
+        assert!(err_pat.contains("invalid pattern"), "{err_pat}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_pattern_filters_large_logs_with_line_numbers_and_cap() {
+        let dir = temp_job_dir("outfilter");
+        let reg = JobRegistry::with_dir(dir.clone());
+
+        let mut content = String::new();
+        for i in 1..=350 {
+            if i == 10 {
+                content.push_str("\x1b[31mError: mixed case failure\x1b[0m\n");
+            } else if i % 2 == 0 {
+                content.push_str(&format!("FAIL item {i}\n"));
+            } else {
+                content.push_str(&format!("ok line {i}\n"));
+            }
+        }
+        seed_job(&dir, "j1", content.as_bytes());
+
+        // Case-insensitive search across all 350 lines finds line 10 and even lines > 200.
+        let res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("error|fail"),
+                    ignore_case: true,
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(!res.cancelled);
+        assert!(
+            res.text.contains("10: Error: mixed case failure\n"),
+            "{}",
+            res.text
+        );
+        assert!(res.text.contains("350: FAIL item 350\n"), "{}", res.text);
+        assert!(!res.text.contains("ok line"), "{}", res.text);
+
+        // Case-sensitive skips line 10 ("Error:").
+        let sensitive = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("^FAIL"),
+                    ignore_case: false,
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        assert!(!sensitive.text.contains("10: Error:"), "{}", sensitive.text);
+        assert!(
+            sensitive.text.contains("2: FAIL item 2\n"),
+            "{}",
+            sensitive.text
+        );
+
+        // Exceeding MAX_OUTPUT_LINES (200) caps output and emits caller-specific hint.
+        let mut many = String::new();
+        for i in 1..=250 {
+            let _ = writeln!(many, "ERROR line {i}");
+        }
+        seed_job(&dir, "j2", many.as_bytes());
+        let mcp_capped = reg
+            .output_with_options(
+                "j2",
+                JobOutputOptions {
+                    pattern: Some("^ERROR"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(
+            mcp_capped.text.contains(
+                "[AXI: 250 matches, first 200 shown; narrow the pattern or use since_line=200]"
+            ),
+            "{}",
+            mcp_capped.text
+        );
+        assert!(
+            !mcp_capped.text.contains("201: ERROR"),
+            "{}",
+            mcp_capped.text
+        );
+
+        let cli_capped = reg
+            .output_with_options(
+                "j2",
+                JobOutputOptions {
+                    pattern: Some("^ERROR"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        assert!(
+            cli_capped.text.contains(
+                "[AXI: 250 matches, first 200 shown; narrow the pattern or use --since-line 200]"
+            ),
+            "{}",
+            cli_capped.text
+        );
+
+        // No matches emits (no matches).
+        let none = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("NO_SUCH_TOKEN"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(none.text.contains("(no matches)"), "{}", none.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_wait_blocks_for_new_lines_wait_for_timeout_and_cancel() {
+        let dir = temp_job_dir("outwait");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        // Seed a live job with an exclusive lock held by this test.
+        seed_job(&dir, "j1", b"line 1\n");
+        let mut rec = read_record(&dir, "j1").unwrap();
+        rec.status = JobStatus::Running;
+        rec.exit_code = None;
+        rec.ended_ms = None;
+        write_record(&dir, &rec).unwrap();
+        let _lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j1", "lock"))
+            .unwrap();
+
+        // 1. wait_for returns as soon as matching line is appended.
+        let dir_w = dir.clone();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(file(&dir_w, "j1", "log"))
+                .unwrap();
+            writeln!(f, "server listening on 127.0.0.1:8080").unwrap();
+        });
+        let t0 = Instant::now();
+        let res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(1),
+                    wait_for: Some("listening on"),
+                    wait_ms: Some(5000),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        writer.join().unwrap();
+        assert!(!res.cancelled);
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        assert!(
+            res.text.contains("server listening on 127.0.0.1:8080"),
+            "{}",
+            res.text
+        );
+        assert!(
+            res.text
+                .contains("[AXI: ready — matched: server listening on 127.0.0.1:8080]"),
+            "{}",
+            res.text
+        );
+
+        // 2. wait_for timeout reports timeout note while job stays running.
+        let timeout_res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(2),
+                    wait_for: Some("NEVER_APPEARS"),
+                    wait_ms: Some(80),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(!timeout_res.cancelled);
+        assert!(
+            timeout_res.text.contains(
+                "[AXI: wait_for \"NEVER_APPEARS\" not matched after 80ms; job still running]"
+            ),
+            "{}",
+            timeout_res.text
+        );
+
+        // 3. Cancellation unblocks promptly without creating <id>.kill.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let t1 = Instant::now();
+        let cancelled_res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(2),
+                    wait_ms: Some(10_000),
+                    cancel: Some(&cancel),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        canceller.join().unwrap();
+        assert!(cancelled_res.cancelled);
+        assert!(t1.elapsed() < Duration::from_secs(3), "{:?}", t1.elapsed());
+        assert!(
+            !file(&dir, "j1", "kill").exists(),
+            "cancelling output wait must never kill the job"
+        );
+
+        drop(_lock);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
