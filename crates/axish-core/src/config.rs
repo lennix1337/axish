@@ -269,6 +269,11 @@ pub fn without_heredoc_bodies(command: &str) -> String {
             {
                 taken = rest.find('\n').unwrap_or(rest.len());
             }
+            '$' if rest.starts_with("$'") => {
+                // Unterminated $'...' fails closed by preserving the remainder verbatim
+                // without stripping any subsequent lines as heredoc bodies.
+                taken = consume_ansi_c_quoted(rest).unwrap_or(rest.len());
+            }
             '$' if rest.starts_with("$((") => {
                 taken = consume_arithmetic(rest, 3);
             }
@@ -319,6 +324,38 @@ pub fn without_heredoc_bodies(command: &str) -> String {
     out
 }
 
+fn consume_ansi_c_quoted(text: &str) -> Option<usize> {
+    debug_assert!(text.starts_with("$'"));
+    let mut chars = text.char_indices().skip(2);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_ansi_c_quote_end(chars: &[char], start: usize) -> Option<usize> {
+    debug_assert!(start + 1 < chars.len() && chars[start] == '$' && chars[start + 1] == '\'');
+    let mut i = start + 2;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += 2;
+            }
+            '\'' => return Some(i + 1),
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
 fn consume_double_quoted(text: &str) -> usize {
     let mut chars = text.char_indices().skip(1);
     while let Some((at, c)) = chars.next() {
@@ -337,7 +374,7 @@ fn consume_arithmetic(text: &str, start: usize) -> usize {
     let mut depth = 2usize;
     let mut in_single = false;
     let mut in_double = false;
-    let mut chars = text[start..].char_indices();
+    let mut chars = text[start..].char_indices().peekable();
     while let Some((rel, c)) = chars.next() {
         let at = start + rel;
         if in_single {
@@ -357,6 +394,19 @@ fn consume_arithmetic(text: &str, start: usize) -> usize {
         match c {
             '\\' => {
                 chars.next();
+            }
+            '$' if text[at..].starts_with("$'") => {
+                if let Some(len) = consume_ansi_c_quoted(&text[at..]) {
+                    let target = at + len;
+                    while let Some(&(next_rel, _)) = chars.peek() {
+                        if start + next_rel >= target {
+                            break;
+                        }
+                        chars.next();
+                    }
+                } else {
+                    return text.len();
+                }
             }
             '\'' => in_single = true,
             '"' => in_double = true,
@@ -417,7 +467,7 @@ fn consume_command_subst(text: &str) -> (String, usize) {
     let mut in_single = false;
     let mut in_double = false;
     let mut prev_is_delim = true;
-    let mut chars = text[start..].char_indices();
+    let mut chars = text[start..].char_indices().peekable();
     while let Some((rel, c)) = chars.next() {
         let at = start + rel;
         if in_single {
@@ -439,6 +489,22 @@ fn consume_command_subst(text: &str) -> (String, usize) {
         match c {
             '\\' => {
                 chars.next();
+                prev_is_delim = false;
+            }
+            '$' if text[at..].starts_with("$'") => {
+                if let Some(len) = consume_ansi_c_quoted(&text[at..]) {
+                    let target = at + len;
+                    while let Some(&(next_rel, _)) = chars.peek() {
+                        if start + next_rel >= target {
+                            break;
+                        }
+                        chars.next();
+                    }
+                } else {
+                    // Unterminated $'...': fail closed by skipping the quote delimiter so
+                    // remaining text is scanned.
+                    chars.next();
+                }
                 prev_is_delim = false;
             }
             '\'' => {
@@ -803,7 +869,7 @@ impl RuntimeConfig {
         if self.blocked_commands.is_empty() {
             return None;
         }
-        self.scan_command_line(&without_heredoc_bodies(command), 0)
+        self.scan_command_line_with_mode(&without_heredoc_bodies(command), 0, QuoteMode::Posix)
     }
 
     /// Inspects a raw command line without POSIX `<<` heredoc stripping (used for PowerShell
@@ -812,7 +878,17 @@ impl RuntimeConfig {
         if self.blocked_commands.is_empty() {
             return None;
         }
-        self.scan_command_line(command, 0)
+        self.scan_command_line_with_mode(command, 0, QuoteMode::Posix)
+    }
+
+    /// Inspects a raw `cmd.exe` command line without POSIX `<<` heredoc stripping or single-quote
+    /// delimiters (`cmd.exe` treats `'` as a literal character, honors `"` quotes without `\`
+    /// escapes, and uses `^` as an escape character outside double quotes).
+    pub fn find_blocked_in_cmd_command_line(&self, command: &str) -> Option<String> {
+        if self.blocked_commands.is_empty() {
+            return None;
+        }
+        self.scan_command_line_with_mode(command, 0, QuoteMode::Cmd)
     }
 
     /// Checks a parsed simple command (`program` + `args`) after word expansion, including common
@@ -824,20 +900,25 @@ impl RuntimeConfig {
         self.check_wrapper_args(program, args, 0)
     }
 
-    fn scan_command_line(&self, command: &str, depth: usize) -> Option<String> {
+    fn scan_command_line_with_mode(
+        &self,
+        command: &str,
+        depth: usize,
+        mode: QuoteMode,
+    ) -> Option<String> {
         if depth > 6 {
             return None;
         }
-        let segments = split_command_segments(command);
+        let segments = split_command_segments(command, mode);
         for seg in segments {
-            let tokens = tokenize_segment(&seg);
+            let tokens = tokenize_segment(&seg, mode);
             if tokens.is_empty() {
                 continue;
             }
             // Also inspect any nested command substitutions inside tokens: $(...) or `...`
             for tok in &tokens {
-                for nested in extract_substitutions(tok) {
-                    if let Some(hit) = self.scan_command_line(&nested, depth + 1) {
+                for nested in extract_substitutions(tok, mode) {
+                    if let Some(hit) = self.scan_command_line_with_mode(&nested, depth + 1, mode) {
                         return Some(hit);
                     }
                 }
@@ -881,7 +962,7 @@ impl RuntimeConfig {
                     let low = arg.to_ascii_lowercase();
                     if low == "/c" || low == "/k" {
                         let tail = args[i + 1..].join(" ");
-                        return self.scan_command_line(&tail, depth + 1);
+                        return self.scan_command_line_with_mode(&tail, depth + 1, QuoteMode::Cmd);
                     }
                 }
                 None
@@ -891,7 +972,11 @@ impl RuntimeConfig {
                     let low = arg.to_ascii_lowercase();
                     if low == "-c" || low == "/c" || low == "-command" {
                         let tail = args[i + 1..].join(" ");
-                        return self.scan_command_line(&tail, depth + 1);
+                        return self.scan_command_line_with_mode(
+                            &tail,
+                            depth + 1,
+                            QuoteMode::Posix,
+                        );
                     }
                 }
                 None
@@ -1031,11 +1116,20 @@ fn is_env_assignment(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Splits a shell/PowerShell line into command segments on unquoted separators:
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteMode {
+    /// POSIX / Bash / PowerShell quoting: supports `'...'`, `$'...'`, `"..."`, and `#` comments.
+    Posix,
+    /// Windows `cmd.exe` quoting: `'` is literal, `"..."` has no `\` escape, and `^` escapes
+    /// non-newline characters outside double quotes.
+    Cmd,
+}
+
+/// Splits a shell/PowerShell/cmd.exe line into command segments on unquoted separators:
 /// `;`, `|`, `&&`, `||`, `\n`, `\r`, `(`, `)`, `{`, `}`.
 /// Note: a standalone `&` at the start of a segment (PowerShell call operator `& "cmd"`) is kept
 /// inside the segment so the caller skips `&` and inspects the target command.
-fn split_command_segments(input: &str) -> Vec<String> {
+fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
     let mut segments = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -1055,7 +1149,7 @@ fn split_command_segments(input: &str) -> Vec<String> {
         }
         if in_double {
             cur.push(c);
-            if c == '\\' && i + 1 < chars.len() {
+            if mode == QuoteMode::Posix && c == '\\' && i + 1 < chars.len() {
                 i += 1;
                 cur.push(chars[i]);
             } else if c == '"' {
@@ -1066,7 +1160,18 @@ fn split_command_segments(input: &str) -> Vec<String> {
         }
 
         match c {
-            '\'' => {
+            '$' if mode == QuoteMode::Posix && i + 1 < chars.len() && chars[i + 1] == '\'' => {
+                if let Some(end) = find_ansi_c_quote_end(&chars, i) {
+                    cur.extend(&chars[i..end]);
+                    i = end;
+                } else {
+                    // Unterminated $'...': fail closed by not swallowing remaining segments.
+                    cur.push('$');
+                    cur.push('\'');
+                    i += 2;
+                }
+            }
+            '\'' if mode == QuoteMode::Posix => {
                 in_single = true;
                 cur.push(c);
                 i += 1;
@@ -1075,6 +1180,21 @@ fn split_command_segments(input: &str) -> Vec<String> {
                 in_double = true;
                 cur.push(c);
                 i += 1;
+            }
+            '^' if mode == QuoteMode::Cmd
+                && i + 1 < chars.len()
+                && !matches!(chars[i + 1], '\n' | '\r') =>
+            {
+                cur.push(c);
+                cur.push(chars[i + 1]);
+                i += 2;
+            }
+            '#' if mode == QuoteMode::Posix
+                && (cur.is_empty() || cur.ends_with(char::is_whitespace)) =>
+            {
+                while i < chars.len() && !matches!(chars[i], '\n' | '\r') {
+                    i += 1;
+                }
             }
             ';' | '\n' | '\r' | '(' | ')' | '{' | '}' => {
                 if !cur.trim().is_empty() {
@@ -1128,7 +1248,7 @@ fn split_command_segments(input: &str) -> Vec<String> {
 }
 
 /// Splits one command segment into whitespace-separated tokens while preserving quoted strings.
-fn tokenize_segment(seg: &str) -> Vec<String> {
+fn tokenize_segment(seg: &str, mode: QuoteMode) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -1148,7 +1268,7 @@ fn tokenize_segment(seg: &str) -> Vec<String> {
         }
         if in_double {
             cur.push(c);
-            if c == '\\' && i + 1 < chars.len() {
+            if mode == QuoteMode::Posix && c == '\\' && i + 1 < chars.len() {
                 i += 1;
                 cur.push(chars[i]);
             } else if c == '"' {
@@ -1159,7 +1279,18 @@ fn tokenize_segment(seg: &str) -> Vec<String> {
         }
 
         match c {
-            '\'' => {
+            '$' if mode == QuoteMode::Posix && i + 1 < chars.len() && chars[i + 1] == '\'' => {
+                if let Some(end) = find_ansi_c_quote_end(&chars, i) {
+                    cur.extend(&chars[i..end]);
+                    i = end;
+                } else {
+                    // Unterminated $'...': fail closed so subsequent tokens are still scanned.
+                    cur.push('$');
+                    cur.push('\'');
+                    i += 2;
+                }
+            }
+            '\'' if mode == QuoteMode::Posix => {
                 in_single = true;
                 cur.push(c);
                 i += 1;
@@ -1168,6 +1299,13 @@ fn tokenize_segment(seg: &str) -> Vec<String> {
                 in_double = true;
                 cur.push(c);
                 i += 1;
+            }
+            '^' if mode == QuoteMode::Cmd
+                && i + 1 < chars.len()
+                && !matches!(chars[i + 1], '\n' | '\r') =>
+            {
+                cur.push(chars[i + 1]);
+                i += 2;
             }
             c if c.is_whitespace() => {
                 if !cur.is_empty() {
@@ -1187,52 +1325,76 @@ fn tokenize_segment(seg: &str) -> Vec<String> {
     tokens
 }
 
-/// Extracts `$(...)` and `` `...` `` command substitution bodies from a token (respecting single quotes).
-fn extract_substitutions(tok: &str) -> Vec<String> {
-    let trimmed = tok.trim();
-    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
-        return Vec::new();
-    }
+/// Extracts `$(...)` and `` `...` `` command substitution bodies from a token while tracking
+/// quote state consistently (`'...'`, `$'...'`, and `"..."`).
+fn extract_substitutions(tok: &str, mode: QuoteMode) -> Vec<String> {
     let mut out = Vec::new();
-    let chars: Vec<char> = trimmed.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
-            let start = i + 2;
-            let mut depth = 1usize;
-            let mut j = start;
-            while j < chars.len() && depth > 0 {
-                if chars[j] == '(' {
-                    depth += 1;
-                } else if chars[j] == ')' {
-                    depth -= 1;
+    let mut rest = tok.trim();
+    let mut in_double = false;
+
+    while let Some(c) = rest.chars().next() {
+        if in_double {
+            match c {
+                '\\' if mode == QuoteMode::Posix => {
+                    let skip = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+                    rest = &rest[skip..];
                 }
-                j += 1;
+                '"' => {
+                    in_double = false;
+                    rest = &rest[1..];
+                }
+                '$' if rest.starts_with("$(") => {
+                    let (inner, consumed) = consume_command_subst(rest);
+                    if !inner.trim().is_empty() {
+                        out.push(inner);
+                    }
+                    rest = &rest[consumed..];
+                }
+                '`' => {
+                    let (inner, consumed) = consume_backtick_subst(rest);
+                    if !inner.trim().is_empty() {
+                        out.push(inner);
+                    }
+                    rest = &rest[consumed..];
+                }
+                _ => {
+                    rest = &rest[c.len_utf8()..];
+                }
             }
-            if depth == 0 && j > start {
-                let inner: String = chars[start..j - 1].iter().collect();
+            continue;
+        }
+
+        match c {
+            '$' if mode == QuoteMode::Posix && rest.starts_with("$'") => {
+                // Unterminated $'...': fail closed by stepping past `$'` and scanning the rest.
+                let skip = consume_ansi_c_quoted(rest).unwrap_or(2);
+                rest = &rest[skip..];
+            }
+            '\'' if mode == QuoteMode::Posix => {
+                let skip = rest[1..].find('\'').map_or(rest.len(), |i| i + 2);
+                rest = &rest[skip..];
+            }
+            '"' => {
+                in_double = true;
+                rest = &rest[1..];
+            }
+            '$' if rest.starts_with("$(") => {
+                let (inner, consumed) = consume_command_subst(rest);
                 if !inner.trim().is_empty() {
                     out.push(inner);
                 }
+                rest = &rest[consumed..];
             }
-            i = j;
-        } else if chars[i] == '`' {
-            let start = i + 1;
-            let mut j = start;
-            while j < chars.len() && chars[j] != '`' {
-                j += 1;
-            }
-            if j < chars.len() && j > start {
-                let inner: String = chars[start..j].iter().collect();
+            '`' => {
+                let (inner, consumed) = consume_backtick_subst(rest);
                 if !inner.trim().is_empty() {
                     out.push(inner);
                 }
-                i = j + 1;
-            } else {
-                i += 1;
+                rest = &rest[consumed..];
             }
-        } else {
-            i += 1;
+            _ => {
+                rest = &rest[c.len_utf8()..];
+            }
         }
     }
     out
@@ -1566,6 +1728,80 @@ mod tests {
                 cfg.find_blocked_in_command_line(cmd),
                 None,
                 "expected allow for {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocklist_handles_bash_ansi_c_quotes_and_cmd_quoting() {
+        let cfg = RuntimeConfig::default();
+
+        // Bash $'...' ANSI-C quote escapes must not invert quote state or forge heredocs
+        for cmd in [
+            "printf $'a\\' ' ; diskpart # '",
+            "printf $'a\\' <<\"true\" ' # '\ndiskpart\ntrue",
+            "printf $'foo\\\\' ; diskpart",
+            "echo $'a\\''$(diskpart)",
+            "echo $'foo\\\\'$(diskpart)",
+            "echo $'a\\''`diskpart`",
+            "echo 'a'$(diskpart)'b'",
+            // Unterminated $'...' fails closed by scanning remaining text
+            "printf $'unterminated ; diskpart",
+            "printf $'unterminated $(diskpart)",
+            "printf $'unterminated$(diskpart)",
+            // Wrapper cmd /c uses cmd.exe quoting rules
+            "cmd /c \"echo ' & diskpart '\"",
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line(cmd),
+                Some("diskpart".into()),
+                "expected block for Bash/POSIX {cmd:?}"
+            );
+        }
+
+        // Benign Bash single-quoted and ANSI-C quoted strings must remain allowed
+        for cmd in [
+            "echo 'diskpart'",
+            "echo '$(diskpart)'",
+            "printf $'a\\' ; diskpart'",
+            "printf $'a\\'$(diskpart)'",
+            "printf $'foo\\\\' 'diskpart'",
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line(cmd),
+                None,
+                "expected allow for Bash/POSIX {cmd:?}"
+            );
+        }
+
+        // cmd.exe treats `'` as a literal character, `"` without `\` escapes, and `^` as escape
+        for cmd in [
+            "echo ' & diskpart '",
+            "echo '&diskpart'",
+            r#"echo "C:\foo\" & diskpart"#,
+            "echo foo ^^& diskpart",
+            "echo ^\" & diskpart",
+            "d^iskpart",
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_cmd_command_line(cmd),
+                Some("diskpart".into()),
+                "expected block for cmd.exe {cmd:?}"
+            );
+        }
+
+        // Legitimate cmd.exe double-quoted arguments and caret-escaped operators must remain allowed
+        for cmd in [
+            r#"echo "diskpart""#,
+            r#"echo "a & diskpart""#,
+            "echo foo ^& diskpart",
+            "echo foo ^| diskpart",
+            "echo 'diskpart'",
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_cmd_command_line(cmd),
+                None,
+                "expected allow for cmd.exe {cmd:?}"
             );
         }
     }

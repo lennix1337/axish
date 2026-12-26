@@ -268,9 +268,8 @@ pub(crate) fn check_shell_guardrails(
 ) -> Result<(), String> {
     let matched = match shell {
         ShellKind::Auto | ShellKind::Bash => config.find_blocked_in_command_line(command),
-        ShellKind::Pwsh | ShellKind::PowerShell | ShellKind::Cmd => {
-            config.find_blocked_in_raw_command_line(command)
-        }
+        ShellKind::Pwsh | ShellKind::PowerShell => config.find_blocked_in_raw_command_line(command),
+        ShellKind::Cmd => config.find_blocked_in_cmd_command_line(command),
     };
     if let Some(matched) = matched {
         return Err(format_blocked_command_error(&matched));
@@ -3015,6 +3014,35 @@ mod tests {
                 shell,
             );
             assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
+            assert!(out
+                .stderr
+                .to_string_lossy()
+                .contains("[AXI: blocked_command]"));
+        }
+
+        // Shell-specific quoting: cmd.exe treats `'` as literal; Bash handles `$'...'` escapes.
+        for (shell, cmd) in [
+            (ShellKind::Cmd, "echo ' & diskpart '"),
+            (ShellKind::Bash, "printf $'a\\' ' ; diskpart # '"),
+            (
+                ShellKind::Bash,
+                "printf $'a\\' <<\"true\" ' # '\ndiskpart\ntrue",
+            ),
+        ] {
+            let mut out = eval_posix_command(
+                cmd,
+                &tmp,
+                BTreeMap::new(),
+                Duration::from_secs(5),
+                None,
+                None,
+                &cfg,
+                shell,
+            );
+            assert_eq!(
+                out.exit_code, BLOCKED_EXIT_CODE,
+                "shell={shell:?} cmd={cmd}"
+            );
             assert!(out
                 .stderr
                 .to_string_lossy()
