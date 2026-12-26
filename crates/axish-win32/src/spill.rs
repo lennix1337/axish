@@ -1,11 +1,14 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default in-memory threshold before spilling to a temporary file (64 KiB).
 pub const DEFAULT_SPILL_RAM_THRESHOLD: usize = 64 * 1024;
+
+/// Bounded write buffer size for spilled temporary files (64 KiB).
+pub(crate) const SPILL_WRITE_BUF_CAPACITY: usize = 64 * 1024;
 
 /// Foreground capture keeps every byte: a pipeline, a substitution or a redirect must never
 /// receive cut data with exit code 0.
@@ -18,7 +21,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// timeout, cancellation, or panic.
 #[derive(Debug)]
 pub(crate) struct TempSpillFile {
-    file: Option<File>,
+    writer: Option<BufWriter<File>>,
     path: PathBuf,
 }
 
@@ -43,7 +46,7 @@ impl TempSpillFile {
             {
                 Ok(file) => {
                     return Ok(Self {
-                        file: Some(file),
+                        writer: Some(BufWriter::with_capacity(SPILL_WRITE_BUF_CAPACITY, file)),
                         path,
                     });
                 }
@@ -56,10 +59,40 @@ impl TempSpillFile {
         Err(last_err.unwrap_or_else(|| io::Error::other("failed to create unique spill file")))
     }
 
-    pub(crate) fn file_mut(&mut self) -> &mut File {
-        self.file
+    pub(crate) fn writer_mut(&mut self) -> &mut BufWriter<File> {
+        self.writer
             .as_mut()
             .expect("TempSpillFile handle is open until Drop")
+    }
+
+    pub(crate) fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.writer_mut().write_all(data)
+    }
+
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.writer_mut().flush()
+    }
+
+    pub(crate) fn flush_and_file_mut(&mut self) -> io::Result<&mut File> {
+        let writer = self.writer_mut();
+        writer.flush()?;
+        Ok(writer.get_mut())
+    }
+
+    pub(crate) fn file_mut_unflushed(&mut self) -> &mut File {
+        self.writer_mut().get_mut()
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> &[u8] {
+        self.writer
+            .as_ref()
+            .expect("TempSpillFile handle is open until Drop")
+            .buffer()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_writer_for_test(&mut self, writer: BufWriter<File>) {
+        self.writer = Some(writer);
     }
 
     #[allow(dead_code)]
@@ -71,7 +104,7 @@ impl TempSpillFile {
 impl Drop for TempSpillFile {
     fn drop(&mut self) {
         // Close the file handle before unlinking so Windows does not fail with sharing violation.
-        drop(self.file.take());
+        drop(self.writer.take());
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -210,9 +243,9 @@ impl SpillBuffer {
         }
 
         if let SpillBacking::File(tmp) = &mut self.backing {
-            let f = tmp.file_mut();
-            let at_end = self.seek_at_end || f.seek(SeekFrom::Start(self.raw_len)).is_ok();
-            if at_end && f.write_all(slice).is_ok() {
+            let at_end =
+                self.seek_at_end || tmp.writer_mut().seek(SeekFrom::Start(self.raw_len)).is_ok();
+            if at_end && tmp.write_all(slice).is_ok() {
                 self.raw_len += slice.len() as u64;
                 self.seek_at_end = true;
                 return;
@@ -225,9 +258,8 @@ impl SpillBuffer {
         };
         if !self.disk_failed && mem.len().saturating_add(slice.len()) > self.ram_threshold {
             let spilled = TempSpillFile::create("axish-spill").and_then(|mut tmp| {
-                let f = tmp.file_mut();
-                f.write_all(mem)?;
-                f.write_all(slice)?;
+                tmp.write_all(mem)?;
+                tmp.write_all(slice)?;
                 Ok(tmp)
             });
             if let Ok(tmp) = spilled {
@@ -242,17 +274,23 @@ impl SpillBuffer {
         self.raw_len += slice.len() as u64;
     }
 
-    /// Moves the retained bytes of a failed spill file back to memory.
+    /// Moves the retained bytes of a failed spill file back to memory, preserving both
+    /// already-flushed disk bytes and any remaining bytes in the write buffer.
     fn return_to_memory(&mut self) {
         self.disk_failed = true;
         let SpillBacking::File(tmp) = &mut self.backing else {
             return;
         };
-        let f = tmp.file_mut();
+        let buffered = tmp.buffered_bytes().to_vec();
+        let f = tmp.file_mut_unflushed();
         let mut mem = Vec::new();
         let _ = f
             .seek(SeekFrom::Start(0))
             .and_then(|_| f.take(self.raw_len).read_to_end(&mut mem));
+        let remaining = usize::try_from(self.raw_len)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(mem.len());
+        mem.extend_from_slice(&buffered[..buffered.len().min(remaining)]);
         self.dropped_bytes += self.raw_len - mem.len() as u64;
         self.raw_len = mem.len() as u64;
         self.start_offset = self.start_offset.min(self.raw_len);
@@ -314,7 +352,10 @@ impl SpillBuffer {
                 }
             }
             SpillBacking::File(tmp) => {
-                let f = tmp.file_mut();
+                let Ok(f) = tmp.flush_and_file_mut() else {
+                    self.return_to_memory();
+                    return self.strip_leading_byte(expected);
+                };
                 self.seek_at_end = false;
                 if f.seek(SeekFrom::Start(self.start_offset)).is_err() {
                     return false;
@@ -332,6 +373,11 @@ impl SpillBuffer {
 
     /// Opens a streaming `BufRead` view over all retained bytes without loading spilled data into RAM.
     pub fn reader(&mut self) -> io::Result<SpillReader<'_>> {
+        if let SpillBacking::File(tmp) = &mut self.backing {
+            if tmp.flush().is_err() {
+                self.return_to_memory();
+            }
+        }
         match &mut self.backing {
             SpillBacking::Memory(mem) => {
                 let start = (self.start_offset as usize).min(mem.len());
@@ -339,7 +385,7 @@ impl SpillBuffer {
             }
             SpillBacking::File(tmp) => {
                 self.seek_at_end = false;
-                let f = tmp.file_mut();
+                let f = tmp.file_mut_unflushed();
                 f.seek(SeekFrom::Start(self.start_offset))?;
                 Ok(SpillReader::File(BufReader::with_capacity(8192, f)))
             }
@@ -432,7 +478,9 @@ impl Write for SpillBuffer {
 
     fn flush(&mut self) -> io::Result<()> {
         if let SpillBacking::File(tmp) = &mut self.backing {
-            let _ = tmp.file_mut().flush();
+            if tmp.flush().is_err() {
+                self.return_to_memory();
+            }
         }
         Ok(())
     }
@@ -478,9 +526,10 @@ mod tests {
         let mut buf = SpillBuffer::with_limits(16, u64::MAX);
         buf.write_bytes(&[b'a'; 32]);
         let path = buf.spill_path().unwrap().to_path_buf();
-        // A read-only handle makes the next write fail, as a full disk does.
+        // Flush existing bytes, then swap in a small read-only BufWriter so the next write fails.
         if let SpillBacking::File(tmp) = &mut buf.backing {
-            tmp.file = Some(File::open(&path).unwrap());
+            tmp.flush().unwrap();
+            tmp.set_writer_for_test(BufWriter::with_capacity(16, File::open(&path).unwrap()));
         }
         buf.write_bytes(&[b'b'; 32]);
         buf.write_bytes(b"c");
@@ -488,6 +537,95 @@ mod tests {
         assert_eq!(buf.to_vec(), expected);
         assert_eq!(buf.dropped_bytes(), 0);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn disk_failure_recovery_preserves_flushed_and_unflushed_bytes() {
+        let mut buf = SpillBuffer::with_limits(16, u64::MAX);
+        buf.write_bytes(&[b'a'; 32]);
+        let path = buf.spill_path().unwrap().to_path_buf();
+        if let SpillBacking::File(tmp) = &mut buf.backing {
+            tmp.flush().unwrap();
+            tmp.set_writer_for_test(BufWriter::with_capacity(64, File::open(&path).unwrap()));
+        }
+        // Fits inside the 64-byte BufWriter without flushing to the read-only File.
+        buf.write_bytes(&[b'b'; 32]);
+        assert!(buf.is_spilled());
+        // Exceeds buffer capacity, triggering a flush to the read-only File and recovery.
+        buf.write_bytes(&[b'c'; 64]);
+        buf.write_bytes(b"d");
+
+        assert!(!buf.is_spilled());
+        let expected = [&[b'a'; 32][..], &[b'b'; 32][..], &[b'c'; 64][..], b"d"].concat();
+        assert_eq!(buf.to_vec(), expected);
+        assert_eq!(buf.dropped_bytes(), 0);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn buffered_spill_writes_preserve_exact_bytes_across_buffer_boundaries() {
+        let mut buf = SpillBuffer::with_limits(1024, u64::MAX);
+        let mut expected = Vec::new();
+        for i in 0..2000u32 {
+            let line = format!("row-{i:04}-payload-0123456789abcdef\n");
+            buf.write_bytes(line.as_bytes());
+            expected.extend_from_slice(line.as_bytes());
+        }
+        // Leave an unflushed tail in the 64 KiB BufWriter before reading back.
+        buf.write_bytes(b"unflushed-tail");
+        expected.extend_from_slice(b"unflushed-tail");
+
+        assert!(buf.is_spilled());
+        assert_eq!(buf.in_memory_bytes(), 0);
+        assert_eq!(buf.len(), expected.len() as u64);
+        assert_eq!(buf.to_vec(), expected);
+    }
+
+    #[test]
+    fn strip_leading_byte_flushes_buffered_tail_before_reading() {
+        let mut buf = SpillBuffer::with_limits(16, 4096);
+        // Spills immediately, but all bytes remain unflushed in the 64 KiB BufWriter.
+        buf.write_bytes(b"Sbuffered-only-payload-0123456789");
+        assert!(buf.is_spilled());
+        let path = buf.spill_path().unwrap().to_path_buf();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        assert!(buf.strip_leading_byte(b'S'));
+        assert!(!buf.strip_leading_byte(b'S'));
+        buf.write_bytes(b"-tail");
+        assert_eq!(buf.to_vec(), b"buffered-only-payload-0123456789-tail");
+    }
+
+    #[test]
+    fn spill_buffer_100k_small_lines_roundtrip() {
+        let start = std::time::Instant::now();
+        let mut buf = SpillBuffer::new();
+        for i in 0..100_000u32 {
+            writeln!(buf, "line-{i:06}: payload").unwrap();
+        }
+        let write_elapsed = start.elapsed();
+
+        assert!(buf.is_spilled());
+        assert_eq!(buf.in_memory_bytes(), 0);
+        assert_eq!(buf.dropped_bytes(), 0);
+
+        let reader = buf.reader().unwrap();
+        let mut count = 0usize;
+        let mut first = String::new();
+        let mut last = String::new();
+        for line in reader.lines() {
+            let line = line.unwrap();
+            if count == 0 {
+                first = line;
+            } else {
+                last = line;
+            }
+            count += 1;
+        }
+        assert_eq!(count, 100_000);
+        assert_eq!(first, "line-000000: payload");
+        assert_eq!(last, "line-099999: payload");
+        let _ = write_elapsed;
     }
 
     #[test]
