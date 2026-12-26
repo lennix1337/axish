@@ -112,7 +112,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "job",
         summary: "Manage background jobs",
-        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] [--wait-for <regex>] [--wait-ms <ms>] [--pattern <regex>] [-i|--ignore-case] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | resize <id> <cols> <rows> | kill <id|all>]",
+        usage: "axish job [list | output <id> [options] | input <id> [text] [options] | resize <id> <cols> <rows> | kill <id|all>]",
         args: &[
             ArgSpec {
                 name: "list",
@@ -120,11 +120,11 @@ pub const COMMANDS: &[CommandSpec] = &[
             },
             ArgSpec {
                 name: "output <id> [tail]",
-                description: "Read output for job <id>, with optional --since-line, --tail, --wait-for/--wait-ms, or --pattern/-i",
+                description: "Read output for job <id>, with optional wait or regex filter flags",
             },
             ArgSpec {
                 name: "input <id> [text]",
-                description: "Send text (or piped stdin) and optional --eof to an interactive job and wait for incremental output",
+                description: "Send text (or piped stdin) and optional --eof to an interactive job",
             },
             ArgSpec {
                 name: "resize <id> <cols> <rows>",
@@ -135,7 +135,51 @@ pub const COMMANDS: &[CommandSpec] = &[
                 description: "Terminate a background job or all running jobs",
             },
         ],
-        flags: &[HELP_FLAG],
+        flags: &[
+            FlagSpec {
+                short: None,
+                long: "--since-line",
+                value: Some("<n>"),
+                description: "For output: return lines after line <n> (cannot combine with --tail)",
+            },
+            FlagSpec {
+                short: None,
+                long: "--tail",
+                value: Some("<n>"),
+                description: "For output: return the last <n> lines (default: 40; cannot combine with --since-line)",
+            },
+            FlagSpec {
+                short: None,
+                long: "--wait-for",
+                value: Some("<regex>"),
+                description: "For output or input: wait until a new line matches <regex>",
+            },
+            FlagSpec {
+                short: None,
+                long: "--wait-ms",
+                value: Some("<ms>"),
+                description: "For output or input: max milliseconds to wait for output, --wait-for, or exit",
+            },
+            FlagSpec {
+                short: None,
+                long: "--pattern",
+                value: Some("<regex>"),
+                description: "For output: show only lines matching <regex>",
+            },
+            FlagSpec {
+                short: Some("-i"),
+                long: "--ignore-case",
+                value: None,
+                description: "For output: match --pattern and --wait-for case-insensitively",
+            },
+            FlagSpec {
+                short: None,
+                long: "--eof",
+                value: None,
+                description: "For input: close the job's stdin pipe (send EOF) after writing any input",
+            },
+            HELP_FLAG,
+        ],
     },
     CommandSpec {
         name: "log",
@@ -834,6 +878,11 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                         )));
                     }
                 }
+            }
+            if since_line.is_some() && tail.is_some() {
+                return Err(CliError::usage(format!(
+                    "cannot combine '--since-line' and '--tail'; pass only one; usage: {usage}"
+                )));
             }
             Ok(CliAction::Job(JobCmd::Output {
                 id: id.clone(),
@@ -1792,17 +1841,22 @@ mod tests {
             }))
         );
         assert_eq!(
-            parse(&s(&[
-                "job",
-                "output",
-                "j1",
-                "--since-line",
-                "7",
-                "--tail=3"
-            ])),
+            parse(&s(&["job", "output", "j1", "--since-line", "7"])),
             Ok(CliAction::Job(JobCmd::Output {
                 id: "j1".into(),
                 since_line: Some(7),
+                tail: None,
+                wait_for: None,
+                wait_ms: None,
+                pattern: None,
+                ignore_case: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "--tail=3"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: None,
                 tail: Some(3),
                 wait_for: None,
                 wait_ms: None,
@@ -1810,6 +1864,20 @@ mod tests {
                 ignore_case: false,
             }))
         );
+        for conflict in [
+            s(&["job", "output", "j1", "--since-line", "7", "--tail=3"]),
+            s(&["job", "output", "j1", "--since-line=7", "3"]),
+            s(&["job", "output", "j1", "since_line=7", "--tail", "3"]),
+        ] {
+            let err = parse(&conflict).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.starts_with("[AXI: usage]")
+                    && msg.contains("--since-line")
+                    && msg.contains("--tail"),
+                "{conflict:?}: {msg}"
+            );
+        }
         assert_eq!(
             parse(&s(&["job", "output", "j1", "--since-line=0"])),
             Ok(CliAction::Job(JobCmd::Output {
@@ -2428,5 +2496,47 @@ mod tests {
         assert!(parse(&s(&["--job-host", "/tmp/jobs"])).is_err());
         assert!(parse(&s(&["--version", "extra"])).is_err());
         assert!(parse(&s(&["--mcp", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn job_help_renders_concise_usage_and_lists_all_job_flags_under_options() {
+        let Ok(CliAction::Help(text)) = parse(&s(&["job", "--help"])) else {
+            panic!("expected help output for 'job --help'");
+        };
+        let usage_line = text
+            .lines()
+            .skip_while(|l| *l != "Usage:")
+            .nth(1)
+            .expect("usage line present")
+            .trim();
+        assert!(
+            usage_line.len() <= 140,
+            "usage line should be concise ({} chars): {usage_line}",
+            usage_line.len()
+        );
+        assert!(
+            !usage_line.contains("--since-line"),
+            "flags belong under Options, not packed into usage: {usage_line}"
+        );
+
+        let options_section = text
+            .split("\nOptions:\n")
+            .nth(1)
+            .expect("Options section present");
+        for flag in [
+            "--since-line <n>",
+            "--tail <n>",
+            "--wait-for <regex>",
+            "--wait-ms <ms>",
+            "--pattern <regex>",
+            "-i, --ignore-case",
+            "--eof",
+            "-h, --help",
+        ] {
+            assert!(
+                options_section.contains(flag),
+                "job --help Options missing '{flag}':\n{options_section}"
+            );
+        }
     }
 }
