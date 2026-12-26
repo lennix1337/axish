@@ -4,25 +4,22 @@
 //! the real tool. Both checks matter: `supports` decides from the arguments alone, before the line
 //! starts, and `run` can still decline when a file has content that the real tool treats specially.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Condvar, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 
+use crate::ordered_pool::{self, PoolConfig, PoolOutcome};
 use crate::{msys_to_windows, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
 
 const ROUTE: &str = "text-inproc";
-const GREP_BATCH_SIZE: usize = 8;
-const GREP_WINDOW_BATCHES: usize = 16;
 
 /// True when `run` handles this command, judging by its name and arguments only.
 pub fn supports(cmd: &str, args: &[String]) -> bool {
@@ -990,9 +987,7 @@ fn run_grep_stream_inner(
         .with_name
         .unwrap_or(searched_dir || opts.files.len() > 1);
     let context = opts.before > 0 || opts.after > 0;
-    let workers = thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8);
+    let workers = ordered_pool::default_worker_count();
     let single_file = !searched_dir && initial_items.len() <= 1;
 
     let mut state = GrepEmitState {
@@ -1027,199 +1022,67 @@ fn run_grep_stream_inner(
             }
         }
     } else {
-        let quit = AtomicBool::new(false);
-        let (permit_tx, permit_rx) = mpsc::sync_channel::<()>(GREP_WINDOW_BATCHES);
-        for _ in 0..GREP_WINDOW_BATCHES {
-            let _ = permit_tx.send(());
-        }
-        let queue = (
-            Mutex::new((
-                VecDeque::<(usize, Vec<Result<GrepFile, WalkError>>)>::with_capacity(
-                    GREP_WINDOW_BATCHES,
-                ),
-                false,
-            )),
-            Condvar::new(),
-        );
-        let (result_tx, result_rx) = mpsc::channel::<(usize, Vec<GrepFileOutcome>)>();
         let mut should_fallback = false;
-
-        thread::scope(|s| {
-            let quit_ref = &quit;
-            let queue_ref = &queue;
-
-            s.spawn(move || {
-                let mut seq = 0usize;
-                let mut batch = Vec::with_capacity(GREP_BATCH_SIZE);
-                let walker = LazyGrepWalk::new(opts, initial_items);
-                for item in walker {
-                    if quit_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if batch.is_empty()
-                        && (permit_rx.recv().is_err() || quit_ref.load(Ordering::Relaxed))
-                    {
-                        break;
-                    }
-                    if item.is_ok() {
-                        if let Some(c) = visited {
-                            c.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    batch.push(item);
-                    if batch.len() >= GREP_BATCH_SIZE {
-                        let send_batch =
-                            std::mem::replace(&mut batch, Vec::with_capacity(GREP_BATCH_SIZE));
-                        if let Ok(mut guard) = queue_ref.0.lock() {
-                            guard.0.push_back((seq, send_batch));
-                            queue_ref.1.notify_one();
-                        } else {
-                            break;
-                        }
-                        seq += 1;
+        let outcome = ordered_pool::run_ordered_pool(
+            PoolConfig::new(workers),
+            stop,
+            || LazyGrepWalk::new(opts, initial_items).map(Some),
+            |item| {
+                if item.is_ok() {
+                    if let Some(c) = visited {
+                        c.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                if !batch.is_empty() && !quit_ref.load(Ordering::Relaxed) {
-                    if let Ok(mut guard) = queue_ref.0.lock() {
-                        guard.0.push_back((seq, batch));
-                        queue_ref.1.notify_one();
-                    }
-                }
-                if let Ok(mut guard) = queue_ref.0.lock() {
-                    guard.1 = true;
-                    queue_ref.1.notify_all();
-                }
-            });
-
-            for _ in 0..workers {
-                let res_tx = result_tx.clone();
-                s.spawn(move || loop {
-                    if quit_ref.load(Ordering::Relaxed) {
+            },
+            || (),
+            |(), items, quit| {
+                let mut outcomes = Vec::new();
+                for item in items {
+                    if quit.load(Ordering::Relaxed) || stop() {
+                        outcomes.push(GrepFileOutcome::Stopped);
                         break;
                     }
-                    let task = {
-                        let Ok(mut guard) = queue_ref.0.lock() else {
-                            break;
-                        };
-                        loop {
-                            if quit_ref.load(Ordering::Relaxed) {
-                                break None;
-                            }
-                            if let Some(item) = guard.0.pop_front() {
-                                break Some(item);
-                            }
-                            if guard.1 {
-                                break None;
-                            }
-                            guard = match queue_ref.1.wait(guard) {
-                                Ok(g) => g,
-                                Err(_) => break None,
-                            };
-                        }
+                    let outcome = match item {
+                        Ok(file) => search_one_grep_file(opts, file, show_name),
+                        Err(we) => GrepFileOutcome::WalkError(we),
                     };
-                    let Some((seq, items)) = task else {
-                        break;
-                    };
-                    let mut outcomes = Vec::new();
-                    for item in items {
-                        if quit_ref.load(Ordering::Relaxed) || stop() {
-                            outcomes.push(GrepFileOutcome::Stopped);
-                            break;
-                        }
-                        let outcome = match item {
-                            Ok(file) => search_one_grep_file(opts, file, show_name),
-                            Err(we) => GrepFileOutcome::WalkError(we),
-                        };
-                        if opts.output == Output::Quiet && outcome.has_match() {
-                            quit_ref.store(true, Ordering::Relaxed);
-                            outcomes.push(outcome);
-                            break;
-                        }
-                        if matches!(
-                            &outcome,
-                            GrepFileOutcome::Result(res)
-                                if res.selected == 0 && res.stdout.is_empty()
-                        ) {
-                            continue;
-                        }
+                    if opts.output == Output::Quiet && outcome.has_match() {
+                        quit.store(true, Ordering::Relaxed);
                         outcomes.push(outcome);
-                    }
-                    if res_tx.send((seq, outcomes)).is_err() {
                         break;
                     }
-                });
-            }
-            drop(result_tx);
-
-            let mut pending: BTreeMap<usize, Vec<GrepFileOutcome>> = BTreeMap::new();
-            let mut next_seq = 0usize;
-            let mut halted = false;
-
-            loop {
-                if stop() {
-                    quit_ref.store(true, Ordering::Relaxed);
-                    break;
+                    if matches!(
+                        &outcome,
+                        GrepFileOutcome::Result(res) if res.selected == 0 && res.stdout.is_empty()
+                    ) {
+                        continue;
+                    }
+                    outcomes.push(outcome);
                 }
-                let first = match result_rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok(msg) => msg,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                let mut batch_msg = Some(first);
-                while let Some((seq, outcomes)) =
-                    batch_msg.take().or_else(|| result_rx.try_recv().ok())
-                {
-                    if opts.output == Output::Quiet
-                        && outcomes.iter().any(GrepFileOutcome::has_match)
-                    {
-                        state.selected = true;
-                        quit_ref.store(true, Ordering::Relaxed);
-                        halted = true;
-                        break;
-                    }
-                    pending.insert(seq, outcomes);
-                    while let Some(batch_outcomes) = pending.remove(&next_seq) {
-                        next_seq += 1;
-                        for item in batch_outcomes {
-                            match handle_grep_outcome(
-                                opts, show_name, context, item, &mut state, stdout, stderr, stop,
-                            ) {
-                                EmitAction::Continue => {}
-                                EmitAction::Stop => {
-                                    quit_ref.store(true, Ordering::Relaxed);
-                                    halted = true;
-                                    break;
-                                }
-                                EmitAction::Fallback => {
-                                    should_fallback = true;
-                                    quit_ref.store(true, Ordering::Relaxed);
-                                    halted = true;
-                                    break;
-                                }
-                            }
+                outcomes
+            },
+            |outcomes| {
+                opts.output == Output::Quiet && outcomes.iter().any(GrepFileOutcome::has_match)
+            },
+            |batch_outcomes| {
+                for item in batch_outcomes {
+                    match handle_grep_outcome(
+                        opts, show_name, context, item, &mut state, stdout, stderr, stop,
+                    ) {
+                        EmitAction::Continue => {}
+                        EmitAction::Stop => return ControlFlow::Break(()),
+                        EmitAction::Fallback => {
+                            should_fallback = true;
+                            return ControlFlow::Break(());
                         }
-                        if halted {
-                            break;
-                        }
-                        let _ = permit_tx.send(());
-                    }
-                    if halted {
-                        break;
                     }
                 }
-                if halted {
-                    break;
-                }
-            }
-
-            if let Ok(mut guard) = queue_ref.0.lock() {
-                guard.1 = true;
-                queue_ref.1.notify_all();
-            }
-            drop(permit_tx);
-            drop(result_rx);
-        });
-
+                ControlFlow::Continue(())
+            },
+        );
+        if outcome == PoolOutcome::ShortCircuited {
+            state.selected = true;
+        }
         if should_fallback {
             return None;
         }
