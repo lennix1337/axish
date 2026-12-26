@@ -171,6 +171,10 @@ pub enum DaemonRequest {
         command: String,
         cwd: String,
         env: BTreeMap<String, String>,
+        /// Explicit per-call environment variable overrides (e.g. MCP `exec` `env`), merged after
+        /// daemon environment policy filtering.
+        #[serde(default)]
+        env_overrides: BTreeMap<String, String>,
         timeout_ms: u64,
         raw_output: bool,
         /// Client-chosen key that a later `Cancel` uses to stop this command.
@@ -191,6 +195,15 @@ pub enum DaemonRequest {
         /// When true and detach/yield handoff is active, attach a writable stdin pipe for `JobInput`.
         #[serde(default)]
         interactive: bool,
+        /// When true, allocate a native Windows ConPTY pseudoconsole for the foreground command.
+        #[serde(default)]
+        tty: bool,
+        /// Initial ConPTY width in columns (default 120 when `tty` is true).
+        #[serde(default)]
+        cols: Option<u16>,
+        /// Initial ConPTY height in rows (default 30 when `tty` is true).
+        #[serde(default)]
+        rows: Option<u16>,
     },
     /// Stops the in-flight `ExecShell` registered under `request_key` and kills its process trees.
     Cancel {
@@ -201,6 +214,10 @@ pub enum DaemonRequest {
         command: String,
         cwd: String,
         env: BTreeMap<String, String>,
+        /// Explicit per-call environment variable overrides (e.g. MCP `exec` `env`), merged after
+        /// daemon environment policy filtering.
+        #[serde(default)]
+        env_overrides: BTreeMap<String, String>,
         #[serde(default)]
         wait_for: Option<String>,
         wait_ms: u64,
@@ -533,16 +550,24 @@ mod tests {
         let req: DaemonRequest = serde_json::from_str(legacy_exec).unwrap();
         match req {
             DaemonRequest::ExecShell {
+                env_overrides,
                 shell,
                 yield_ms,
                 on_timeout,
                 interactive,
+                tty,
+                cols,
+                rows,
                 ..
             } => {
+                assert!(env_overrides.is_empty());
                 assert_eq!(shell, None);
                 assert_eq!(yield_ms, None);
                 assert_eq!(on_timeout, None);
                 assert!(!interactive);
+                assert!(!tty);
+                assert_eq!(cols, None);
+                assert_eq!(rows, None);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -552,12 +577,14 @@ mod tests {
         let req: DaemonRequest = serde_json::from_str(legacy_job).unwrap();
         match req {
             DaemonRequest::JobStart {
+                env_overrides,
                 shell,
                 tty,
                 cols,
                 rows,
                 ..
             } => {
+                assert!(env_overrides.is_empty());
                 assert_eq!(shell, None);
                 assert!(!tty);
                 assert_eq!(cols, None);
@@ -570,6 +597,7 @@ mod tests {
             command: "python".into(),
             cwd: ".".into(),
             env: BTreeMap::new(),
+            env_overrides: BTreeMap::from([("FOO".to_string(), "bar".to_string())]),
             wait_for: None,
             wait_ms: 1000,
             owner_pid: None,
@@ -583,12 +611,14 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&tty_job).unwrap()).unwrap();
         match decoded_tty {
             DaemonRequest::JobStart {
+                env_overrides,
                 interactive,
                 tty,
                 cols,
                 rows,
                 ..
             } => {
+                assert_eq!(env_overrides.get("FOO").map(String::as_str), Some("bar"));
                 assert!(interactive);
                 assert!(tty);
                 assert_eq!(cols, Some(100));
@@ -617,6 +647,7 @@ mod tests {
             command: "set X=1 && echo %X%".into(),
             cwd: ".".into(),
             env: BTreeMap::new(),
+            env_overrides: BTreeMap::from([("NODE_ENV".to_string(), "test".to_string())]),
             timeout_ms: 5000,
             raw_output: false,
             request_key: None,
@@ -625,21 +656,35 @@ mod tests {
             yield_ms: Some(500),
             on_timeout: Some(TimeoutPolicy::Detach),
             interactive: true,
+            tty: true,
+            cols: Some(100),
+            rows: Some(32),
         };
         let encoded = serde_json::to_string(&explicit).unwrap();
         let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
         match decoded {
             DaemonRequest::ExecShell {
+                env_overrides,
                 shell,
                 yield_ms,
                 on_timeout,
                 interactive,
+                tty,
+                cols,
+                rows,
                 ..
             } => {
+                assert_eq!(
+                    env_overrides.get("NODE_ENV").map(String::as_str),
+                    Some("test")
+                );
                 assert_eq!(shell.as_deref(), Some("cmd"));
                 assert_eq!(yield_ms, Some(500));
                 assert_eq!(on_timeout, Some(TimeoutPolicy::Detach));
                 assert!(interactive);
+                assert!(tty);
+                assert_eq!(cols, Some(100));
+                assert_eq!(rows, Some(32));
             }
             other => panic!("unexpected: {other:?}"),
         }

@@ -16,11 +16,45 @@ jobs:
     needs: ci
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Verify Cargo version matches git tag
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:TAG_NAME)) {
+            Write-Error "TAG_NAME environment variable is empty or unset."
+            exit 1
+          }
+          $metadataJson = & cargo metadata --format-version 1 --locked
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $metadata = ($metadataJson -join "`n") | ConvertFrom-Json
+          $memberIds = @($metadata.workspace_members)
+          $packages = @($metadata.packages | Where-Object { $memberIds -ccontains $_.id })
+          if ($packages.Count -eq 0) {
+            Write-Error "No workspace packages found in cargo metadata output."
+            exit 1
+          }
+          $mismatches = @()
+          foreach ($pkg in $packages) {
+            $expectedTag = "v$($pkg.version)"
+            if ($env:TAG_NAME -cne $expectedTag) {
+              $mismatches += "$($pkg.name) (Cargo.toml: $($pkg.version), expected tag: $expectedTag)"
+            }
+          }
+          if ($mismatches.Count -gt 0) {
+            Write-Error "Git tag '$($env:TAG_NAME)' does not match Cargo workspace package version(s): $($mismatches -join '; ')"
+            exit 1
+          }
+          Write-Host "Verified $($packages.Count) workspace package(s) match tag '$($env:TAG_NAME)'."
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -40,7 +74,7 @@ jobs:
           ) | Set-Content -Path SHA256SUMS.txt -Encoding ASCII
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-release
           path: |
@@ -57,18 +91,18 @@ jobs:
       attestations: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: windows-release
           path: .
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: axish-x86_64-pc-windows-msvc.zip
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             axish-x86_64-pc-windows-msvc.zip
@@ -82,9 +116,9 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
 

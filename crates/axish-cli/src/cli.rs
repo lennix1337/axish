@@ -112,7 +112,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "job",
         summary: "Manage background jobs",
-        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] [--wait-for <regex>] [--wait-ms <ms>] [--pattern <regex>] [-i|--ignore-case] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | resize <id> <cols> <rows> | kill <id|all>]",
+        usage: "axish job [list | output <id> [options] | input <id> [text] [options] | resize <id> <cols> <rows> | kill <id|all>]",
         args: &[
             ArgSpec {
                 name: "list",
@@ -120,11 +120,11 @@ pub const COMMANDS: &[CommandSpec] = &[
             },
             ArgSpec {
                 name: "output <id> [tail]",
-                description: "Read output for job <id>, with optional --since-line, --tail, --wait-for/--wait-ms, or --pattern/-i",
+                description: "Read output for job <id>, with optional wait or regex filter flags",
             },
             ArgSpec {
                 name: "input <id> [text]",
-                description: "Send text (or piped stdin) and optional --eof to an interactive job and wait for incremental output",
+                description: "Send text (or piped stdin) and optional --eof to an interactive job",
             },
             ArgSpec {
                 name: "resize <id> <cols> <rows>",
@@ -135,7 +135,51 @@ pub const COMMANDS: &[CommandSpec] = &[
                 description: "Terminate a background job or all running jobs",
             },
         ],
-        flags: &[HELP_FLAG],
+        flags: &[
+            FlagSpec {
+                short: None,
+                long: "--since-line",
+                value: Some("<n>"),
+                description: "For output: return lines after line <n> (cannot combine with --tail)",
+            },
+            FlagSpec {
+                short: None,
+                long: "--tail",
+                value: Some("<n>"),
+                description: "For output: return the last <n> lines (default: 40; cannot combine with --since-line)",
+            },
+            FlagSpec {
+                short: None,
+                long: "--wait-for",
+                value: Some("<regex>"),
+                description: "For output or input: wait until a new line matches <regex>",
+            },
+            FlagSpec {
+                short: None,
+                long: "--wait-ms",
+                value: Some("<ms>"),
+                description: "For output or input: max milliseconds to wait for output, --wait-for, or exit",
+            },
+            FlagSpec {
+                short: None,
+                long: "--pattern",
+                value: Some("<regex>"),
+                description: "For output: show only lines matching <regex>",
+            },
+            FlagSpec {
+                short: Some("-i"),
+                long: "--ignore-case",
+                value: None,
+                description: "For output: match --pattern and --wait-for case-insensitively",
+            },
+            FlagSpec {
+                short: None,
+                long: "--eof",
+                value: None,
+                description: "For input: close the job's stdin pipe (send EOF) after writing any input",
+            },
+            HELP_FLAG,
+        ],
     },
     CommandSpec {
         name: "log",
@@ -187,7 +231,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "install",
         summary: "Install axish binary and optional integrations",
-        usage: "axish install [target_dir] [--mcp[=<clients>]] [--shims] [--all] [--dry-run]",
+        usage: "axish install [--dir <path>] [target_dir] [--mcp[=<clients>] | --mcp <clients>] [--shims] [--all] [--dry-run]",
         args: &[ArgSpec {
             name: "[target_dir]",
             description: "Destination directory (default: %LOCALAPPDATA%\\axish\\bin)",
@@ -195,8 +239,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &[
             FlagSpec {
                 short: None,
+                long: "--dir",
+                value: Some("<path>"),
+                description: "Destination directory (default: %LOCALAPPDATA%\\axish\\bin)",
+            },
+            FlagSpec {
+                short: None,
                 long: "--mcp",
-                value: Some("[=<clients>]"),
+                value: Some("[=<clients> | <clients>]"),
                 description: "Register MCP server (auto-detect clients, or claude,codex,gemini,antigravity,cursor,vscode,windsurf,claude-desktop,opencode,all)",
             },
             FlagSpec {
@@ -223,7 +273,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "uninstall",
         summary: "Remove axish MCP entries, hooks, shims, or binary",
-        usage: "axish uninstall [target_dir] [--mcp[=<clients>]] [--hooks] [--shims] [--binary] [--all] [--dry-run]",
+        usage: "axish uninstall [--dir <path>] [target_dir] [--mcp[=<clients>] | --mcp <clients>] [--hooks] [--shims] [--binary] [--all] [--dry-run]",
         args: &[ArgSpec {
             name: "[target_dir]",
             description: "Installed binary directory (default: %LOCALAPPDATA%\\axish\\bin)",
@@ -231,8 +281,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &[
             FlagSpec {
                 short: None,
+                long: "--dir",
+                value: Some("<path>"),
+                description: "Installed binary directory (default: %LOCALAPPDATA%\\axish\\bin)",
+            },
+            FlagSpec {
+                short: None,
                 long: "--mcp",
-                value: Some("[=<clients>]"),
+                value: Some("[=<clients> | <clients>]"),
                 description: "Remove axish MCP server entries (all clients, or comma-separated subset)",
             },
             FlagSpec {
@@ -823,6 +879,11 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                     }
                 }
             }
+            if since_line.is_some() && tail.is_some() {
+                return Err(CliError::usage(format!(
+                    "cannot combine '--since-line' and '--tail'; pass only one; usage: {usage}"
+                )));
+            }
             Ok(CliAction::Job(JobCmd::Output {
                 id: id.clone(),
                 since_line,
@@ -1142,6 +1203,85 @@ fn parse_bench_cmd(args: &[String]) -> Result<CliAction, CliError> {
     }
 }
 
+fn parse_mcp_arg(
+    args: &[String],
+    i: usize,
+    explicit_mcp: &mut Option<McpTarget>,
+    bare_default: McpTarget,
+    usage: &str,
+) -> Result<Option<usize>, CliError> {
+    let arg = args[i].as_str();
+    if arg == "--mcp" {
+        if explicit_mcp.is_some() {
+            return Err(CliError::usage(format!(
+                "duplicate '--mcp' flag; usage: {usage}"
+            )));
+        }
+        match args.get(i + 1) {
+            None => {
+                *explicit_mcp = Some(bare_default);
+                return Ok(Some(1));
+            }
+            Some(next) if next.starts_with('-') => {
+                *explicit_mcp = Some(bare_default);
+                return Ok(Some(1));
+            }
+            Some(next) => match McpTarget::parse_clients(next) {
+                Ok(target) => {
+                    *explicit_mcp = Some(target);
+                    return Ok(Some(2));
+                }
+                Err(e) => {
+                    return Err(CliError::usage(format!(
+                        "invalid or ambiguous argument '{next}' after '--mcp' ({e}); use '--mcp=<clients>' to select MCP clients or '--dir <path>' (or '-- <path>') for target_dir; usage: {usage}"
+                    )));
+                }
+            },
+        }
+    }
+    if let Some(raw) = arg.strip_prefix("--mcp=") {
+        if explicit_mcp.is_some() {
+            return Err(CliError::usage(format!(
+                "duplicate '--mcp' flag; usage: {usage}"
+            )));
+        }
+        let target = McpTarget::parse_clients(raw)
+            .map_err(|e| CliError::usage(format!("{e}; usage: {usage}")))?;
+        *explicit_mcp = Some(target);
+        return Ok(Some(1));
+    }
+    Ok(None)
+}
+
+fn parse_dir_arg(
+    args: &[String],
+    i: usize,
+    target_dir: &mut Option<PathBuf>,
+    usage: &str,
+) -> Result<Option<usize>, CliError> {
+    let arg = args[i].as_str();
+    let inline = if arg == "--dir" {
+        None
+    } else if let Some(raw) = arg.strip_prefix("--dir=") {
+        Some(raw)
+    } else {
+        return Ok(None);
+    };
+    if target_dir.is_some() {
+        return Err(CliError::usage(format!(
+            "duplicate target directory ('--dir'); usage: {usage}"
+        )));
+    }
+    let (val, step) = flag_value(args, i, inline, "--dir", usage)?;
+    if val.is_empty() {
+        return Err(CliError::usage(format!(
+            "empty value for '--dir'; usage: {usage}"
+        )));
+    }
+    *target_dir = Some(PathBuf::from(val));
+    Ok(Some(step))
+}
+
 fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
     if has_help_flag(args) {
         return Ok(subcommand_help("install"));
@@ -1152,29 +1292,35 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
     let mut with_all = false;
     let mut dry_run = false;
     let mut target_dir: Option<PathBuf> = None;
+    let mut after_double_dash = false;
+    let mut i = 0;
 
-    for arg in args {
-        if arg == "--mcp" {
-            if explicit_mcp.is_some() {
-                return Err(CliError::usage(format!(
-                    "duplicate '--mcp' flag; usage: {usage}"
-                )));
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if after_double_dash {
+            if target_dir.is_none() {
+                target_dir = Some(PathBuf::from(arg));
+                i += 1;
+                continue;
             }
-            explicit_mcp = Some(McpTarget::Auto);
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}'; usage: {usage}"
+            )));
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
             continue;
         }
-        if let Some(raw) = arg.strip_prefix("--mcp=") {
-            if explicit_mcp.is_some() {
-                return Err(CliError::usage(format!(
-                    "duplicate '--mcp' flag; usage: {usage}"
-                )));
-            }
-            let target = McpTarget::parse_clients(raw)
-                .map_err(|e| CliError::usage(format!("{e}; usage: {usage}")))?;
-            explicit_mcp = Some(target);
+        if let Some(step) = parse_mcp_arg(args, i, &mut explicit_mcp, McpTarget::Auto, usage)? {
+            i += step;
             continue;
         }
-        match arg.as_str() {
+        if let Some(step) = parse_dir_arg(args, i, &mut target_dir, usage)? {
+            i += step;
+            continue;
+        }
+        match arg {
             "--shims" => with_shims = true,
             "--all" => {
                 with_all = true;
@@ -1193,6 +1339,7 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
                 )));
             }
         }
+        i += 1;
     }
 
     let mcp = explicit_mcp.or(if with_all {
@@ -1221,29 +1368,35 @@ fn parse_uninstall_cmd(args: &[String]) -> Result<CliAction, CliError> {
     let mut remove_all = false;
     let mut dry_run = false;
     let mut target_dir: Option<PathBuf> = None;
+    let mut after_double_dash = false;
+    let mut i = 0;
 
-    for arg in args {
-        if arg == "--mcp" {
-            if explicit_mcp.is_some() {
-                return Err(CliError::usage(format!(
-                    "duplicate '--mcp' flag; usage: {usage}"
-                )));
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if after_double_dash {
+            if target_dir.is_none() {
+                target_dir = Some(PathBuf::from(arg));
+                i += 1;
+                continue;
             }
-            explicit_mcp = Some(McpTarget::All);
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}'; usage: {usage}"
+            )));
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
             continue;
         }
-        if let Some(raw) = arg.strip_prefix("--mcp=") {
-            if explicit_mcp.is_some() {
-                return Err(CliError::usage(format!(
-                    "duplicate '--mcp' flag; usage: {usage}"
-                )));
-            }
-            let target = McpTarget::parse_clients(raw)
-                .map_err(|e| CliError::usage(format!("{e}; usage: {usage}")))?;
-            explicit_mcp = Some(target);
+        if let Some(step) = parse_mcp_arg(args, i, &mut explicit_mcp, McpTarget::All, usage)? {
+            i += step;
             continue;
         }
-        match arg.as_str() {
+        if let Some(step) = parse_dir_arg(args, i, &mut target_dir, usage)? {
+            i += step;
+            continue;
+        }
+        match arg {
             "--hooks" => remove_hooks = true,
             "--shims" => remove_shims = true,
             "--binary" => remove_binary = true,
@@ -1266,6 +1419,7 @@ fn parse_uninstall_cmd(args: &[String]) -> Result<CliAction, CliError> {
                 )));
             }
         }
+        i += 1;
     }
 
     let any_scope =
@@ -1687,17 +1841,22 @@ mod tests {
             }))
         );
         assert_eq!(
-            parse(&s(&[
-                "job",
-                "output",
-                "j1",
-                "--since-line",
-                "7",
-                "--tail=3"
-            ])),
+            parse(&s(&["job", "output", "j1", "--since-line", "7"])),
             Ok(CliAction::Job(JobCmd::Output {
                 id: "j1".into(),
                 since_line: Some(7),
+                tail: None,
+                wait_for: None,
+                wait_ms: None,
+                pattern: None,
+                ignore_case: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["job", "output", "j1", "--tail=3"])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: None,
                 tail: Some(3),
                 wait_for: None,
                 wait_ms: None,
@@ -1705,6 +1864,20 @@ mod tests {
                 ignore_case: false,
             }))
         );
+        for conflict in [
+            s(&["job", "output", "j1", "--since-line", "7", "--tail=3"]),
+            s(&["job", "output", "j1", "--since-line=7", "3"]),
+            s(&["job", "output", "j1", "since_line=7", "--tail", "3"]),
+        ] {
+            let err = parse(&conflict).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.starts_with("[AXI: usage]")
+                    && msg.contains("--since-line")
+                    && msg.contains("--tail"),
+                "{conflict:?}: {msg}"
+            );
+        }
         assert_eq!(
             parse(&s(&["job", "output", "j1", "--since-line=0"])),
             Ok(CliAction::Job(JobCmd::Output {
@@ -2094,6 +2267,148 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "expected error for {bad:?}");
         }
+
+        // Space-separated --mcp <clients>, --dir <path>, and -- separator
+        assert_eq!(
+            parse(&s(&["install", "--mcp", "claude"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::Clients(vec![
+                    crate::mcp_setup::McpClient::Claude,
+                ])),
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--mcp", "claude,vscode"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::Clients(vec![
+                    crate::mcp_setup::McpClient::Claude,
+                    crate::mcp_setup::McpClient::VsCode,
+                ])),
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--mcp", "all", "--dry-run"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::All),
+                with_shims: false,
+                dry_run: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--dir", "custom_bin", "--mcp"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: Some(PathBuf::from("custom_bin")),
+                mcp: Some(McpTarget::Auto),
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--dir=custom_bin", "--mcp"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: Some(PathBuf::from("custom_bin")),
+                mcp: Some(McpTarget::Auto),
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", r"C:\tools\axish", "--mcp"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: Some(PathBuf::from(r"C:\tools\axish")),
+                mcp: Some(McpTarget::Auto),
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--mcp", "--dir", r"C:\tools\axish"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: Some(PathBuf::from(r"C:\tools\axish")),
+                mcp: Some(McpTarget::Auto),
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--mcp", "--", r"C:\tools\axish"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: Some(PathBuf::from(r"C:\tools\axish")),
+                mcp: Some(McpTarget::Auto),
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["uninstall", "--mcp", "cursor,vscode"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::Clients(vec![
+                    crate::mcp_setup::McpClient::Cursor,
+                    crate::mcp_setup::McpClient::VsCode,
+                ])),
+                remove_hooks: false,
+                remove_shims: false,
+                remove_binary: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["uninstall", "--dir", "custom_bin", "--mcp"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: Some(PathBuf::from("custom_bin")),
+                mcp: Some(McpTarget::All),
+                remove_hooks: false,
+                remove_shims: false,
+                remove_binary: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["uninstall", "--mcp", "--", "custom_bin"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: Some(PathBuf::from("custom_bin")),
+                mcp: Some(McpTarget::All),
+                remove_hooks: false,
+                remove_shims: false,
+                remove_binary: false,
+                dry_run: false,
+            }))
+        );
+
+        for ambiguous in [
+            s(&["install", "--mcp", "typoclient"]),
+            s(&["install", "--mcp", r"C:\tools\axish"]),
+            s(&["uninstall", "--mcp", "typoclient"]),
+        ] {
+            let err = parse(&ambiguous)
+                .expect_err(&format!("expected error for {ambiguous:?}"))
+                .to_string();
+            assert!(
+                err.contains("--mcp=<clients>") && err.contains("--dir <path>"),
+                "ambiguous error missing guidance for {ambiguous:?}: {err}"
+            );
+        }
+
+        for bad in [
+            s(&["install", "--dir"]),
+            s(&["install", "--dir="]),
+            s(&["install", "--dir", "a", "--dir", "b"]),
+            s(&["install", "a", "--dir", "b"]),
+            s(&["install", "--mcp", "--", "a", "b"]),
+            s(&["uninstall", "--dir"]),
+            s(&["uninstall", "--dir="]),
+            s(&["uninstall", "a", "--dir", "b"]),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
     }
 
     #[test]
@@ -2181,5 +2496,47 @@ mod tests {
         assert!(parse(&s(&["--job-host", "/tmp/jobs"])).is_err());
         assert!(parse(&s(&["--version", "extra"])).is_err());
         assert!(parse(&s(&["--mcp", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn job_help_renders_concise_usage_and_lists_all_job_flags_under_options() {
+        let Ok(CliAction::Help(text)) = parse(&s(&["job", "--help"])) else {
+            panic!("expected help output for 'job --help'");
+        };
+        let usage_line = text
+            .lines()
+            .skip_while(|l| *l != "Usage:")
+            .nth(1)
+            .expect("usage line present")
+            .trim();
+        assert!(
+            usage_line.len() <= 140,
+            "usage line should be concise ({} chars): {usage_line}",
+            usage_line.len()
+        );
+        assert!(
+            !usage_line.contains("--since-line"),
+            "flags belong under Options, not packed into usage: {usage_line}"
+        );
+
+        let options_section = text
+            .split("\nOptions:\n")
+            .nth(1)
+            .expect("Options section present");
+        for flag in [
+            "--since-line <n>",
+            "--tail <n>",
+            "--wait-for <regex>",
+            "--wait-ms <ms>",
+            "--pattern <regex>",
+            "-i, --ignore-case",
+            "--eof",
+            "-h, --help",
+        ] {
+            assert!(
+                options_section.contains(flag),
+                "job --help Options missing '{flag}':\n{options_section}"
+            );
+        }
     }
 }

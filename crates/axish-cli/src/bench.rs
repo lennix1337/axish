@@ -147,6 +147,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 command: "echo ok".to_string(),
                 cwd: cwd.clone(),
                 env: env_map.clone(),
+                env_overrides: std::collections::BTreeMap::new(),
                 timeout_ms: 10_000,
                 raw_output: false,
                 request_key: None,
@@ -155,6 +156,9 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 yield_ms: None,
                 on_timeout: None,
                 interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
             };
             let resp =
                 send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,6 +7,9 @@ use std::thread;
 
 use axish_core::axi::AxiPolicy;
 use axish_core::config::{ShellKind, VALID_SHELLS};
+use axish_core::env_policy::{
+    insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
+};
 use axish_core::ipc::{
     pipe_name, CallerInterface, DaemonRequest, DaemonResponse, TimeoutPolicy, BUILD_ID, MAX_TTY_DIM,
 };
@@ -27,10 +30,11 @@ Use `exec` for commands (bash or PowerShell) and `search` for code search. \
 Independent calls run in parallel. Long output is truncated with a run_id: read more with \
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
-add interactive=true for REPLs, prompts, or shells that read stdin (plus tty=true for a native \
-Windows ConPTY pseudoconsole with resize and Ctrl+C support), then use `job` to send input, \
-resize, read output, or kill it. Use `get_config` to inspect active limits, safety guardrails, \
-PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting.";
+add interactive=true for REPLs, prompts, or shells that read stdin, or tty=true (foreground, \
+with yield_ms/on_timeout=\"detach\", or with background=true) for a native Windows ConPTY \
+pseudoconsole with resize and Ctrl+C support, then use `job` to send input, resize, read output, \
+or kill it. Use `get_config` to inspect active limits, safety guardrails, PythonPool health, and \
+detected shells, or `set_config` to tune runtime limits without restarting.";
 
 pub fn run_mcp_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -250,6 +254,11 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "command": { "type": "string", "description": "Command line to run." },
                     "cwd": { "type": "string", "description": "Working directory. Default: the MCP server's directory." },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional per-call environment variable overrides (string keys to string values) merged on top of the policy-filtered host environment."
+                    },
                     "shell": { "type": "string", "enum": ["auto", "bash", "pwsh", "powershell", "cmd"], "description": "Shell to run the command in. Default: active config.default_shell (\"auto\")." },
                     "timeout_ms": { "type": "integer", "description": "Total time budget for the whole command line (or hard runtime ceiling when combined with yield_ms). Default: AXISH_TIMEOUT_MS or 120000." },
                     "yield_ms": { "type": "integer", "minimum": 1, "description": "Initial foreground wait window in ms. If still running at yield_ms, promote to a tracked background job and return partial output with job_id (defaults on_timeout to \"detach\")." },
@@ -257,9 +266,9 @@ fn tool_definitions() -> Value {
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
                     "interactive": { "type": "boolean", "description": "With background, yield_ms, or on_timeout=\"detach\": attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
-                    "tty": { "type": "boolean", "description": "With background: allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Default: false." },
-                    "cols": { "type": "integer", "description": "With background and tty=true: initial terminal width in columns (1..=32767). Default: 120." },
-                    "rows": { "type": "integer", "description": "With background and tty=true: initial terminal height in rows (1..=32767). Default: 30." },
+                    "tty": { "type": "boolean", "description": "Allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so colorized CLIs, REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Works in foreground (including with yield_ms or on_timeout=\"detach\") and with background=true. Default: false." },
+                    "cols": { "type": "integer", "description": "With tty=true: initial terminal width in columns (1..=32767). Default: 120." },
+                    "rows": { "type": "integer", "description": "With tty=true: initial terminal height in rows (1..=32767). Default: 30." },
                     "wait_for": { "type": "string", "description": "With background: regex that marks the job as ready (e.g. \"Local:|listening on\"). Returns as soon as a line matches." },
                     "wait_ms": { "type": "integer", "description": "With background: how long to wait for wait_for or early exit. Default: 30000 with wait_for, else 2000." },
                     "persist": { "type": "boolean", "description": "With background or detached jobs: keep the job running after this agent session ends. Default: the job stops with the session." }
@@ -318,12 +327,12 @@ fn tool_definitions() -> Value {
                     "since_line": { "type": "integer", "description": "For output: return lines after this line number." },
                     "tail": { "type": "integer", "description": "For output: number of last lines. Default 40." },
                     "pattern": { "type": "string", "description": "For output: regex to filter matching lines (max 200, with 1-based line numbers)." },
-                    "ignore_case": { "type": "boolean", "description": "For output: match pattern case-insensitively." },
+                    "ignore_case": { "type": "boolean", "description": "For output: match pattern and wait_for case-insensitively." },
                     "input": { "type": "string", "description": "For input: text or control bytes to write to the interactive job's stdin (include \\n for Enter; \\u0003 for Ctrl+C on tty=true jobs)." },
                     "eof": { "type": "boolean", "description": "For input: close the job's stdin pipe (send EOF) after writing any input." },
                     "cols": { "type": "integer", "description": "For resize: new terminal width in columns (1..=32767)." },
                     "rows": { "type": "integer", "description": "For resize: new terminal height in rows (1..=32767)." },
-                    "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning." },
+                    "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning. For output, only lines that arrive after the call match; pass since_line=0 to also match existing lines." },
                     "wait_ms": { "type": "integer", "description": "For output or input: max milliseconds to wait for new output, wait_for, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." }
                 },
                 "required": ["action"]
@@ -332,7 +341,7 @@ fn tool_definitions() -> Value {
         {
             "name": "get_config",
             "title": "Get configuration and diagnostics",
-            "description": "Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories) and live daemon diagnostics (PythonPool health, active background jobs, detected shells).",
+            "description": "Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories, env_* environment policy) and live daemon diagnostics (PythonPool health, active background jobs, detected shells).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -343,7 +352,7 @@ fn tool_definitions() -> Value {
         {
             "name": "set_config",
             "title": "Update runtime configuration",
-            "description": "Update a runtime configuration key in axishd and persist it to config.json. Changes take effect on the next command without restarting. Security keys (blocked_commands, allowed_directories, allow_mcp_security_edits) cannot be modified over MCP unless allow_mcp_security_edits is enabled locally.",
+            "description": "Update a runtime configuration key in axishd and persist it to config.json. Changes take effect on the next command without restarting. Security keys (blocked_commands, allowed_directories, allow_mcp_security_edits, env_inherit, env_ignore_default_excludes, env_exclude, env_include_only, env_set) cannot be modified over MCP unless allow_mcp_security_edits is enabled locally.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -359,12 +368,17 @@ fn tool_definitions() -> Value {
                             "default_shell",
                             "blocked_commands",
                             "allowed_directories",
-                            "allow_mcp_security_edits"
+                            "allow_mcp_security_edits",
+                            "env_inherit",
+                            "env_ignore_default_excludes",
+                            "env_exclude",
+                            "env_include_only",
+                            "env_set"
                         ],
                         "description": "Configuration key to update."
                     },
                     "value": {
-                        "description": "New value for the key (string, integer, boolean, or array of strings depending on key)."
+                        "description": "New value for the key (string, integer, boolean, array of strings, or object of string values depending on key)."
                     }
                 },
                 "required": ["key", "value"]
@@ -401,6 +415,45 @@ fn u64_arg(args: &Value, key: &str) -> Option<u64> {
     args.get(key).and_then(Value::as_u64)
 }
 
+fn optional_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a string")),
+    }
+}
+
+fn optional_bool_arg(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
+}
+
+fn optional_u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a non-negative integer")),
+    }
+}
+
+fn optional_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    let Some(n) = optional_u64_arg(args, key)? else {
+        return Ok(None);
+    };
+    usize::try_from(n)
+        .map(Some)
+        .map_err(|_| format!("'{key}' is out of range"))
+}
+
 fn optional_tty_dim_arg(args: &Value, key: &str) -> Result<Option<u16>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -417,6 +470,30 @@ fn optional_tty_dim_arg(args: &Value, key: &str) -> Result<Option<u16>, String> 
             }
             Ok(Some(n as u16))
         }
+    }
+}
+
+fn optional_env_overrides_arg(args: &Value) -> Result<BTreeMap<String, String>, String> {
+    match args.get("env") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let Some(val) = v.as_str() else {
+                    return Err(format!(
+                        "[AXI: invalid_config] 'env.{k}' expects a string value"
+                    ));
+                };
+                validate_env_var_name(k).map_err(|e| e.format_axi())?;
+                validate_env_var_value(k, val).map_err(|e| e.format_axi())?;
+                insert_env_case_insensitive(&mut out, k.clone(), val.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(
+            "[AXI: invalid_config] 'env' expects an object mapping variable names to string values"
+                .to_string(),
+        ),
     }
 }
 
@@ -445,6 +522,10 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     let cwd = str_arg(args, "cwd")
         .map(str::to_string)
         .unwrap_or_else(current_cwd_string);
+    let env_overrides = match optional_env_overrides_arg(args) {
+        Ok(map) => map,
+        Err(msg) => return tool_error(&msg),
+    };
     let shell = match args.get("shell") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => match ShellKind::parse(raw) {
@@ -462,6 +543,30 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     let background = bool_arg(args, "background");
     let tty = bool_arg(args, "tty");
     let raw_output = bool_arg(args, "raw");
+
+    if !tty {
+        let mut tty_conflicts = Vec::new();
+        if has_arg(args, "cols") {
+            tty_conflicts.push("cols");
+        }
+        if has_arg(args, "rows") {
+            tty_conflicts.push("rows");
+        }
+        if !tty_conflicts.is_empty() {
+            return tool_error(&format!(
+                "[AXI: invalid_config] {} require tty=true",
+                tty_conflicts.join(", ")
+            ));
+        }
+    }
+    let cols = match optional_tty_dim_arg(args, "cols") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
+    let rows = match optional_tty_dim_arg(args, "rows") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
 
     if background {
         let mut conflicts = Vec::new();
@@ -484,14 +589,6 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             ));
         }
 
-        let cols = match optional_tty_dim_arg(args, "cols") {
-            Ok(v) => v,
-            Err(msg) => return tool_error(&msg),
-        };
-        let rows = match optional_tty_dim_arg(args, "rows") {
-            Ok(v) => v,
-            Err(msg) => return tool_error(&msg),
-        };
         let wait_for = str_arg(args, "wait_for").map(str::to_string);
         let default_wait = if wait_for.is_some() {
             DEFAULT_READY_WAIT_MS
@@ -502,6 +599,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             command: command.to_string(),
             cwd,
             env: current_env_map(),
+            env_overrides,
             wait_for,
             wait_ms: u64_arg(args, "wait_ms").unwrap_or(default_wait),
             owner_pid: session_owner(args),
@@ -514,21 +612,12 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         return daemon_text_result(client.send(&req));
     }
 
-    if tty {
-        return tool_error("[AXI: invalid_config] tty=true requires background=true");
-    }
     let mut fg_conflicts = Vec::new();
     if has_arg(args, "wait_for") {
         fg_conflicts.push("wait_for");
     }
     if has_arg(args, "wait_ms") {
         fg_conflicts.push("wait_ms");
-    }
-    if has_arg(args, "cols") {
-        fg_conflicts.push("cols");
-    }
-    if has_arg(args, "rows") {
-        fg_conflicts.push("rows");
     }
     if !fg_conflicts.is_empty() {
         return tool_error(&format!(
@@ -601,6 +690,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         command: command.to_string(),
         cwd,
         env: current_env_map(),
+        env_overrides,
         timeout_ms,
         raw_output,
         request_key: Some(request_key.to_string()),
@@ -609,6 +699,9 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         yield_ms,
         on_timeout,
         interactive: bool_arg(args, "interactive"),
+        tty,
+        cols,
+        rows,
     }) {
         Ok(r) => r,
         Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
@@ -751,14 +844,41 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
             let Some(id) = id() else {
                 return tool_error("job output needs an id");
             };
+            let since_line = match optional_usize_arg(args, "since_line") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
+            let tail = match optional_usize_arg(args, "tail") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
+            if since_line.is_some() && tail.is_some() {
+                return tool_error("cannot combine 'since_line' and 'tail'; pass only one");
+            }
+            let wait_for = match optional_str_arg(args, "wait_for") {
+                Ok(v) => v.map(str::to_string),
+                Err(msg) => return tool_error(&msg),
+            };
+            let wait_ms = match optional_u64_arg(args, "wait_ms") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
+            let pattern = match optional_str_arg(args, "pattern") {
+                Ok(v) => v.map(str::to_string),
+                Err(msg) => return tool_error(&msg),
+            };
+            let ignore_case = match optional_bool_arg(args, "ignore_case") {
+                Ok(v) => v.unwrap_or(false),
+                Err(msg) => return tool_error(&msg),
+            };
             DaemonRequest::JobOutput {
                 id,
-                since_line: u64_arg(args, "since_line").map(|n| n as usize),
-                tail: u64_arg(args, "tail").map(|n| n as usize),
-                wait_for: str_arg(args, "wait_for").map(str::to_string),
-                wait_ms: u64_arg(args, "wait_ms"),
-                pattern: str_arg(args, "pattern").map(str::to_string),
-                ignore_case: bool_arg(args, "ignore_case"),
+                since_line,
+                tail,
+                wait_for,
+                wait_ms,
+                pattern,
+                ignore_case,
                 request_key: request_key.map(str::to_string),
             }
         }
@@ -766,8 +886,22 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
             let Some(id) = id() else {
                 return tool_error("job input needs an id");
             };
-            let input = str_arg(args, "input").map(str::to_string);
-            let eof = bool_arg(args, "eof");
+            let input = match optional_str_arg(args, "input") {
+                Ok(v) => v.map(str::to_string),
+                Err(msg) => return tool_error(&msg),
+            };
+            let eof = match optional_bool_arg(args, "eof") {
+                Ok(v) => v.unwrap_or(false),
+                Err(msg) => return tool_error(&msg),
+            };
+            let wait_for = match optional_str_arg(args, "wait_for") {
+                Ok(v) => v.map(str::to_string),
+                Err(msg) => return tool_error(&msg),
+            };
+            let wait_ms = match optional_u64_arg(args, "wait_ms") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
             if input.as_deref().unwrap_or("").is_empty() && !eof {
                 return tool_error("job input needs `input` text or `eof=true`");
             }
@@ -775,8 +909,8 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 id,
                 input,
                 eof,
-                wait_for: str_arg(args, "wait_for").map(str::to_string),
-                wait_ms: u64_arg(args, "wait_ms"),
+                wait_for,
+                wait_ms,
             }
         }
         Some("resize") => {
@@ -1018,13 +1152,48 @@ mod tests {
             .unwrap()
             .contains("between 1 and"));
 
-        let fg_tty = exec_tool(
+        let cols_without_tty = exec_tool(
             &client,
-            &json!({"command": "python", "tty": true}),
-            "req-tty",
+            &json!({"command": "python", "cols": 100}),
+            "req-cols-no-tty",
         );
-        assert_eq!(fg_tty["isError"], true);
-        assert!(fg_tty["content"][0]["text"]
+        assert_eq!(cols_without_tty["isError"], true);
+        let cols_err = cols_without_tty["content"][0]["text"].as_str().unwrap();
+        assert!(
+            cols_err.contains("[AXI: invalid_config]") && cols_err.contains("tty=true"),
+            "{cols_err}"
+        );
+
+        let rows_without_tty = exec_tool(
+            &client,
+            &json!({"command": "python", "background": true, "rows": 40}),
+            "req-rows-no-tty",
+        );
+        assert_eq!(rows_without_tty["isError"], true);
+        let rows_err = rows_without_tty["content"][0]["text"].as_str().unwrap();
+        assert!(
+            rows_err.contains("[AXI: invalid_config]") && rows_err.contains("tty=true"),
+            "{rows_err}"
+        );
+
+        let fg_bad_cols = exec_tool(
+            &client,
+            &json!({"command": "python", "tty": true, "cols": 0}),
+            "req-fg-cols",
+        );
+        assert_eq!(fg_bad_cols["isError"], true);
+        assert!(fg_bad_cols["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("between 1 and"));
+
+        let fg_wait_for = exec_tool(
+            &client,
+            &json!({"command": "python", "tty": true, "wait_for": "ready"}),
+            "req-fg-wait",
+        );
+        assert_eq!(fg_wait_for["isError"], true);
+        assert!(fg_wait_for["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("background=true"));
@@ -1470,6 +1639,11 @@ mod tests {
         }
         assert_eq!(props["pattern"]["type"], "string");
         assert_eq!(props["ignore_case"]["type"], "boolean");
+        let ignore_case_desc = props["ignore_case"]["description"].as_str().unwrap_or("");
+        assert!(
+            ignore_case_desc.contains("pattern") && ignore_case_desc.contains("wait_for"),
+            "ignore_case description must cover both pattern and wait_for: {ignore_case_desc}"
+        );
         assert!(props["wait_for"]["description"]
             .as_str()
             .unwrap_or("")
@@ -1478,6 +1652,93 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("output"));
+    }
+
+    #[test]
+    fn job_tool_rejects_conflicting_and_wrong_type_arguments_before_ipc() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+
+        // Combining since_line and tail is rejected before IPC.
+        let conflict = job_tool(
+            &client,
+            &json!({"action": "output", "id": "j1", "since_line": 5, "tail": 10}),
+        );
+        assert_eq!(conflict["isError"], true);
+        let conflict_msg = conflict["content"][0]["text"].as_str().unwrap();
+        assert!(
+            conflict_msg.contains("since_line") && conflict_msg.contains("tail"),
+            "{conflict_msg}"
+        );
+
+        // Wrong-type and negative values on job output return isError=true naming the field.
+        let bad_output_cases = [
+            (
+                json!({"action": "output", "id": "j1", "since_line": -1}),
+                "since_line",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "since_line": "5"}),
+                "since_line",
+            ),
+            (json!({"action": "output", "id": "j1", "tail": -3}), "tail"),
+            (
+                json!({"action": "output", "id": "j1", "tail": "10"}),
+                "tail",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "wait_ms": -100}),
+                "wait_ms",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "wait_ms": "1000"}),
+                "wait_ms",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "wait_for": 123}),
+                "wait_for",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "pattern": true}),
+                "pattern",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "ignore_case": "yes"}),
+                "ignore_case",
+            ),
+        ];
+        for (args, field) in bad_output_cases {
+            let res = job_tool(&client, &args);
+            assert_eq!(res["isError"], true, "{args:?}");
+            let msg = res["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(field), "{args:?}: {msg}");
+        }
+
+        // Wrong-type and negative values on job input return isError=true naming the field.
+        let bad_input_cases = [
+            (json!({"action": "input", "id": "j1", "input": 42}), "input"),
+            (
+                json!({"action": "input", "id": "j1", "input": "hi\n", "eof": "true"}),
+                "eof",
+            ),
+            (
+                json!({"action": "input", "id": "j1", "input": "hi\n", "wait_for": false}),
+                "wait_for",
+            ),
+            (
+                json!({"action": "input", "id": "j1", "input": "hi\n", "wait_ms": -5}),
+                "wait_ms",
+            ),
+            (
+                json!({"action": "input", "id": "j1", "input": "hi\n", "wait_ms": "500"}),
+                "wait_ms",
+            ),
+        ];
+        for (args, field) in bad_input_cases {
+            let res = job_tool(&client, &args);
+            assert_eq!(res["isError"], true, "{args:?}");
+            let msg = res["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(field), "{args:?}: {msg}");
+        }
     }
 
     #[test]
@@ -1565,5 +1826,62 @@ mod tests {
             &client,
         );
         stop_test_daemon(&client, srv);
+    }
+
+    #[test]
+    fn mcp_exec_and_set_config_schemas_expose_env_policy_and_overrides() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+
+        let exec = tools
+            .iter()
+            .find(|t| t["name"] == "exec")
+            .expect("exec tool present");
+        let env_prop = &exec["inputSchema"]["properties"]["env"];
+        assert_eq!(env_prop["type"], "object");
+        assert_eq!(env_prop["additionalProperties"]["type"], "string");
+
+        let set_cfg = tools
+            .iter()
+            .find(|t| t["name"] == "set_config")
+            .expect("set_config tool present");
+        let keys: Vec<&str> = set_cfg["inputSchema"]["properties"]["key"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for expected in [
+            "env_inherit",
+            "env_ignore_default_excludes",
+            "env_exclude",
+            "env_include_only",
+            "env_set",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "missing '{expected}' in set_config schema enum"
+            );
+        }
+
+        // Validate optional_env_overrides_arg rejects bad keys/values with [AXI: invalid_config]
+        assert!(optional_env_overrides_arg(&json!({})).unwrap().is_empty());
+        let ok = optional_env_overrides_arg(&json!({"env": {"FOO": "bar"}})).unwrap();
+        assert_eq!(ok.get("FOO").map(String::as_str), Some("bar"));
+
+        for bad in [
+            json!({"env": "not-an-object"}),
+            json!({"env": {"": "val"}}),
+            json!({"env": {"A=B": "val"}}),
+            json!({"env": {"A\0B": "val"}}),
+            json!({"env": {"A": "v\0al"}}),
+            json!({"env": {"A": 123}}),
+        ] {
+            let err = optional_env_overrides_arg(&bad).unwrap_err();
+            assert!(
+                err.contains("[AXI: invalid_config]"),
+                "expected [AXI: invalid_config] for {bad:?}, got {err}"
+            );
+        }
     }
 }

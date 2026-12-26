@@ -15,6 +15,7 @@ use axish_builtins::{
 };
 use axish_core::config::{format_blocked_command_error, RuntimeConfig, ShellKind};
 use axish_pypool::{parse_python_fastpath, PythonPool};
+use axish_win32::conpty::{DEFAULT_CONPTY_COLS, DEFAULT_CONPTY_ROWS};
 use axish_win32::lock::describe_file_locks;
 use axish_win32::os_pipe;
 use axish_win32::runner::{
@@ -48,6 +49,23 @@ pub struct EvalOptions {
     /// When true (with `detach_on_timeout`), attach a writable stdin pipe so `job input` can
     /// interact with the promoted process after handoff.
     pub interactive: bool,
+    /// When true, allocate a native Windows ConPTY pseudoconsole for the foreground command.
+    pub tty: bool,
+    /// Initial ConPTY width in columns (default 120 when `tty` is true).
+    pub cols: Option<u16>,
+    /// Initial ConPTY height in rows (default 30 when `tty` is true).
+    pub rows: Option<u16>,
+}
+
+impl EvalOptions {
+    fn tty_size(&self) -> Option<(u16, u16)> {
+        self.tty.then(|| {
+            (
+                self.cols.unwrap_or(DEFAULT_CONPTY_COLS),
+                self.rows.unwrap_or(DEFAULT_CONPTY_ROWS),
+            )
+        })
+    }
 }
 
 /// Outcome of foreground shell evaluation: either completed or yielded for background promotion.
@@ -268,9 +286,8 @@ pub(crate) fn check_shell_guardrails(
 ) -> Result<(), String> {
     let matched = match shell {
         ShellKind::Auto | ShellKind::Bash => config.find_blocked_in_command_line(command),
-        ShellKind::Pwsh | ShellKind::PowerShell | ShellKind::Cmd => {
-            config.find_blocked_in_raw_command_line(command)
-        }
+        ShellKind::Pwsh | ShellKind::PowerShell => config.find_blocked_in_raw_command_line(command),
+        ShellKind::Cmd => config.find_blocked_in_cmd_command_line(command),
     };
     if let Some(matched) = matched {
         return Err(format_blocked_command_error(&matched));
@@ -400,6 +417,18 @@ pub fn eval_posix_command_with_options(
                 options,
             );
         }
+    }
+
+    if options.tty {
+        return run_auto_conpty(
+            command,
+            cwd,
+            vars,
+            timeout,
+            cancel.as_deref(),
+            config,
+            options,
+        );
     }
 
     // `cd` leaves the allowed directories unchecked inside bash, so a restricted daemon delegates
@@ -532,6 +561,80 @@ fn shell_not_found_output(detail: &str) -> ShellExecOutput {
     }
 }
 
+/// Runs a whole line in `ShellKind::Auto` mode inside a single native Windows ConPTY process tree.
+#[allow(clippy::too_many_arguments)]
+fn run_auto_conpty(
+    command: &str,
+    cwd: &Path,
+    vars: BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    config: &RuntimeConfig,
+    options: EvalOptions,
+) -> ShellExecOutcome {
+    let plan = match plan_command(command, cwd, vars, ShellKind::Auto, true) {
+        Ok(plan) => plan,
+        Err(stderr) => {
+            let route = if stderr.contains("[AXI: shell_not_found]") {
+                "shell-not-found"
+            } else {
+                "spawn-error"
+            };
+            return ShellExecOutcome::Finished(ShellExecOutput {
+                exit_code: SHELL_NOT_FOUND_EXIT_CODE,
+                stdout: SpillBuffer::new(),
+                stderr: SpillBuffer::from(stderr),
+                timed_out: false,
+                cancelled: false,
+                route: route.to_string(),
+            });
+        }
+    };
+    if let Err(msg) = config.check_allowed_directory(&plan.cwd) {
+        return ShellExecOutcome::Finished(blocked_shell_output(msg));
+    }
+    if let Some(matched) = config.find_blocked_in_invocation(&plan.program, &plan.args) {
+        return ShellExecOutcome::Finished(blocked_shell_output(format_blocked_command_error(
+            &matched,
+        )));
+    }
+    match run_command_or_yield(
+        &plan.program,
+        &plan.args,
+        Some(&plan.cwd),
+        Some(&plan.env),
+        None,
+        timeout,
+        cancel,
+        !options.detach_on_timeout,
+        options.detach_on_timeout && (options.interactive || options.tty),
+        options.tty_size(),
+    ) {
+        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            timed_out: res.timed_out,
+            cancelled: res.cancelled,
+            route: "conpty".to_string(),
+        }),
+        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
+            yielded,
+            prefix_stdout: SpillBuffer::new(),
+            prefix_stderr: SpillBuffer::new(),
+            route: "conpty".to_string(),
+        },
+        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
+            exit_code: SHELL_NOT_FOUND_EXIT_CODE,
+            stdout: SpillBuffer::new(),
+            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {}: {e}\n", plan.program)),
+            timed_out: false,
+            cancelled: false,
+            route: "spawn-error".to_string(),
+        }),
+    }
+}
+
 /// Runs a whole line in an explicitly selected PowerShell (`pwsh` or `powershell`) binary.
 #[allow(clippy::too_many_arguments)]
 fn run_explicit_powershell(
@@ -546,7 +649,7 @@ fn run_explicit_powershell(
 ) -> ShellExecOutcome {
     let script = pwsh_script(command);
     let mut args: Vec<String> = vec!["-NoLogo".into(), "-NoProfile".into()];
-    if !(options.detach_on_timeout && options.interactive) {
+    if !options.tty && !(options.detach_on_timeout && options.interactive) {
         args.push("-NonInteractive".into());
     }
     args.push("-Command".into());
@@ -561,7 +664,8 @@ fn run_explicit_powershell(
         timeout,
         cancel,
         !options.detach_on_timeout,
-        options.detach_on_timeout && options.interactive,
+        options.detach_on_timeout && (options.interactive || options.tty),
+        options.tty_size(),
     ) {
         Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: res.exit_code,
@@ -606,7 +710,8 @@ fn run_cmd_explicit(
         timeout,
         cancel,
         !options.detach_on_timeout,
-        options.detach_on_timeout && options.interactive,
+        options.detach_on_timeout && (options.interactive || options.tty),
+        options.tty_size(),
     ) {
         Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: res.exit_code,
@@ -644,6 +749,19 @@ fn run_git_bash(
     options: EvalOptions,
 ) -> ShellExecOutcome {
     let call = gitbash::bash_call(root, command, vars);
+    if options.tty && call.stdin.is_some() {
+        return ShellExecOutcome::Finished(ShellExecOutput {
+            exit_code: 127,
+            stdout: SpillBuffer::new(),
+            stderr: SpillBuffer::from(
+                "[AXI: spawn_error] bash ConPTY script exceeds environment size limit\n"
+                    .to_string(),
+            ),
+            timed_out: false,
+            cancelled: false,
+            route: "spawn-error".to_string(),
+        });
+    }
     let run = run_command_or_yield(
         &call.program,
         &call.args,
@@ -653,7 +771,8 @@ fn run_git_bash(
         timeout,
         cancel,
         !options.detach_on_timeout,
-        options.detach_on_timeout && options.interactive,
+        options.detach_on_timeout && (options.interactive || options.tty),
+        options.tty_size(),
     );
     match run {
         Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
@@ -726,7 +845,7 @@ fn run_pwsh_fallback(
     // Agents write bash redirections (`2>/dev/null`) out of habit; pwsh spells the sink `$null`.
     let script = pwsh_script(&command.replace("/dev/null", "$null"));
     let mut args: Vec<String> = vec!["-NoLogo".into(), "-NoProfile".into()];
-    if !(options.detach_on_timeout && options.interactive) {
+    if !options.tty && !(options.detach_on_timeout && options.interactive) {
         args.push("-NonInteractive".into());
     }
     args.push("-Command".into());
@@ -740,7 +859,8 @@ fn run_pwsh_fallback(
         timeout,
         cancel,
         !options.detach_on_timeout,
-        options.detach_on_timeout && options.interactive,
+        options.detach_on_timeout && (options.interactive || options.tty),
+        options.tty_size(),
     ) {
         Ok(ProcessOutcome::Finished(res)) => {
             let mut stderr = res.stderr;
@@ -2046,6 +2166,7 @@ fn run_external_with_job_io(
                     process: child.process,
                     job: child.job,
                     stdin: stdin_for_yield,
+                    pty: None,
                     capture,
                     io_threads,
                 });
@@ -2348,6 +2469,25 @@ pub fn plan_background(
     vars: BTreeMap<String, String>,
     shell: ShellKind,
 ) -> Result<BackgroundPlan, String> {
+    plan_command(command, cwd, vars, shell, false)
+}
+
+fn plan_command(
+    command: &str,
+    cwd: &Path,
+    vars: BTreeMap<String, String>,
+    shell: ShellKind,
+    omit_pwsh_noninteractive: bool,
+) -> Result<BackgroundPlan, String> {
+    let pwsh_args = |cmd: &str| {
+        let mut args = vec!["-NoLogo".to_string(), "-NoProfile".to_string()];
+        if !omit_pwsh_noninteractive {
+            args.push("-NonInteractive".to_string());
+        }
+        args.push("-Command".to_string());
+        args.push(pwsh_script(cmd));
+        args
+    };
     match shell {
         ShellKind::Auto => {}
         ShellKind::Bash => {
@@ -2378,16 +2518,7 @@ pub fn plan_background(
             };
             return Ok(BackgroundPlan {
                 program: exe.to_string_lossy().into_owned(),
-                args: [
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &pwsh_script(command),
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
+                args: pwsh_args(command),
                 cwd: cwd.to_path_buf(),
                 env: vars,
                 raw_cmdline: None,
@@ -2439,16 +2570,7 @@ pub fn plan_background(
         .unwrap_or("pwsh");
     Ok(BackgroundPlan {
         program: program.to_string(),
-        args: [
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &pwsh_script(command),
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
+        args: pwsh_args(command),
         cwd: cwd.to_path_buf(),
         env: vars,
         raw_cmdline: None,
@@ -3015,6 +3137,35 @@ mod tests {
                 shell,
             );
             assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
+            assert!(out
+                .stderr
+                .to_string_lossy()
+                .contains("[AXI: blocked_command]"));
+        }
+
+        // Shell-specific quoting: cmd.exe treats `'` as literal; Bash handles `$'...'` escapes.
+        for (shell, cmd) in [
+            (ShellKind::Cmd, "echo ' & diskpart '"),
+            (ShellKind::Bash, "printf $'a\\' ' ; diskpart # '"),
+            (
+                ShellKind::Bash,
+                "printf $'a\\' <<\"true\" ' # '\ndiskpart\ntrue",
+            ),
+        ] {
+            let mut out = eval_posix_command(
+                cmd,
+                &tmp,
+                BTreeMap::new(),
+                Duration::from_secs(5),
+                None,
+                None,
+                &cfg,
+                shell,
+            );
+            assert_eq!(
+                out.exit_code, BLOCKED_EXIT_CODE,
+                "shell={shell:?} cmd={cmd}"
+            );
             assert!(out
                 .stderr
                 .to_string_lossy()

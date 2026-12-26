@@ -1,10 +1,12 @@
 mod bench;
 mod cli;
 mod hook;
+mod jsonc_edit;
 mod log;
 mod mcp;
 mod mcp_setup;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -181,6 +183,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             command: cmd_line.to_string(),
             cwd: cwd.clone(),
             env: env_map.clone(),
+            env_overrides: BTreeMap::new(),
             timeout_ms: env_timeout_ms.unwrap_or(0),
             raw_output,
             request_key: None,
@@ -190,6 +193,9 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             yield_ms: None,
             on_timeout: None,
             interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
         };
         if let Some(code) = run_in_daemon(&req) {
             return code;
@@ -198,12 +204,13 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
 
     // Direct in-process fallback (used if --no-daemon or pipe unavailable)
     let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
+    let filtered_env = cfg.to_env_policy().apply(&env_map, None);
     let timeout_ms = env_timeout_ms.unwrap_or(cfg.default_timeout_ms);
     let effective_shell = ShellKind::parse(&cfg.default_shell).unwrap_or(ShellKind::Auto);
     let mut out = shell::eval_posix_command(
         cmd_line,
         Path::new(&cwd),
-        env_map,
+        filtered_env,
         Duration::from_millis(timeout_ms),
         None,
         None,
@@ -232,6 +239,7 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
         return ExitCode::from(shell::BLOCKED_EXIT_CODE as u8);
     }
 
+    let filtered_env = cfg.to_env_policy().apply(&current_env_map(), None);
     let timeout_ms = cfg.default_timeout_ms;
     let args = vec![
         "-NoProfile".to_string(),
@@ -242,8 +250,8 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
     match run_command(
         "pwsh",
         &args,
-        None,
-        None,
+        Some(Path::new(&cwd)),
+        Some(&filtered_env),
         None,
         Duration::from_millis(timeout_ms),
     ) {
@@ -321,11 +329,13 @@ fn dispatch_python_shim(args: &[String]) -> ExitCode {
         return code;
     }
 
+    let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
+    let filtered_env = cfg.to_env_policy().apply(&env_map, None);
     match run_command(
         "python",
         args,
         Some(Path::new(&cwd)),
-        Some(&env_map),
+        Some(&filtered_env),
         None,
         Duration::from_millis(timeout_ms),
     ) {
