@@ -1,6 +1,7 @@
 mod bench;
 mod cli;
 mod hook;
+mod jsonc_edit;
 mod log;
 mod mcp;
 mod mcp_setup;

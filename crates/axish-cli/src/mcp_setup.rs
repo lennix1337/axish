@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
+use crate::jsonc_edit::{self, JsoncDoc};
+
 const SUPPORTED_CLIENTS_LIST: &str =
     "claude, codex, gemini, antigravity, cursor, vscode, windsurf, claude-desktop, opencode";
 const SUPPORTED_CLIENTS_CSV: &str =
@@ -138,6 +140,31 @@ impl McpClient {
                 .join("opencode")
                 .join("opencode.json")),
         }
+    }
+
+    /// Returns all known config paths for this client, ordered with the primary
+    /// `config_path` first. Clients with legacy locations (such as Windsurf /
+    /// Devin Desktop) return every applicable path so uninstall cleans all of them.
+    pub fn config_paths(self, roots: &McpRoots<'_>) -> Result<Vec<PathBuf>, String> {
+        let primary = self.config_path(roots)?;
+        let mut paths = vec![primary];
+        if self == Self::Windsurf {
+            if let Some(appdata) = roots.appdata {
+                let devin = appdata.join("devin").join("mcp_config.json");
+                if !paths.contains(&devin) {
+                    paths.push(devin);
+                }
+            }
+            let legacy = roots
+                .home
+                .join(".codeium")
+                .join("windsurf")
+                .join("mcp_config.json");
+            if !paths.contains(&legacy) {
+                paths.push(legacy);
+            }
+        }
+        Ok(paths)
     }
 
     pub fn is_detected(self, roots: &McpRoots<'_>) -> bool {
@@ -430,8 +457,8 @@ pub fn uninstall_mcp_clients(
         errors: Vec::new(),
     };
     for client in clients {
-        let path = match client.config_path(roots) {
-            Ok(p) => p,
+        let paths = match client.config_paths(roots) {
+            Ok(ps) => ps,
             Err(e) => {
                 let prefix = if dry_run { "[dry-run] " } else { "" };
                 outcome.errors.push(format!(
@@ -442,53 +469,57 @@ pub fn uninstall_mcp_clients(
                 continue;
             }
         };
-        if !path.exists() {
+        let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+        if existing.is_empty() {
             let prefix = if dry_run { "[dry-run] " } else { "" };
+            let primary = &paths[0];
             outcome.messages.push(format!(
                 "{prefix}MCP ({} / {}): config not found ({})",
                 client.display_name(),
                 client.id(),
-                path.display()
+                primary.display()
             ));
             continue;
         }
-        let res = match client.json_schema() {
-            Some(schema) => patch_json_uninstall(&path, schema.container_key, dry_run),
-            None => patch_toml_uninstall(&path, dry_run),
-        };
-        match res {
-            Ok(removed) => {
-                if !removed {
+        for path in existing {
+            let res = match client.json_schema() {
+                Some(schema) => patch_json_uninstall(&path, schema.container_key, dry_run),
+                None => patch_toml_uninstall(&path, dry_run),
+            };
+            match res {
+                Ok(removed) => {
+                    if !removed {
+                        let prefix = if dry_run { "[dry-run] " } else { "" };
+                        outcome.messages.push(format!(
+                            "{prefix}MCP ({} / {}): no axish entry in {}",
+                            client.display_name(),
+                            client.id(),
+                            path.display()
+                        ));
+                    } else if dry_run {
+                        outcome.messages.push(format!(
+                            "[dry-run] MCP ({} / {}): would remove axish from {}",
+                            client.display_name(),
+                            client.id(),
+                            path.display()
+                        ));
+                    } else {
+                        outcome.messages.push(format!(
+                            "MCP ({} / {}): removed axish from {}",
+                            client.display_name(),
+                            client.id(),
+                            path.display()
+                        ));
+                    }
+                }
+                Err(e) => {
                     let prefix = if dry_run { "[dry-run] " } else { "" };
-                    outcome.messages.push(format!(
-                        "{prefix}MCP ({} / {}): no axish entry in {}",
+                    outcome.errors.push(format!(
+                        "{prefix}MCP ({} / {}): {e}",
                         client.display_name(),
-                        client.id(),
-                        path.display()
-                    ));
-                } else if dry_run {
-                    outcome.messages.push(format!(
-                        "[dry-run] MCP ({} / {}): would remove axish from {}",
-                        client.display_name(),
-                        client.id(),
-                        path.display()
-                    ));
-                } else {
-                    outcome.messages.push(format!(
-                        "MCP ({} / {}): removed axish from {}",
-                        client.display_name(),
-                        client.id(),
-                        path.display()
+                        client.id()
                     ));
                 }
-            }
-            Err(e) => {
-                let prefix = if dry_run { "[dry-run] " } else { "" };
-                outcome.errors.push(format!(
-                    "{prefix}MCP ({} / {}): {e}",
-                    client.display_name(),
-                    client.id()
-                ));
             }
         }
     }
@@ -524,17 +555,55 @@ fn format_entry_preview(client: McpClient, bin_path: &Path) -> String {
     }
 }
 
-fn read_json_object(path: &Path) -> Result<Value, String> {
-    if !path.exists() {
-        return Ok(json!({}));
+fn build_axish_json_entry(bin_str: &str, schema: JsonSchema) -> Value {
+    let mut entry = Map::new();
+    match schema.shape {
+        JsonEntryShape::CommandArgs { include_stdio_type } => {
+            if include_stdio_type {
+                entry.insert("type".to_string(), Value::String("stdio".to_string()));
+            }
+            entry.insert("command".to_string(), Value::String(bin_str.to_string()));
+            entry.insert("args".to_string(), json!(["--mcp"]));
+        }
+        JsonEntryShape::OpenCodeLocal => {
+            entry.insert("type".to_string(), Value::String("local".to_string()));
+            entry.insert("command".to_string(), json!([bin_str, "--mcp"]));
+            entry.insert("enabled".to_string(), Value::Bool(true));
+        }
     }
-    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let root: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    if !root.is_object() {
-        return Err(format!("{} is not a JSON object", path.display()));
+    Value::Object(entry)
+}
+
+fn desired_axish_fields(bin_str: &str, schema: JsonSchema) -> Vec<(&'static str, Value)> {
+    match schema.shape {
+        JsonEntryShape::CommandArgs { include_stdio_type } => {
+            let mut fields = Vec::with_capacity(3);
+            if include_stdio_type {
+                fields.push(("type", Value::String("stdio".to_string())));
+            }
+            fields.push(("command", Value::String(bin_str.to_string())));
+            fields.push(("args", json!(["--mcp"])));
+            fields
+        }
+        JsonEntryShape::OpenCodeLocal => vec![
+            ("type", Value::String("local".to_string())),
+            ("command", json!([bin_str, "--mcp"])),
+            ("enabled", Value::Bool(true)),
+        ],
     }
-    Ok(root)
+}
+
+fn member_line_indent(src: &str, pos: usize) -> &str {
+    let bytes = src.as_bytes();
+    let mut start = pos;
+    while start > 0 && bytes[start - 1] != b'\n' {
+        start -= 1;
+    }
+    let mut end = start;
+    while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+        end += 1;
+    }
+    &src[start..end]
 }
 
 fn patch_json_install(
@@ -543,124 +612,196 @@ fn patch_json_install(
     schema: JsonSchema,
     dry_run: bool,
 ) -> Result<PatchAction, String> {
-    let mut root = read_json_object(path)?;
     let bin_str = bin_path.to_string_lossy().into_owned();
     let container_key = schema.container_key;
+    let entry_val = build_axish_json_entry(&bin_str, schema);
 
-    let root_obj = root
-        .as_object_mut()
+    if !path.exists() {
+        if !dry_run {
+            let mut servers = Map::new();
+            servers.insert("axish".to_string(), entry_val);
+            let mut root = Map::new();
+            root.insert(container_key.to_string(), Value::Object(servers));
+            let pretty = serde_json::to_string_pretty(&Value::Object(root))
+                .map_err(|e| format!("serialize {}: {e}", path.display()))?;
+            write_atomic(path, &format!("{pretty}\n"))?;
+        }
+        return Ok(PatchAction::Installed);
+    }
+
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let doc = JsoncDoc::parse(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let root_obj = doc
+        .root
+        .as_object()
         .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
-    let servers = root_obj
-        .entry(container_key)
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
+    let newline = jsonc_edit::detect_newline(&raw);
+    let root_indent = jsonc_edit::detect_indent_unit(&raw, root_obj);
+
+    let Some((_, container_member)) = root_obj.find_member(container_key) else {
+        if !dry_run {
+            let mut servers = Map::new();
+            servers.insert("axish".to_string(), entry_val);
+            let updated = jsonc_edit::insert_object_member(
+                &raw,
+                root_obj,
+                container_key,
+                &Value::Object(servers),
+                &root_indent,
+                newline,
+            )?;
+            write_atomic(path, &updated)?;
+        }
+        return Ok(PatchAction::Installed);
+    };
+
+    let servers_obj = container_member
+        .value
+        .as_object()
         .ok_or_else(|| format!("{}: '{container_key}' is not a JSON object", path.display()))?;
 
-    let action = match servers.get_mut("axish") {
-        Some(existing) => {
-            let obj = existing.as_object_mut().ok_or_else(|| {
-                format!(
-                    "{}: '{container_key}.axish' is not a JSON object",
-                    path.display()
-                )
-            })?;
-            let changed = match schema.shape {
-                JsonEntryShape::CommandArgs { include_stdio_type } => {
-                    let desired_args = json!(["--mcp"]);
-                    let mut changed = false;
-                    if include_stdio_type
-                        && obj.get("type").and_then(Value::as_str) != Some("stdio")
-                    {
-                        obj.insert("type".to_string(), Value::String("stdio".to_string()));
-                        changed = true;
-                    }
-                    if obj.get("command").and_then(Value::as_str) != Some(bin_str.as_str()) {
-                        obj.insert("command".to_string(), Value::String(bin_str));
-                        changed = true;
-                    }
-                    if obj.get("args") != Some(&desired_args) {
-                        obj.insert("args".to_string(), desired_args);
-                        changed = true;
-                    }
-                    changed
-                }
-                JsonEntryShape::OpenCodeLocal => {
-                    let desired_cmd = json!([bin_str, "--mcp"]);
-                    let mut changed = false;
-                    if obj.get("type").and_then(Value::as_str) != Some("local") {
-                        obj.insert("type".to_string(), Value::String("local".to_string()));
-                        changed = true;
-                    }
-                    if obj.get("command") != Some(&desired_cmd) {
-                        obj.insert("command".to_string(), desired_cmd);
-                        changed = true;
-                    }
-                    if obj.get("enabled").and_then(Value::as_bool) != Some(true) {
-                        obj.insert("enabled".to_string(), Value::Bool(true));
-                        changed = true;
-                    }
-                    changed
-                }
-            };
-            if changed {
-                PatchAction::Updated
+    let Some((_, axish_member)) = servers_obj.find_member("axish") else {
+        if !dry_run {
+            let servers_indent = if servers_obj.members.is_empty() {
+                root_indent
             } else {
-                PatchAction::Unchanged
-            }
+                jsonc_edit::detect_indent_unit(&raw, servers_obj)
+            };
+            let updated = jsonc_edit::insert_object_member(
+                &raw,
+                servers_obj,
+                "axish",
+                &entry_val,
+                &servers_indent,
+                newline,
+            )?;
+            write_atomic(path, &updated)?;
         }
-        None => {
-            let mut entry = Map::new();
-            match schema.shape {
-                JsonEntryShape::CommandArgs { include_stdio_type } => {
-                    if include_stdio_type {
-                        entry.insert("type".to_string(), Value::String("stdio".to_string()));
-                    }
-                    entry.insert("command".to_string(), Value::String(bin_str));
-                    entry.insert("args".to_string(), json!(["--mcp"]));
-                }
-                JsonEntryShape::OpenCodeLocal => {
-                    entry.insert("type".to_string(), Value::String("local".to_string()));
-                    entry.insert("command".to_string(), json!([bin_str, "--mcp"]));
-                    entry.insert("enabled".to_string(), Value::Bool(true));
-                }
-            }
-            servers.insert("axish".to_string(), Value::Object(entry));
-            PatchAction::Installed
-        }
+        return Ok(PatchAction::Installed);
     };
 
-    if !dry_run && (action != PatchAction::Unchanged || !path.exists()) {
-        let pretty = serde_json::to_string_pretty(&root)
-            .map_err(|e| format!("serialize {}: {e}", path.display()))?;
-        write_atomic(path, &format!("{pretty}\n"))?;
+    let axish_obj = axish_member.value.as_object().ok_or_else(|| {
+        format!(
+            "{}: '{container_key}.axish' is not a JSON object",
+            path.display()
+        )
+    })?;
+
+    let desired_fields = desired_axish_fields(&bin_str, schema);
+    let mut changed = false;
+    for (field_key, desired_val) in &desired_fields {
+        match axish_obj.find_member(field_key) {
+            Some((_, m)) => {
+                let current_val = m
+                    .value
+                    .to_serde_value(&raw)
+                    .map_err(|e| format!("parse {}: {e}", path.display()))?;
+                if &current_val != desired_val {
+                    changed = true;
+                }
+            }
+            None => {
+                changed = true;
+            }
+        }
     }
-    Ok(action)
-}
 
-fn patch_json_uninstall(path: &Path, container_key: &str, dry_run: bool) -> Result<bool, String> {
-    let mut root = read_json_object(path)?;
-    let root_obj = root
-        .as_object_mut()
-        .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
-
-    let Some(servers_val) = root_obj.get_mut(container_key) else {
-        return Ok(false);
-    };
-    let servers = servers_val
-        .as_object_mut()
-        .ok_or_else(|| format!("{}: '{container_key}' is not a JSON object", path.display()))?;
-
-    if servers.remove("axish").is_none() {
-        return Ok(false);
-    }
-    if servers.is_empty() {
-        root_obj.remove(container_key);
+    if !changed {
+        return Ok(PatchAction::Unchanged);
     }
 
     if !dry_run {
-        let pretty = serde_json::to_string_pretty(&root)
-            .map_err(|e| format!("serialize {}: {e}", path.display()))?;
-        write_atomic(path, &format!("{pretty}\n"))?;
+        let mut current = raw;
+        for (field_key, desired_val) in desired_fields {
+            let doc_now =
+                JsoncDoc::parse(&current).map_err(|e| format!("parse {}: {e}", path.display()))?;
+            let root_now = doc_now
+                .root
+                .as_object()
+                .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
+            let servers_now = root_now
+                .find_member(container_key)
+                .and_then(|(_, m)| m.value.as_object())
+                .ok_or_else(|| {
+                    format!("{}: '{container_key}' is not a JSON object", path.display())
+                })?;
+            let axish_now = servers_now
+                .find_member("axish")
+                .and_then(|(_, m)| m.value.as_object())
+                .ok_or_else(|| {
+                    format!(
+                        "{}: '{container_key}.axish' is not a JSON object",
+                        path.display()
+                    )
+                })?;
+            let axish_indent = if axish_now.members.is_empty() {
+                root_indent.clone()
+            } else {
+                jsonc_edit::detect_indent_unit(&current, axish_now)
+            };
+
+            match axish_now.find_member(field_key) {
+                Some((_, m)) => {
+                    let existing_val = m
+                        .value
+                        .to_serde_value(&current)
+                        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+                    if existing_val != desired_val {
+                        let base_indent = member_line_indent(&current, m.key_span.start);
+                        let replacement = jsonc_edit::format_value_indented(
+                            &desired_val,
+                            base_indent,
+                            &axish_indent,
+                            newline,
+                        )?;
+                        current = jsonc_edit::replace_span(&current, &m.value.span, &replacement);
+                    }
+                }
+                None => {
+                    current = jsonc_edit::insert_object_member(
+                        &current,
+                        axish_now,
+                        field_key,
+                        &desired_val,
+                        &axish_indent,
+                        newline,
+                    )?;
+                }
+            }
+        }
+        write_atomic(path, &current)?;
+    }
+
+    Ok(PatchAction::Updated)
+}
+
+fn patch_json_uninstall(path: &Path, container_key: &str, dry_run: bool) -> Result<bool, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let doc = JsoncDoc::parse(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let root_obj = doc
+        .root
+        .as_object()
+        .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
+
+    let Some((container_idx, container_member)) = root_obj.find_member(container_key) else {
+        return Ok(false);
+    };
+    let servers_obj = container_member
+        .value
+        .as_object()
+        .ok_or_else(|| format!("{}: '{container_key}' is not a JSON object", path.display()))?;
+
+    let Some((axish_idx, _)) = servers_obj.find_member("axish") else {
+        return Ok(false);
+    };
+
+    if !dry_run {
+        let updated = if servers_obj.members.len() == 1 {
+            jsonc_edit::remove_object_member(&raw, root_obj, container_idx)
+        } else {
+            jsonc_edit::remove_object_member(&raw, servers_obj, axish_idx)
+        };
+        write_atomic(path, &updated)?;
     }
     Ok(true)
 }
@@ -1556,5 +1697,225 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
             .errors
             .iter()
             .any(|e| e.contains("claude-desktop") && e.contains("APPDATA")));
+    }
+
+    #[test]
+    fn jsonc_vscode_and_opencode_preserve_comments_and_trailing_commas() {
+        let tmp = TempRoots::new("jsonc-preserve");
+        let roots = tmp.roots();
+        let bin1 = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
+        let bin2 = Path::new(r"D:\tools\axish\axish.exe");
+
+        let vscode_path = McpClient::VsCode.config_path(&roots).unwrap();
+        fs::create_dir_all(vscode_path.parent().unwrap()).unwrap();
+        let vscode_jsonc = r#"// VS Code MCP configuration
+{
+  /* Keep this block comment */
+  "inputs": [],
+  "servers": {
+    // Existing sibling server
+    "sibling": {
+      "type": "stdio",
+      "command": "sibling.exe",
+      "args": ["--serve",],
+    },
+  },
+}
+"#;
+        fs::write(&vscode_path, vscode_jsonc).unwrap();
+
+        let opencode_path = McpClient::OpenCode.config_path(&roots).unwrap();
+        fs::create_dir_all(opencode_path.parent().unwrap()).unwrap();
+        let opencode_jsonc = r#"{
+    // OpenCode user settings
+    "$schema": "https://opencode.ai/config.json",
+    /* MCP servers table */
+    "mcp": {
+        "docs": {
+            "type": "local",
+            "command": ["docs-mcp",],
+            "enabled": true,
+        },
+    },
+    "theme": "dark",
+}
+"#;
+        fs::write(&opencode_path, opencode_jsonc).unwrap();
+
+        let target = McpTarget::Clients(vec![McpClient::VsCode, McpClient::OpenCode]);
+
+        // Install into JSONC configs
+        let out1 = install_mcp_clients(&roots, bin1, &target, false);
+        assert!(!out1.has_errors(), "unexpected errors: {:?}", out1.errors);
+        assert_eq!(out1.messages.len(), 2);
+        assert!(out1.messages.iter().all(|m| m.contains("installed")));
+
+        let vscode_after = fs::read_to_string(&vscode_path).unwrap();
+        assert!(vscode_after.contains("// VS Code MCP configuration"));
+        assert!(vscode_after.contains("/* Keep this block comment */"));
+        assert!(vscode_after.contains("// Existing sibling server"));
+        let vscode_val = JsoncDoc::parse(&vscode_after)
+            .unwrap()
+            .root
+            .to_serde_value(&vscode_after)
+            .unwrap();
+        assert_eq!(vscode_val["servers"]["sibling"]["command"], "sibling.exe");
+        assert_eq!(vscode_val["servers"]["axish"]["type"], "stdio");
+        assert_eq!(
+            vscode_val["servers"]["axish"]["command"],
+            r"C:\Users\dev\AppData\Local\axish\bin\axish.exe"
+        );
+        assert_eq!(vscode_val["servers"]["axish"]["args"], json!(["--mcp"]));
+
+        let opencode_after = fs::read_to_string(&opencode_path).unwrap();
+        assert!(opencode_after.contains("// OpenCode user settings"));
+        assert!(opencode_after.contains("/* MCP servers table */"));
+        assert!(
+            opencode_after.find("\"$schema\"").unwrap() < opencode_after.find("\"theme\"").unwrap()
+        );
+        let opencode_val = JsoncDoc::parse(&opencode_after)
+            .unwrap()
+            .root
+            .to_serde_value(&opencode_after)
+            .unwrap();
+        assert_eq!(opencode_val["mcp"]["docs"]["command"], json!(["docs-mcp"]));
+        assert_eq!(opencode_val["mcp"]["axish"]["type"], "local");
+        assert_eq!(
+            opencode_val["mcp"]["axish"]["command"],
+            json!([r"C:\Users\dev\AppData\Local\axish\bin\axish.exe", "--mcp"])
+        );
+        assert_eq!(opencode_val["mcp"]["axish"]["enabled"], true);
+
+        // Idempotent re-install leaves files unchanged
+        let out2 = install_mcp_clients(&roots, bin1, &target, false);
+        assert!(!out2.has_errors(), "unexpected errors: {:?}", out2.errors);
+        assert!(out2
+            .messages
+            .iter()
+            .all(|m| m.contains("already up to date")));
+
+        // Updating binary path preserves all comments
+        let out3 = install_mcp_clients(&roots, bin2, &target, false);
+        assert!(!out3.has_errors(), "unexpected errors: {:?}", out3.errors);
+        assert!(out3.messages.iter().all(|m| m.contains("updated")));
+        let vscode_updated = fs::read_to_string(&vscode_path).unwrap();
+        assert!(vscode_updated.contains("// VS Code MCP configuration"));
+        assert!(vscode_updated.contains("/* Keep this block comment */"));
+        let vscode_updated_val = JsoncDoc::parse(&vscode_updated)
+            .unwrap()
+            .root
+            .to_serde_value(&vscode_updated)
+            .unwrap();
+        assert_eq!(
+            vscode_updated_val["servers"]["axish"]["command"],
+            r"D:\tools\axish\axish.exe"
+        );
+
+        // Uninstall removes only axish and preserves comments & sibling servers
+        let uout = uninstall_mcp_clients(&roots, &target, false);
+        assert!(!uout.has_errors(), "unexpected errors: {:?}", uout.errors);
+        assert_eq!(uout.messages.len(), 2);
+        assert!(uout.messages.iter().all(|m| m.contains("removed axish")));
+
+        let vscode_final = fs::read_to_string(&vscode_path).unwrap();
+        assert!(vscode_final.contains("// VS Code MCP configuration"));
+        assert!(vscode_final.contains("/* Keep this block comment */"));
+        assert!(vscode_final.contains("// Existing sibling server"));
+        let vscode_final_val = JsoncDoc::parse(&vscode_final)
+            .unwrap()
+            .root
+            .to_serde_value(&vscode_final)
+            .unwrap();
+        assert!(vscode_final_val["servers"].get("axish").is_none());
+        assert_eq!(
+            vscode_final_val["servers"]["sibling"]["command"],
+            "sibling.exe"
+        );
+
+        let opencode_final = fs::read_to_string(&opencode_path).unwrap();
+        assert!(opencode_final.contains("// OpenCode user settings"));
+        assert!(opencode_final.contains("/* MCP servers table */"));
+        let opencode_final_val = JsoncDoc::parse(&opencode_final)
+            .unwrap()
+            .root
+            .to_serde_value(&opencode_final)
+            .unwrap();
+        assert!(opencode_final_val["mcp"].get("axish").is_none());
+        assert_eq!(
+            opencode_final_val["mcp"]["docs"]["command"],
+            json!(["docs-mcp"])
+        );
+    }
+
+    #[test]
+    fn uninstall_windsurf_cleans_both_devin_desktop_and_legacy_configs() {
+        let tmp = TempRoots::new("windsurf-multipath");
+        let roots = tmp.roots();
+
+        let devin_path = tmp.appdata.join("devin").join("mcp_config.json");
+        let legacy_path = tmp
+            .home
+            .join(".codeium")
+            .join("windsurf")
+            .join("mcp_config.json");
+        fs::create_dir_all(devin_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+
+        let sample = r#"{
+  "mcpServers": {
+    "sibling": {
+      "command": "sibling.exe",
+      "args": []
+    },
+    "axish": {
+      "command": "C:\\Users\\dev\\AppData\\Local\\axish\\bin\\axish.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+"#;
+        fs::write(&devin_path, sample).unwrap();
+        fs::write(&legacy_path, sample).unwrap();
+
+        let resolved = McpClient::Windsurf.config_paths(&roots).unwrap();
+        assert_eq!(resolved, vec![devin_path.clone(), legacy_path.clone()]);
+
+        let target = McpTarget::Clients(vec![McpClient::Windsurf]);
+
+        // Dry-run previews both paths without modifying either file
+        let dry = uninstall_mcp_clients(&roots, &target, true);
+        assert!(!dry.has_errors(), "unexpected errors: {:?}", dry.errors);
+        assert_eq!(dry.messages.len(), 2, "messages: {:?}", dry.messages);
+        assert!(dry
+            .messages
+            .iter()
+            .any(|m| m.contains("[dry-run]") && m.contains(&devin_path.display().to_string())));
+        assert!(dry
+            .messages
+            .iter()
+            .any(|m| m.contains("[dry-run]") && m.contains(&legacy_path.display().to_string())));
+        assert_eq!(fs::read_to_string(&devin_path).unwrap(), sample);
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), sample);
+
+        // Real uninstall removes axish from both files and reports both paths
+        let out = uninstall_mcp_clients(&roots, &target, false);
+        assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
+        assert_eq!(out.messages.len(), 2, "messages: {:?}", out.messages);
+        assert!(out
+            .messages
+            .iter()
+            .any(|m| m.contains("removed axish") && m.contains(&devin_path.display().to_string())));
+        assert!(
+            out.messages
+                .iter()
+                .any(|m| m.contains("removed axish")
+                    && m.contains(&legacy_path.display().to_string()))
+        );
+
+        for path in [&devin_path, &legacy_path] {
+            let parsed: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(parsed["mcpServers"].get("axish").is_none());
+            assert_eq!(parsed["mcpServers"]["sibling"]["command"], "sibling.exe");
+        }
     }
 }
