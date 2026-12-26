@@ -15,6 +15,9 @@ static GC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 pub const DEFAULT_SPILL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_SPILL_MAX_BYTES: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_LOG_PAGE_LINES: usize = 200;
+pub const DEFAULT_LOG_READ_MAX_BYTES: usize = 32 * 1024;
+const LINE_CLIP_MARKER: &str = " ... [clipped]";
 
 #[derive(Debug, Clone)]
 pub struct AxiPolicy {
@@ -237,7 +240,281 @@ pub fn cleanup_spill_logs(
     Ok(removed)
 }
 
-fn format_log_range_hint(
+/// Returns the largest byte index `<= max_bytes` that lies on a UTF-8 character boundary in `s`.
+pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Clips `line` to at most `max_bytes` UTF-8 bytes, appending an inline clipping marker when
+/// shortened and space permits.
+pub fn clip_line_to_bytes(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    if max_bytes <= LINE_CLIP_MARKER.len() {
+        let end = floor_char_boundary(line, max_bytes);
+        return line[..end].to_string();
+    }
+    let keep = max_bytes - LINE_CLIP_MARKER.len();
+    let end = floor_char_boundary(line, keep);
+    let mut out = String::with_capacity(end + LINE_CLIP_MARKER.len());
+    out.push_str(&line[..end]);
+    out.push_str(LINE_CLIP_MARKER);
+    out
+}
+
+/// Formats a bounded fallback payload when reading a captured buffer or writing a spill log fails.
+///
+/// Cleans and caps `preview_bytes` to `policy.max_bytes` on a UTF-8 character boundary, appends
+/// an explicit `[AXI: spill_format_error ...]` banner with the I/O error kind and `raw_bytes`,
+/// and marks `truncated = true`.
+pub fn format_spill_error_fallback(
+    preview_bytes: &[u8],
+    raw_bytes: usize,
+    err: &io::Error,
+    policy: &AxiPolicy,
+) -> AxiFormatted {
+    let cleaned = clean_output(preview_bytes);
+    let byte_end = floor_char_boundary(&cleaned, policy.max_bytes);
+    let mut out = String::new();
+    out.push_str(&cleaned[..byte_end]);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let kind = err.kind();
+    let _ = writeln!(
+        out,
+        "[AXI: spill_format_error ({kind:?}): {err} ({raw_bytes} bytes total; output capped at {} bytes)]",
+        policy.max_bytes
+    );
+    let emitted_bytes = out.len();
+    AxiFormatted {
+        text: out,
+        truncated: true,
+        run_id: None,
+        raw_bytes,
+        emitted_bytes,
+    }
+}
+
+fn bounded_page_end(start_line: usize, end_line: usize) -> usize {
+    let first = start_line.max(1);
+    end_line.min(first.saturating_add(DEFAULT_LOG_PAGE_LINES - 1))
+}
+
+struct LineRef<'a> {
+    text: &'a str,
+    orig_len: usize,
+}
+
+fn joined_lines_len(lines: &[LineRef<'_>]) -> usize {
+    lines.iter().map(|l| l.orig_len).sum::<usize>() + lines.len().saturating_sub(1)
+}
+
+fn render_lines_within_budget(
+    lines: &[LineRef<'_>],
+    budget: usize,
+    prefer_end: bool,
+) -> (String, usize) {
+    if lines.is_empty() || budget == 0 {
+        return (String::new(), lines.len());
+    }
+    let total_len = joined_lines_len(lines);
+    if total_len <= budget {
+        let mut out = String::with_capacity(total_len);
+        for (idx, line) in lines.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(line.text);
+        }
+        return (out, 0);
+    }
+
+    let min_per_line = LINE_CLIP_MARKER.len() + 32;
+    let max_lines_to_show = (budget / min_per_line).max(1).min(lines.len());
+    let omitted = lines.len() - max_lines_to_show;
+    let selected = if prefer_end {
+        &lines[omitted..]
+    } else {
+        &lines[..max_lines_to_show]
+    };
+
+    let k = selected.len();
+    let sep_bytes = k.saturating_sub(1);
+    let text_budget = budget.saturating_sub(sep_bytes);
+
+    let mut cap = text_budget / k;
+    let mut short_sum = 0usize;
+    let mut long_count = 0usize;
+    for l in selected {
+        if l.orig_len <= cap {
+            short_sum += l.orig_len;
+        } else {
+            long_count += 1;
+        }
+    }
+    if let Some(new_cap) = text_budget
+        .saturating_sub(short_sum)
+        .checked_div(long_count)
+    {
+        cap = new_cap;
+    }
+
+    let mut out = String::with_capacity(budget.min(total_len));
+    let mut used_text = 0usize;
+    for (idx, l) in selected.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let remaining_text = text_budget.saturating_sub(used_text);
+        let limit = cap.min(remaining_text);
+        if l.orig_len <= limit {
+            out.push_str(l.text);
+            used_text += l.text.len();
+        } else {
+            let clipped = clip_line_to_bytes(l.text, limit);
+            out.push_str(&clipped);
+            used_text += clipped.len();
+        }
+    }
+    (out, omitted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_line_truncated(
+    head: &[LineRef<'_>],
+    tail: &[LineRef<'_>],
+    total_lines: usize,
+    raw_bytes: usize,
+    last_had_newline: bool,
+    salient_hits: &[(usize, String)],
+    salient_total: usize,
+    run_id: &str,
+    policy: &AxiPolicy,
+    caller: CallerInterface,
+) -> String {
+    let head_total_bytes = joined_lines_len(head);
+    let tail_total_bytes = joined_lines_len(tail);
+
+    let full_salient = format_salient_hits(salient_hits, salient_total, run_id, caller);
+    let needs_byte_budget =
+        head_total_bytes + tail_total_bytes + full_salient.len() > policy.max_bytes;
+
+    let salient_section = if needs_byte_budget && !full_salient.is_empty() {
+        format_salient_hits_bounded(
+            salient_hits,
+            salient_total,
+            run_id,
+            caller,
+            policy.max_bytes / 4,
+        )
+    } else {
+        full_salient
+    };
+
+    let (head_text, head_dropped, tail_text, tail_dropped) = if !needs_byte_budget {
+        let (h, hd) = render_lines_within_budget(head, head_total_bytes, false);
+        let (t, td) = render_lines_within_budget(tail, tail_total_bytes, true);
+        (h, hd, t, td)
+    } else {
+        let head_tail_budget = policy.max_bytes.saturating_sub(salient_section.len());
+        let (head_budget, tail_budget) = if head.is_empty() {
+            (0, head_tail_budget)
+        } else if tail.is_empty() {
+            (head_tail_budget, 0)
+        } else {
+            let half = head_tail_budget / 2;
+            let other_half = head_tail_budget - half;
+            if head_total_bytes <= half {
+                (head_total_bytes, head_tail_budget - head_total_bytes)
+            } else if tail_total_bytes <= other_half {
+                (head_tail_budget - tail_total_bytes, tail_total_bytes)
+            } else {
+                (half, other_half)
+            }
+        };
+        let (h, hd) = render_lines_within_budget(head, head_budget, false);
+        let (t, td) = render_lines_within_budget(tail, tail_budget, true);
+        (h, hd, t, td)
+    };
+
+    let head_shown = head.len() - head_dropped;
+    let tail_shown = tail.len() - tail_dropped;
+    let omitted = total_lines - head_shown - tail_shown;
+    let start_line = head_shown + 1;
+    let end_line = total_lines - tail_shown;
+    let page_end = bounded_page_end(start_line, end_line);
+    let range_hint = format_log_range_hint(run_id, start_line, page_end, caller);
+
+    let mut out = String::new();
+    out.push_str(&head_text);
+    out.push_str(&format!(
+        "\n\n[AXI: truncated {omitted} lines ({raw_bytes} bytes total) -> full output: {range_hint}]\n"
+    ));
+    out.push_str(&salient_section);
+    out.push('\n');
+    out.push_str(&tail_text);
+    if last_had_newline {
+        out.push('\n');
+    }
+    out
+}
+
+fn render_byte_truncated(
+    byte_prefix: &str,
+    byte_branch_salient: &[(usize, usize, String)],
+    total_lines: usize,
+    raw_bytes: usize,
+    run_id: &str,
+    policy: &AxiPolicy,
+    caller: CallerInterface,
+) -> String {
+    let mut truncated_hits: Vec<(usize, String)> = Vec::new();
+    let mut truncated_total = 0usize;
+    for (line_no, line_end_byte, clipped) in byte_branch_salient {
+        if *line_end_byte > policy.max_bytes {
+            truncated_total += 1;
+            if truncated_hits.len() < MAX_SALIENT_LINES {
+                truncated_hits.push((*line_no, clipped.clone()));
+            }
+        }
+    }
+
+    let salient_section = if truncated_total > 0 {
+        format_salient_hits_bounded(
+            &truncated_hits,
+            truncated_total,
+            run_id,
+            caller,
+            policy.max_bytes / 2,
+        )
+    } else {
+        String::new()
+    };
+
+    let prefix_budget = policy.max_bytes.saturating_sub(salient_section.len());
+    let byte_end = floor_char_boundary(byte_prefix, prefix_budget);
+    let end_line = bounded_page_end(1, total_lines.max(1));
+    let range_hint = format_log_range_hint(run_id, 1, end_line, caller);
+    let pattern_hint = format_log_pattern_hint(run_id, caller);
+
+    let mut out = String::new();
+    out.push_str(&byte_prefix[..byte_end]);
+    out.push_str(&format!(
+        "\n[AXI: truncated long output ({raw_bytes} bytes total) -> inspect: {range_hint} or {pattern_hint}]\n"
+    ));
+    if !salient_section.is_empty() {
+        out.push_str(&salient_section);
+    }
+    out
+}
+
+pub fn format_log_range_hint(
     run_id: &str,
     start_line: usize,
     end_line: usize,
@@ -251,7 +528,7 @@ fn format_log_range_hint(
     }
 }
 
-fn format_log_pattern_hint(run_id: &str, caller: CallerInterface) -> String {
+pub fn format_log_pattern_hint(run_id: &str, caller: CallerInterface) -> String {
     match caller {
         CallerInterface::Cli => format!("axish log {run_id} --pattern <regex>"),
         CallerInterface::Mcp => format!("read_log(run_id=\"{run_id}\", pattern=\"<regex>\")"),
@@ -352,6 +629,99 @@ fn format_salient_hits(
     out
 }
 
+fn format_salient_hits_bounded(
+    hits: &[(usize, String)],
+    total_hits: usize,
+    run_id: &str,
+    caller: CallerInterface,
+    max_bytes: usize,
+) -> String {
+    if total_hits == 0 {
+        return String::new();
+    }
+    let full = format_salient_hits(hits, total_hits, run_id, caller);
+    if full.len() <= max_bytes {
+        return full;
+    }
+
+    let header = format!("[AXI: {total_hits} error-like lines in the truncated part:]\n");
+    let pattern_hint = format_log_pattern_hint(run_id, caller);
+    let mut out = header;
+    let mut shown = 0usize;
+
+    for (no, clipped) in hits.iter().take(MAX_SALIENT_LINES) {
+        let prefix = format!("{no}: ");
+        let remaining_after = total_hits.saturating_sub(shown + 1);
+        let footer_reserve = if remaining_after > 0 {
+            format!("[AXI: +{remaining_after} more -> {pattern_hint}]\n").len()
+        } else {
+            0
+        };
+        let entry_len = prefix.len() + clipped.len() + 1;
+        if out.len() + entry_len + footer_reserve <= max_bytes {
+            out.push_str(&prefix);
+            out.push_str(clipped);
+            out.push('\n');
+            shown += 1;
+        } else if shown == 0 {
+            let avail = max_bytes
+                .saturating_sub(out.len())
+                .saturating_sub(footer_reserve)
+                .saturating_sub(prefix.len() + 1);
+            let short = clip_line_to_bytes(clipped, avail.max(24));
+            out.push_str(&prefix);
+            out.push_str(&short);
+            out.push('\n');
+            shown += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+
+    if total_hits > shown {
+        out.push_str(&format!(
+            "[AXI: +{} more -> {pattern_hint}]\n",
+            total_hits - shown
+        ));
+    }
+    out
+}
+
+struct BoundedLine {
+    text: String,
+    orig_len: usize,
+    salient_excerpt: Option<String>,
+}
+
+impl BoundedLine {
+    fn from_cleaned(mut cleaned: String, max_bytes: usize) -> Self {
+        let salient_excerpt = if is_salient_line(&cleaned) {
+            Some(cleaned.chars().take(MAX_SALIENT_CHARS).collect())
+        } else {
+            None
+        };
+        let orig_len = cleaned.len();
+        if cleaned.len() > max_bytes {
+            let end = floor_char_boundary(&cleaned, max_bytes);
+            cleaned.truncate(end);
+            cleaned.shrink_to_fit();
+        }
+        Self {
+            text: cleaned,
+            orig_len,
+            salient_excerpt,
+        }
+    }
+
+    fn as_ref(&self) -> LineRef<'_> {
+        LineRef {
+            text: &self.text,
+            orig_len: self.orig_len,
+        }
+    }
+}
+
 /// Streams raw bytes line by line from `reader`, cleaning each line incrementally with
 /// `collapse_cr_and_strip`, spilling directly to `<run_id>.log` once `policy` is exceeded,
 /// and keeping only `head_lines`, a `tail_lines` ring buffer, up to `MAX_SALIENT_LINES`
@@ -365,10 +735,11 @@ pub fn format_axi_output_reader<R: BufRead>(
     let mut small_buf = String::new();
     let mut spill: Option<(String, BufWriter<File>)> = None;
 
-    let mut head: Vec<String> = Vec::new();
-    let mut tail: VecDeque<(usize, String)> = VecDeque::new();
+    let mut head: Vec<BoundedLine> = Vec::new();
+    let mut tail: VecDeque<(usize, BoundedLine)> = VecDeque::new();
     let mut salient_hits: Vec<(usize, String)> = Vec::new();
     let mut salient_total = 0usize;
+    let mut byte_branch_salient: Vec<(usize, usize, String)> = Vec::new();
 
     let mut byte_prefix = String::new();
     let mut byte_prefix_full = false;
@@ -376,6 +747,7 @@ pub fn format_axi_output_reader<R: BufRead>(
     let mut total_lines = 0usize;
     let mut raw_bytes = 0usize;
     let mut last_had_newline = false;
+    let line_threshold = policy.head_lines.saturating_add(policy.tail_lines);
 
     while let Some((cleaned, had_newline)) = read_cleaned_line(reader, &mut raw_line)? {
         total_lines += 1;
@@ -419,30 +791,37 @@ pub fn format_axi_output_reader<R: BufRead>(
             }
         }
 
+        let bounded = BoundedLine::from_cleaned(cleaned, policy.max_bytes);
+        if total_lines <= line_threshold {
+            if let Some(ref clipped) = bounded.salient_excerpt {
+                byte_branch_salient.push((total_lines, raw_bytes, clipped.clone()));
+            }
+        } else if !byte_branch_salient.is_empty() {
+            byte_branch_salient.clear();
+            byte_branch_salient.shrink_to_fit();
+        }
+
         if total_lines <= policy.head_lines {
-            head.push(cleaned);
+            head.push(bounded);
         } else if policy.tail_lines == 0 {
-            if is_salient_line(&cleaned) {
+            if let Some(clipped) = bounded.salient_excerpt {
                 salient_total += 1;
                 if salient_hits.len() < MAX_SALIENT_LINES {
-                    let clipped: String = cleaned.chars().take(MAX_SALIENT_CHARS).collect();
                     salient_hits.push((total_lines, clipped));
                 }
             }
         } else {
             if tail.len() == policy.tail_lines {
                 if let Some((evicted_no, evicted_line)) = tail.pop_front() {
-                    if is_salient_line(&evicted_line) {
+                    if let Some(clipped) = evicted_line.salient_excerpt {
                         salient_total += 1;
                         if salient_hits.len() < MAX_SALIENT_LINES {
-                            let clipped: String =
-                                evicted_line.chars().take(MAX_SALIENT_CHARS).collect();
                             salient_hits.push((evicted_no, clipped));
                         }
                     }
                 }
             }
-            tail.push_back((total_lines, cleaned));
+            tail.push_back((total_lines, bounded));
         }
     }
 
@@ -460,41 +839,32 @@ pub fn format_axi_output_reader<R: BufRead>(
     drop(writer);
     maybe_gc_spill_logs(&policy.log_dir);
 
-    let mut out = String::new();
-    if total_lines > policy.head_lines + policy.tail_lines {
-        let omitted = total_lines - head.len() - tail.len();
-        let start_line = policy.head_lines + 1;
-        let end_line = total_lines - policy.tail_lines;
-        let range_hint = format_log_range_hint(&run_id, start_line, end_line, caller);
-
-        out.push_str(&head.join("\n"));
-        out.push_str(&format!(
-            "\n\n[AXI: truncated {omitted} lines ({raw_bytes} bytes total) -> full output: {range_hint}]\n"
-        ));
-        out.push_str(&format_salient_hits(
+    let out = if total_lines > line_threshold {
+        let head_refs: Vec<LineRef<'_>> = head.iter().map(BoundedLine::as_ref).collect();
+        let tail_refs: Vec<LineRef<'_>> = tail.iter().map(|(_, l)| l.as_ref()).collect();
+        render_line_truncated(
+            &head_refs,
+            &tail_refs,
+            total_lines,
+            raw_bytes,
+            last_had_newline,
             &salient_hits,
             salient_total,
             &run_id,
+            policy,
             caller,
-        ));
-        out.push('\n');
-        for (idx, (_, line)) in tail.iter().enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
-            out.push_str(line);
-        }
-        if last_had_newline {
-            out.push('\n');
-        }
+        )
     } else {
-        let end_line = total_lines.max(1);
-        let range_hint = format_log_range_hint(&run_id, 1, end_line, caller);
-        out.push_str(&byte_prefix);
-        out.push_str(&format!(
-            "\n[AXI: truncated long output ({raw_bytes} bytes total) -> inspect: {range_hint}]\n"
-        ));
-    }
+        render_byte_truncated(
+            &byte_prefix,
+            &byte_branch_salient,
+            total_lines,
+            raw_bytes,
+            &run_id,
+            policy,
+            caller,
+        )
+    };
 
     let emitted_bytes = out.len();
     Ok(AxiFormatted {
@@ -532,6 +902,63 @@ fn push_rg_line(grouped: &mut BTreeMap<String, (usize, Vec<String>)>, line: &str
     }
 }
 
+fn render_rg_grouped(
+    grouped: &BTreeMap<String, (usize, Vec<String>)>,
+    non_empty_lines: usize,
+    physical_lines: usize,
+    raw_bytes: usize,
+    run_id: &str,
+    policy: &AxiPolicy,
+    caller: CallerInterface,
+) -> String {
+    let total_files = grouped.len();
+    let total_physical_lines = physical_lines.max(1);
+    let page_end = bounded_page_end(1, total_physical_lines);
+    let range_hint = format_log_range_hint(run_id, 1, page_end, caller);
+    let pattern_hint = format_log_pattern_hint(run_id, caller);
+    let mut out = if total_physical_lines == non_empty_lines {
+        format!(
+            "[AXI: rg matched {non_empty_lines} lines across {total_files} files ({raw_bytes} bytes) -> full output: {range_hint} or {pattern_hint}]\n"
+        )
+    } else {
+        format!(
+            "[AXI: rg matched {non_empty_lines} lines across {total_files} files ({total_physical_lines} log lines, {raw_bytes} bytes) -> full output: {range_hint} or {pattern_hint}]\n"
+        )
+    };
+
+    let mut emitted_lines = 1usize;
+    let mut shown_files = 0usize;
+    for (file, (count, samples)) in grouped {
+        let header_line = format!("{file} ({count} matches):\n");
+        let extra_lines = 1 + samples.len();
+        if emitted_lines + extra_lines + 2 > policy.max_lines
+            || out.len() + header_line.len() + 256 > policy.max_bytes
+        {
+            break;
+        }
+        out.push_str(&header_line);
+        emitted_lines += 1;
+        for sample in samples {
+            let sample_line = format!("  {sample}\n");
+            if out.len() + sample_line.len() + 128 > policy.max_bytes {
+                break;
+            }
+            out.push_str(&sample_line);
+            emitted_lines += 1;
+        }
+        shown_files += 1;
+    }
+
+    if shown_files < total_files {
+        let omitted_files = total_files - shown_files;
+        out.push_str(&format!(
+            "[AXI: {omitted_files} more files omitted -> inspect: {range_hint} or {pattern_hint}]\n"
+        ));
+    }
+
+    out
+}
+
 /// Streams `rg` output line by line from `reader`, writing directly to `<run_id>.log` once
 /// `policy` is exceeded and compacting large results by file (match counts and initial samples).
 pub fn format_rg_axi_output_reader<R: BufRead>(
@@ -544,10 +971,12 @@ pub fn format_rg_axi_output_reader<R: BufRead>(
     let mut spill: Option<(String, BufWriter<File>)> = None;
     let mut grouped: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
 
+    let mut physical_lines = 0usize;
     let mut non_empty_lines = 0usize;
     let mut raw_bytes = 0usize;
 
     while let Some((cleaned, had_newline)) = read_cleaned_line(reader, &mut raw_line)? {
+        physical_lines += 1;
         raw_bytes += cleaned.len() + usize::from(had_newline);
         if !cleaned.is_empty() {
             non_empty_lines += 1;
@@ -593,42 +1022,15 @@ pub fn format_rg_axi_output_reader<R: BufRead>(
     drop(writer);
     maybe_gc_spill_logs(&policy.log_dir);
 
-    let total_lines = non_empty_lines;
-    let total_files = grouped.len();
-    let range_hint = format_log_range_hint(&run_id, 1, total_lines, caller);
-    let mut out = format!(
-        "[AXI: rg matched {total_lines} lines across {total_files} files ({raw_bytes} bytes) -> full output: {range_hint}]\n"
+    let out = render_rg_grouped(
+        &grouped,
+        non_empty_lines,
+        physical_lines,
+        raw_bytes,
+        &run_id,
+        policy,
+        caller,
     );
-
-    let mut emitted_lines = 1usize;
-    let mut shown_files = 0usize;
-    for (file, (count, samples)) in &grouped {
-        let header_line = format!("{file} ({count} matches):\n");
-        let extra_lines = 1 + samples.len();
-        if emitted_lines + extra_lines + 2 > policy.max_lines
-            || out.len() + header_line.len() + 256 > policy.max_bytes
-        {
-            break;
-        }
-        out.push_str(&header_line);
-        emitted_lines += 1;
-        for sample in samples {
-            let sample_line = format!("  {sample}\n");
-            if out.len() + sample_line.len() + 128 > policy.max_bytes {
-                break;
-            }
-            out.push_str(&sample_line);
-            emitted_lines += 1;
-        }
-        shown_files += 1;
-    }
-
-    if shown_files < total_files {
-        let omitted_files = total_files - shown_files;
-        out.push_str(&format!(
-            "[AXI: {omitted_files} more files omitted -> inspect: {range_hint}]\n"
-        ));
-    }
 
     let emitted_bytes = out.len();
     Ok(AxiFormatted {
@@ -648,8 +1050,9 @@ pub fn is_valid_run_id(run_id: &str) -> bool {
 }
 
 /// Streams lines in the 1-based inclusive range `[start.max(1), end]` from `{run_id}.log`,
-/// reusing a single line buffer and stopping as soon as `end` is reached.
-pub fn visit_log_range<F>(
+/// reusing a single line buffer and stopping as soon as `end` is reached or `on_line` returns
+/// `ControlFlow::Break(())`.
+pub fn visit_log_range_while<F>(
     log_dir: &Path,
     run_id: &str,
     start: usize,
@@ -657,7 +1060,7 @@ pub fn visit_log_range<F>(
     mut on_line: F,
 ) -> io::Result<()>
 where
-    F: FnMut(usize, &str),
+    F: FnMut(usize, &str) -> std::ops::ControlFlow<()>,
 {
     if !is_valid_run_id(run_id) {
         return Err(io::Error::new(
@@ -692,8 +1095,7 @@ where
         } else {
             buf.as_str()
         };
-        on_line(line_no, line);
-        if line_no >= end {
+        if on_line(line_no, line).is_break() || line_no >= end {
             break;
         }
     }
@@ -701,11 +1103,33 @@ where
     Ok(())
 }
 
-pub fn read_log_range(
+/// Streams lines in the 1-based inclusive range `[start.max(1), end]` from `{run_id}.log`,
+/// reusing a single line buffer and stopping as soon as `end` is reached.
+pub fn visit_log_range<F>(
     log_dir: &Path,
     run_id: &str,
     start: usize,
     end: usize,
+    mut on_line: F,
+) -> io::Result<()>
+where
+    F: FnMut(usize, &str),
+{
+    visit_log_range_while(log_dir, run_id, start, end, |line_no, line| {
+        on_line(line_no, line);
+        std::ops::ControlFlow::Continue(())
+    })
+}
+
+/// Reads lines in `[start.max(1), end]` from `{run_id}.log`, stopping once `max_bytes` is reached.
+/// Clips a single oversized line on a UTF-8 boundary and appends a continuation hint when capped.
+pub fn read_log_range_capped(
+    log_dir: &Path,
+    run_id: &str,
+    start: usize,
+    end: usize,
+    max_bytes: usize,
+    caller: CallerInterface,
 ) -> io::Result<String> {
     const MAX_PREALLOC_LINES: usize = 512;
     const EST_BYTES_PER_LINE: usize = 80;
@@ -718,11 +1142,70 @@ pub fn read_log_range(
     } else {
         0
     };
-    let mut out = String::with_capacity(estimated_lines.saturating_mul(EST_BYTES_PER_LINE));
-    visit_log_range(log_dir, run_id, start, end, |line_no, line| {
-        let _ = writeln!(out, "{line_no}: {line}");
+    let prealloc = estimated_lines
+        .saturating_mul(EST_BYTES_PER_LINE)
+        .min(max_bytes);
+    let mut out = String::with_capacity(prealloc);
+    let mut capped_next_line: Option<usize> = None;
+    let mut clipped_line_no: Option<usize> = None;
+
+    visit_log_range_while(log_dir, run_id, start, end, |line_no, line| {
+        let prefix = format!("{line_no}: ");
+        let needed = prefix.len() + line.len() + 1;
+        if out.len().saturating_add(needed) <= max_bytes {
+            out.push_str(&prefix);
+            out.push_str(line);
+            out.push('\n');
+            std::ops::ControlFlow::Continue(())
+        } else if out.is_empty() {
+            let avail = max_bytes.saturating_sub(prefix.len() + 1);
+            let clipped = clip_line_to_bytes(line, avail);
+            out.push_str(&prefix);
+            out.push_str(&clipped);
+            out.push('\n');
+            clipped_line_no = Some(line_no);
+            capped_next_line = Some(line_no.saturating_add(1));
+            std::ops::ControlFlow::Break(())
+        } else {
+            capped_next_line = Some(line_no);
+            std::ops::ControlFlow::Break(())
+        }
     })?;
+
+    if let Some(next_line) = capped_next_line {
+        let pattern_hint = format_log_pattern_hint(run_id, caller);
+        if next_line <= end {
+            let next_end = bounded_page_end(next_line, end);
+            let next_hint = format_log_range_hint(run_id, next_line, next_end, caller);
+            let _ = writeln!(
+                out,
+                "[AXI: log read capped at {max_bytes} bytes -> continue: {next_hint} or {pattern_hint}]"
+            );
+        } else if let Some(clipped_no) = clipped_line_no {
+            let _ = writeln!(
+                out,
+                "[AXI: log read capped at {max_bytes} bytes (line {clipped_no} clipped) -> narrow with {pattern_hint}]"
+            );
+        }
+    }
+
     Ok(out)
+}
+
+pub fn read_log_range(
+    log_dir: &Path,
+    run_id: &str,
+    start: usize,
+    end: usize,
+) -> io::Result<String> {
+    read_log_range_capped(
+        log_dir,
+        run_id,
+        start,
+        end,
+        DEFAULT_LOG_READ_MAX_BYTES,
+        CallerInterface::Cli,
+    )
 }
 
 fn next_run_id() -> String {
@@ -1331,7 +1814,9 @@ mod tests {
             assert!(!act_log.contains('\r'));
             assert!(act_log.contains("C:\\repo\\src\\mod_8.rs:4:let x_4 = target();\n--\n\n"));
 
-            assert!(act.text.contains("rg matched 40 lines across 8 files"));
+            assert!(act
+                .text
+                .contains("rg matched 40 lines across 8 files (48 log lines,"));
             assert!(act.text.contains("C:\\repo\\src\\mod_1.rs (4 matches):\n"));
             assert!(act.text.contains("  1:let x_1 = target();\n"));
             assert!(act.text.contains("  2:let x_2 = target();\n"));
@@ -1341,12 +1826,292 @@ mod tests {
             match caller {
                 CallerInterface::Cli => assert!(act
                     .text
-                    .contains(&format!("axish log {run_id} --lines 1..40"))),
+                    .contains(&format!("axish log {run_id} --lines 1..48"))),
                 CallerInterface::Mcp => assert!(act.text.contains(&format!(
-                    "read_log(run_id=\"{run_id}\", start_line=1, end_line=40)"
+                    "read_log(run_id=\"{run_id}\", start_line=1, end_line=48)"
                 ))),
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spill_error_fallback_caps_utf8_and_reports_error_kind_and_raw_bytes() {
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 3,
+            tail_lines: 3,
+            max_bytes: 20,
+            log_dir: std::env::temp_dir(),
+        };
+        let preview = format!("{}€€€tail", "a".repeat(18));
+        let err = io::Error::new(io::ErrorKind::PermissionDenied, "disk full or unwritable");
+        let res = format_spill_error_fallback(preview.as_bytes(), 999_999, &err, &policy);
+
+        assert!(res.truncated);
+        assert_eq!(res.run_id, None);
+        assert_eq!(res.raw_bytes, 999_999);
+        assert_eq!(res.emitted_bytes, res.text.len());
+        assert!(res.text.starts_with(&"a".repeat(18)), "{}", res.text);
+        assert!(
+            res.text
+                .contains("[AXI: spill_format_error (PermissionDenied):"),
+            "{}",
+            res.text
+        );
+        assert!(res.text.contains("999999 bytes total"), "{}", res.text);
+        assert!(res.text.contains("capped at 20 bytes"), "{}", res.text);
+    }
+
+    #[test]
+    fn line_truncation_enforces_max_bytes_on_one_mib_lines_with_utf8_clipping() {
+        let dir = std::env::temp_dir().join(format!("axish-line-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 3,
+            tail_lines: 3,
+            max_bytes: 4096,
+            log_dir: dir.clone(),
+        };
+
+        // 12 lines (> head_lines + tail_lines = 6), each ~1 MiB with multi-byte UTF-8 chars.
+        let one_mib_head = format!("HEAD-{}€€€\n", "x".repeat(1024 * 1024));
+        let one_mib_tail = format!("TAIL-{}€€€\n", "y".repeat(1024 * 1024));
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            raw.extend_from_slice(one_mib_head.as_bytes());
+        }
+        raw.extend_from_slice(b"error[E0308]: buried failure in middle\n");
+        for i in 0..3 {
+            raw.extend_from_slice(format!("mid {i}\n").as_bytes());
+        }
+        for _ in 0..4 {
+            raw.extend_from_slice(one_mib_tail.as_bytes());
+        }
+
+        for caller in [CallerInterface::Cli, CallerInterface::Mcp] {
+            let mut cursor = io::Cursor::new(&raw);
+            let res = format_axi_output_reader(&mut cursor, &policy, caller).unwrap();
+            assert!(res.truncated);
+            assert_eq!(res.emitted_bytes, res.text.len());
+            // Bounded by policy.max_bytes + fixed banner overhead (well under 2 KiB overhead).
+            assert!(
+                res.emitted_bytes <= policy.max_bytes + 512,
+                "emitted_bytes={} exceeded budget+overhead",
+                res.emitted_bytes
+            );
+            assert!(res.text.contains(LINE_CLIP_MARKER), "{}", res.text);
+            assert!(res.text.contains("HEAD-"), "{}", res.text);
+            assert!(res.text.contains("TAIL-"), "{}", res.text);
+            assert!(
+                res.text.contains("error[E0308]: buried failure in middle"),
+                "{}",
+                res.text
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byte_truncation_includes_salient_hits_within_max_bytes_and_bounded_page_hint() {
+        let dir = std::env::temp_dir().join(format!("axish-byte-salient-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // head_lines + tail_lines = 400 so 250 lines enters the byte-truncation branch.
+        let policy = AxiPolicy {
+            max_lines: 300,
+            head_lines: 200,
+            tail_lines: 200,
+            max_bytes: 1024,
+            log_dir: dir.clone(),
+        };
+
+        let mut raw = String::new();
+        raw.push_str(&format!("{}\n", "a".repeat(2048)));
+        for i in 2..=250 {
+            if i == 120 {
+                raw.push_str("error[E0599]: no method named `foo` found\n");
+            } else if i == 240 {
+                raw.push_str("fatal: unable to access remote\n");
+            } else {
+                raw.push_str(&format!("normal line {i}\n"));
+            }
+        }
+
+        for caller in [CallerInterface::Cli, CallerInterface::Mcp] {
+            let mut cursor = io::Cursor::new(raw.as_bytes());
+            let res = format_axi_output_reader(&mut cursor, &policy, caller).unwrap();
+            let run_id = res.run_id.as_deref().unwrap();
+            assert!(res.truncated);
+            assert_eq!(res.emitted_bytes, res.text.len());
+            assert!(
+                res.text
+                    .contains("120: error[E0599]: no method named `foo` found"),
+                "{}",
+                res.text
+            );
+            assert!(
+                res.text.contains("240: fatal: unable to access remote"),
+                "{}",
+                res.text
+            );
+            // Bounded first-page hint (1..200, not 1..250) + pattern hint
+            match caller {
+                CallerInterface::Cli => {
+                    assert!(
+                        res.text
+                            .contains(&format!("axish log {run_id} --lines 1..200")),
+                        "{}",
+                        res.text
+                    );
+                    assert!(
+                        res.text
+                            .contains(&format!("axish log {run_id} --pattern <regex>")),
+                        "{}",
+                        res.text
+                    );
+                }
+                CallerInterface::Mcp => {
+                    assert!(
+                        res.text.contains(&format!(
+                            "read_log(run_id=\"{run_id}\", start_line=1, end_line=200)"
+                        )),
+                        "{}",
+                        res.text
+                    );
+                    assert!(
+                        res.text.contains(&format!(
+                            "read_log(run_id=\"{run_id}\", pattern=\"<regex>\")"
+                        )),
+                        "{}",
+                        res.text
+                    );
+                }
+            }
+            // Combined prefix + salient payload stays within policy.max_bytes (only banner is overhead).
+            assert!(
+                res.emitted_bytes <= policy.max_bytes + 512,
+                "emitted_bytes={} exceeded max_bytes+overhead",
+                res.emitted_bytes
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rg_compaction_tracks_physical_lines_and_bounds_first_page_hints() {
+        let dir = std::env::temp_dir().join(format!("axish-rg-phys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 4,
+            tail_lines: 4,
+            max_bytes: 2048,
+            log_dir: dir.clone(),
+        };
+
+        // Case 1: 15 non-empty lines + 15 blank separator lines = 30 physical lines (< 200).
+        let mut with_blanks = String::new();
+        for f in 1..=15 {
+            with_blanks.push_str(&format!("src/f{f}.rs:1:match_{f}\n\n"));
+        }
+        let mut cursor = io::Cursor::new(with_blanks.as_bytes());
+        let res = format_rg_axi_output_reader(&mut cursor, &policy, CallerInterface::Cli).unwrap();
+        let run_id = res.run_id.as_deref().unwrap();
+        assert!(res.text.contains("30 log lines"), "{}", res.text);
+        assert!(
+            res.text
+                .contains(&format!("axish log {run_id} --lines 1..30")),
+            "{}",
+            res.text
+        );
+        assert!(
+            res.text
+                .contains(&format!("axish log {run_id} --pattern <regex>")),
+            "{}",
+            res.text
+        );
+
+        // Case 2: 350 physical lines -> first-page hint is bounded at 1..200.
+        let mut huge_rg = String::new();
+        for f in 1..=175 {
+            huge_rg.push_str(&format!("src/big_{f}.rs:1:hit_{f}\n\n"));
+        }
+        let mut cursor2 = io::Cursor::new(huge_rg.as_bytes());
+        let res2 =
+            format_rg_axi_output_reader(&mut cursor2, &policy, CallerInterface::Mcp).unwrap();
+        let run_id2 = res2.run_id.as_deref().unwrap();
+        assert!(res2.text.contains("350 log lines"), "{}", res2.text);
+        assert!(
+            res2.text.contains(&format!(
+                "read_log(run_id=\"{run_id2}\", start_line=1, end_line=200)"
+            )),
+            "{}",
+            res2.text
+        );
+        assert!(
+            res2.text.contains(&format!(
+                "read_log(run_id=\"{run_id2}\", pattern=\"<regex>\")"
+            )),
+            "{}",
+            res2.text
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_log_range_enforces_byte_cap_clips_oversized_utf8_line_and_emits_continuation_hint() {
+        let dir = std::env::temp_dir().join(format!("axish-read-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Multi-megabyte log with 10 lines of 256 KiB each.
+        let mut multi_mb = String::new();
+        for i in 1..=10 {
+            multi_mb.push_str(&format!("L{i}-{}€€€\n", "z".repeat(256 * 1024)));
+        }
+        fs::write(dir.join("big.log"), &multi_mb).unwrap();
+
+        // Default read_log_range stops at DEFAULT_LOG_READ_MAX_BYTES and emits a continuation hint.
+        let capped = read_log_range(&dir, "big", 1, 10).unwrap();
+        assert!(
+            capped.len() <= DEFAULT_LOG_READ_MAX_BYTES + 512,
+            "capped len {} exceeded default cap + banner",
+            capped.len()
+        );
+        assert!(capped.contains(LINE_CLIP_MARKER), "{capped}");
+        assert!(
+            capped.contains("axish log big --lines 2..10"),
+            "missing next-line continuation hint: {capped}"
+        );
+        assert!(
+            capped.contains("axish log big --pattern <regex>"),
+            "missing pattern hint: {capped}"
+        );
+
+        // Multi-line range capped before line 3 emits continuation starting at line 3.
+        let mut medium = String::new();
+        for i in 1..=10 {
+            medium.push_str(&format!("line-{i}-{}\n", "m".repeat(100)));
+        }
+        fs::write(dir.join("med.log"), &medium).unwrap();
+        let mcp_capped =
+            read_log_range_capped(&dir, "med", 1, 10, 250, CallerInterface::Mcp).unwrap();
+        assert!(mcp_capped.contains("1: line-1-"), "{mcp_capped}");
+        assert!(mcp_capped.contains("2: line-2-"), "{mcp_capped}");
+        assert!(!mcp_capped.contains("3: line-3-"), "{mcp_capped}");
+        assert!(
+            mcp_capped.contains("read_log(run_id=\"med\", start_line=3, end_line=10)"),
+            "{mcp_capped}"
+        );
+        assert!(
+            mcp_capped.contains("read_log(run_id=\"med\", pattern=\"<regex>\")"),
+            "{mcp_capped}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
