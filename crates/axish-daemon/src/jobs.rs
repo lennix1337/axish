@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +35,7 @@ use axish_core::ipc::{
     DEFAULT_TTY_COLS, DEFAULT_TTY_ROWS, MAX_TTY_DIM,
 };
 use axish_win32::conpty::{check_available as check_conpty_available, PseudoConsole};
+use axish_win32::dir_watch::{DirWatchEvent, DirWatchStop, DirWatcher};
 use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
 };
@@ -64,10 +65,17 @@ pub const DEFAULT_TAIL_LINES: usize = 40;
 pub const DEFAULT_JOB_INPUT_WAIT_MS: u64 = 1_000;
 /// Default time `job output` waits when `wait_for` is provided without `wait_ms`.
 pub const DEFAULT_JOB_OUTPUT_WAIT_FOR_MS: u64 = 30_000;
-/// Quiet period after new output arrives before `job input` settles and returns early.
+/// Quiet period after new output arrives before `job input` / `job output` settles and returns early.
 const INPUT_SETTLE_QUIET: Duration = Duration::from_millis(150);
-/// Poll interval while `job input` waits for output or exit.
-const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Safety fallback cap for `Condvar::wait_timeout` so cooperative cancellation and delayed OS
+/// directory notifications remain bounded.
+const WAIT_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
+/// Coalesced fallback interval for checking `<id>.lock` liveness during idle waits when no
+/// `.lock` directory notification has fired.
+const LIVE_LOCK_FALLBACK_INTERVAL: Duration = Duration::from_millis(1_500);
+/// Coalescing window for fallback `<id>.log` metadata checks across concurrent waiters on the
+/// same job when no directory notification has fired since the last check.
+const META_COALESCE_WINDOW: Duration = Duration::from_millis(200);
 /// Streaming read chunk size when scanning `<id>.log` for newline byte offsets.
 const INDEX_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -237,6 +245,12 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct AdvanceStats {
+    bytes_read: u64,
+    metadata_checked: bool,
+}
+
 /// Incremental line counter and on-demand byte-offset index for a single job's `<id>.log`.
 #[derive(Debug)]
 struct LogIndex {
@@ -252,6 +266,10 @@ struct LogIndex {
     scanned_len: u64,
     /// Whether the bytes in `committed_offset..scanned_len` produce a non-empty cleaned line.
     trailing_non_empty: bool,
+    /// Watcher `dir_gen` observed during the most recent `fs::metadata` call in a wait loop.
+    last_meta_gen: Option<u64>,
+    /// Timestamp of the most recent `fs::metadata` call for coalescing concurrent fallback probes.
+    last_meta_at: Option<Instant>,
 }
 
 impl Default for LogIndex {
@@ -268,6 +286,8 @@ impl LogIndex {
             committed_offset: 0,
             scanned_len: 0,
             trailing_non_empty: false,
+            last_meta_gen: None,
+            last_meta_at: None,
         }
     }
 
@@ -277,6 +297,8 @@ impl LogIndex {
         self.committed_offset = 0;
         self.scanned_len = 0;
         self.trailing_non_empty = false;
+        self.last_meta_gen = None;
+        self.last_meta_at = None;
     }
 
     fn completed_lines(&self) -> usize {
@@ -302,15 +324,20 @@ impl LogIndex {
     }
 
     /// Advances line counts without allocating a `Vec<u64>` offset table (if one is already built,
-    /// keeps it in sync). Returns the number of bytes read from disk.
-    fn advance_count_only(&mut self, path: &Path) -> u64 {
-        self.advance_inner(path, false)
+    /// keeps it in sync).
+    fn advance_count_only(&mut self, path: &Path) -> AdvanceStats {
+        self.advance_inner(path, false, None)
+    }
+
+    /// Advances line counts inside a wait loop, coalescing fallback metadata checks across
+    /// concurrent waiters when `dir_gen` has not changed within `META_COALESCE_WINDOW`.
+    fn advance_count_only_with_gen(&mut self, path: &Path, dir_gen: Option<u64>) -> AdvanceStats {
+        self.advance_inner(path, false, dir_gen)
     }
 
     /// Advances the index and ensures the `Vec<u64>` byte-offset table is populated.
-    /// Returns the number of bytes read from disk.
-    fn advance_with_offsets(&mut self, path: &Path) -> u64 {
-        self.advance_inner(path, true)
+    fn advance_with_offsets(&mut self, path: &Path) -> AdvanceStats {
+        self.advance_inner(path, true, None)
     }
 
     /// Records the result of a full-file count-only scan from byte 0 to EOF without allocating
@@ -331,43 +358,105 @@ impl LogIndex {
         }
     }
 
-    fn advance_inner(&mut self, path: &Path, need_offsets: bool) -> u64 {
-        let meta_len = match fs::metadata(path) {
+    /// Advances the index with offsets inside a wait loop, coalescing fallback metadata checks
+    /// across concurrent waiters when `dir_gen` has not changed within `META_COALESCE_WINDOW`.
+    fn advance_with_offsets_with_gen(&mut self, path: &Path, dir_gen: Option<u64>) -> AdvanceStats {
+        self.advance_inner(path, true, dir_gen)
+    }
+
+    fn advance_inner(
+        &mut self,
+        path: &Path,
+        need_offsets: bool,
+        dir_gen: Option<u64>,
+    ) -> AdvanceStats {
+        if dir_gen.is_some()
+            && dir_gen == self.last_meta_gen
+            && self
+                .last_meta_at
+                .is_some_and(|t| t.elapsed() < META_COALESCE_WINDOW)
+            && (!need_offsets || self.line_offsets.is_some())
+        {
+            return AdvanceStats {
+                bytes_read: 0,
+                metadata_checked: false,
+            };
+        }
+
+        let meta_res = fs::metadata(path);
+        let now = Instant::now();
+        let meta_len = match meta_res {
             Ok(m) => m.len(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.reset();
+                self.last_meta_gen = dir_gen;
+                self.last_meta_at = Some(now);
                 if need_offsets {
                     self.line_offsets = Some(vec![0]);
                 }
-                return 0;
+                return AdvanceStats {
+                    bytes_read: 0,
+                    metadata_checked: true,
+                };
             }
-            Err(_) => return 0,
+            Err(_) => {
+                self.last_meta_gen = dir_gen;
+                self.last_meta_at = Some(now);
+                return AdvanceStats {
+                    bytes_read: 0,
+                    metadata_checked: true,
+                };
+            }
         };
+        self.last_meta_gen = dir_gen;
+        self.last_meta_at = Some(now);
+
         if meta_len < self.scanned_len {
             self.reset();
+            self.last_meta_gen = dir_gen;
+            self.last_meta_at = Some(now);
         }
         if need_offsets && self.line_offsets.is_none() {
             // Promote from count-only mode to full offset indexing from byte 0.
             self.reset();
+            self.last_meta_gen = dir_gen;
+            self.last_meta_at = Some(now);
             self.line_offsets = Some(vec![0]);
             if meta_len == 0 {
-                return 0;
+                return AdvanceStats {
+                    bytes_read: 0,
+                    metadata_checked: true,
+                };
             }
         } else if meta_len == self.scanned_len {
-            return 0;
+            return AdvanceStats {
+                bytes_read: 0,
+                metadata_checked: true,
+            };
         } else if meta_len == 0 {
             self.reset();
+            self.last_meta_gen = dir_gen;
+            self.last_meta_at = Some(now);
             if need_offsets {
                 self.line_offsets = Some(vec![0]);
             }
-            return 0;
+            return AdvanceStats {
+                bytes_read: 0,
+                metadata_checked: true,
+            };
         }
 
         let Ok(mut f) = File::open(path) else {
-            return 0;
+            return AdvanceStats {
+                bytes_read: 0,
+                metadata_checked: true,
+            };
         };
         if f.seek(SeekFrom::Start(self.committed_offset)).is_err() {
-            return 0;
+            return AdvanceStats {
+                bytes_read: 0,
+                metadata_checked: true,
+            };
         }
 
         let mut buf = [0u8; INDEX_CHUNK_SIZE];
@@ -408,7 +497,10 @@ impl LogIndex {
 
         self.scanned_len = pos;
         self.trailing_non_empty = !tail_buf.is_empty() && !clean_output(&tail_buf).is_empty();
-        bytes_read
+        AdvanceStats {
+            bytes_read,
+            metadata_checked: true,
+        }
     }
 }
 
@@ -485,12 +577,16 @@ fn remove_files_in(
     dir: &Path,
     log_index: &Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>,
     meta: &Mutex<JobMetaCache>,
+    live_probes: &Mutex<HashMap<String, LiveLockProbe>>,
+    waiters: &WaiterHub,
     id: &str,
 ) {
     for ext in ["log", "kill", "lock", "spec.json", "json.tmp", "json"] {
         let _ = fs::remove_file(file(dir, id, ext));
     }
     log_index.lock().unwrap().remove(id);
+    live_probes.lock().unwrap().remove(id);
+    waiters.evict_job(id);
     let mut cache = meta.lock().unwrap();
     cache.finished.remove(id);
     cache.live.remove(id);
@@ -501,6 +597,8 @@ fn run_gc(
     dir: &Path,
     log_index: &Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>,
     meta: &Mutex<JobMetaCache>,
+    live_probes: &Mutex<HashMap<String, LiveLockProbe>>,
+    waiters: &WaiterHub,
 ) {
     let disk_ids = ids_in_dir(dir);
     let mut finished: Vec<JobRecord> = Vec::new();
@@ -524,7 +622,7 @@ fn run_gc(
         };
         let ended = rec.ended_ms.unwrap_or(rec.started_ms);
         if Duration::from_millis(now_ms().saturating_sub(ended)) > FINISHED_JOB_TTL {
-            remove_files_in(dir, log_index, meta, &rec.id);
+            remove_files_in(dir, log_index, meta, live_probes, waiters, &rec.id);
         } else {
             finished.push(rec);
         }
@@ -532,9 +630,285 @@ fn run_gc(
     if finished.len() > MAX_FINISHED_JOBS {
         finished.sort_by_key(|r| r.ended_ms.unwrap_or(r.started_ms));
         for rec in &finished[..finished.len() - MAX_FINISHED_JOBS] {
-            remove_files_in(dir, log_index, meta, &rec.id);
+            remove_files_in(dir, log_index, meta, live_probes, waiters, &rec.id);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WaitSnapshot {
+    dir_gen: u64,
+    json_gen: u64,
+    lock_gen: u64,
+}
+
+#[derive(Debug, Default)]
+struct WaiterState {
+    dir_gen: u64,
+    json_gen: u64,
+    lock_gen: u64,
+    job_json_gen: HashMap<String, u64>,
+    global_json_gen: u64,
+    job_lock_gen: HashMap<String, u64>,
+    global_lock_gen: u64,
+    watcher_running: bool,
+    shutting_down: bool,
+}
+
+struct WatcherThread {
+    stop: DirWatchStop,
+    handle: thread::JoinHandle<()>,
+}
+
+/// Shared, lazy directory-change coordinator for all blocking job waiters on a `JobRegistry`.
+///
+/// Lock ordering:
+/// - Never hold `state` while performing filesystem I/O, locking `log_index`, locking `live_probes`,
+///   locking `meta`, or calling `host_alive`.
+/// - Never acquire `watcher` while holding `state`.
+struct WaiterHub {
+    state: Mutex<WaiterState>,
+    condvar: Condvar,
+    watcher_active: AtomicBool,
+    watcher: Mutex<Option<WatcherThread>>,
+}
+
+impl WaiterHub {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WaiterState::default()),
+            condvar: Condvar::new(),
+            watcher_active: AtomicBool::new(false),
+            watcher: Mutex::new(None),
+        })
+    }
+
+    fn snapshot(&self, id: &str) -> WaitSnapshot {
+        let s = self.state.lock().unwrap();
+        WaitSnapshot {
+            dir_gen: s.dir_gen,
+            json_gen: s
+                .job_json_gen
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+                .max(s.global_json_gen),
+            lock_gen: s
+                .job_lock_gen
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+                .max(s.global_lock_gen),
+        }
+    }
+
+    fn ensure_watcher(self: &Arc<Self>, dir: &Path) {
+        if self.watcher_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut slot = self.watcher.lock().unwrap();
+        if self.watcher_active.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let s = self.state.lock().unwrap();
+            if s.shutting_down || s.watcher_running {
+                return;
+            }
+        }
+        // Join any previously exited watcher thread before starting a replacement.
+        if let Some(old) = slot.take() {
+            old.stop.stop();
+            let _ = old.handle.join();
+        }
+        let Ok((dir_watcher, stop)) = DirWatcher::new(dir) else {
+            return;
+        };
+        let hub = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("axish-job-watch".to_string())
+            .spawn(move || run_watcher_loop(dir_watcher, hub));
+        if let Ok(handle) = spawned {
+            {
+                let mut s = self.state.lock().unwrap();
+                s.watcher_running = true;
+            }
+            self.watcher_active.store(true, Ordering::Release);
+            *slot = Some(WatcherThread { stop, handle });
+        }
+    }
+
+    fn wait_since(self: &Arc<Self>, dir: &Path, snapshot: WaitSnapshot, timeout: Duration) -> bool {
+        self.ensure_watcher(dir);
+        let mut guard = self.state.lock().unwrap();
+        if guard.dir_gen != snapshot.dir_gen {
+            return true;
+        }
+        if timeout.is_zero() || guard.shutting_down {
+            return false;
+        }
+        let target = Instant::now() + timeout;
+        loop {
+            let rem = target.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return guard.dir_gen != snapshot.dir_gen;
+            }
+            let (next_guard, wait_res) = self.condvar.wait_timeout(guard, rem).unwrap();
+            guard = next_guard;
+            if guard.dir_gen != snapshot.dir_gen {
+                return true;
+            }
+            if wait_res.timed_out() || guard.shutting_down {
+                return false;
+            }
+        }
+    }
+
+    fn notify_dir_change(
+        &self,
+        changed_json_ids: &[String],
+        changed_lock_ids: &[String],
+        overflow: bool,
+    ) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.dir_gen = s.dir_gen.wrapping_add(1);
+            if overflow {
+                s.json_gen = s.json_gen.wrapping_add(1);
+                s.global_json_gen = s.json_gen;
+                s.lock_gen = s.lock_gen.wrapping_add(1);
+                s.global_lock_gen = s.lock_gen;
+            } else {
+                if !changed_json_ids.is_empty() {
+                    s.json_gen = s.json_gen.wrapping_add(1);
+                    let g = s.json_gen;
+                    for id in changed_json_ids {
+                        s.job_json_gen.insert(id.clone(), g);
+                    }
+                }
+                if !changed_lock_ids.is_empty() {
+                    s.lock_gen = s.lock_gen.wrapping_add(1);
+                    let g = s.lock_gen;
+                    for id in changed_lock_ids {
+                        s.job_lock_gen.insert(id.clone(), g);
+                    }
+                }
+            }
+        }
+        self.condvar.notify_all();
+    }
+
+    fn notify_job_record_written(&self, id: &str) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.dir_gen = s.dir_gen.wrapping_add(1);
+            s.json_gen = s.json_gen.wrapping_add(1);
+            let jg = s.json_gen;
+            s.job_json_gen.insert(id.to_string(), jg);
+            s.lock_gen = s.lock_gen.wrapping_add(1);
+            let lg = s.lock_gen;
+            s.job_lock_gen.insert(id.to_string(), lg);
+        }
+        self.condvar.notify_all();
+    }
+
+    fn notify_all(&self) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.dir_gen = s.dir_gen.wrapping_add(1);
+        }
+        self.condvar.notify_all();
+    }
+
+    fn evict_job(&self, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.job_json_gen.remove(id);
+        s.job_lock_gen.remove(id);
+    }
+
+    fn shutdown(&self) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.shutting_down = true;
+            s.watcher_running = false;
+            s.dir_gen = s.dir_gen.wrapping_add(1);
+        }
+        self.watcher_active.store(false, Ordering::Release);
+        self.condvar.notify_all();
+        if let Some(wt) = self.watcher.lock().unwrap().take() {
+            wt.stop.stop();
+            let _ = wt.handle.join();
+        }
+    }
+}
+
+fn run_watcher_loop(mut watcher: DirWatcher, hub: Arc<WaiterHub>) {
+    loop {
+        match watcher.wait_changes(None) {
+            Ok(DirWatchEvent::Changed(names)) => {
+                let mut relevant = false;
+                let mut changed_json_ids = Vec::new();
+                let mut changed_lock_ids = Vec::new();
+                for name in names {
+                    let lower = name.to_ascii_lowercase();
+                    if let Some(id) = lower.strip_suffix(".json") {
+                        if job_number(id).is_some() {
+                            relevant = true;
+                            changed_json_ids.push(id.to_string());
+                        }
+                    } else if let Some(id) = lower.strip_suffix(".lock") {
+                        if job_number(id).is_some() {
+                            relevant = true;
+                            changed_lock_ids.push(id.to_string());
+                        }
+                    } else if let Some(id) = lower.strip_suffix(".log") {
+                        if job_number(id).is_some() {
+                            relevant = true;
+                        }
+                    }
+                }
+                if relevant {
+                    hub.notify_dir_change(&changed_json_ids, &changed_lock_ids, false);
+                }
+            }
+            Ok(DirWatchEvent::Overflow) => {
+                hub.notify_dir_change(&[], &[], true);
+            }
+            Ok(DirWatchEvent::Stopped) => break,
+            Ok(DirWatchEvent::Timeout) => continue,
+            Err(_) => {
+                {
+                    let mut s = hub.state.lock().unwrap();
+                    s.watcher_running = false;
+                }
+                hub.watcher_active.store(false, Ordering::Release);
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LiveLockProbe {
+    last_checked: Instant,
+    last_lock_gen: u64,
+    alive: bool,
+}
+
+struct WaitStatusTracker {
+    rec: Option<JobRecord>,
+    last_json_gen: u64,
+}
+
+fn next_wait_timeout(deadline: Instant, last_change: Option<Instant>, now: Instant) -> Duration {
+    let mut timeout = deadline
+        .saturating_duration_since(now)
+        .min(WAIT_FALLBACK_INTERVAL);
+    if let Some(changed_at) = last_change {
+        let settle_deadline = changed_at + INPUT_SETTLE_QUIET;
+        timeout = timeout.min(settle_deadline.saturating_duration_since(now));
+    }
+    timeout
 }
 
 pub struct JobRegistry {
@@ -548,6 +922,10 @@ pub struct JobRegistry {
     log_index: Arc<Mutex<HashMap<String, Arc<Mutex<LogIndex>>>>>,
     /// Cached immutable finished job metadata, known live job IDs, and allocation watermark.
     meta: Arc<Mutex<JobMetaCache>>,
+    /// Coalesced `<id>.lock` liveness probe cache shared across concurrent waiters on the same job.
+    live_probes: Arc<Mutex<HashMap<String, LiveLockProbe>>>,
+    /// Shared lazy directory watcher and `Condvar` hub for all blocking job waiters.
+    waiters: Arc<WaiterHub>,
     /// Coalesces concurrent background GC triggers into at most one in-flight pass.
     gc_in_flight: Arc<AtomicBool>,
     /// Number of promoted foreground jobs currently supervised by in-daemon threads.
@@ -558,6 +936,16 @@ pub struct JobRegistry {
     bytes_read: AtomicU64,
     #[cfg(test)]
     json_reads: AtomicU64,
+    #[cfg(test)]
+    lock_opens: AtomicU64,
+    #[cfg(test)]
+    metadata_checks: AtomicU64,
+}
+
+impl Drop for JobRegistry {
+    fn drop(&mut self) {
+        self.waiters.shutdown();
+    }
 }
 
 struct InDaemonJobGuard(Arc<AtomicUsize>);
@@ -579,6 +967,8 @@ impl JobRegistry {
             alloc: Mutex::new(()),
             log_index: Arc::new(Mutex::new(HashMap::new())),
             meta: Arc::new(Mutex::new(JobMetaCache::default())),
+            live_probes: Arc::new(Mutex::new(HashMap::new())),
+            waiters: WaiterHub::new(),
             gc_in_flight: Arc::new(AtomicBool::new(false)),
             in_daemon_jobs: Arc::new(AtomicUsize::new(0)),
             daemon_stopping: Arc::new(AtomicBool::new(false)),
@@ -586,7 +976,16 @@ impl JobRegistry {
             bytes_read: AtomicU64::new(0),
             #[cfg(test)]
             json_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            lock_opens: AtomicU64::new(0),
+            #[cfg(test)]
+            metadata_checks: AtomicU64::new(0),
         }
+    }
+
+    /// Wakes all threads currently blocked in a job wait loop (e.g., on cooperative cancellation).
+    pub fn notify_waiters(&self) {
+        self.waiters.notify_all();
     }
 
     /// Number of promoted foreground jobs still supervised by threads inside this daemon.
@@ -638,9 +1037,147 @@ impl JobRegistry {
         self.json_reads.swap(0, Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    fn record_lock_open(&self) {
+        self.lock_opens.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn record_lock_open(&self) {}
+
+    #[cfg(test)]
+    fn take_lock_opens(&self) -> u64 {
+        self.lock_opens.swap(0, Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn record_metadata_check(&self) {
+        self.metadata_checks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn record_metadata_check(&self) {}
+
+    #[cfg(test)]
+    fn take_metadata_checks(&self) -> u64 {
+        self.metadata_checks.swap(0, Ordering::Relaxed)
+    }
+
+    fn record_advance_stats(&self, stats: AdvanceStats) {
+        self.record_bytes_read(stats.bytes_read);
+        if stats.metadata_checked {
+            self.record_metadata_check();
+        }
+    }
+
     fn read_record_tracked(&self, id: &str) -> Option<JobRecord> {
         self.record_json_read();
         read_record(&self.dir, id)
+    }
+
+    fn host_alive_tracked(&self, id: &str) -> bool {
+        self.record_lock_open();
+        host_alive(&self.dir, id)
+    }
+
+    fn resolve_status_tracked(&self, mut rec: JobRecord) -> (JobRecord, JobStatus) {
+        if !rec.status.is_live() || self.host_alive_tracked(&rec.id) {
+            let status = rec.status;
+            return (rec, status);
+        }
+        if let Some(fresh) = self.read_record_tracked(&rec.id) {
+            if !fresh.status.is_live() {
+                let status = fresh.status;
+                return (fresh, status);
+            }
+        }
+        let age = Duration::from_millis(now_ms().saturating_sub(rec.started_ms));
+        if rec.status == JobStatus::Starting && age < START_GRACE {
+            (rec, JobStatus::Starting)
+        } else {
+            rec.status = JobStatus::Lost;
+            (rec, JobStatus::Lost)
+        }
+    }
+
+    fn is_host_alive_for_wait(&self, id: &str, lock_gen: u64) -> bool {
+        {
+            let probes = self.live_probes.lock().unwrap();
+            if let Some(probe) = probes.get(id) {
+                if probe.alive
+                    && probe.last_lock_gen == lock_gen
+                    && probe.last_checked.elapsed() < LIVE_LOCK_FALLBACK_INTERVAL
+                {
+                    return true;
+                }
+            }
+        }
+        let alive = self.host_alive_tracked(id);
+        self.live_probes.lock().unwrap().insert(
+            id.to_string(),
+            LiveLockProbe {
+                last_checked: Instant::now(),
+                last_lock_gen: lock_gen,
+                alive,
+            },
+        );
+        alive
+    }
+
+    /// Checks a job's status inside a wait loop while skipping repeated `<id>.json` reads once
+    /// the job is observed in `JobStatus::Running` and `host_alive` remains true.
+    fn check_wait_status(
+        &self,
+        id: &str,
+        tracker: &mut WaitStatusTracker,
+        snap: WaitSnapshot,
+    ) -> JobStatus {
+        let should_reread = match &tracker.rec {
+            None => true,
+            Some(r) if !r.status.is_live() => return r.status,
+            Some(r) => r.status == JobStatus::Starting || snap.json_gen != tracker.last_json_gen,
+        };
+        if should_reread {
+            tracker.rec = self.read_record_tracked(id);
+            tracker.last_json_gen = snap.json_gen;
+        }
+        let Some(rec_status) = tracker.rec.as_ref().map(|r| (r.status, r.started_ms)) else {
+            return JobStatus::Lost;
+        };
+        let (status, started_ms) = rec_status;
+        if !status.is_live() {
+            return status;
+        }
+        if self.is_host_alive_for_wait(id, snap.lock_gen) {
+            return status;
+        }
+        // Re-read: the supervisor may have written its end state and released the lock meanwhile.
+        let reread_gen = self.waiters.snapshot(id).json_gen;
+        if let Some(fresh) = self.read_record_tracked(id) {
+            tracker.last_json_gen = reread_gen;
+            if !fresh.status.is_live() {
+                let st = fresh.status;
+                tracker.rec = Some(fresh);
+                return st;
+            }
+            tracker.rec = Some(fresh);
+        }
+        let age = Duration::from_millis(now_ms().saturating_sub(started_ms));
+        if status == JobStatus::Starting && age < START_GRACE {
+            JobStatus::Starting
+        } else {
+            JobStatus::Lost
+        }
+    }
+
+    fn wait_for_change(
+        &self,
+        snapshot: WaitSnapshot,
+        deadline: Instant,
+        last_change: Option<Instant>,
+    ) -> bool {
+        let timeout = next_wait_timeout(deadline, last_change, Instant::now());
+        self.waiters.wait_since(&self.dir, snapshot, timeout)
     }
 
     fn cache_finished_record(&self, rec: JobRecord) {
@@ -667,6 +1204,8 @@ impl JobRegistry {
         let dir = self.dir.clone();
         let log_index = Arc::clone(&self.log_index);
         let meta = Arc::clone(&self.meta);
+        let live_probes = Arc::clone(&self.live_probes);
+        let waiters = Arc::clone(&self.waiters);
         let gc_in_flight = Arc::clone(&self.gc_in_flight);
         let spawned = thread::Builder::new()
             .name("axish-job-gc".to_string())
@@ -678,7 +1217,7 @@ impl JobRegistry {
                     }
                 }
                 let _guard = GcGuard(gc_in_flight);
-                run_gc(&dir, &log_index, &meta);
+                run_gc(&dir, &log_index, &meta, &live_probes, &waiters);
             });
         if spawned.is_err() {
             self.gc_in_flight.store(false, Ordering::Release);
@@ -697,7 +1236,14 @@ impl JobRegistry {
 
     #[cfg(test)]
     fn remove_files(&self, id: &str) {
-        remove_files_in(&self.dir, &self.log_index, &self.meta, id);
+        remove_files_in(
+            &self.dir,
+            &self.log_index,
+            &self.meta,
+            &self.live_probes,
+            &self.waiters,
+            id,
+        );
     }
 
     /// Claims the next free id by creating its record with `create_new`.
@@ -836,22 +1382,32 @@ impl JobRegistry {
             rec.log_bytes = Some(0);
             let _ = write_record(&self.dir, &rec);
             self.cache_finished_record(rec);
+            self.waiters.notify_job_record_written(&id);
             return Err(e);
         }
 
+        self.waiters.ensure_watcher(&self.dir);
+        let initial_snap = self.waiters.snapshot(&id);
+        let mut status_tracker = WaitStatusTracker {
+            rec: Some(rec),
+            last_json_gen: initial_snap.json_gen,
+        };
         let deadline = Instant::now() + wait;
         let mut ready_note = String::new();
         let mut checked_lines: usize = 0;
         let mut last_scanned_len: u64 = 0;
         loop {
-            let rec = read_record(&self.dir, &id);
-            let status = rec
-                .as_ref()
-                .map_or(JobStatus::Lost, |r| effective_status(&self.dir, r));
+            let snap = self.waiters.snapshot(&id);
+            let status = self.check_wait_status(&id, &mut status_tracker, snap);
             if let Some(m) = &matcher {
-                if let Some(hit) =
-                    self.find_match_since(&id, m, &mut checked_lines, &mut last_scanned_len)
-                {
+                if let Some(hit) = self.find_match_from_line_with_gen(
+                    &id,
+                    m,
+                    0,
+                    &mut checked_lines,
+                    &mut last_scanned_len,
+                    Some(snap.dir_gen),
+                ) {
                     ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
                     break;
                 }
@@ -870,7 +1426,7 @@ impl JobRegistry {
                 }
                 break;
             }
-            thread::sleep(Duration::from_millis(50));
+            self.wait_for_change(snap, deadline, None);
         }
 
         let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
@@ -1088,9 +1644,11 @@ impl JobRegistry {
             abort_yielded(yielded);
             return Err(format!("write promoted job {id} record: {e}"));
         }
+        self.waiters.notify_job_record_written(&id);
 
         let dir = self.dir.clone();
         let meta = Arc::clone(&self.meta);
+        let waiters = Arc::clone(&self.waiters);
         let daemon_stopping = Arc::clone(&self.daemon_stopping);
         let mut supervisor_rec = rec;
         self.in_daemon_jobs.fetch_add(1, Ordering::SeqCst);
@@ -1164,13 +1722,13 @@ impl JobRegistry {
             supervisor_rec.line_count = Some(lines);
             supervisor_rec.log_bytes = Some(bytes);
             let _ = write_record(&dir, &supervisor_rec);
+            let finished_id = supervisor_rec.id.clone();
             {
                 let mut cache = meta.lock().unwrap();
-                cache.live.remove(&supervisor_rec.id);
-                cache
-                    .finished
-                    .insert(supervisor_rec.id.clone(), supervisor_rec);
+                cache.live.remove(&finished_id);
+                cache.finished.insert(finished_id.clone(), supervisor_rec);
             }
+            waiters.notify_job_record_written(&finished_id);
             let _ = fs::remove_file(kill_path);
         });
 
@@ -1202,10 +1760,10 @@ impl JobRegistry {
         }
         let entry = self.log_index_for(&rec.id);
         let mut idx = entry.lock().unwrap();
-        let read = idx.advance_count_only(&log_path);
+        let stats = idx.advance_count_only(&log_path);
         let total = idx.total_lines();
         drop(idx);
-        self.record_bytes_read(read);
+        self.record_advance_stats(stats);
         total
     }
 
@@ -1215,7 +1773,7 @@ impl JobRegistry {
             let status = if !rec.status.is_live() {
                 rec.status
             } else {
-                let (resolved, status) = resolve_status(&self.dir, rec);
+                let (resolved, status) = self.resolve_status_tracked(rec);
                 if !status.is_live() {
                     self.cache_finished_record(resolved.clone());
                 }
@@ -1226,33 +1784,34 @@ impl JobRegistry {
         let log_path = file(&self.dir, id, "log");
         let entry = self.log_index_for(id);
         let mut idx = entry.lock().unwrap();
-        let read = idx.advance_count_only(&log_path);
+        let stats = idx.advance_count_only(&log_path);
         let total = idx.total_lines();
         drop(idx);
-        self.record_bytes_read(read);
+        self.record_advance_stats(stats);
         total
     }
 
-    fn find_match_from_line(
+    fn find_match_from_line_with_gen(
         &self,
         id: &str,
         matcher: &LineMatcher,
         min_line: usize,
         checked_lines: &mut usize,
         last_scanned_len: &mut u64,
+        dir_gen: Option<u64>,
     ) -> Option<String> {
         let log_path = file(&self.dir, id, "log");
-        let (span, index_read) = {
+        let (span, index_stats) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
-            let read = idx.advance_with_offsets(&log_path);
+            let stats = idx.advance_with_offsets_with_gen(&log_path, dir_gen);
             let completed = idx.completed_lines();
             let total = idx.total_lines();
             let scanned_len = idx.scanned_len;
             if total <= min_line {
                 *checked_lines = min_line;
                 *last_scanned_len = scanned_len;
-                (None, read)
+                (None, stats)
             } else {
                 let start_line = (*checked_lines).clamp(min_line, completed);
                 let span = if scanned_len == *last_scanned_len && start_line == completed {
@@ -1262,10 +1821,10 @@ impl JobRegistry {
                 };
                 *checked_lines = completed.max(min_line);
                 *last_scanned_len = scanned_len;
-                (span, read)
+                (span, stats)
             }
         };
-        self.record_bytes_read(index_read);
+        self.record_advance_stats(index_stats);
         let (start_byte, end_byte) = span?;
         let Ok(mut f) = File::open(&log_path) else {
             return None;
@@ -1296,6 +1855,7 @@ impl JobRegistry {
         None
     }
 
+    #[cfg(test)]
     fn find_match_since(
         &self,
         id: &str,
@@ -1303,7 +1863,7 @@ impl JobRegistry {
         checked_lines: &mut usize,
         last_scanned_len: &mut u64,
     ) -> Option<String> {
-        self.find_match_from_line(id, matcher, 0, checked_lines, last_scanned_len)
+        self.find_match_from_line_with_gen(id, matcher, 0, checked_lines, last_scanned_len, None)
     }
 
     fn record(&self, id: &str) -> Result<JobRecord, String> {
@@ -1374,6 +1934,7 @@ impl JobRegistry {
             })
             .transpose()?;
 
+        let initial_snap = self.waiters.snapshot(id.trim());
         let rec = self.record(id)?;
         let should_wait = wait_matcher.is_some() || opts.wait_ms.is_some_and(|ms| ms > 0);
         let mut ready_note = String::new();
@@ -1388,18 +1949,19 @@ impl JobRegistry {
             let wait = Duration::from_millis(wait_ms);
             let deadline = Instant::now() + wait;
             let log_path = file(&self.dir, &rec.id, "log");
+            let pre_meta_snap = self.waiters.snapshot(&rec.id);
             let (initial_total, baseline_scanned_len) = {
                 let entry = self.log_index_for(&rec.id);
                 let mut idx = entry.lock().unwrap();
-                let read = if wait_matcher.is_some() {
-                    idx.advance_with_offsets(&log_path)
+                let stats = if wait_matcher.is_some() {
+                    idx.advance_with_offsets_with_gen(&log_path, Some(pre_meta_snap.dir_gen))
                 } else {
-                    idx.advance_count_only(&log_path)
+                    idx.advance_count_only_with_gen(&log_path, Some(pre_meta_snap.dir_gen))
                 };
                 let total = idx.total_lines();
                 let scanned = idx.scanned_len;
                 drop(idx);
-                self.record_bytes_read(read);
+                self.record_advance_stats(stats);
                 (total, scanned)
             };
             let min_line = opts.since_line.unwrap_or(initial_total);
@@ -1415,22 +1977,26 @@ impl JobRegistry {
                 && opts.since_line.is_some_and(|since| initial_total > since);
 
             if !unread_already_present {
+                self.waiters.ensure_watcher(&self.dir);
+                let mut status_tracker = WaitStatusTracker {
+                    rec: Some(rec.clone()),
+                    last_json_gen: initial_snap.json_gen,
+                };
                 loop {
                     if opts.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                         cancelled = true;
                         break;
                     }
-                    let fresh = read_record(&self.dir, &rec.id);
-                    let cur_status = fresh
-                        .as_ref()
-                        .map_or(JobStatus::Lost, |r| effective_status(&self.dir, r));
+                    let snap = self.waiters.snapshot(&rec.id);
+                    let cur_status = self.check_wait_status(&rec.id, &mut status_tracker, snap);
                     if let Some(m) = &wait_matcher {
-                        if let Some(hit) = self.find_match_from_line(
+                        if let Some(hit) = self.find_match_from_line_with_gen(
                             &rec.id,
                             m,
                             min_line,
                             &mut checked_lines,
                             &mut last_scanned_len,
+                            Some(snap.dir_gen),
                         ) {
                             ready_note =
                                 format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
@@ -1444,11 +2010,12 @@ impl JobRegistry {
                         let (cur_total, cur_len) = {
                             let entry = self.log_index_for(&rec.id);
                             let mut idx = entry.lock().unwrap();
-                            let read = idx.advance_count_only(&log_path);
+                            let stats =
+                                idx.advance_count_only_with_gen(&log_path, Some(snap.dir_gen));
                             let total = idx.total_lines();
                             let len = idx.scanned_len;
                             drop(idx);
-                            self.record_bytes_read(read);
+                            self.record_advance_stats(stats);
                             (total, len)
                         };
                         let has_new = match opts.since_line {
@@ -1474,8 +2041,7 @@ impl JobRegistry {
                         }
                         break;
                     }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    thread::sleep(INPUT_POLL_INTERVAL.min(remaining));
+                    self.wait_for_change(snap, deadline, last_change);
                 }
             }
         }
@@ -1509,6 +2075,7 @@ impl JobRegistry {
         let matcher = wait_for
             .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
             .transpose()?;
+        let initial_snap = self.waiters.snapshot(id.trim());
         let rec = self.record(id)?;
         if !rec.interactive {
             let hint = match caller {
@@ -1541,11 +2108,11 @@ impl JobRegistry {
         let (baseline_line, mut checked_lines, mut last_scanned_len) = {
             let entry = self.log_index_for(&rec.id);
             let mut idx = entry.lock().unwrap();
-            let read = idx.advance_with_offsets(&log_path);
+            let stats = idx.advance_with_offsets(&log_path);
             let completed = idx.completed_lines();
             let scanned = idx.scanned_len;
             drop(idx);
-            self.record_bytes_read(read);
+            self.record_advance_stats(stats);
             (completed, completed, scanned)
         };
         let baseline_scanned_len = last_scanned_len;
@@ -1572,19 +2139,27 @@ impl JobRegistry {
         }
         drop(conn);
 
+        self.waiters.ensure_watcher(&self.dir);
+        let mut status_tracker = WaitStatusTracker {
+            rec: Some(rec.clone()),
+            last_json_gen: initial_snap.json_gen,
+        };
         let deadline = Instant::now() + wait;
         let mut ready_note = String::new();
         let mut prev_len = baseline_scanned_len;
         let mut last_change: Option<Instant> = None;
         loop {
-            let fresh = read_record(&self.dir, &rec.id);
-            let cur_status = fresh
-                .as_ref()
-                .map_or(JobStatus::Lost, |r| effective_status(&self.dir, r));
+            let snap = self.waiters.snapshot(&rec.id);
+            let cur_status = self.check_wait_status(&rec.id, &mut status_tracker, snap);
             if let Some(m) = &matcher {
-                if let Some(hit) =
-                    self.find_match_since(&rec.id, m, &mut checked_lines, &mut last_scanned_len)
-                {
+                if let Some(hit) = self.find_match_from_line_with_gen(
+                    &rec.id,
+                    m,
+                    0,
+                    &mut checked_lines,
+                    &mut last_scanned_len,
+                    Some(snap.dir_gen),
+                ) {
                     ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
                     break;
                 }
@@ -1593,7 +2168,7 @@ impl JobRegistry {
                 break;
             }
             if matcher.is_none() && !eof {
-                let cur_len = self.advance_scanned_len(&rec.id);
+                let cur_len = self.advance_scanned_len_with_gen(&rec.id, Some(snap.dir_gen));
                 if cur_len > prev_len {
                     prev_len = cur_len;
                     last_change = Some(Instant::now());
@@ -1613,7 +2188,7 @@ impl JobRegistry {
                 }
                 break;
             }
-            thread::sleep(INPUT_POLL_INTERVAL);
+            self.wait_for_change(snap, deadline, last_change);
         }
 
         let mut text = self.render(&rec.id, Some(baseline_line), MAX_OUTPUT_LINES, caller)?;
@@ -1681,15 +2256,20 @@ impl JobRegistry {
         ))
     }
 
-    fn advance_scanned_len(&self, id: &str) -> u64 {
+    fn advance_scanned_len_with_gen(&self, id: &str, dir_gen: Option<u64>) -> u64 {
         let log_path = file(&self.dir, id, "log");
         let entry = self.log_index_for(id);
         let mut idx = entry.lock().unwrap();
-        let read = idx.advance_count_only(&log_path);
+        let stats = idx.advance_count_only_with_gen(&log_path, dir_gen);
         let len = idx.scanned_len;
         drop(idx);
-        self.record_bytes_read(read);
+        self.record_advance_stats(stats);
         len
+    }
+
+    #[cfg(test)]
+    fn advance_scanned_len(&self, id: &str) -> u64 {
+        self.advance_scanned_len_with_gen(id, None)
     }
 
     /// Kills one job (or every live job for `all`) and waits for its supervisor to confirm.
@@ -1871,17 +2451,17 @@ impl JobRegistry {
             let status = rec.status;
             (rec, status)
         } else {
-            let (resolved, status) = resolve_status(&self.dir, rec);
+            let (resolved, status) = self.resolve_status_tracked(rec);
             if !status.is_live() {
                 self.cache_finished_record(resolved.clone());
             }
             (resolved, status)
         };
         let log_path = file(&self.dir, id, "log");
-        let (total, start, end, span, index_read) = {
+        let (total, start, end, span, index_stats) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
-            let read = idx.advance_with_offsets(&log_path);
+            let stats = idx.advance_with_offsets(&log_path);
             let total = idx.total_lines();
             let (start, end) = match since_line {
                 Some(n) => {
@@ -1891,9 +2471,9 @@ impl JobRegistry {
                 None => (total.saturating_sub(tail.min(MAX_OUTPUT_LINES)), total),
             };
             let span = idx.byte_span(start, end);
-            (total, start, end, span, read)
+            (total, start, end, span, stats)
         };
-        self.record_bytes_read(index_read);
+        self.record_advance_stats(index_stats);
         let raw = match span {
             Some((start_byte, end_byte)) => {
                 let bytes = read_byte_range(&log_path, start_byte, end_byte).unwrap_or_default();
@@ -1934,7 +2514,7 @@ impl JobRegistry {
             let status = rec.status;
             (rec, status)
         } else {
-            let (resolved, status) = resolve_status(&self.dir, rec);
+            let (resolved, status) = self.resolve_status_tracked(rec);
             if !status.is_live() {
                 self.cache_finished_record(resolved.clone());
             }
@@ -2136,10 +2716,10 @@ impl JobRegistry {
         tail: Option<usize>,
         matcher: &LineMatcher,
     ) -> (usize, MatchCollector) {
-        let (total, start, span, index_read) = {
+        let (total, start, span, index_stats) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
-            let read = idx.advance_with_offsets(log_path);
+            let stats = idx.advance_with_offsets(log_path);
             let total = idx.total_lines();
             let start = match (since_line, tail) {
                 (Some(n), _) => n.min(total),
@@ -2147,9 +2727,9 @@ impl JobRegistry {
                 (None, None) => 0,
             };
             let span = idx.byte_span(start, total);
-            (total, start, span, read)
+            (total, start, span, stats)
         };
-        self.record_bytes_read(index_read);
+        self.record_advance_stats(index_stats);
 
         let mut collector = MatchCollector::new(start, DEFAULT_LOG_READ_MAX_BYTES);
         if let Some((start_byte, end_byte)) = span {
@@ -4359,6 +4939,331 @@ mod tests {
         );
 
         drop(_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_wait_timeout_bounds_by_deadline_settle_and_fallback() {
+        let now = Instant::now();
+
+        // Far deadline without output settles at the 250ms safety fallback cap.
+        assert_eq!(
+            next_wait_timeout(now + Duration::from_secs(30), None, now),
+            WAIT_FALLBACK_INTERVAL
+        );
+
+        // Near deadline caps below the safety fallback.
+        assert_eq!(
+            next_wait_timeout(now + Duration::from_millis(80), None, now),
+            Duration::from_millis(80)
+        );
+
+        // Recent output caps by remaining INPUT_SETTLE_QUIET (150ms).
+        assert_eq!(
+            next_wait_timeout(
+                now + Duration::from_secs(10),
+                Some(now - Duration::from_millis(50)),
+                now,
+            ),
+            Duration::from_millis(100)
+        );
+
+        // Expired settle window or deadline yields zero.
+        assert_eq!(
+            next_wait_timeout(
+                now + Duration::from_secs(10),
+                Some(now - Duration::from_millis(200)),
+                now,
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(next_wait_timeout(now, None, now), Duration::ZERO);
+    }
+
+    #[test]
+    fn idle_wait_uses_event_driven_wakeup_with_bounded_fs_ops() {
+        let dir = temp_job_dir("idlewait");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        // Seed a live Running job with an exclusively held lock file.
+        seed_job(&dir, "j1", b"boot ok\n");
+        let mut rec = read_record(&dir, "j1").unwrap();
+        rec.status = JobStatus::Running;
+        rec.exit_code = None;
+        rec.ended_ms = None;
+        write_record(&dir, &rec).unwrap();
+        let _lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j1", "lock"))
+            .unwrap();
+
+        // 1. Single waiter idle for 1s: fails immediately if 25ms polling returns (~40 json reads,
+        // ~40 lock opens, ~40 metadata checks = ~120 ops).
+        reg.take_json_reads();
+        reg.take_lock_opens();
+        reg.take_metadata_checks();
+        let res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(1),
+                    wait_for: Some("NEVER_APPEARS"),
+                    wait_ms: Some(1_000),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(!res.cancelled);
+        let json_1 = reg.take_json_reads();
+        let lock_1 = reg.take_lock_opens();
+        let meta_1 = reg.take_metadata_checks();
+        let total_1 = json_1 + lock_1 + meta_1;
+        assert!(
+            json_1 <= 2,
+            "expected <= 2 JSON reads during 1s idle wait, got {json_1}"
+        );
+        assert!(
+            lock_1 <= 6,
+            "expected <= 6 lock opens during 1s idle wait, got {lock_1}"
+        );
+        assert!(
+            meta_1 <= 10,
+            "expected <= 10 metadata checks during 1s idle wait, got {meta_1}"
+        );
+        assert!(
+            total_1 < 18,
+            "expected < 18 total fs ops during 1s idle wait (baseline ~120), got {total_1} \
+             (json={json_1}, lock={lock_1}, meta={meta_1})"
+        );
+        assert!(
+            reg.waiters.watcher_active.load(Ordering::Acquire),
+            "shared directory watcher should be active after blocking wait"
+        );
+
+        // 2. Four concurrent waiters on the same idle Running job for 1s share one watcher
+        // and coalesce fallback probes rather than scaling disk probes 4x linearly.
+        reg.take_json_reads();
+        reg.take_lock_opens();
+        reg.take_metadata_checks();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let reg_bg = Arc::clone(&reg);
+                thread::spawn(move || {
+                    reg_bg
+                        .output_with_options(
+                            "j1",
+                            JobOutputOptions {
+                                since_line: Some(1),
+                                wait_for: Some("NEVER_APPEARS"),
+                                wait_ms: Some(1_000),
+                                ..JobOutputOptions::default()
+                            },
+                            CallerInterface::Mcp,
+                        )
+                        .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(!h.join().unwrap().cancelled);
+        }
+        let json_4 = reg.take_json_reads();
+        let lock_4 = reg.take_lock_opens();
+        let meta_4 = reg.take_metadata_checks();
+        let total_4 = json_4 + lock_4 + meta_4;
+        assert!(
+            json_4 <= 8,
+            "expected <= 8 JSON reads across 4 concurrent 1s idle waiters, got {json_4}"
+        );
+        assert!(
+            lock_4 <= 12,
+            "expected <= 12 lock opens across 4 concurrent 1s idle waiters, got {lock_4}"
+        );
+        assert!(
+            meta_4 <= 18,
+            "expected <= 18 metadata checks across 4 concurrent 1s idle waiters, got {meta_4}"
+        );
+        assert!(
+            total_4 < 38,
+            "expected < 38 total fs ops across 4 concurrent 1s idle waiters (baseline ~480), \
+             got {total_4} (json={json_4}, lock={lock_4}, meta={meta_4})"
+        );
+
+        drop(_lock);
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_driven_wait_wakes_promptly_on_output_and_exit() {
+        let dir = temp_job_dir("eventwake");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        seed_job(&dir, "j1", b"boot\n");
+        let mut rec = read_record(&dir, "j1").unwrap();
+        rec.status = JobStatus::Running;
+        rec.exit_code = None;
+        rec.ended_ms = None;
+        write_record(&dir, &rec).unwrap();
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j1", "lock"))
+            .unwrap();
+
+        // 1. Output arrival wakes `wait_for` promptly via directory notification.
+        let dir_w = dir.clone();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(file(&dir_w, "j1", "log"))
+                .unwrap();
+            writeln!(f, "READY port=9000").unwrap();
+            f.flush().unwrap();
+        });
+        let t0 = Instant::now();
+        let res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(1),
+                    wait_for: Some("READY port=9000"),
+                    wait_ms: Some(10_000),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        writer.join().unwrap();
+        assert!(
+            res.text.contains("[AXI: ready — matched: READY port=9000]"),
+            "{}",
+            res.text
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "output wakeup too slow: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Terminal record write + lock release wakes waiter promptly without waiting for deadline.
+        let dir_e = dir.clone();
+        let mut exit_rec = rec.clone();
+        let exiter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            exit_rec.status = JobStatus::Exited;
+            exit_rec.exit_code = Some(0);
+            exit_rec.ended_ms = Some(now_ms());
+            write_record(&dir_e, &exit_rec).unwrap();
+            drop(lock);
+        });
+        let t1 = Instant::now();
+        let exit_res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(2),
+                    wait_ms: Some(10_000),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        exiter.join().unwrap();
+        assert!(exit_res.text.contains("exited 0"), "{}", exit_res.text);
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "exit wakeup too slow: {:?}",
+            t1.elapsed()
+        );
+
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with cargo test -p axish-daemon --release -- --ignored --nocapture"]
+    fn bench_idle_wait_fs_ops_1s_and_5s_single_and_concurrent() {
+        let dir = temp_job_dir("benchidle");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        seed_job(&dir, "j1", b"started\n");
+        let mut rec = read_record(&dir, "j1").unwrap();
+        rec.status = JobStatus::Running;
+        rec.exit_code = None;
+        rec.ended_ms = None;
+        write_record(&dir, &rec).unwrap();
+        let _lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j1", "lock"))
+            .unwrap();
+
+        for (secs, waiters) in [(1u64, 1usize), (5, 1), (1, 4), (5, 4)] {
+            reg.take_json_reads();
+            reg.take_lock_opens();
+            reg.take_metadata_checks();
+            let t0 = Instant::now();
+            let handles: Vec<_> = (0..waiters)
+                .map(|_| {
+                    let reg_bg = Arc::clone(&reg);
+                    thread::spawn(move || {
+                        reg_bg
+                            .output_with_options(
+                                "j1",
+                                JobOutputOptions {
+                                    since_line: Some(1),
+                                    wait_for: Some("NEVER_APPEARS"),
+                                    wait_ms: Some(secs * 1_000),
+                                    ..JobOutputOptions::default()
+                                },
+                                CallerInterface::Mcp,
+                            )
+                            .unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                assert!(!h.join().unwrap().cancelled);
+            }
+            let elapsed = t0.elapsed();
+            let json_reads = reg.take_json_reads();
+            let lock_opens = reg.take_lock_opens();
+            let meta_checks = reg.take_metadata_checks();
+            let total_ops = json_reads + lock_opens + meta_checks;
+
+            let baseline_parses = 40.0 * (secs as f64) * (waiters as f64);
+            let baseline_ops = 120.0 * (secs as f64) * (waiters as f64);
+            let parse_reduction = (1.0 - (json_reads as f64) / baseline_parses) * 100.0;
+            let ops_reduction = (1.0 - (total_ops as f64) / baseline_ops) * 100.0;
+
+            eprintln!(
+                "idle wait {secs}s x {waiters} waiter(s) ({elapsed:?}): \
+                 json_reads={json_reads} (-{parse_reduction:.1}%), \
+                 lock_opens={lock_opens}, meta_checks={meta_checks}, \
+                 total_ops={total_ops} (-{ops_reduction:.1}%)"
+            );
+            assert!(
+                parse_reduction + 1e-9 >= 95.0,
+                "expected >= 95% JSON parse reduction, got {parse_reduction:.1}%"
+            );
+            assert!(
+                ops_reduction + 1e-9 >= 85.0,
+                "expected >= 85% total fs ops reduction, got {ops_reduction:.1}%"
+            );
+        }
+
+        drop(_lock);
+        drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }
 }

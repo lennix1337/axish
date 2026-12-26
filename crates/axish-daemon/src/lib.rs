@@ -614,6 +614,8 @@ impl DaemonCore {
                     .entry(request_key)
                     .or_insert_with(|| (Arc::new(AtomicBool::new(false)), Instant::now()));
                 flag.store(true, Ordering::SeqCst);
+                drop(inflight);
+                self.jobs.notify_waiters();
                 DaemonResponse::ok_msg("cancel", "cancelled".to_string())
             }
             DaemonRequest::JobStart {
@@ -2052,6 +2054,7 @@ mod tests {
                 tty,
                 cols,
                 rows,
+                env_overrides: Default::default(),
             });
             assert_ne!(resp.exit_code, 0, "{resp:?}");
             assert!(
@@ -2084,6 +2087,7 @@ mod tests {
             tty: true,
             cols: Some(100),
             rows: Some(30),
+            env_overrides: Default::default(),
         });
         assert!(resp.cancelled, "expected cancel, got {resp:?}");
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
@@ -2169,6 +2173,9 @@ mod tests {
                 yield_ms: None,
                 on_timeout: None,
                 interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
             },
             CallerInterface::Mcp,
         );
@@ -2190,6 +2197,9 @@ mod tests {
                 yield_ms: None,
                 on_timeout: None,
                 interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
             },
             CallerInterface::Mcp,
         );
