@@ -332,7 +332,7 @@ fn tool_definitions() -> Value {
                     "eof": { "type": "boolean", "description": "For input: close the job's stdin pipe (send EOF) after writing any input." },
                     "cols": { "type": "integer", "description": "For resize: new terminal width in columns (1..=32767)." },
                     "rows": { "type": "integer", "description": "For resize: new terminal height in rows (1..=32767)." },
-                    "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning." },
+                    "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning. For output, only lines that arrive after the call match; pass since_line=0 to also match existing lines." },
                     "wait_ms": { "type": "integer", "description": "For output or input: max milliseconds to wait for new output, wait_for, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." }
                 },
                 "required": ["action"]
