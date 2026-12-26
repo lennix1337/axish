@@ -1669,6 +1669,8 @@ mod tests {
         let payload = "stdout-line\n".repeat(5_000);
         let mut raw_out = SpillBuffer::from_vec(payload.as_bytes().to_vec());
         let mut raw_err = SpillBuffer::new();
+        // The stats file is the user's own, so only the difference is this call's.
+        let truncations_before = core.stats.lock().unwrap().truncations;
 
         let resp = core.finalize_response(
             0,
@@ -1691,7 +1693,10 @@ mod tests {
             "stdout len={}",
             resp.stdout.len()
         );
-        assert_eq!(core.stats.lock().unwrap().truncations, 1);
+        assert_eq!(
+            core.stats.lock().unwrap().truncations,
+            truncations_before + 1
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
