@@ -118,15 +118,6 @@ fn collapse_cr_and_strip(line: &[u8]) -> String {
     chosen
 }
 
-fn write_spill_log(log_dir: &Path, cleaned: &str) -> io::Result<(String, PathBuf)> {
-    fs::create_dir_all(log_dir)?;
-    let run_id = next_run_id();
-    let log_path = log_dir.join(format!("{run_id}.log"));
-    fs::write(&log_path, cleaned.as_bytes())?;
-    maybe_gc_spill_logs(log_dir);
-    Ok((run_id, log_path))
-}
-
 /// Runs spill log GC at most once every 60 seconds when spills occur.
 pub fn maybe_gc_spill_logs(log_dir: &Path) {
     let now_secs = SystemTime::now()
@@ -201,76 +192,6 @@ pub fn cleanup_spill_logs(
     Ok(removed)
 }
 
-/// Aplica truncamento determinístico e grava spill log quando exceder o orçamento.
-pub fn format_axi_output(
-    raw: &[u8],
-    policy: &AxiPolicy,
-    caller: CallerInterface,
-) -> io::Result<AxiFormatted> {
-    let cleaned = clean_output(raw);
-    let raw_bytes = cleaned.len();
-    let lines: Vec<&str> = cleaned.lines().collect();
-
-    let needs_truncation = lines.len() > policy.max_lines || raw_bytes > policy.max_bytes;
-    if !needs_truncation {
-        return Ok(AxiFormatted {
-            emitted_bytes: cleaned.len(),
-            text: cleaned,
-            truncated: false,
-            run_id: None,
-            raw_bytes,
-        });
-    }
-
-    let (run_id, _) = write_spill_log(&policy.log_dir, &cleaned)?;
-
-    let mut out = String::new();
-    if lines.len() > policy.head_lines + policy.tail_lines {
-        let head = &lines[..policy.head_lines];
-        let tail = &lines[lines.len() - policy.tail_lines..];
-        let omitted = lines.len() - head.len() - tail.len();
-        let start_line = policy.head_lines + 1;
-        let end_line = lines.len() - policy.tail_lines;
-        let range_hint = format_log_range_hint(&run_id, start_line, end_line, caller);
-
-        out.push_str(&head.join("\n"));
-        out.push_str(&format!(
-            "\n\n[AXI: truncated {omitted} lines ({raw_bytes} bytes total) -> full output: {range_hint}]\n"
-        ));
-        out.push_str(&salient_excerpt(
-            &lines[policy.head_lines..lines.len() - policy.tail_lines],
-            start_line,
-            &run_id,
-            caller,
-        ));
-        out.push('\n');
-        out.push_str(&tail.join("\n"));
-        if cleaned.ends_with('\n') {
-            out.push('\n');
-        }
-    } else {
-        let mut byte_end = policy.max_bytes.min(cleaned.len());
-        while byte_end > 0 && !cleaned.is_char_boundary(byte_end) {
-            byte_end -= 1;
-        }
-        let end_line = lines.len().max(1);
-        let range_hint = format_log_range_hint(&run_id, 1, end_line, caller);
-        out.push_str(&cleaned[..byte_end]);
-        out.push_str(&format!(
-            "\n[AXI: truncated long output ({raw_bytes} bytes total) -> inspect: {range_hint}]\n"
-        ));
-    }
-
-    let emitted_bytes = out.len();
-    Ok(AxiFormatted {
-        text: out,
-        truncated: true,
-        run_id: Some(run_id),
-        raw_bytes,
-        emitted_bytes,
-    })
-}
-
 fn format_log_range_hint(
     run_id: &str,
     start_line: usize,
@@ -311,139 +232,6 @@ fn is_salient_line(line: &str) -> bool {
     const BENIGN: &[&str] = &["0 failed", "0 errors", "0 error", "no errors", "0 failures"];
     let lower = line.to_ascii_lowercase();
     MARKERS.iter().any(|m| lower.contains(m)) && !BENIGN.iter().any(|b| lower.contains(b))
-}
-
-/// Lists error-like lines from the omitted middle (numbered as in the spill log) so a failure
-/// buried in a long build or test log stays visible without a `read_log` round trip.
-fn salient_excerpt(
-    omitted: &[&str],
-    first_line_no: usize,
-    run_id: &str,
-    caller: CallerInterface,
-) -> String {
-    let hits: Vec<(usize, &str)> = omitted
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| is_salient_line(l))
-        .map(|(i, l)| (first_line_no + i, *l))
-        .collect();
-    if hits.is_empty() {
-        return String::new();
-    }
-    let mut out = format!(
-        "[AXI: {} error-like lines in the truncated part:]\n",
-        hits.len()
-    );
-    for (no, line) in hits.iter().take(MAX_SALIENT_LINES) {
-        let clipped: String = line.chars().take(MAX_SALIENT_CHARS).collect();
-        out.push_str(&format!("{no}: {clipped}\n"));
-    }
-    if hits.len() > MAX_SALIENT_LINES {
-        let pattern_hint = format_log_pattern_hint(run_id, caller);
-        out.push_str(&format!(
-            "[AXI: +{} more -> {pattern_hint}]\n",
-            hits.len() - MAX_SALIENT_LINES
-        ));
-    }
-    out
-}
-
-/// Compacta saídas grandes de `rg` agrupando por arquivo (contagem + amostra inicial)
-/// enquanto preserva a saída completa no spill log.
-pub fn format_rg_axi_output(
-    raw: &[u8],
-    policy: &AxiPolicy,
-    caller: CallerInterface,
-) -> io::Result<AxiFormatted> {
-    let cleaned = clean_output(raw);
-    let raw_bytes = cleaned.len();
-    let lines: Vec<&str> = cleaned.lines().filter(|l| !l.is_empty()).collect();
-
-    let needs_truncation = lines.len() > policy.max_lines || raw_bytes > policy.max_bytes;
-    if !needs_truncation {
-        return Ok(AxiFormatted {
-            emitted_bytes: cleaned.len(),
-            text: cleaned,
-            truncated: false,
-            run_id: None,
-            raw_bytes,
-        });
-    }
-
-    let (run_id, _) = write_spill_log(&policy.log_dir, &cleaned)?;
-
-    // Parse lines grouped by file path (skipping Windows drive letter colon like `C:\`)
-    let mut grouped: BTreeMap<&str, (usize, Vec<&str>)> = BTreeMap::new();
-    for line in &lines {
-        if *line == "--" {
-            continue;
-        }
-        let search_from = if line.len() > 2 && line.as_bytes()[1] == b':' {
-            2
-        } else {
-            0
-        };
-        let (file, rest) = if let Some(rel_idx) = line[search_from..].find(':') {
-            let split_at = search_from + rel_idx;
-            (&line[..split_at], Some(&line[split_at + 1..]))
-        } else {
-            (*line, None)
-        };
-        let entry = grouped.entry(file).or_insert_with(|| (0, Vec::new()));
-        entry.0 += 1;
-        if entry.1.len() < 2 {
-            if let Some(sample) = rest {
-                entry.1.push(sample);
-            }
-        }
-    }
-
-    let total_lines = lines.len();
-    let total_files = grouped.len();
-    let range_hint = format_log_range_hint(&run_id, 1, total_lines, caller);
-    let mut out = format!(
-        "[AXI: rg matched {total_lines} lines across {total_files} files ({raw_bytes} bytes) -> full output: {range_hint}]\n"
-    );
-
-    let mut emitted_lines = 1usize;
-    let mut shown_files = 0usize;
-    for (file, (count, samples)) in &grouped {
-        let header_line = format!("{file} ({count} matches):\n");
-        let extra_lines = 1 + samples.len();
-        if emitted_lines + extra_lines + 2 > policy.max_lines
-            || out.len() + header_line.len() + 256 > policy.max_bytes
-        {
-            break;
-        }
-        out.push_str(&header_line);
-        emitted_lines += 1;
-        for sample in samples {
-            let truncated_sample: String = sample.chars().take(160).collect();
-            let sample_line = format!("  {truncated_sample}\n");
-            if out.len() + sample_line.len() + 128 > policy.max_bytes {
-                break;
-            }
-            out.push_str(&sample_line);
-            emitted_lines += 1;
-        }
-        shown_files += 1;
-    }
-
-    if shown_files < total_files {
-        let omitted_files = total_files - shown_files;
-        out.push_str(&format!(
-            "[AXI: {omitted_files} more files omitted -> inspect: {range_hint}]\n"
-        ));
-    }
-
-    let emitted_bytes = out.len();
-    Ok(AxiFormatted {
-        text: out,
-        truncated: true,
-        run_id: Some(run_id),
-        raw_bytes,
-        emitted_bytes,
-    })
 }
 
 fn open_spill_log(log_dir: &Path) -> io::Result<(String, BufWriter<File>)> {
@@ -523,8 +311,6 @@ fn format_salient_hits(
 /// `collapse_cr_and_strip`, spilling directly to `<run_id>.log` once `policy` is exceeded,
 /// and keeping only `head_lines`, a `tail_lines` ring buffer, up to `MAX_SALIENT_LINES`
 /// salient hits, and exact byte/line counters in RAM.
-///
-/// Produces output and spill-log contents byte-for-byte identical to [`format_axi_output`].
 pub fn format_axi_output_reader<R: BufRead>(
     reader: &mut R,
     policy: &AxiPolicy,
@@ -701,8 +487,8 @@ fn push_rg_line(grouped: &mut BTreeMap<String, (usize, Vec<String>)>, line: &str
     }
 }
 
-/// Streaming equivalent of [`format_rg_axi_output`], reading line by line from `reader` and
-/// writing directly to `<run_id>.log` once `policy` is exceeded.
+/// Streams `rg` output line by line from `reader`, writing directly to `<run_id>.log` once
+/// `policy` is exceeded and compacting large results by file (match counts and initial samples).
 pub fn format_rg_axi_output_reader<R: BufRead>(
     reader: &mut R,
     policy: &AxiPolicy,
@@ -935,7 +721,8 @@ mod tests {
         };
 
         let raw: String = (1..=20).map(|i| format!("line {i}\n")).collect();
-        let res = format_axi_output(raw.as_bytes(), &policy, CallerInterface::Cli).unwrap();
+        let mut cursor = io::Cursor::new(raw.as_bytes());
+        let res = format_axi_output_reader(&mut cursor, &policy, CallerInterface::Cli).unwrap();
         assert!(res.truncated);
         let run_id = res.run_id.expect("run_id present");
         assert!(res.text.contains("truncated 14 lines"));
@@ -971,7 +758,8 @@ mod tests {
                 _ => raw.push_str(&format!("compiling crate {i}\n")),
             }
         }
-        let res = format_axi_output(raw.as_bytes(), &policy, CallerInterface::Cli).unwrap();
+        let mut cursor = io::Cursor::new(raw.as_bytes());
+        let res = format_axi_output_reader(&mut cursor, &policy, CallerInterface::Cli).unwrap();
         assert!(
             res.text.contains(
                 "[AXI: 2 error-like lines in the truncated part:]\n12: error[E0308]: mismatched types\n25: thread 'main' panicked"
@@ -1060,7 +848,8 @@ mod tests {
                 ));
             }
         }
-        let res = format_rg_axi_output(raw.as_bytes(), &policy, CallerInterface::Cli).unwrap();
+        let mut cursor = io::Cursor::new(raw.as_bytes());
+        let res = format_rg_axi_output_reader(&mut cursor, &policy, CallerInterface::Cli).unwrap();
         assert!(res.truncated);
         let run_id = res.run_id.expect("spill log created");
         assert!(res.text.contains("24 lines across 3 files"));
@@ -1121,7 +910,9 @@ mod tests {
         }
         raw.push_str("tail 1\ntail 2\n");
 
-        let cli_res = format_axi_output(raw.as_bytes(), &policy, CallerInterface::Cli).unwrap();
+        let mut cli_cursor = io::Cursor::new(raw.as_bytes());
+        let cli_res =
+            format_axi_output_reader(&mut cli_cursor, &policy, CallerInterface::Cli).unwrap();
         let cli_id = cli_res.run_id.as_deref().unwrap();
         assert!(
             cli_res
@@ -1139,7 +930,9 @@ mod tests {
         );
         assert!(!cli_res.text.contains("read_log"), "{}", cli_res.text);
 
-        let mcp_res = format_axi_output(raw.as_bytes(), &policy, CallerInterface::Mcp).unwrap();
+        let mut mcp_cursor = io::Cursor::new(raw.as_bytes());
+        let mcp_res =
+            format_axi_output_reader(&mut mcp_cursor, &policy, CallerInterface::Mcp).unwrap();
         let mcp_id = mcp_res.run_id.as_deref().unwrap();
         assert!(
             mcp_res.text.contains(&format!(
@@ -1166,8 +959,10 @@ mod tests {
             log_dir: dir.clone(),
         };
         let long_line = format!("{}\n{}\n", "a".repeat(80), "b".repeat(80));
+        let mut cli_byte_cursor = io::Cursor::new(long_line.as_bytes());
         let cli_byte =
-            format_axi_output(long_line.as_bytes(), &byte_policy, CallerInterface::Cli).unwrap();
+            format_axi_output_reader(&mut cli_byte_cursor, &byte_policy, CallerInterface::Cli)
+                .unwrap();
         let cli_byte_id = cli_byte.run_id.as_deref().unwrap();
         assert!(
             cli_byte
@@ -1178,8 +973,10 @@ mod tests {
         );
         assert!(!cli_byte.text.contains("read_log"), "{}", cli_byte.text);
 
+        let mut mcp_byte_cursor = io::Cursor::new(long_line.as_bytes());
         let mcp_byte =
-            format_axi_output(long_line.as_bytes(), &byte_policy, CallerInterface::Mcp).unwrap();
+            format_axi_output_reader(&mut mcp_byte_cursor, &byte_policy, CallerInterface::Mcp)
+                .unwrap();
         let mcp_byte_id = mcp_byte.run_id.as_deref().unwrap();
         assert!(
             mcp_byte.text.contains(&format!(
@@ -1211,7 +1008,9 @@ mod tests {
                 raw.push_str(&format!("src/file_{f}.rs:{line}:match_{line}\n"));
             }
         }
-        let mcp_res = format_rg_axi_output(raw.as_bytes(), &policy, CallerInterface::Mcp).unwrap();
+        let mut cursor = io::Cursor::new(raw.as_bytes());
+        let mcp_res =
+            format_rg_axi_output_reader(&mut cursor, &policy, CallerInterface::Mcp).unwrap();
         let run_id = mcp_res.run_id.as_deref().unwrap();
         let expected_hint = format!("read_log(run_id=\"{run_id}\", start_line=1, end_line=18)");
         assert!(
@@ -1243,56 +1042,9 @@ mod tests {
         assert_eq!(clean_output(raw.as_bytes()), ">>> print('hi')\nhi\n>>> ");
     }
 
-    fn normalize_run_id(text: &str, run_id: Option<&str>) -> String {
-        match run_id {
-            Some(id) => text.replace(id, "<RUN_ID>"),
-            None => text.to_string(),
-        }
-    }
-
-    fn assert_axi_reader_matches_slice(
-        raw: &[u8],
-        policy: &AxiPolicy,
-        caller: CallerInterface,
-        label: &str,
-    ) {
-        let expected = format_axi_output(raw, policy, caller).unwrap();
-        let mut cursor = io::Cursor::new(raw);
-        let actual = format_axi_output_reader(&mut cursor, policy, caller).unwrap();
-
-        assert_eq!(
-            actual.truncated, expected.truncated,
-            "truncated mismatch ({label})"
-        );
-        assert_eq!(
-            actual.raw_bytes, expected.raw_bytes,
-            "raw_bytes mismatch ({label})"
-        );
-        assert_eq!(
-            actual.run_id.is_some(),
-            expected.run_id.is_some(),
-            "run_id presence mismatch ({label})"
-        );
-        assert_eq!(
-            normalize_run_id(&actual.text, actual.run_id.as_deref()),
-            normalize_run_id(&expected.text, expected.run_id.as_deref()),
-            "formatted text mismatch ({label})"
-        );
-        assert_eq!(
-            actual.emitted_bytes,
-            actual.text.len(),
-            "emitted_bytes invariant ({label})"
-        );
-        if let (Some(exp_id), Some(act_id)) = (&expected.run_id, &actual.run_id) {
-            let exp_log = fs::read(policy.log_dir.join(format!("{exp_id}.log"))).unwrap();
-            let act_log = fs::read(policy.log_dir.join(format!("{act_id}.log"))).unwrap();
-            assert_eq!(act_log, exp_log, "spill log content mismatch ({label})");
-        }
-    }
-
     #[test]
-    fn format_axi_output_reader_matches_slice_across_all_edge_cases() {
-        let dir = std::env::temp_dir().join(format!("axish-eq-{}", std::process::id()));
+    fn format_axi_output_reader_handles_all_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("axish-stream-edge-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let line_policy = AxiPolicy {
             max_lines: 10,
@@ -1317,20 +1069,53 @@ mod tests {
         };
 
         // Empty and small inputs (no spill log created)
-        assert_axi_reader_matches_slice(b"", &line_policy, CallerInterface::Cli, "empty");
-        assert_axi_reader_matches_slice(b"\n", &line_policy, CallerInterface::Cli, "single-lf");
-        assert_axi_reader_matches_slice(
-            b"hello\nworld",
+        let empty = format_axi_output_reader(
+            &mut io::Cursor::new(b""),
             &line_policy,
             CallerInterface::Cli,
-            "small-no-trailing-lf",
-        );
-        assert_axi_reader_matches_slice(
-            b"\x1b[32m10%\r100%\x1b[0m\r\nConfigura\xe7\xe3o \x80\r\n",
+        )
+        .unwrap();
+        assert!(!empty.truncated);
+        assert!(empty.run_id.is_none());
+        assert_eq!(empty.text, "");
+        assert_eq!(empty.raw_bytes, 0);
+        assert_eq!(empty.emitted_bytes, 0);
+
+        let single_lf = format_axi_output_reader(
+            &mut io::Cursor::new(b"\n"),
+            &line_policy,
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        assert!(!single_lf.truncated);
+        assert!(single_lf.run_id.is_none());
+        assert_eq!(single_lf.text, "\n");
+        assert_eq!(single_lf.raw_bytes, 1);
+        assert_eq!(single_lf.emitted_bytes, 1);
+
+        let no_lf = format_axi_output_reader(
+            &mut io::Cursor::new(b"hello\nworld"),
+            &line_policy,
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        assert!(!no_lf.truncated);
+        assert!(no_lf.run_id.is_none());
+        assert_eq!(no_lf.text, "hello\nworld");
+        assert_eq!(no_lf.raw_bytes, 11);
+        assert_eq!(no_lf.emitted_bytes, 11);
+
+        let cleaned_small = format_axi_output_reader(
+            &mut io::Cursor::new(b"\x1b[32m10%\r100%\x1b[0m\r\nConfigura\xe7\xe3o \x80\r\n"),
             &line_policy,
             CallerInterface::Mcp,
-            "small-ansi-cr-cp1252",
-        );
+        )
+        .unwrap();
+        assert!(!cleaned_small.truncated);
+        assert!(cleaned_small.run_id.is_none());
+        assert_eq!(cleaned_small.text, "100%\nConfiguração €\n");
+        assert_eq!(cleaned_small.raw_bytes, cleaned_small.text.len());
+        assert_eq!(cleaned_small.emitted_bytes, cleaned_small.text.len());
 
         // Large CRLF + CR-overwrite + CP1252 + ANSI + >20 salient errors (CLI and MCP)
         let mut large = Vec::new();
@@ -1350,41 +1135,137 @@ mod tests {
                 }
             }
         }
-        assert_axi_reader_matches_slice(&large, &line_policy, CallerInterface::Cli, "large-cli");
-        assert_axi_reader_matches_slice(&large, &line_policy, CallerInterface::Mcp, "large-mcp");
-        assert_axi_reader_matches_slice(
-            &large,
+        for caller in [CallerInterface::Cli, CallerInterface::Mcp] {
+            let res = format_axi_output_reader(&mut io::Cursor::new(&large), &line_policy, caller)
+                .unwrap();
+            assert!(res.truncated);
+            assert_eq!(res.emitted_bytes, res.text.len());
+            let run_id = res.run_id.as_deref().expect("spill log created");
+            let spill_log = fs::read_to_string(dir.join(format!("{run_id}.log"))).unwrap();
+            assert_eq!(res.raw_bytes, spill_log.len());
+            assert!(spill_log.ends_with('\n'));
+            assert!(!spill_log.contains('\r'));
+            assert!(!spill_log.contains('\x1b'));
+            assert!(spill_log.contains("error[E0005]: café € failed\n"));
+
+            assert!(res.text.starts_with(
+                "progress 100% line 1\nprogress 100% line 2\nprogress 100% line 3\n\n"
+            ));
+            assert!(res.text.ends_with(
+                "\nprogress 100% line 58\nprogress 100% line 59\nprogress 100% line 60\n"
+            ));
+            assert!(res.text.contains("truncated 54 lines"));
+            assert!(res
+                .text
+                .contains("[AXI: 26 error-like lines in the truncated part:]\n5: error[E0005]: café € failed\n"));
+            assert!(res.text.contains("24: error[E0024]: café € failed\n"));
+            assert!(!res.text.contains("25: error[E0025]"));
+            assert!(!res.text.contains("0 failed"));
+
+            match caller {
+                CallerInterface::Cli => {
+                    assert!(res
+                        .text
+                        .contains(&format!("axish log {run_id} --lines 4..57")));
+                    assert!(res.text.contains(&format!(
+                        "[AXI: +6 more -> axish log {run_id} --pattern <regex>]"
+                    )));
+                }
+                CallerInterface::Mcp => {
+                    assert!(res.text.contains(&format!(
+                        "read_log(run_id=\"{run_id}\", start_line=4, end_line=57)"
+                    )));
+                    assert!(res.text.contains(&format!(
+                        "[AXI: +6 more -> read_log(run_id=\"{run_id}\", pattern=\"<regex>\")]"
+                    )));
+                }
+            }
+        }
+
+        // tail_lines == 0 salient extraction
+        let zero_tail = format_axi_output_reader(
+            &mut io::Cursor::new(&large),
             &zero_tail_policy,
             CallerInterface::Cli,
-            "large-zero-tail",
-        );
+        )
+        .unwrap();
+        assert!(zero_tail.truncated);
+        assert_eq!(zero_tail.emitted_bytes, zero_tail.text.len());
+        let zt_id = zero_tail.run_id.as_deref().expect("spill log created");
+        assert!(zero_tail
+            .text
+            .starts_with("progress 100% line 1\nprogress 100% line 2\n\n"));
+        assert!(zero_tail.text.contains("truncated 58 lines"));
+        assert!(zero_tail
+            .text
+            .contains(&format!("axish log {zt_id} --lines 3..60")));
+        assert!(zero_tail.text.contains(
+            "[AXI: 26 error-like lines in the truncated part:]\n5: error[E0005]: café € failed\n"
+        ));
+        assert!(zero_tail.text.contains(&format!(
+            "[AXI: +6 more -> axish log {zt_id} --pattern <regex>]\n\n\n"
+        )));
+        assert!(!zero_tail.text.contains("progress 100% line 60"));
 
-        // Large without trailing newline
+        // Large without trailing newline preserves no trailing newline in output and spill log
         let mut no_trail = large.clone();
         no_trail.extend_from_slice(b"final-no-newline");
-        assert_axi_reader_matches_slice(
-            &no_trail,
+        let res_no_trail = format_axi_output_reader(
+            &mut io::Cursor::new(&no_trail),
             &line_policy,
             CallerInterface::Cli,
-            "large-no-trailing-newline",
-        );
+        )
+        .unwrap();
+        assert!(res_no_trail.truncated);
+        assert_eq!(res_no_trail.emitted_bytes, res_no_trail.text.len());
+        assert!(res_no_trail.text.ends_with("final-no-newline"));
+        assert!(!res_no_trail.text.ends_with('\n'));
+        let nt_id = res_no_trail.run_id.as_deref().expect("spill log created");
+        let nt_log = fs::read_to_string(dir.join(format!("{nt_id}.log"))).unwrap();
+        assert!(nt_log.ends_with("final-no-newline"));
+        assert!(!nt_log.ends_with('\n'));
 
-        // Byte-based truncation with multi-byte UTF-8 boundary spanning max_bytes
+        // Byte-based truncation with multi-byte UTF-8 boundary spanning max_bytes (35 'a' + 3-byte '€')
         let utf8_boundary = format!("{}€€€\nsecond line\n", "a".repeat(35));
-        assert_axi_reader_matches_slice(
-            utf8_boundary.as_bytes(),
-            &byte_policy,
-            CallerInterface::Cli,
-            "byte-trunc-utf8-boundary",
-        );
-        assert_axi_reader_matches_slice(
-            utf8_boundary.as_bytes(),
-            &byte_policy,
-            CallerInterface::Mcp,
-            "byte-trunc-utf8-boundary-mcp",
-        );
+        for caller in [CallerInterface::Cli, CallerInterface::Mcp] {
+            let res = format_axi_output_reader(
+                &mut io::Cursor::new(utf8_boundary.as_bytes()),
+                &byte_policy,
+                caller,
+            )
+            .unwrap();
+            assert!(res.truncated);
+            assert_eq!(res.raw_bytes, utf8_boundary.len());
+            assert_eq!(res.emitted_bytes, res.text.len());
+            let run_id = res.run_id.as_deref().expect("spill log created");
+            let spill_log = fs::read_to_string(dir.join(format!("{run_id}.log"))).unwrap();
+            assert_eq!(spill_log, utf8_boundary);
 
-        // Rg compaction equivalence (small and large, with empty lines, `--`, Windows drive paths)
+            let expected_prefix = format!("{}\n[AXI: truncated long output", "a".repeat(35));
+            assert!(res.text.starts_with(&expected_prefix), "{}", res.text);
+            assert!(!res.text.contains('€'));
+            match caller {
+                CallerInterface::Cli => assert!(res
+                    .text
+                    .contains(&format!("axish log {run_id} --lines 1..2"))),
+                CallerInterface::Mcp => assert!(res.text.contains(&format!(
+                    "read_log(run_id=\"{run_id}\", start_line=1, end_line=2)"
+                ))),
+            }
+        }
+
+        // Rg compaction (small untruncated + large with empty lines, `--`, Windows drive paths)
+        let small_rg = "C:\\repo\\src\\lib.rs:1:fn main() {}\r\n";
+        let small_rg_res = format_rg_axi_output_reader(
+            &mut io::Cursor::new(small_rg.as_bytes()),
+            &line_policy,
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        assert!(!small_rg_res.truncated);
+        assert!(small_rg_res.run_id.is_none());
+        assert_eq!(small_rg_res.text, "C:\\repo\\src\\lib.rs:1:fn main() {}\n");
+
         let mut rg_raw = String::new();
         for f in 1..=8 {
             for line in 1..=4 {
@@ -1395,18 +1276,31 @@ mod tests {
             rg_raw.push_str("--\r\n\r\n");
         }
         for caller in [CallerInterface::Cli, CallerInterface::Mcp] {
-            let exp = format_rg_axi_output(rg_raw.as_bytes(), &line_policy, caller).unwrap();
             let mut cursor = io::Cursor::new(rg_raw.as_bytes());
             let act = format_rg_axi_output_reader(&mut cursor, &line_policy, caller).unwrap();
-            assert_eq!(act.truncated, exp.truncated);
-            assert_eq!(act.raw_bytes, exp.raw_bytes);
-            assert_eq!(
-                normalize_run_id(&act.text, act.run_id.as_deref()),
-                normalize_run_id(&exp.text, exp.run_id.as_deref())
-            );
-            let exp_log = fs::read(dir.join(format!("{}.log", exp.run_id.unwrap()))).unwrap();
-            let act_log = fs::read(dir.join(format!("{}.log", act.run_id.unwrap()))).unwrap();
-            assert_eq!(act_log, exp_log);
+            assert!(act.truncated);
+            assert_eq!(act.emitted_bytes, act.text.len());
+            let run_id = act.run_id.as_deref().expect("spill log created");
+            let act_log = fs::read_to_string(dir.join(format!("{run_id}.log"))).unwrap();
+            assert_eq!(act.raw_bytes, act_log.len());
+            assert!(!act_log.contains('\r'));
+            assert!(act_log.contains("C:\\repo\\src\\mod_8.rs:4:let x_4 = target();\n--\n\n"));
+
+            assert!(act.text.contains("rg matched 40 lines across 8 files"));
+            assert!(act.text.contains("C:\\repo\\src\\mod_1.rs (4 matches):\n"));
+            assert!(act.text.contains("  1:let x_1 = target();\n"));
+            assert!(act.text.contains("  2:let x_2 = target();\n"));
+            assert!(!act.text.contains("  3:let x_3 = target();"));
+            assert!(!act.text.contains("-- ("));
+            assert!(act.text.contains("more files omitted -> inspect:"));
+            match caller {
+                CallerInterface::Cli => assert!(act
+                    .text
+                    .contains(&format!("axish log {run_id} --lines 1..40"))),
+                CallerInterface::Mcp => assert!(act.text.contains(&format!(
+                    "read_log(run_id=\"{run_id}\", start_line=1, end_line=40)"
+                ))),
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -1495,37 +1389,6 @@ mod tests {
         fn consume(&mut self, amt: usize) {
             self.pos += amt;
         }
-    }
-
-    #[test]
-    #[ignore = "50 MiB baseline RSS/latency benchmark; run with cargo test -p axish-core --release -- --ignored --exact axi::tests::bench_50mib_baseline_format_axi_output --nocapture"]
-    fn bench_50mib_baseline_format_axi_output() {
-        let dir = std::env::temp_dir().join(format!("axish-bench-base-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let policy = AxiPolicy {
-            log_dir: dir.clone(),
-            ..AxiPolicy::default()
-        };
-
-        // ~520_000 lines * ~103 bytes ~= 51.1 MiB (> 50 MiB)
-        let mut raw = Vec::with_capacity(54 * 1024 * 1024);
-        let mut gen = SyntheticLogReader::new(520_000);
-        io::Read::read_to_end(&mut gen, &mut raw).unwrap();
-
-        let t0 = std::time::Instant::now();
-        let res = format_axi_output(&raw, &policy, CallerInterface::Cli).unwrap();
-        let elapsed = t0.elapsed();
-        let hwm_kib = linux_vm_hwm_kib();
-        eprintln!(
-            "[baseline format_axi_output] raw_bytes={} emitted_bytes={} elapsed={:?} VmHWM={:?} KiB",
-            res.raw_bytes, res.emitted_bytes, elapsed, hwm_kib
-        );
-        assert!(res.truncated);
-        assert!(res.raw_bytes >= 50 * 1024 * 1024);
-        assert!(res
-            .text
-            .contains("error[E0308]: synthetic failure at line 250000"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
