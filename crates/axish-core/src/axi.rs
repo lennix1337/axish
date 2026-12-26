@@ -3,13 +3,15 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ipc::CallerInterface;
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_GC_SECS: AtomicU64 = AtomicU64::new(0);
+static GC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 pub const DEFAULT_SPILL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_SPILL_MAX_BYTES: u64 = 50 * 1024 * 1024;
@@ -127,22 +129,65 @@ fn write_spill_log(log_dir: &Path, cleaned: &str) -> io::Result<(String, PathBuf
     Ok((run_id, log_path))
 }
 
-/// Runs spill log GC at most once every 60 seconds when spills occur.
+/// Schedules spill log GC on a coalesced background thread at most once every 60 seconds.
 pub fn maybe_gc_spill_logs(log_dir: &Path) {
+    let _ = maybe_gc_spill_logs_with(log_dir, &LAST_GC_SECS, &GC_IN_FLIGHT, |dir| {
+        let _ = cleanup_spill_logs(&dir, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES);
+    });
+}
+
+fn maybe_gc_spill_logs_with<F>(
+    log_dir: &Path,
+    last_gc_secs: &'static AtomicU64,
+    gc_in_flight: &'static AtomicBool,
+    work: F,
+) -> bool
+where
+    F: FnOnce(PathBuf) + Send + 'static,
+{
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let prev = LAST_GC_SECS.load(Ordering::Relaxed);
+    let prev = last_gc_secs.load(Ordering::Relaxed);
     if now_secs.saturating_sub(prev) < 60 {
-        return;
+        return false;
     }
-    if LAST_GC_SECS
-        .compare_exchange(prev, now_secs, Ordering::SeqCst, Ordering::Relaxed)
-        .is_ok()
+    if gc_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
     {
-        let _ = cleanup_spill_logs(log_dir, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES);
+        return false;
     }
+    if last_gc_secs
+        .compare_exchange(prev, now_secs, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        gc_in_flight.store(false, Ordering::Release);
+        return false;
+    }
+
+    let dir = log_dir.to_path_buf();
+    let spawned = thread::Builder::new()
+        .name("axish-spill-gc".to_string())
+        .spawn(move || {
+            struct GcGuard(&'static AtomicBool);
+            impl Drop for GcGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = GcGuard(gc_in_flight);
+            work(dir);
+        });
+
+    if spawned.is_err() {
+        let _ = last_gc_secs.compare_exchange(now_secs, prev, Ordering::SeqCst, Ordering::Relaxed);
+        gc_in_flight.store(false, Ordering::Release);
+        return false;
+    }
+
+    true
 }
 
 /// Removes `.log` files older than `max_age` and trims oldest remaining logs down to `max_total_bytes`.
@@ -1560,6 +1605,222 @@ mod tests {
                 "streaming peak RSS delta exceeded 4 MiB: {d} KiB"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "Spill-log GC foreground latency benchmark; run with cargo test -p axish-core --release -- --ignored --exact axi::tests::bench_spill_gc_foreground_latency --nocapture"]
+    fn bench_spill_gc_foreground_latency() {
+        let dir = std::env::temp_dir().join(format!("axish-bench-gc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Populate the log directory with 2,000 existing .log files totaling ~60 MiB
+        // (> DEFAULT_SPILL_MAX_BYTES) so GC must stat, sort, and unlink files.
+        let existing_files = 2_000usize;
+        let payload = vec![b'a'; 32 * 1024];
+        for i in 0..existing_files {
+            fs::write(dir.join(format!("old_{i:05}.log")), &payload).unwrap();
+        }
+
+        let policy = AxiPolicy {
+            max_lines: 20,
+            head_lines: 5,
+            tail_lines: 5,
+            max_bytes: 1024,
+            log_dir: dir.clone(),
+        };
+
+        let mut spill_input = String::new();
+        for i in 1..=200 {
+            spill_input.push_str(&format!("foreground spill line {i:04}\n"));
+        }
+
+        // Force GC to be due on the upcoming foreground spill call.
+        wait_for_gc_idle();
+        LAST_GC_SECS.store(0, Ordering::SeqCst);
+
+        let mut reader = io::Cursor::new(spill_input.as_bytes());
+        let t0 = std::time::Instant::now();
+        let res = format_axi_output_reader(&mut reader, &policy, CallerInterface::Cli).unwrap();
+        let elapsed = t0.elapsed();
+
+        eprintln!(
+            "[spill_gc_foreground_latency] existing_files={} truncated={} elapsed={:?}",
+            existing_files, res.truncated, elapsed
+        );
+        assert!(res.truncated);
+        assert!(res.run_id.is_some());
+
+        // Wait for the background GC pass to finish before removing the temp directory.
+        wait_for_gc_idle();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    static GC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn wait_for_gc_flag_idle(flag: &AtomicBool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while flag.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for background spill GC to finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for_gc_idle() {
+        wait_for_gc_flag_idle(&GC_IN_FLIGHT);
+    }
+
+    #[test]
+    fn maybe_gc_spill_logs_dispatches_non_blocking_named_thread_and_coalesces_in_flight() {
+        static TEST_LAST_GC: AtomicU64 = AtomicU64::new(0);
+        static TEST_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+        let dir = std::env::temp_dir().join(format!("axish-gc-coalesce-{}", std::process::id()));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let t0 = std::time::Instant::now();
+        let dispatched =
+            maybe_gc_spill_logs_with(&dir, &TEST_LAST_GC, &TEST_IN_FLIGHT, move |received_dir| {
+                let name = std::thread::current().name().map(str::to_string);
+                let _ = started_tx.send((name, received_dir));
+                let _ = release_rx.recv();
+            });
+        let dispatch_elapsed = t0.elapsed();
+
+        assert!(dispatched, "expected first GC call to dispatch");
+        assert!(
+            dispatch_elapsed < Duration::from_millis(200),
+            "maybe_gc_spill_logs blocked caller for {dispatch_elapsed:?}"
+        );
+
+        let (thread_name, received_dir) = started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background GC worker did not start");
+        assert_eq!(thread_name.as_deref(), Some("axish-spill-gc"));
+        assert_eq!(received_dir, dir);
+        assert!(TEST_IN_FLIGHT.load(Ordering::Acquire));
+
+        // Even if >60s elapse while the worker is still running, gc_in_flight must coalesce.
+        TEST_LAST_GC.store(0, Ordering::SeqCst);
+        let ran_second = std::sync::Arc::new(AtomicBool::new(false));
+        let ran_second_clone = std::sync::Arc::clone(&ran_second);
+        let dispatched_second =
+            maybe_gc_spill_logs_with(&dir, &TEST_LAST_GC, &TEST_IN_FLIGHT, move |_| {
+                ran_second_clone.store(true, Ordering::SeqCst);
+            });
+        assert!(
+            !dispatched_second,
+            "second GC call must coalesce while first is in flight"
+        );
+        assert!(!ran_second.load(Ordering::SeqCst));
+
+        // Release the first worker and verify gc_in_flight resets so future passes can run.
+        release_tx.send(()).unwrap();
+        wait_for_gc_flag_idle(&TEST_IN_FLIGHT);
+
+        TEST_LAST_GC.store(0, Ordering::SeqCst);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatched_third =
+            maybe_gc_spill_logs_with(&dir, &TEST_LAST_GC, &TEST_IN_FLIGHT, move |_| {
+                let _ = done_tx.send(());
+            });
+        assert!(
+            dispatched_third,
+            "expected GC to dispatch after previous pass finished"
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("third GC worker did not complete");
+        wait_for_gc_flag_idle(&TEST_IN_FLIGHT);
+    }
+
+    #[test]
+    fn maybe_gc_spill_logs_resets_in_flight_guard_on_worker_panic() {
+        static TEST_LAST_GC: AtomicU64 = AtomicU64::new(0);
+        static TEST_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+        let dir = std::env::temp_dir().join(format!("axish-gc-panic-{}", std::process::id()));
+        let dispatched = maybe_gc_spill_logs_with(&dir, &TEST_LAST_GC, &TEST_IN_FLIGHT, |_| {
+            panic!("simulated spill GC panic");
+        });
+        assert!(dispatched);
+
+        wait_for_gc_flag_idle(&TEST_IN_FLIGHT);
+        assert!(!TEST_IN_FLIGHT.load(Ordering::Acquire));
+
+        // Subsequent dispatch must succeed after panic recovery.
+        TEST_LAST_GC.store(0, Ordering::SeqCst);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        assert!(maybe_gc_spill_logs_with(
+            &dir,
+            &TEST_LAST_GC,
+            &TEST_IN_FLIGHT,
+            move |_| {
+                let _ = done_tx.send(());
+            },
+        ));
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("post-panic GC worker did not run");
+        wait_for_gc_flag_idle(&TEST_IN_FLIGHT);
+    }
+
+    #[test]
+    fn maybe_gc_spill_logs_evicts_oversized_logs_asynchronously() {
+        let _lock = GC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        wait_for_gc_idle();
+
+        let dir = std::env::temp_dir().join(format!("axish-gc-async-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Write 52 MiB of .log files (> DEFAULT_SPILL_MAX_BYTES = 50 MiB) with oldest first.
+        let one_mib = vec![b'x'; 1024 * 1024];
+        let oldest = dir.join("00_oldest.log");
+        let second_oldest = dir.join("01_oldest.log");
+        fs::write(&oldest, &one_mib).unwrap();
+        fs::write(&second_oldest, &one_mib).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        for i in 2..52 {
+            fs::write(dir.join(format!("{i:02}_newer.log")), &one_mib).unwrap();
+        }
+
+        LAST_GC_SECS.store(0, Ordering::SeqCst);
+        maybe_gc_spill_logs(&dir);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            wait_for_gc_idle();
+            if !oldest.exists() && !second_oldest.exists() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected asynchronous GC to evict oldest oversized logs"
+            );
+            // Retry if a parallel unit test calling format_axi_output raced
+            // into the global LAST_GC_SECS window for a different log_dir.
+            LAST_GC_SECS.store(0, Ordering::SeqCst);
+            maybe_gc_spill_logs(&dir);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let remaining_bytes: u64 = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        assert!(
+            remaining_bytes <= DEFAULT_SPILL_MAX_BYTES,
+            "remaining bytes {remaining_bytes} exceeded cap {DEFAULT_SPILL_MAX_BYTES}"
+        );
+        assert!(dir.join("51_newer.log").exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
