@@ -50,7 +50,9 @@ pub(crate) fn run_ordered_pool<Item, Iter, WorkerState, BatchOut>(
 ) -> PoolOutcome
 where
     Item: Send,
-    Iter: Iterator<Item = Item>,
+    // `None` is a step without an item (the walk passed a directory); it lets the producer see
+    // `quit` while nothing matches.
+    Iter: Iterator<Item = Option<Item>>,
     BatchOut: Send,
 {
     let workers = config.workers.max(1);
@@ -85,6 +87,9 @@ where
                 if quit_ref.load(Ordering::Relaxed) {
                     break;
                 }
+                let Some(item) = item else {
+                    continue;
+                };
                 if batch.is_empty()
                     && (permit_rx.recv().is_err() || quit_ref.load(Ordering::Relaxed))
                 {
@@ -235,7 +240,7 @@ mod tests {
                 window_batches: 8,
             },
             &|| false,
-            || 0..total,
+            || (0..total).map(Some),
             |_| {
                 observed.fetch_add(1, Ordering::Relaxed);
             },
@@ -276,7 +281,7 @@ mod tests {
         let outcome = run_ordered_pool(
             config,
             &|| false,
-            || 0..10_000usize,
+            || (0..10_000usize).map(Some),
             |_| {
                 observed.fetch_add(1, Ordering::Relaxed);
             },
@@ -318,7 +323,7 @@ mod tests {
                     window_batches: 2,
                 },
                 &|| stop_ref.load(Ordering::Relaxed),
-                || 0..10_000usize,
+                || (0..10_000usize).map(Some),
                 |_| {
                     observed.fetch_add(1, Ordering::Relaxed);
                 },
@@ -357,7 +362,7 @@ mod tests {
         let outcome = run_ordered_pool(
             config,
             &|| false,
-            || 0..10_000usize,
+            || (0..10_000usize).map(Some),
             |_| {
                 observed.fetch_add(1, Ordering::Relaxed);
             },
@@ -398,5 +403,24 @@ mod tests {
             seen > 0 && seen <= max_in_window,
             "expected quiet short-circuit to bound visited items to {max_in_window}, observed {seen}"
         );
+    }
+
+    #[test]
+    fn short_circuit_ends_a_walk_that_yields_no_more_items() {
+        let outcome = run_ordered_pool(
+            PoolConfig::new(1),
+            &|| false,
+            || {
+                (0..DEFAULT_BATCH_SIZE)
+                    .map(Some)
+                    .chain(std::iter::repeat_with(|| None))
+            },
+            |_| {},
+            || (),
+            |(), items, _quit| items,
+            |_| true,
+            |_batch| ControlFlow::Continue(()),
+        );
+        assert_eq!(outcome, PoolOutcome::ShortCircuited);
     }
 }

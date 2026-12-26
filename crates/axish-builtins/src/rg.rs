@@ -646,13 +646,11 @@ fn run_rg_stream_inner(
             PoolConfig::new(workers),
             stop,
             || {
-                walk_builder.build().filter_map(|entry| {
-                    let Ok(dent) = entry else {
-                        return None;
-                    };
-                    dent.file_type()
-                        .is_some_and(|ft| ft.is_file())
-                        .then(|| dent.into_path())
+                walk_builder.build().map(|entry| {
+                    entry
+                        .ok()
+                        .filter(|dent| dent.file_type().is_some_and(|ft| ft.is_file()))
+                        .map(|dent| dent.into_path())
                 })
             },
             |_| {

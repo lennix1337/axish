@@ -1026,7 +1026,7 @@ fn run_grep_stream_inner(
         let outcome = ordered_pool::run_ordered_pool(
             PoolConfig::new(workers),
             stop,
-            || LazyGrepWalk::new(opts, initial_items),
+            || LazyGrepWalk::new(opts, initial_items).map(Some),
             |item| {
                 if item.is_ok() {
                     if let Some(c) = visited {
