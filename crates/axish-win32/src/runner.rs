@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,7 @@ use crate::job::JobGuard;
 use crate::os_pipe::{self, PipeReader, PipeWriter};
 use crate::spill::{
     SpillBuffer, TempSpillFile, DEFAULT_SPILL_MAX_BYTES, DEFAULT_SPILL_RAM_THRESHOLD,
+    SPILL_WRITE_BUF_CAPACITY,
 };
 
 /// Spawns a detached background process with `bInheritHandles = FALSE` so it never holds the
@@ -246,6 +247,8 @@ struct BufferingCapture {
     backing: CaptureBacking,
     /// Total payload bytes currently stored (in memory or in the spill file).
     payload_bytes: u64,
+    /// Total committed bytes (headers + payloads) written to the active spill file.
+    committed_file_bytes: u64,
     /// First non-empty stdout byte ever observed (for O(1) `strip_leading_stdout_byte` after spill).
     first_stdout_byte: Option<u8>,
     /// When true, drop the first byte of the first non-empty stdout record when draining a spill file.
@@ -260,6 +263,7 @@ impl BufferingCapture {
         Self {
             backing: CaptureBacking::Memory(Vec::new()),
             payload_bytes: 0,
+            committed_file_bytes: 0,
             first_stdout_byte: None,
             strip_first_stdout_byte: false,
             ram_threshold,
@@ -268,12 +272,12 @@ impl BufferingCapture {
         }
     }
 
-    fn write_record(file: &mut File, is_stderr: bool, data: &[u8]) -> io::Result<()> {
+    fn write_record<W: Write>(writer: &mut W, is_stderr: bool, data: &[u8]) -> io::Result<()> {
         let mut header = [0u8; 5];
         header[0] = u8::from(is_stderr);
         header[1..5].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        file.write_all(&header)?;
-        file.write_all(data)
+        writer.write_all(&header)?;
+        writer.write_all(data)
     }
 
     fn push(&mut self, is_stderr: bool, chunk: &[u8]) {
@@ -290,15 +294,9 @@ impl BufferingCapture {
         }
 
         if let CaptureBacking::Spilled(tmp) = &mut self.backing {
-            let f = tmp.file_mut();
-            let written = f.stream_position().and_then(|end| {
-                Self::write_record(f, is_stderr, slice).inspect_err(|_| {
-                    // Remove the partial record, so that the file still reads back whole.
-                    let _ = f.set_len(end);
-                })
-            });
-            if written.is_ok() {
+            if Self::write_record(tmp.writer_mut(), is_stderr, slice).is_ok() {
                 self.payload_bytes += slice.len() as u64;
+                self.committed_file_bytes += 5 + slice.len() as u64;
                 return;
             }
             self.return_to_memory();
@@ -309,17 +307,21 @@ impl BufferingCapture {
         };
         let total = self.payload_bytes.saturating_add(slice.len() as u64);
         if !self.disk_failed && total > self.ram_threshold as u64 {
+            let mut file_bytes = 0u64;
             let spilled = TempSpillFile::create("axish-capture").and_then(|mut tmp| {
-                let f = tmp.file_mut();
+                let w = tmp.writer_mut();
                 for (err_flag, data) in chunks.iter().filter(|(_, data)| !data.is_empty()) {
-                    Self::write_record(f, *err_flag, data)?;
+                    Self::write_record(w, *err_flag, data)?;
+                    file_bytes += 5 + data.len() as u64;
                 }
-                Self::write_record(f, is_stderr, slice)?;
+                Self::write_record(w, is_stderr, slice)?;
+                file_bytes += 5 + slice.len() as u64;
                 Ok(tmp)
             });
             if let Ok(tmp) = spilled {
                 self.backing = CaptureBacking::Spilled(tmp);
                 self.payload_bytes = total;
+                self.committed_file_bytes = file_bytes;
                 return;
             }
             self.disk_failed = true;
@@ -328,15 +330,29 @@ impl BufferingCapture {
         self.payload_bytes = total;
     }
 
-    /// Moves the records of a failed spill file back to memory; the disk is not tried again.
+    /// Moves the records of a failed spill file back to memory, preserving all committed
+    /// records from disk plus any unflushed buffer bytes without keeping a partial record.
     fn return_to_memory(&mut self) {
         self.disk_failed = true;
         let strip = std::mem::take(&mut self.strip_first_stdout_byte);
+        let committed = std::mem::take(&mut self.committed_file_bytes);
         let CaptureBacking::Spilled(tmp) = &mut self.backing else {
             return;
         };
+        let buffered = tmp.buffered_bytes().to_vec();
+        let f = tmp.file_mut_unflushed();
+        let mut raw = Vec::new();
+        let _ = f
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| f.take(committed).read_to_end(&mut raw));
+        let remaining = usize::try_from(committed)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(raw.len());
+        raw.extend_from_slice(&buffered[..buffered.len().min(remaining)]);
+
         let mut chunks = Vec::new();
-        let _ = Self::stream_spilled(tmp, strip, |is_err, data| {
+        let mut cursor = Cursor::new(raw.as_slice());
+        let _ = Self::stream_records(&mut cursor, strip, |is_err, data| {
             chunks.push((is_err, data.to_vec()));
             Ok(())
         });
@@ -378,18 +394,30 @@ impl BufferingCapture {
     /// applying `strip_first_stdout_byte` to the first non-empty stdout record if set.
     fn stream_spilled<F>(
         tmp: &mut TempSpillFile,
+        strip_first_stdout: bool,
+        on_chunk: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(bool, &[u8]) -> io::Result<()>,
+    {
+        let f = tmp.flush_and_file_mut()?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::with_capacity(SPILL_WRITE_BUF_CAPACITY, f);
+        Self::stream_records(&mut reader, strip_first_stdout, on_chunk)
+    }
+
+    fn stream_records<R: Read, F>(
+        reader: &mut R,
         mut strip_first_stdout: bool,
         mut on_chunk: F,
     ) -> io::Result<()>
     where
         F: FnMut(bool, &[u8]) -> io::Result<()>,
     {
-        let f = tmp.file_mut();
-        f.seek(SeekFrom::Start(0))?;
         let mut header = [0u8; 5];
         let mut buf = [0u8; 8192];
         loop {
-            match f.read_exact(&mut header) {
+            match reader.read_exact(&mut header) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(e),
@@ -399,7 +427,7 @@ impl BufferingCapture {
                 u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
             while remaining > 0 {
                 let to_read = remaining.min(buf.len());
-                f.read_exact(&mut buf[..to_read])?;
+                reader.read_exact(&mut buf[..to_read])?;
                 remaining -= to_read;
                 let mut slice = &buf[..to_read];
                 if !is_stderr && strip_first_stdout && !slice.is_empty() {
@@ -516,6 +544,11 @@ impl OutputCapture {
             )),
         );
         if let CaptureState::Buffering(mut buf) = prev {
+            if let CaptureBacking::Spilled(tmp) = &mut buf.backing {
+                if tmp.flush().is_err() {
+                    buf.return_to_memory();
+                }
+            }
             match &mut buf.backing {
                 CaptureBacking::Memory(chunks) => {
                     for (is_err, data) in chunks.drain(..) {
@@ -557,6 +590,11 @@ impl OutputCapture {
         let mut guard = self.state.lock().unwrap();
         let mut written = initial_written;
         if let CaptureState::Buffering(buf) = &mut *guard {
+            if let CaptureBacking::Spilled(tmp) = &mut buf.backing {
+                if tmp.flush().is_err() {
+                    buf.return_to_memory();
+                }
+            }
             let mut f = file.lock().unwrap();
             match &mut buf.backing {
                 CaptureBacking::Memory(chunks) => {
@@ -2601,5 +2639,97 @@ mod tests {
             "hello-stdout-world-stdout-0123456789"
         );
         assert_eq!(stderr.to_string_lossy(), "err-part-1-err-part-2");
+    }
+
+    #[test]
+    fn output_capture_disk_failure_recovery_preserves_flushed_and_unflushed_records() {
+        let capture = OutputCapture::with_limits(16, u64::MAX);
+        capture.push(false, b"Sflushed-stdout-0123456789");
+        capture.push(true, b"flushed-stderr");
+
+        let path = {
+            let mut guard = capture.state.lock().unwrap();
+            let CaptureState::Buffering(buf) = &mut *guard else {
+                panic!("expected buffering state");
+            };
+            let CaptureBacking::Spilled(tmp) = &mut buf.backing else {
+                panic!("expected spilled capture");
+            };
+            tmp.flush().unwrap();
+            let path = tmp.path().to_path_buf();
+            tmp.set_writer_for_test(io::BufWriter::with_capacity(64, File::open(&path).unwrap()));
+            path
+        };
+
+        // These two records (5+11=16 and 5+11=16 => 32 bytes) sit unflushed inside the 64-byte BufWriter.
+        capture.push(false, b"unflushed-1");
+        capture.push(true, b"unflushed-2");
+
+        // Next record writes its 5-byte header into the buffer (37 bytes), then the 40-byte payload
+        // overflows the 64-byte buffer and triggers a flush to the read-only File, failing mid-record.
+        let overflow_payload = vec![b'x'; 40];
+        capture.push(false, &overflow_payload);
+        capture.push(true, b"-after-recovery");
+
+        assert!(capture.strip_leading_stdout_byte(b'S'));
+        let (mut stdout, mut stderr) = capture.take_spill_buffers();
+
+        let mut expected_stdout = b"flushed-stdout-0123456789unflushed-1".to_vec();
+        expected_stdout.extend_from_slice(&overflow_payload);
+        assert_eq!(stdout.to_vec(), expected_stdout);
+        assert_eq!(
+            stderr.to_string_lossy(),
+            "flushed-stderrunflushed-2-after-recovery"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn output_capture_50mib_8kib_chunks_roundtrip() {
+        let start = Instant::now();
+        let capture = OutputCapture::new();
+        let out_chunk = [b'O'; 8192];
+        let err_chunk = [b'E'; 8192];
+        let pairs = (50 * 1024 * 1024) / (2 * 8192);
+        for _ in 0..pairs {
+            capture.push(false, &out_chunk);
+            capture.push(true, &err_chunk);
+        }
+        let push_elapsed = start.elapsed();
+
+        let (mut stdout, mut stderr) = capture.take_spill_buffers();
+        let expected_each = (pairs * 8192) as u64;
+        assert_eq!(stdout.len(), expected_each);
+        assert_eq!(stderr.len(), expected_each);
+        assert_eq!(stdout.dropped_bytes(), 0);
+        assert_eq!(stderr.dropped_bytes(), 0);
+        assert!(stdout.is_spilled());
+        assert!(stderr.is_spilled());
+
+        let mut out_reader = stdout.reader().unwrap();
+        let mut buf = [0u8; 8192];
+        let mut total_out = 0u64;
+        loop {
+            let n = out_reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(buf[..n].iter().all(|&b| b == b'O'));
+            total_out += n as u64;
+        }
+        assert_eq!(total_out, expected_each);
+
+        let mut err_reader = stderr.reader().unwrap();
+        let mut total_err = 0u64;
+        loop {
+            let n = err_reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(buf[..n].iter().all(|&b| b == b'E'));
+            total_err += n as u64;
+        }
+        assert_eq!(total_err, expected_each);
+        let _ = push_elapsed;
     }
 }
