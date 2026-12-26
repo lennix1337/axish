@@ -26,7 +26,7 @@ use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse,
 use axish_core::stats::TelemetryStats;
 use axish_daemon::{
     current_cwd_string, current_env_map, run_daemon_server, send_or_autostart, send_rpc_on_conn,
-    shell, shutdown_pipe_daemon, RpcError,
+    shell, shutdown_pipe_daemon_with_force, RpcError, ShutdownOutcome,
 };
 use axish_win32::pipe::try_connect_pipe_once;
 use axish_win32::runner::run_command;
@@ -502,16 +502,19 @@ fn handle_stats_cmd() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn stop_daemon_if_running() -> Result<bool, String> {
+fn stop_daemon_if_running(force: bool) -> Result<bool, String> {
     let pipe = pipe_name();
-    if try_connect_pipe_once(&pipe, 50).is_err() {
-        return Ok(false);
+    match shutdown_pipe_daemon_with_force(&pipe, force) {
+        ShutdownOutcome::Stopped => {
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(true)
+        }
+        ShutdownOutcome::NotRunning => Ok(false),
+        ShutdownOutcome::Refused(reason) => Err(reason),
+        ShutdownOutcome::StillRunning => {
+            Err("commands are still running; axishd exits when they finish".to_string())
+        }
     }
-    if !shutdown_pipe_daemon(&pipe) {
-        return Err("commands are still running; axishd exits when they finish".to_string());
-    }
-    std::thread::sleep(Duration::from_millis(40));
-    Ok(true)
 }
 
 fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
@@ -573,13 +576,15 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        DaemonCmd::Stop => match stop_daemon_if_running() {
+        DaemonCmd::Stop { force } => match stop_daemon_if_running(force) {
             Ok(true) => {
                 println!("axishd stopped");
+                // All in-daemon promoted jobs have either exited or been terminated by --force
+                // before axishd closed, so any remaining live jobs are detached job-host jobs.
                 let live = axish_daemon::jobs::JobRegistry::new().live_count();
                 if live > 0 {
                     println!(
-                        "{live} background job(s) still running (they outlive the daemon): axish job list | axish job kill all"
+                        "{live} detached background job(s) still running (they outlive the daemon): axish job list | axish job kill all"
                     );
                 }
                 ExitCode::SUCCESS
@@ -589,7 +594,7 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("axishd not stopped yet: {e}");
+                eprintln!("axishd not stopped: {e}");
                 ExitCode::from(1)
             }
         },
@@ -753,7 +758,7 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
         }
         succeeded += 1;
     } else {
-        if let Err(e) = stop_daemon_if_running() {
+        if let Err(e) = stop_daemon_if_running(false) {
             eprintln!("[AXI: install_warn] stop daemon: {e}");
         }
 
@@ -997,7 +1002,7 @@ fn uninstall_binary_from(bin_dir: &Path, dry_run: bool) -> StepOutcome {
         return outcome;
     }
 
-    match stop_daemon_if_running() {
+    match stop_daemon_if_running(false) {
         Ok(true) => outcome.messages.push("axishd stopped".to_string()),
         Ok(false) => {}
         Err(e) => eprintln!("[AXI: uninstall_warn] stop daemon: {e}"),

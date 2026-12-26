@@ -383,6 +383,10 @@ fn env_timeout_ms_or_daemon_default() -> u64 {
         .unwrap_or(0)
 }
 
+fn has_arg(args: &Value, key: &str) -> bool {
+    !matches!(args.get(key), None | Some(Value::Null))
+}
+
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
@@ -453,15 +457,84 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         }
     };
 
+    let background = bool_arg(args, "background");
     let tty = bool_arg(args, "tty");
-    let cols = match optional_tty_dim_arg(args, "cols") {
-        Ok(v) => v,
-        Err(msg) => return tool_error(&msg),
-    };
-    let rows = match optional_tty_dim_arg(args, "rows") {
-        Ok(v) => v,
-        Err(msg) => return tool_error(&msg),
-    };
+    let raw_output = bool_arg(args, "raw");
+
+    if background {
+        let mut conflicts = Vec::new();
+        if has_arg(args, "yield_ms") {
+            conflicts.push("yield_ms");
+        }
+        if has_arg(args, "on_timeout") {
+            conflicts.push("on_timeout");
+        }
+        if raw_output {
+            conflicts.push("raw");
+        }
+        if has_arg(args, "timeout_ms") {
+            conflicts.push("timeout_ms");
+        }
+        if !conflicts.is_empty() {
+            return tool_error(&format!(
+                "[AXI: invalid_config] {} cannot be used with background=true",
+                conflicts.join(", ")
+            ));
+        }
+
+        let cols = match optional_tty_dim_arg(args, "cols") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(&msg),
+        };
+        let rows = match optional_tty_dim_arg(args, "rows") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(&msg),
+        };
+        let wait_for = str_arg(args, "wait_for").map(str::to_string);
+        let default_wait = if wait_for.is_some() {
+            DEFAULT_READY_WAIT_MS
+        } else {
+            DEFAULT_JOB_WAIT_MS
+        };
+        let req = DaemonRequest::JobStart {
+            command: command.to_string(),
+            cwd,
+            env: current_env_map(),
+            wait_for,
+            wait_ms: u64_arg(args, "wait_ms").unwrap_or(default_wait),
+            owner_pid: session_owner(args),
+            interactive: bool_arg(args, "interactive"),
+            tty,
+            cols,
+            rows,
+            shell,
+        };
+        return daemon_text_result(client.send(&req));
+    }
+
+    if tty {
+        return tool_error("[AXI: invalid_config] tty=true requires background=true");
+    }
+    let mut fg_conflicts = Vec::new();
+    if has_arg(args, "wait_for") {
+        fg_conflicts.push("wait_for");
+    }
+    if has_arg(args, "wait_ms") {
+        fg_conflicts.push("wait_ms");
+    }
+    if has_arg(args, "cols") {
+        fg_conflicts.push("cols");
+    }
+    if has_arg(args, "rows") {
+        fg_conflicts.push("rows");
+    }
+    if !fg_conflicts.is_empty() {
+        return tool_error(&format!(
+            "[AXI: invalid_config] {} require background=true",
+            fg_conflicts.join(", ")
+        ));
+    }
+
     let yield_ms = match args.get("yield_ms") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_u64() {
@@ -486,32 +559,22 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         }
     };
 
-    if bool_arg(args, "background") {
-        let wait_for = str_arg(args, "wait_for").map(str::to_string);
-        let default_wait = if wait_for.is_some() {
-            DEFAULT_READY_WAIT_MS
-        } else {
-            DEFAULT_JOB_WAIT_MS
-        };
-        let req = DaemonRequest::JobStart {
-            command: command.to_string(),
-            cwd,
-            env: current_env_map(),
-            wait_for,
-            wait_ms: u64_arg(args, "wait_ms").unwrap_or(default_wait),
-            owner_pid: session_owner(args),
-            interactive: bool_arg(args, "interactive"),
-            tty,
-            cols,
-            rows,
-            shell,
-        };
-        return daemon_text_result(client.send(&req));
+    if axish_daemon::shell::strip_single_async(command).is_some()
+        && (yield_ms.is_some() || on_timeout.is_some())
+    {
+        let mut conflicts = Vec::new();
+        if yield_ms.is_some() {
+            conflicts.push("yield_ms");
+        }
+        if on_timeout.is_some() {
+            conflicts.push("on_timeout");
+        }
+        return tool_error(&format!(
+            "[AXI: invalid_config] {} cannot be used with a trailing '&' background command",
+            conflicts.join(", ")
+        ));
     }
 
-    if tty {
-        return tool_error("tty=true requires background=true");
-    }
     let timeout_ms = if yield_ms.is_some() {
         u64_arg(args, "timeout_ms").map(|n| n.max(1)).unwrap_or(0)
     } else {
@@ -519,13 +582,25 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             .map(|n| n.max(1))
             .unwrap_or_else(env_timeout_ms_or_daemon_default)
     };
+    let effective_policy = on_timeout.unwrap_or(if yield_ms.is_some() {
+        TimeoutPolicy::Detach
+    } else {
+        TimeoutPolicy::Kill
+    });
+    if let (TimeoutPolicy::Detach, Some(y)) = (effective_policy, yield_ms) {
+        if timeout_ms > 0 && y >= timeout_ms {
+            return tool_error(&format!(
+                "[AXI: invalid_config] 'yield_ms' ({y}) must be less than 'timeout_ms' ({timeout_ms}) when on_timeout=\"detach\""
+            ));
+        }
+    }
 
     let resp = match client.send(&DaemonRequest::ExecShell {
         command: command.to_string(),
         cwd,
         env: current_env_map(),
         timeout_ms,
-        raw_output: bool_arg(args, "raw"),
+        raw_output,
         request_key: Some(request_key.to_string()),
         owner_pid: session_owner(args),
         shell,
@@ -561,7 +636,7 @@ fn render_exec_text(resp: &DaemonResponse) -> String {
     };
     if resp.timed_out {
         note(format!(
-            "[AXI: timeout after {}ms — process tree killed. For servers/watchers use background=true]",
+            "[AXI: timeout after {}ms — process tree killed. For servers/watchers use background=true, or set yield_ms / on_timeout=\"detach\" to promote on timeout]",
             resp.duration_ms
         ));
     } else if resp.cancelled {
@@ -778,7 +853,7 @@ mod tests {
     }
 
     fn stop_test_daemon(client: &PipeRpcClient, srv: JoinHandle<()>) {
-        let _ = client.send(&DaemonRequest::Shutdown);
+        let _ = client.send(&DaemonRequest::Shutdown { force: false });
         let _ = srv.join();
     }
 
@@ -994,6 +1069,69 @@ mod tests {
                 "{bad:?}: {res}"
             );
         }
+    }
+
+    #[test]
+    fn exec_tool_rejects_conflicting_flag_combinations_before_ipc() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+        let cases = [
+            (
+                json!({"command": "echo hi", "background": true, "yield_ms": 500}),
+                "yield_ms",
+            ),
+            (
+                json!({"command": "echo hi", "background": true, "on_timeout": "detach"}),
+                "on_timeout",
+            ),
+            (
+                json!({"command": "echo hi", "background": true, "raw": true}),
+                "raw",
+            ),
+            (
+                json!({"command": "echo hi", "background": true, "timeout_ms": 5000}),
+                "timeout_ms",
+            ),
+            (
+                json!({"command": "echo hi", "background": false, "wait_for": "ready"}),
+                "wait_for",
+            ),
+            (json!({"command": "echo hi", "wait_ms": 1000}), "wait_ms"),
+            (json!({"command": "echo hi", "cols": 100}), "cols"),
+            (json!({"command": "echo hi", "rows": 40}), "rows"),
+            (json!({"command": "sleep 5 &", "yield_ms": 500}), "yield_ms"),
+            (
+                json!({"command": "sleep 5 &", "on_timeout": "detach"}),
+                "on_timeout",
+            ),
+            (
+                json!({"command": "sleep 5", "yield_ms": 1000, "timeout_ms": 1000}),
+                "yield_ms",
+            ),
+            (
+                json!({"command": "sleep 5", "yield_ms": 2000, "timeout_ms": 1000, "on_timeout": "detach"}),
+                "timeout_ms",
+            ),
+        ];
+        for (args, expected_field) in cases {
+            let res = exec_tool(&client, &args, "req-conflict");
+            assert_eq!(res["isError"], true, "{args:?}");
+            let msg = res["content"][0]["text"].as_str().unwrap();
+            assert!(
+                msg.contains("[AXI: invalid_config]") && msg.contains(expected_field),
+                "{args:?} -> {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_exec_text_mentions_background_yield_and_detach_on_timeout() {
+        let mut resp = DaemonResponse::ok_msg("external", "partial\n".to_string());
+        resp.timed_out = true;
+        resp.duration_ms = 2500;
+        let rendered = render_exec_text(&resp);
+        assert!(rendered.contains("background=true"), "{rendered}");
+        assert!(rendered.contains("yield_ms"), "{rendered}");
+        assert!(rendered.contains("on_timeout=\"detach\""), "{rendered}");
     }
 
     #[test]

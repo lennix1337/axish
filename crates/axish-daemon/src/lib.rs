@@ -101,7 +101,7 @@ fn resolve_exec_timing(
     default_timeout_ms: u64,
     yield_ms: Option<u64>,
     on_timeout: Option<TimeoutPolicy>,
-) -> (u64, bool, Option<u64>) {
+) -> Result<(u64, bool, Option<u64>), String> {
     let policy = on_timeout.unwrap_or(if yield_ms.is_some() {
         TimeoutPolicy::Detach
     } else {
@@ -118,15 +118,17 @@ fn resolve_exec_timing(
         (TimeoutPolicy::Detach, Some(y)) => {
             let y = y.max(1);
             if timeout_ms > 0 && y >= timeout_ms {
-                (timeout_ms, false, None)
+                Err(format!(
+                    "[AXI: invalid_config] 'yield_ms' ({y}) must be less than 'timeout_ms' ({timeout_ms}) when on_timeout=\"detach\""
+                ))
             } else {
                 let hard_ceiling = (timeout_ms > 0).then_some(timeout_ms);
-                (y, true, hard_ceiling)
+                Ok((y, true, hard_ceiling))
             }
         }
-        (TimeoutPolicy::Detach, None) => (effective_timeout_ms, true, None),
-        (TimeoutPolicy::Kill, Some(y)) => (y.max(1).min(effective_timeout_ms), false, None),
-        (TimeoutPolicy::Kill, None) => (effective_timeout_ms, false, None),
+        (TimeoutPolicy::Detach, None) => Ok((effective_timeout_ms, true, None)),
+        (TimeoutPolicy::Kill, Some(y)) => Ok((y.max(1).min(effective_timeout_ms), false, None)),
+        (TimeoutPolicy::Kill, None) => Ok((effective_timeout_ms, false, None)),
     }
 }
 
@@ -253,19 +255,21 @@ impl DaemonCore {
     }
 
     /// Unregisters a finished request. Returns true when it was the last one before a requested
-    /// shutdown, so the daemon is now closed and must exit.
+    /// shutdown and no in-daemon promoted jobs remain, so the daemon is now closed and must exit.
     fn end_request(&self) -> bool {
         {
             let mut active = self.active_requests.lock().unwrap();
             *active = active.map(|n| n - 1);
         }
-        self.shutdown.load(Ordering::SeqCst) && self.try_close()
+        self.shutdown.load(Ordering::SeqCst)
+            && self.jobs.in_daemon_live_count() == 0
+            && self.try_close()
     }
 
-    /// Closes the daemon to new requests, unless one is running.
+    /// Closes the daemon to new requests, unless one is running or in-daemon promoted jobs are live.
     fn try_close(&self) -> bool {
         let mut active = self.active_requests.lock().unwrap();
-        let idle = *active == Some(0);
+        let idle = *active == Some(0) && self.jobs.in_daemon_live_count() == 0;
         if idle {
             *active = None;
         }
@@ -279,7 +283,7 @@ impl DaemonCore {
     pub fn handle_envelope(&self, env: IpcEnvelope) -> DaemonResponse {
         if !env.build_id.is_empty()
             && env.build_id != self.build_id
-            && !matches!(env.request, DaemonRequest::Shutdown)
+            && !matches!(env.request, DaemonRequest::Shutdown { .. })
         {
             return DaemonResponse::version_mismatch(&self.build_id);
         }
@@ -303,7 +307,35 @@ impl DaemonCore {
         let start = Instant::now();
         match req {
             DaemonRequest::Ping => DaemonResponse::ok_msg("ping", "pong".to_string()),
-            DaemonRequest::Shutdown => {
+            DaemonRequest::Shutdown { force } => {
+                let in_daemon = self.jobs.in_daemon_live_count();
+                if in_daemon > 0 && !force {
+                    let detached = self.jobs.live_count().saturating_sub(in_daemon);
+                    let mut msg = format!(
+                        "{in_daemon} promoted job(s) are still supervised by axishd and keep it alive"
+                    );
+                    if detached > 0 {
+                        msg.push_str(&format!(
+                            " ({detached} detached background job(s) also running and will outlive the daemon)"
+                        ));
+                    }
+                    msg.push_str(
+                        "; wait for them to finish, stop them with 'axish job list' / 'axish job kill all', or run 'axish daemon stop --force' to terminate promoted jobs and stop axishd\n",
+                    );
+                    return DaemonResponse::error_msg("shutdown", msg);
+                }
+                if force && in_daemon > 0 {
+                    let (_, drained) = self.jobs.stop_in_daemon_jobs(Duration::from_secs(5));
+                    if !drained {
+                        let remaining = self.jobs.in_daemon_live_count();
+                        return DaemonResponse::error_msg(
+                            "shutdown",
+                            format!(
+                                "timed out waiting for {remaining} promoted job(s) to terminate; retry 'axish daemon stop --force'\n"
+                            ),
+                        );
+                    }
+                }
                 self.save_stats();
                 self.shutdown.store(true, Ordering::SeqCst);
                 DaemonResponse::ok_msg("shutdown", "ok".to_string())
@@ -394,6 +426,22 @@ impl DaemonCore {
             } => {
                 // `cmd &` asks for a background process: start a job instead of blocking.
                 if let Some(bg) = shell::strip_single_async(&command) {
+                    if yield_ms.is_some() || on_timeout.is_some() {
+                        let mut conflicts = Vec::new();
+                        if yield_ms.is_some() {
+                            conflicts.push("yield_ms");
+                        }
+                        if on_timeout.is_some() {
+                            conflicts.push("on_timeout");
+                        }
+                        return DaemonResponse::error_msg(
+                            "config",
+                            format!(
+                                "[AXI: invalid_config] {} cannot be used with a trailing '&' background command\n",
+                                conflicts.join(", ")
+                            ),
+                        );
+                    }
                     return self.start_job(
                         &bg,
                         &cwd,
@@ -426,8 +474,15 @@ impl DaemonCore {
                             .to_string(),
                     );
                 }
-                let (wait_ms, detach_on_timeout, hard_timeout_ms) =
-                    resolve_exec_timing(timeout_ms, cfg.default_timeout_ms, yield_ms, on_timeout);
+                let (wait_ms, detach_on_timeout, hard_timeout_ms) = match resolve_exec_timing(
+                    timeout_ms,
+                    cfg.default_timeout_ms,
+                    yield_ms,
+                    on_timeout,
+                ) {
+                    Ok(timing) => timing,
+                    Err(msg) => return DaemonResponse::error_msg("config", format!("{msg}\n")),
+                };
                 let effective_interactive = detach_on_timeout && interactive;
                 let cwd_path = PathBuf::from(&cwd);
                 let cancel: CancelFlag = match request_key {
@@ -921,8 +976,15 @@ pub fn run_daemon_server_with_build_id(
             (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(15));
         thread::spawn(move || loop {
             thread::sleep(check_every);
-            if core.shutdown.load(Ordering::SeqCst) {
+            if core.is_closed() {
                 break;
+            }
+            if core.shutdown.load(Ordering::SeqCst) {
+                if core.try_close() {
+                    let _ = connect_pipe_client(&pipe_wake, 50);
+                    break;
+                }
+                continue;
             }
             let idle = core.last_activity.lock().unwrap().elapsed();
             let current_idle_limit = core.effective_idle_timeout(idle_timeout);
@@ -1041,20 +1103,56 @@ pub fn send_rpc_on_conn_as(
     Ok(resp)
 }
 
-/// Asks the daemon on `pipe` to stop, which it does after its running requests finish. Waits up to
-/// 2 s and returns whether it is gone.
-pub fn shutdown_pipe_daemon(pipe: &str) -> bool {
-    if let Ok(mut conn) = try_connect_pipe_once(pipe, 50) {
-        let _ = send_rpc_on_conn(&mut conn, "", &DaemonRequest::Shutdown);
+/// Outcome of asking a daemon on `pipe` to shut down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// The daemon stopped and its pipe is gone.
+    Stopped,
+    /// No daemon was listening on `pipe`.
+    NotRunning,
+    /// The daemon refused shutdown (for example, in-daemon promoted jobs are active without `force`).
+    Refused(String),
+    /// Shutdown was accepted, but active requests are still draining after the wait window.
+    StillRunning,
+}
+
+/// Asks the daemon on `pipe` to stop, waiting up to 2 s for it to exit.
+/// When `force` is `false`, active in-daemon promoted jobs cause `ShutdownOutcome::Refused`.
+/// When `force` is `true`, active in-daemon promoted jobs are terminated before stopping.
+pub fn shutdown_pipe_daemon_with_force(pipe: &str, force: bool) -> ShutdownOutcome {
+    match try_connect_pipe_once(pipe, 50) {
+        Ok(mut conn) => {
+            if let Ok(resp) = send_rpc_on_conn(&mut conn, "", &DaemonRequest::Shutdown { force }) {
+                if resp.exit_code != 0 {
+                    let msg = resp.stderr.trim();
+                    return ShutdownOutcome::Refused(if msg.is_empty() {
+                        "shutdown refused by axishd".to_string()
+                    } else {
+                        msg.to_string()
+                    });
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ShutdownOutcome::NotRunning,
+        Err(_) => {}
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match try_connect_pipe_once(pipe, 5) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
-            _ if Instant::now() >= deadline => return false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return ShutdownOutcome::Stopped,
+            _ if Instant::now() >= deadline => return ShutdownOutcome::StillRunning,
             _ => thread::sleep(Duration::from_millis(5)),
         }
     }
+}
+
+/// Asks the daemon on `pipe` to stop, which it does after its running requests finish. Waits up to
+/// 2 s and returns whether it is gone.
+pub fn shutdown_pipe_daemon(pipe: &str) -> bool {
+    matches!(
+        shutdown_pipe_daemon_with_force(pipe, false),
+        ShutdownOutcome::Stopped | ShutdownOutcome::NotRunning
+    )
 }
 
 pub fn send_or_autostart(req: &DaemonRequest) -> Result<DaemonResponse, RpcError> {
@@ -1159,7 +1257,12 @@ mod tests {
         }
 
         let mut shutdown_conn = connect_pipe_client(&test_pipe, 1000).unwrap();
-        let _ = send_rpc_on_conn(&mut shutdown_conn, BUILD_ID, &DaemonRequest::Shutdown).unwrap();
+        let _ = send_rpc_on_conn(
+            &mut shutdown_conn,
+            BUILD_ID,
+            &DaemonRequest::Shutdown { force: false },
+        )
+        .unwrap();
         let _ = srv_handle.join();
     }
 
@@ -1590,41 +1693,176 @@ mod tests {
         // Default: omit yield_ms and on_timeout -> kill at timeout_ms (or default).
         assert_eq!(
             resolve_exec_timing(0, 120_000, None, None),
-            (120_000, false, None)
+            Ok((120_000, false, None))
         );
         assert_eq!(
             resolve_exec_timing(5_000, 120_000, None, None),
-            (5_000, false, None)
+            Ok((5_000, false, None))
         );
 
         // yield_ms without timeout_ms -> detach at yield_ms, no hard ceiling.
         assert_eq!(
             resolve_exec_timing(0, 120_000, Some(500), None),
-            (500, true, None)
+            Ok((500, true, None))
         );
 
         // yield_ms with larger timeout_ms -> detach at yield_ms, hard ceiling at timeout_ms.
         assert_eq!(
             resolve_exec_timing(1_500, 120_000, Some(500), None),
-            (500, true, Some(1_500))
+            Ok((500, true, Some(1_500)))
         );
 
-        // yield_ms >= timeout_ms -> hard ceiling expires first, kill at timeout_ms.
-        assert_eq!(
-            resolve_exec_timing(1_000, 120_000, Some(2_000), None),
-            (1_000, false, None)
-        );
+        // yield_ms >= timeout_ms under detach mode -> rejected with [AXI: invalid_config].
+        for (timeout_ms, yield_ms, policy) in [
+            (1_000, 2_000, None),
+            (1_000, 1_000, None),
+            (1_000, 2_000, Some(TimeoutPolicy::Detach)),
+            (1_000, 1_000, Some(TimeoutPolicy::Detach)),
+        ] {
+            let err = resolve_exec_timing(timeout_ms, 120_000, Some(yield_ms), policy)
+                .expect_err("yield_ms >= timeout_ms under detach must be rejected");
+            assert!(
+                err.contains("[AXI: invalid_config]")
+                    && err.contains("yield_ms")
+                    && err.contains("timeout_ms"),
+                "{err}"
+            );
+        }
 
         // on_timeout=detach without yield_ms -> detach at timeout_ms, no post-detach ceiling.
         assert_eq!(
             resolve_exec_timing(1_000, 120_000, None, Some(TimeoutPolicy::Detach)),
-            (1_000, true, None)
+            Ok((1_000, true, None))
         );
 
         // Explicit on_timeout=kill overrides yield_ms default detach.
         assert_eq!(
             resolve_exec_timing(5_000, 120_000, Some(500), Some(TimeoutPolicy::Kill)),
-            (500, false, None)
+            Ok((500, false, None))
+        );
+    }
+
+    #[test]
+    fn exec_shell_rejects_yield_ms_and_on_timeout_with_trailing_ampersand() {
+        let core = DaemonCore::new();
+        for (yield_ms, on_timeout, expected) in [
+            (Some(500), None, "yield_ms"),
+            (None, Some(TimeoutPolicy::Detach), "on_timeout"),
+            (Some(500), Some(TimeoutPolicy::Kill), "yield_ms"),
+        ] {
+            let resp = core.handle(DaemonRequest::ExecShell {
+                command: "echo hi &".into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+                yield_ms,
+                on_timeout,
+                interactive: false,
+            });
+            assert_ne!(resp.exit_code, 0, "{resp:?}");
+            assert!(
+                resp.stderr.contains("[AXI: invalid_config]") && resp.stderr.contains(expected),
+                "{}",
+                resp.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_guard_blocks_close_while_in_daemon_promoted_jobs_are_live() {
+        let core = DaemonCore::new();
+        let counter = core.jobs.in_daemon_jobs_counter();
+        counter.store(2, Ordering::SeqCst);
+
+        assert!(
+            !core.try_close(),
+            "daemon must not close while promoted jobs are live"
+        );
+        assert!(core.begin_request());
+        let refused = core.handle(DaemonRequest::Shutdown { force: false });
+        assert_ne!(refused.exit_code, 0, "{refused:?}");
+        assert!(
+            refused.stderr.contains("2 promoted job(s)") && refused.stderr.contains("--force"),
+            "{}",
+            refused.stderr
+        );
+        assert!(!core.shutdown.load(Ordering::SeqCst));
+        assert!(
+            !core.end_request(),
+            "end_request must not close daemon when shutdown was refused"
+        );
+        assert!(!core.is_closed());
+
+        // Even if shutdown flag is armed while a promoted job is live, end_request refuses close.
+        assert!(core.begin_request());
+        core.shutdown.store(true, Ordering::SeqCst);
+        assert!(!core.end_request());
+        assert!(!core.is_closed());
+
+        // Once promoted jobs finish, try_close succeeds.
+        counter.store(0, Ordering::SeqCst);
+        assert!(core.try_close());
+        assert!(core.is_closed());
+    }
+
+    #[test]
+    fn forced_shutdown_terminates_promoted_job_with_daemon_stopped_reason() {
+        let core = DaemonCore::new();
+        let promoted = core.handle(DaemonRequest::ExecShell {
+            command: "ping -n 30 127.0.0.1".into(),
+            cwd: current_cwd_string(),
+            env: current_env_map(),
+            timeout_ms: 0,
+            raw_output: false,
+            request_key: None,
+            owner_pid: None,
+            shell: None,
+            yield_ms: Some(250),
+            on_timeout: Some(TimeoutPolicy::Detach),
+            interactive: false,
+        });
+        assert_eq!(promoted.exit_code, 0, "{promoted:?}");
+        assert_eq!(promoted.route, "job", "{promoted:?}");
+        assert!(
+            core.jobs.in_daemon_live_count() >= 1,
+            "expected promoted job to be supervised in-daemon"
+        );
+
+        let job_id = promoted
+            .stdout
+            .split("background job ")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_alphanumeric()).next())
+            .expect("promoted output contains job id")
+            .to_string();
+
+        // Non-forced shutdown must refuse and leave the promoted job running.
+        let refused = core.handle(DaemonRequest::Shutdown { force: false });
+        assert_ne!(refused.exit_code, 0, "{refused:?}");
+        assert!(
+            refused.stderr.contains("promoted job(s)") && refused.stderr.contains("--force"),
+            "{}",
+            refused.stderr
+        );
+        assert!(core.jobs.in_daemon_live_count() >= 1);
+
+        // Forced shutdown terminates the promoted job cleanly and records "daemon stopped".
+        let forced = core.handle(DaemonRequest::Shutdown { force: true });
+        assert_eq!(forced.exit_code, 0, "{forced:?}");
+        assert_eq!(core.jobs.in_daemon_live_count(), 0);
+        assert!(core.shutdown.load(Ordering::SeqCst));
+
+        let output = core
+            .jobs
+            .output(&job_id, None, Some(10), CallerInterface::Cli)
+            .expect("job output readable after forced shutdown");
+        assert!(
+            output.contains("killed (daemon stopped)"),
+            "expected killed (daemon stopped), got:\n{output}"
         );
     }
 
