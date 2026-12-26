@@ -1120,7 +1120,7 @@ fn foreground_tty_conpty_timeout_kill_cleans_up_without_deadlock_or_job() {
         }),
     );
     assert!(is_err, "{out}");
-    assert!(out.contains("timed out"), "{out}");
+    assert!(out.contains("[AXI: timeout after"), "{out}");
     assert!(
         t0.elapsed() < Duration::from_secs(5),
         "ConPTY timeout took too long (possible ClosePseudoConsole deadlock): {:?}",
