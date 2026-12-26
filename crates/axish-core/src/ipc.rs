@@ -226,6 +226,16 @@ pub enum DaemonRequest {
         since_line: Option<usize>,
         #[serde(default)]
         tail: Option<usize>,
+        #[serde(default)]
+        wait_for: Option<String>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+        #[serde(default)]
+        pattern: Option<String>,
+        #[serde(default)]
+        ignore_case: bool,
+        #[serde(default)]
+        request_key: Option<String>,
     },
     /// Writes input bytes (and optionally EOF) to an interactive job and waits for new output.
     JobInput {
@@ -634,5 +644,68 @@ mod tests {
         assert_eq!(TimeoutPolicy::parse("kill"), Ok(TimeoutPolicy::Kill));
         assert_eq!(TimeoutPolicy::parse("DETACH"), Ok(TimeoutPolicy::Detach));
         assert!(TimeoutPolicy::parse("ignore").is_err());
+    }
+
+    #[test]
+    fn job_output_defaults_new_fields_and_round_trips() {
+        let legacy = r#"{"kind":"job_output","id":"j1","since_line":5}"#;
+        let req: DaemonRequest = serde_json::from_str(legacy).unwrap();
+        match req {
+            DaemonRequest::JobOutput {
+                id,
+                since_line,
+                tail,
+                wait_for,
+                wait_ms,
+                pattern,
+                ignore_case,
+                request_key,
+            } => {
+                assert_eq!(id, "j1");
+                assert_eq!(since_line, Some(5));
+                assert_eq!(tail, None);
+                assert_eq!(wait_for, None);
+                assert_eq!(wait_ms, None);
+                assert_eq!(pattern, None);
+                assert!(!ignore_case);
+                assert_eq!(request_key, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let full = DaemonRequest::JobOutput {
+            id: "j2".into(),
+            since_line: Some(10),
+            tail: None,
+            wait_for: Some("listening on".into()),
+            wait_ms: Some(5000),
+            pattern: Some("ERROR|FAIL".into()),
+            ignore_case: true,
+            request_key: Some("mcp-1-2".into()),
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            DaemonRequest::JobOutput {
+                id,
+                since_line,
+                tail,
+                wait_for,
+                wait_ms,
+                pattern,
+                ignore_case,
+                request_key,
+            } => {
+                assert_eq!(id, "j2");
+                assert_eq!(since_line, Some(10));
+                assert_eq!(tail, None);
+                assert_eq!(wait_for.as_deref(), Some("listening on"));
+                assert_eq!(wait_ms, Some(5000));
+                assert_eq!(pattern.as_deref(), Some("ERROR|FAIL"));
+                assert!(ignore_case);
+                assert_eq!(request_key.as_deref(), Some("mcp-1-2"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

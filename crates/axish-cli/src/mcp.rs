@@ -309,7 +309,7 @@ fn tool_definitions() -> Value {
         {
             "name": "job",
             "title": "Manage background jobs",
-            "description": "Background jobs started by exec background=true. action=list shows all jobs; action=output returns new lines after since_line (or the last `tail` lines); action=input writes text or raw control bytes (e.g. \\u0003 for Ctrl+C on tty=true jobs) and optional EOF to an interactive job and returns incremental output; action=resize updates the ConPTY dimensions of a tty=true job; action=kill stops the job and its whole process tree.",
+            "description": "Background jobs started by exec background=true. action=list shows all jobs; action=output returns new lines after since_line (or the last `tail` lines), optionally blocking with wait_ms/wait_for or regex-filtering with pattern/ignore_case; action=input writes text or raw control bytes (e.g. \\u0003 for Ctrl+C on tty=true jobs) and optional EOF to an interactive job and returns incremental output; action=resize updates the ConPTY dimensions of a tty=true job; action=kill stops the job and its whole process tree.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -317,12 +317,14 @@ fn tool_definitions() -> Value {
                     "id": { "type": "string", "description": "Job id, e.g. j1." },
                     "since_line": { "type": "integer", "description": "For output: return lines after this line number." },
                     "tail": { "type": "integer", "description": "For output: number of last lines. Default 40." },
+                    "pattern": { "type": "string", "description": "For output: regex to filter matching lines (max 200, with 1-based line numbers)." },
+                    "ignore_case": { "type": "boolean", "description": "For output: match pattern case-insensitively." },
                     "input": { "type": "string", "description": "For input: text or control bytes to write to the interactive job's stdin (include \\n for Enter; \\u0003 for Ctrl+C on tty=true jobs)." },
                     "eof": { "type": "boolean", "description": "For input: close the job's stdin pipe (send EOF) after writing any input." },
                     "cols": { "type": "integer", "description": "For resize: new terminal width in columns (1..=32767)." },
                     "rows": { "type": "integer", "description": "For resize: new terminal height in rows (1..=32767)." },
-                    "wait_for": { "type": "string", "description": "For input: regex to wait for in new output before returning." },
-                    "wait_ms": { "type": "integer", "description": "For input: max milliseconds to wait for output, wait_for, or exit. Default 1000." }
+                    "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning." },
+                    "wait_ms": { "type": "integer", "description": "For output or input: max milliseconds to wait for new output, wait_for, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." }
                 },
                 "required": ["action"]
             }
@@ -425,7 +427,7 @@ fn dispatch_tool(
         "exec" => exec_tool(client, args, request_key),
         "search" => search_tool(client, args),
         "read_log" => read_log_tool(policy, args),
-        "job" => job_tool(client, args),
+        "job" => job_tool_with_key(client, args, Some(request_key)),
         "get_config" => get_config_tool(client),
         "set_config" => set_config_tool(client, args),
         _ => tool_error(&format!("unknown tool: {name}")),
@@ -661,7 +663,12 @@ fn read_log_tool(policy: &AxiPolicy, args: &Value) -> Value {
     }
 }
 
+#[cfg(test)]
 fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    job_tool_with_key(client, args, None)
+}
+
+fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&str>) -> Value {
     let id = || str_arg(args, "id").map(str::to_string);
     let req = match str_arg(args, "action") {
         Some("list") => DaemonRequest::JobList,
@@ -673,6 +680,11 @@ fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
                 id,
                 since_line: u64_arg(args, "since_line").map(|n| n as usize),
                 tail: u64_arg(args, "tail").map(|n| n as usize),
+                wait_for: str_arg(args, "wait_for").map(str::to_string),
+                wait_ms: u64_arg(args, "wait_ms"),
+                pattern: str_arg(args, "pattern").map(str::to_string),
+                ignore_case: bool_arg(args, "ignore_case"),
+                request_key: request_key.map(str::to_string),
             }
         }
         Some("input") => {
@@ -1299,6 +1311,121 @@ mod tests {
             &client,
         );
 
+        stop_test_daemon(&client, srv);
+    }
+
+    #[test]
+    fn job_tool_schema_exposes_output_wait_and_filter_options() {
+        let defs = tool_definitions();
+        let job = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "job")
+            .expect("job tool present");
+        let props = &job["inputSchema"]["properties"];
+        for key in ["wait_for", "wait_ms", "pattern", "ignore_case"] {
+            assert!(
+                props.get(key).is_some(),
+                "missing '{key}' in job tool inputSchema"
+            );
+        }
+        assert_eq!(props["pattern"]["type"], "string");
+        assert_eq!(props["ignore_case"]["type"], "boolean");
+        assert!(props["wait_for"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("output"));
+        assert!(props["wait_ms"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("output"));
+    }
+
+    #[test]
+    fn cancelled_notification_unblocks_job_output_wait_without_killing_job() {
+        let (pipe, srv) = start_test_daemon("jobwaitcancel");
+        let client = PipeRpcClient::new(pipe, false);
+
+        // Start a long-running background job.
+        let started = run_lines(
+            &call(
+                1,
+                "exec",
+                json!({
+                    "command": "ping -n 30 127.0.0.1",
+                    "background": true,
+                    "wait_ms": 200
+                }),
+            ),
+            &client,
+        );
+        let body = text(&started[&1]);
+        let job_id = body
+            .split("[AXI: job ")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .expect("job id in start output")
+            .to_string();
+
+        // Issue a blocking job output wait, then cancel it via notifications/cancelled.
+        let wait_call = call(
+            2,
+            "job",
+            json!({
+                "action": "output",
+                "id": job_id,
+                "wait_for": "NEVER_MATCHES",
+                "wait_ms": 30_000
+            }),
+        );
+        let cancel = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 2, "reason": "user stopped turn" }
+        })
+        .to_string()
+            + "\n";
+        let list_call = call(3, "job", json!({"action": "list"}));
+        let reader = io::BufReader::new(GatedReader {
+            parts: vec![
+                (wait_call.into_bytes(), None),
+                (cancel.into_bytes(), Some(Duration::from_millis(300))),
+                (list_call.into_bytes(), None),
+            ],
+            cur: Cursor::new(Vec::new()),
+        });
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+        run_mcp_loop(reader, &mut out, &client).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "job output wait cancel took too long: {:?}",
+            t0.elapsed()
+        );
+        let out_str = String::from_utf8(out).unwrap();
+        let responses: HashMap<u64, Value> = out_str
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                (v["id"].as_u64().unwrap(), v)
+            })
+            .collect();
+        assert!(
+            !responses.contains_key(&2),
+            "cancelled job output wait must not answer: {out_str}"
+        );
+        let list_text = text(&responses[&3]);
+        assert!(
+            list_text.contains(&format!("[AXI: job {job_id} · running")),
+            "job must still be running after output wait cancel: {list_text}"
+        );
+
+        // Clean up the background job.
+        let _ = run_lines(
+            &call(4, "job", json!({"action": "kill", "id": job_id})),
+            &client,
+        );
         stop_test_daemon(&client, srv);
     }
 }

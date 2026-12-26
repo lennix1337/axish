@@ -219,7 +219,7 @@ args = ["--mcp"]
 | `exec` | Run a command. Defaults to `config.default_shell` (`auto`: bash/PowerShell heuristics), or set `shell` to `auto`, `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `/D /S /C`). One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. Set `yield_ms` or `on_timeout="detach"` (optionally with `interactive=true`, `persist=true`, and `timeout_ms` as a hard ceiling) to promote a long-running foreground command into a tracked background job instead of killing it when the wait window expires. `background=true` starts a job immediately; `interactive=true` attaches a writable stdin pipe; `tty=true` (with optional `cols`/`rows`, default 120×30) allocates a native Windows ConPTY pseudoconsole; `wait_for` (regex) and `wait_ms` control how long the call waits for readiness. |
 | `search` | In-process ripgrep with `cwd`, `path`, `glob`, `type`, `fixed_strings`, `ignore_case`, `context`, `max_count`, `files_only`. |
 | `read_log` | Read a truncated output by `run_id`: a line range, or every line that matches `pattern`. |
-| `job` | `list`, `output` (`since_line` for new lines, or `tail`), `input` (text, control bytes such as `\u0003` for Ctrl+C on `tty=true` jobs, and `eof` for `interactive=true` jobs), `resize` (`cols` and `rows` for `tty=true` ConPTY jobs), `kill` (whole process tree). |
+| `job` | `list`, `output` (`since_line` for new lines or `tail`, optional blocking wait with `wait_ms`/`wait_for`, or regex filtering with `pattern`/`ignore_case`), `input` (text, control bytes such as `\u0003` for Ctrl+C on `tty=true` jobs, and `eof` for `interactive=true` jobs), `resize` (`cols` and `rows` for `tty=true` ConPTY jobs), `kill` (whole process tree). |
 | `get_config` | Active limits, timeouts and guardrails, plus daemon diagnostics (Python pool, jobs, shells). |
 | `set_config` | Change a runtime limit without a restart. Security keys are locked by default. |
 
@@ -234,7 +234,7 @@ Each background job runs under its own detached supervisor (`axish --job-host`),
 
 Job state and logs go to `%LOCALAPPDATA%\axish\jobs` (max 64 MiB of log per job; finished jobs are removed after 24 h or beyond the newest 32). The job's environment travels only in the supervisor's process environment block; it is never written to disk. Jobs started from the CLI (`axish -c "cmd &"`) have no owning session and run until killed, like `nohup`. `axish daemon stop` reports jobs that are still running.
 
-From a terminal: `axish job list`, `axish job output <id> [tail]`, `axish job kill <id|all>`.
+From a terminal: `axish job list`, `axish job output <id> [tail] [--since-line <n>] [--wait-for <regex>] [--wait-ms <ms>] [--pattern <regex>] [-i|--ignore-case]`, `axish job kill <id|all>`.
 
 ### Prompt Snippet for Global `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`
 

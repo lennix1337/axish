@@ -112,7 +112,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "job",
         summary: "Manage background jobs",
-        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | resize <id> <cols> <rows> | kill <id|all>]",
+        usage: "axish job [list | output <id> [tail] [--since-line <n>] [--tail <n>] [--wait-for <regex>] [--wait-ms <ms>] [--pattern <regex>] [-i|--ignore-case] | input <id> [text] [--eof] [--wait-for <regex>] [--wait-ms <ms>] | resize <id> <cols> <rows> | kill <id|all>]",
         args: &[
             ArgSpec {
                 name: "list",
@@ -120,7 +120,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             },
             ArgSpec {
                 name: "output <id> [tail]",
-                description: "Read output for job <id>, optionally from line <n> or limited to the last [tail] lines",
+                description: "Read output for job <id>, with optional --since-line, --tail, --wait-for/--wait-ms, or --pattern/-i",
             },
             ArgSpec {
                 name: "input <id> [text]",
@@ -452,6 +452,10 @@ pub enum JobCmd {
         id: String,
         since_line: Option<usize>,
         tail: Option<usize>,
+        wait_for: Option<String>,
+        wait_ms: Option<u64>,
+        pattern: Option<String>,
+        ignore_case: bool,
     },
     Input {
         id: String,
@@ -709,11 +713,18 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
             }
             let mut since_line: Option<usize> = None;
             let mut tail: Option<usize> = None;
+            let mut wait_for: Option<String> = None;
+            let mut wait_ms: Option<u64> = None;
+            let mut pattern: Option<String> = None;
+            let mut ignore_case = false;
             let mut i = 2;
             while i < args.len() {
                 let arg = args[i].as_str();
                 let (flag, inline) = match arg.split_once('=') {
-                    Some((f @ ("--since-line" | "--tail"), v)) => (f, Some(v)),
+                    Some((
+                        f @ ("--since-line" | "--tail" | "--wait-for" | "--wait-ms" | "--pattern"),
+                        v,
+                    )) => (f, Some(v)),
                     _ => (arg, None),
                 };
                 match flag {
@@ -740,6 +751,44 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                         let (raw, step) = flag_value(args, i, inline, "--tail", usage)?;
                         tail = Some(parse_tail(raw, usage)?);
                         i += step;
+                    }
+                    "--wait-for" => {
+                        if wait_for.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--wait-for' flag; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--wait-for", usage)?;
+                        wait_for = Some(raw.to_string());
+                        i += step;
+                    }
+                    "--wait-ms" => {
+                        if wait_ms.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--wait-ms' flag; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--wait-ms", usage)?;
+                        wait_ms = Some(raw.parse::<u64>().map_err(|_| {
+                            CliError::usage(format!(
+                                "invalid --wait-ms value '{raw}' (expected non-negative integer); usage: {usage}"
+                            ))
+                        })?);
+                        i += step;
+                    }
+                    "--pattern" => {
+                        if pattern.is_some() {
+                            return Err(CliError::usage(format!(
+                                "duplicate '--pattern' flag; usage: {usage}"
+                            )));
+                        }
+                        let (raw, step) = flag_value(args, i, inline, "--pattern", usage)?;
+                        pattern = Some(raw.to_string());
+                        i += step;
+                    }
+                    "-i" | "--ignore-case" => {
+                        ignore_case = true;
+                        i += 1;
                     }
                     _ if arg.starts_with("since_line=") => {
                         if since_line.is_some() {
@@ -770,6 +819,10 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
                 id: id.clone(),
                 since_line,
                 tail,
+                wait_for,
+                wait_ms,
+                pattern,
+                ignore_case,
             }))
         }
         Some("input") => {
@@ -1599,6 +1652,10 @@ mod tests {
                 id: "j1".into(),
                 since_line: None,
                 tail: Some(25),
+                wait_for: None,
+                wait_ms: None,
+                pattern: None,
+                ignore_case: false,
             }))
         );
         assert_eq!(
@@ -1614,6 +1671,10 @@ mod tests {
                 id: "j1".into(),
                 since_line: Some(7),
                 tail: Some(3),
+                wait_for: None,
+                wait_ms: None,
+                pattern: None,
+                ignore_case: false,
             }))
         );
         assert_eq!(
@@ -1622,8 +1683,76 @@ mod tests {
                 id: "j1".into(),
                 since_line: Some(0),
                 tail: None,
+                wait_for: None,
+                wait_ms: None,
+                pattern: None,
+                ignore_case: false,
             }))
         );
+        assert_eq!(
+            parse(&s(&[
+                "job",
+                "output",
+                "j1",
+                "--wait-for",
+                "listening on",
+                "--wait-ms=10000",
+                "--pattern",
+                "ERROR|FAIL",
+                "--ignore-case"
+            ])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: None,
+                tail: None,
+                wait_for: Some("listening on".into()),
+                wait_ms: Some(10_000),
+                pattern: Some("ERROR|FAIL".into()),
+                ignore_case: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "job",
+                "output",
+                "j1",
+                "--wait-for=ready",
+                "--wait-ms",
+                "5000",
+                "--pattern=warn",
+                "-i"
+            ])),
+            Ok(CliAction::Job(JobCmd::Output {
+                id: "j1".into(),
+                since_line: None,
+                tail: None,
+                wait_for: Some("ready".into()),
+                wait_ms: Some(5000),
+                pattern: Some("warn".into()),
+                ignore_case: true,
+            }))
+        );
+        assert!(parse(&s(&["job", "output", "j1", "--wait-ms", "nope"])).is_err());
+        assert!(parse(&s(&["job", "output", "j1", "--pattern"])).is_err());
+        assert!(parse(&s(&[
+            "job",
+            "output",
+            "j1",
+            "--wait-for",
+            "a",
+            "--wait-for",
+            "b"
+        ]))
+        .is_err());
+        assert!(parse(&s(&[
+            "job",
+            "output",
+            "j1",
+            "--pattern",
+            "a",
+            "--pattern=b"
+        ]))
+        .is_err());
         assert_eq!(
             parse(&s(&["job", "input", "j1", "y\n"])),
             Ok(CliAction::Job(JobCmd::Input {
