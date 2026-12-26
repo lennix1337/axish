@@ -1355,7 +1355,8 @@ mod tests {
                 json!({
                     "command": "ping -n 30 127.0.0.1",
                     "background": true,
-                    "wait_ms": 200
+                    "wait_for": "127\\.0\\.0\\.1",
+                    "wait_ms": 10_000
                 }),
             ),
             &client,
