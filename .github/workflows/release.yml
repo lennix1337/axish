@@ -22,6 +22,40 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify Cargo version matches git tag
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:TAG_NAME)) {
+            Write-Error "TAG_NAME environment variable is empty or unset."
+            exit 1
+          }
+          $metadataJson = & cargo metadata --format-version 1 --locked
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $metadata = ($metadataJson -join "`n") | ConvertFrom-Json
+          $memberIds = @($metadata.workspace_members)
+          $packages = @($metadata.packages | Where-Object { $memberIds -ccontains $_.id })
+          if ($packages.Count -eq 0) {
+            Write-Error "No workspace packages found in cargo metadata output."
+            exit 1
+          }
+          $mismatches = @()
+          foreach ($pkg in $packages) {
+            $expectedTag = "v$($pkg.version)"
+            if ($env:TAG_NAME -cne $expectedTag) {
+              $mismatches += "$($pkg.name) (Cargo.toml: $($pkg.version), expected tag: $expectedTag)"
+            }
+          }
+          if ($mismatches.Count -gt 0) {
+            Write-Error "Git tag '$($env:TAG_NAME)' does not match Cargo workspace package version(s): $($mismatches -join '; ')"
+            exit 1
+          }
+          Write-Host "Verified $($packages.Count) workspace package(s) match tag '$($env:TAG_NAME)'."
+
       - name: Build release binary
         run: cargo build --release --locked
 
