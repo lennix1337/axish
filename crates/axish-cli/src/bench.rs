@@ -147,6 +147,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 command: "echo ok".to_string(),
                 cwd: cwd.clone(),
                 env: env_map.clone(),
+                env_overrides: std::collections::BTreeMap::new(),
                 timeout_ms: 10_000,
                 raw_output: false,
                 request_key: None,

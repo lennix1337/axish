@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::axi::{default_data_dir, AxiPolicy};
+use crate::env_policy::{
+    insert_env_case_insensitive, validate_env_overrides, EnvInherit, ShellEnvironmentPolicy,
+    DEFAULT_ENV_INHERIT, VALID_ENV_INHERIT,
+};
 use crate::heredoc::{parse_heredoc_delimiter, read_heredoc_body, HeredocSpec};
 use crate::ipc::CallerInterface;
 
@@ -72,6 +76,20 @@ pub const SECURITY_KEYS: &[&str] = &[
     "blocked_commands",
     "allowed_directories",
     "allow_mcp_security_edits",
+    "env_inherit",
+    "env_ignore_default_excludes",
+    "env_exclude",
+    "env_include_only",
+    "env_set",
+];
+
+/// Configuration keys that control the subprocess environment policy.
+pub const ENV_POLICY_KEYS: &[&str] = &[
+    "env_inherit",
+    "env_ignore_default_excludes",
+    "env_exclude",
+    "env_include_only",
+    "env_set",
 ];
 
 /// All valid runtime configuration keys.
@@ -86,6 +104,11 @@ pub const ALL_CONFIG_KEYS: &[&str] = &[
     "blocked_commands",
     "allowed_directories",
     "allow_mcp_security_edits",
+    "env_inherit",
+    "env_ignore_default_excludes",
+    "env_exclude",
+    "env_include_only",
+    "env_set",
 ];
 
 fn default_max_lines() -> usize {
@@ -123,6 +146,10 @@ fn default_blocked_commands() -> Vec<String> {
         .collect()
 }
 
+fn default_env_inherit() -> String {
+    DEFAULT_ENV_INHERIT.to_string()
+}
+
 /// Persistent daemon-managed runtime configuration stored at `%LOCALAPPDATA%\axish\config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeConfig {
@@ -146,6 +173,16 @@ pub struct RuntimeConfig {
     pub allowed_directories: Vec<String>,
     #[serde(default)]
     pub allow_mcp_security_edits: bool,
+    #[serde(default = "default_env_inherit")]
+    pub env_inherit: String,
+    #[serde(default)]
+    pub env_ignore_default_excludes: bool,
+    #[serde(default)]
+    pub env_exclude: Vec<String>,
+    #[serde(default)]
+    pub env_include_only: Vec<String>,
+    #[serde(default)]
+    pub env_set: BTreeMap<String, String>,
 }
 
 impl Default for RuntimeConfig {
@@ -161,6 +198,11 @@ impl Default for RuntimeConfig {
             blocked_commands: default_blocked_commands(),
             allowed_directories: Vec::new(),
             allow_mcp_security_edits: false,
+            env_inherit: default_env_inherit(),
+            env_ignore_default_excludes: false,
+            env_exclude: Vec::new(),
+            env_include_only: Vec::new(),
+            env_set: BTreeMap::new(),
         }
     }
 }
@@ -610,6 +652,13 @@ impl RuntimeConfig {
             return Err("idle_secs must be greater than 0".to_string());
         }
         ShellKind::parse(&self.default_shell).map_err(|e| e.to_string())?;
+        EnvInherit::parse(&self.env_inherit).map_err(|e| e.to_string())?;
+        validate_env_overrides(&self.env_set).map_err(|e| e.to_string())?;
+        for pat in self.env_exclude.iter().chain(self.env_include_only.iter()) {
+            if pat.contains('\0') {
+                return Err("environment pattern cannot contain NUL bytes".to_string());
+            }
+        }
         Ok(())
     }
 
@@ -627,8 +676,22 @@ impl RuntimeConfig {
         }
     }
 
+    pub fn to_env_policy(&self) -> ShellEnvironmentPolicy {
+        ShellEnvironmentPolicy {
+            inherit: EnvInherit::parse(&self.env_inherit).unwrap_or_default(),
+            ignore_default_excludes: self.env_ignore_default_excludes,
+            exclude: self.env_exclude.clone(),
+            include_only: self.env_include_only.clone(),
+            set: self.env_set.clone(),
+        }
+    }
+
     pub fn is_security_key(key: &str) -> bool {
         SECURITY_KEYS.contains(&key)
+    }
+
+    pub fn is_env_policy_key(key: &str) -> bool {
+        ENV_POLICY_KEYS.contains(&key)
     }
 
     pub fn get_key(&self, key: &str) -> Result<Value, ConfigError> {
@@ -643,6 +706,11 @@ impl RuntimeConfig {
             "blocked_commands" => Ok(json!(self.blocked_commands)),
             "allowed_directories" => Ok(json!(self.allowed_directories)),
             "allow_mcp_security_edits" => Ok(json!(self.allow_mcp_security_edits)),
+            "env_inherit" => Ok(json!(self.env_inherit)),
+            "env_ignore_default_excludes" => Ok(json!(self.env_ignore_default_excludes)),
+            "env_exclude" => Ok(json!(self.env_exclude)),
+            "env_include_only" => Ok(json!(self.env_include_only)),
+            "env_set" => Ok(json!(self.env_set)),
             _ => Err(ConfigError::UnknownKey(format!(
                 "unknown config key '{key}'; valid keys: {}",
                 ALL_CONFIG_KEYS.join(", ")
@@ -662,18 +730,24 @@ impl RuntimeConfig {
                 })?;
                 Ok(json!(n))
             }
-            "allow_mcp_security_edits" => match raw.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" => Ok(json!(true)),
-                "false" | "0" | "no" => Ok(json!(false)),
-                _ => Err(ConfigError::Invalid(format!(
-                    "invalid value '{raw}' for '{key}': expected true or false"
-                ))),
-            },
+            "allow_mcp_security_edits" | "env_ignore_default_excludes" => {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Ok(json!(true)),
+                    "false" | "0" | "no" => Ok(json!(false)),
+                    _ => Err(ConfigError::Invalid(format!(
+                        "invalid value '{raw}' for '{key}': expected true or false"
+                    ))),
+                }
+            }
             "default_shell" => {
                 let kind = ShellKind::parse(raw)?;
                 Ok(json!(kind.as_str()))
             }
-            "blocked_commands" | "allowed_directories" => {
+            "env_inherit" => {
+                let mode = EnvInherit::parse(raw)?;
+                Ok(json!(mode.as_str()))
+            }
+            "blocked_commands" | "allowed_directories" | "env_exclude" | "env_include_only" => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() || trimmed == "[]" {
                     return Ok(json!([]));
@@ -690,6 +764,35 @@ impl RuntimeConfig {
                     .filter(|s| !s.is_empty())
                     .collect();
                 Ok(json!(items))
+            }
+            "env_set" => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed == "{}" {
+                    return Ok(json!({}));
+                }
+                if trimmed.starts_with('{') {
+                    let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
+                        ConfigError::Invalid(format!("invalid JSON object for '{key}': {e}"))
+                    })?;
+                    return Ok(parsed);
+                }
+                let mut map = BTreeMap::new();
+                for pair in trimmed.split(',') {
+                    let pair = pair.trim();
+                    if pair.is_empty() {
+                        continue;
+                    }
+                    let Some((k, v)) = pair.split_once('=') else {
+                        return Err(ConfigError::Invalid(format!(
+                            "invalid entry '{pair}' for '{key}': expected KEY=VALUE or JSON object"
+                        )));
+                    };
+                    let k = k.trim().to_string();
+                    let v = v.to_string();
+                    insert_env_case_insensitive(&mut map, k, v);
+                }
+                validate_env_overrides(&map)?;
+                Ok(json!(map))
             }
             _ => Err(ConfigError::UnknownKey(format!(
                 "unknown config key '{key}'; valid keys: {}",
@@ -749,6 +852,29 @@ impl RuntimeConfig {
             "allowed_directories" => {
                 candidate.allowed_directories = parse_string_list_value(key, value)?;
             }
+            "env_inherit" => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConfigError::Invalid(format!(
+                        "'{key}' expects a string value ({})",
+                        VALID_ENV_INHERIT.join(", ")
+                    ))
+                })?;
+                candidate.env_inherit = EnvInherit::parse(raw)?.as_str().to_string();
+            }
+            "env_ignore_default_excludes" => {
+                candidate.env_ignore_default_excludes = value.as_bool().ok_or_else(|| {
+                    ConfigError::Invalid(format!("'{key}' expects a boolean value"))
+                })?;
+            }
+            "env_exclude" => {
+                candidate.env_exclude = parse_string_list_value(key, value)?;
+            }
+            "env_include_only" => {
+                candidate.env_include_only = parse_string_list_value(key, value)?;
+            }
+            "env_set" => {
+                candidate.env_set = parse_env_map_value(key, value)?;
+            }
             _ => unreachable!(),
         }
 
@@ -761,6 +887,9 @@ impl RuntimeConfig {
     fn normalize_lists(&mut self) {
         if let Ok(kind) = ShellKind::parse(&self.default_shell) {
             self.default_shell = kind.as_str().to_string();
+        }
+        if let Ok(mode) = EnvInherit::parse(&self.env_inherit) {
+            self.env_inherit = mode.as_str().to_string();
         }
         let mut seen = Vec::with_capacity(self.blocked_commands.len());
         for item in &self.blocked_commands {
@@ -779,6 +908,15 @@ impl RuntimeConfig {
             }
         }
         self.allowed_directories = dirs;
+
+        self.env_exclude = normalize_pattern_list(&self.env_exclude);
+        self.env_include_only = normalize_pattern_list(&self.env_include_only);
+
+        let mut env_set = BTreeMap::new();
+        for (k, v) in &self.env_set {
+            insert_env_case_insensitive(&mut env_set, k.clone(), v.clone());
+        }
+        self.env_set = env_set;
     }
 
     /// Returns the matched blocked command name if `program` (bare name or full path) is blocked.
@@ -984,6 +1122,34 @@ fn parse_string_list_value(key: &str, value: &Value) -> Result<Vec<String>, Conf
         out.push(s.to_string());
     }
     Ok(out)
+}
+
+fn parse_env_map_value(key: &str, value: &Value) -> Result<BTreeMap<String, String>, ConfigError> {
+    let obj = value.as_object().ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "'{key}' expects an object mapping variable names to string values"
+        ))
+    })?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let s = v
+            .as_str()
+            .ok_or_else(|| ConfigError::Invalid(format!("'{key}' values must be strings")))?;
+        insert_env_case_insensitive(&mut out, k.clone(), s.to_string());
+    }
+    validate_env_overrides(&out)?;
+    Ok(out)
+}
+
+fn normalize_pattern_list(patterns: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(patterns.len());
+    for pat in patterns {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty() && !out.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 /// Normalizes a command token (which may include a Windows or POSIX path and executable suffix)
@@ -1409,10 +1575,11 @@ mod tests {
     fn mcp_cannot_edit_security_keys_unless_explicitly_enabled() {
         let mut cfg = RuntimeConfig::default();
         for key in SECURITY_KEYS {
-            let val = if *key == "allow_mcp_security_edits" {
-                json!(true)
-            } else {
-                json!([])
+            let val = match *key {
+                "allow_mcp_security_edits" | "env_ignore_default_excludes" => json!(true),
+                "env_inherit" => json!("core"),
+                "env_set" => json!({"FOO": "bar"}),
+                _ => json!([]),
             };
             let err = cfg.set_key(key, &val, CallerInterface::Mcp).unwrap_err();
             assert!(
@@ -1622,6 +1789,102 @@ mod tests {
         );
         assert!(matches!(
             RuntimeConfig::parse_cli_value("default_shell", "zsh"),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("env_inherit", "CORE").unwrap(),
+            json!("core")
+        );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("env_ignore_default_excludes", "true").unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("env_exclude", "*SECRET*, AWS_*").unwrap(),
+            json!(["*SECRET*", "AWS_*"])
+        );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("env_include_only", r#"["PATH","RUST_*"]"#).unwrap(),
+            json!(["PATH", "RUST_*"])
+        );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("env_set", "NODE_ENV=test,RUST_LOG=debug").unwrap(),
+            json!({"NODE_ENV": "test", "RUST_LOG": "debug"})
+        );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("env_set", r#"{"FOO":"bar"}"#).unwrap(),
+            json!({"FOO": "bar"})
+        );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("env_set", "").unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn env_policy_keys_default_cleanly_validate_and_require_security_permission() {
+        // Legacy config.json without env_* fields deserializes cleanly with defaults
+        let legacy: RuntimeConfig = serde_json::from_str(r#"{"max_lines": 200}"#).unwrap();
+        assert_eq!(legacy.env_inherit, "all");
+        assert!(!legacy.env_ignore_default_excludes);
+        assert!(legacy.env_exclude.is_empty());
+        assert!(legacy.env_include_only.is_empty());
+        assert!(legacy.env_set.is_empty());
+
+        for key in ENV_POLICY_KEYS {
+            assert!(RuntimeConfig::is_security_key(key));
+            assert!(RuntimeConfig::is_env_policy_key(key));
+            assert!(ALL_CONFIG_KEYS.contains(key));
+        }
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.set_key("env_inherit", &json!("core"), CallerInterface::Cli)
+            .unwrap();
+        cfg.set_key(
+            "env_ignore_default_excludes",
+            &json!(true),
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        cfg.set_key(
+            "env_exclude",
+            &json!(["AWS_*", "aws_*"]),
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        cfg.set_key("env_include_only", &json!(["RUST_*"]), CallerInterface::Cli)
+            .unwrap();
+        cfg.set_key(
+            "env_set",
+            &json!({"FOO": "bar", "foo": "baz"}),
+            CallerInterface::Cli,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.get_key("env_inherit").unwrap(), json!("core"));
+        assert_eq!(
+            cfg.get_key("env_ignore_default_excludes").unwrap(),
+            json!(true)
+        );
+        assert_eq!(cfg.get_key("env_exclude").unwrap(), json!(["AWS_*"]));
+        assert_eq!(cfg.get_key("env_include_only").unwrap(), json!(["RUST_*"]));
+        assert_eq!(cfg.get_key("env_set").unwrap(), json!({"foo": "baz"}));
+
+        // Reject invalid env_inherit and invalid env_set keys/values
+        assert!(matches!(
+            cfg.set_key("env_inherit", &json!("invalid"), CallerInterface::Cli),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            cfg.set_key("env_set", &json!({"": "val"}), CallerInterface::Cli),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            cfg.set_key("env_set", &json!({"A=B": "val"}), CallerInterface::Cli),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            cfg.set_key("env_set", &json!({"A": "v\0al"}), CallerInterface::Cli),
             Err(ConfigError::Invalid(_))
         ));
     }
