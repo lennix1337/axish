@@ -1,4 +1,5 @@
 pub mod fs;
+mod ordered_pool;
 pub mod pwsh;
 pub mod rg;
 pub mod text;

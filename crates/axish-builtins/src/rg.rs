@@ -1,9 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::io::{self, Cursor, Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use grep_printer::StandardBuilder;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -13,10 +12,8 @@ use ignore::overrides::OverrideBuilder;
 use ignore::types::TypesBuilder;
 use ignore::WalkBuilder;
 
+use crate::ordered_pool::{self, PoolConfig, PoolOutcome};
 use crate::{is_broken_pipe, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
-
-const SEARCH_BATCH_SIZE: usize = 8;
-const SEARCH_WINDOW_BATCHES: usize = 16;
 
 #[derive(Debug, Default)]
 struct RgOpts {
@@ -607,9 +604,7 @@ fn run_rg_stream_inner(
         };
     }
 
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8);
+    let workers = ordered_pool::default_worker_count();
     let single_file = resolved_paths.len() == 1 && resolved_paths[0].is_file();
     let mut matched_any = false;
 
@@ -646,202 +641,66 @@ fn run_rg_stream_inner(
             }
         }
     } else {
-        let quit = AtomicBool::new(false);
-        let (permit_tx, permit_rx) = mpsc::sync_channel::<()>(SEARCH_WINDOW_BATCHES);
-        for _ in 0..SEARCH_WINDOW_BATCHES {
-            let _ = permit_tx.send(());
-        }
-        let queue = (
-            Mutex::new((
-                VecDeque::<(usize, Vec<PathBuf>)>::with_capacity(SEARCH_WINDOW_BATCHES),
-                false,
-            )),
-            Condvar::new(),
-        );
-        type RgBatchResult = Vec<(PathBuf, Vec<u8>, u64)>;
-        let (result_tx, result_rx) = mpsc::channel::<(usize, RgBatchResult)>();
-
-        std::thread::scope(|s| {
-            let quit_ref = &quit;
-            let queue_ref = &queue;
-            let opts_ref = &opts;
-            let matcher_ref = &matcher;
-            let searcher_builder_ref = &searcher_builder;
-
-            s.spawn(move || {
-                let mut seq = 0usize;
-                let mut batch = Vec::with_capacity(SEARCH_BATCH_SIZE);
-                for entry in walk_builder.build() {
-                    if quit_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
+        let mut seen = BTreeSet::new();
+        let outcome = ordered_pool::run_ordered_pool(
+            PoolConfig::new(workers),
+            stop,
+            || {
+                walk_builder.build().filter_map(|entry| {
                     let Ok(dent) = entry else {
-                        continue;
+                        return None;
                     };
-                    if !dent.file_type().is_some_and(|ft| ft.is_file()) {
-                        continue;
+                    dent.file_type()
+                        .is_some_and(|ft| ft.is_file())
+                        .then(|| dent.into_path())
+                })
+            },
+            |_| {
+                if let Some(c) = visited {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || (matcher.clone(), searcher_builder.build()),
+            |(matcher, searcher), paths, quit| {
+                let mut hits = Vec::new();
+                for path in paths {
+                    if quit.load(Ordering::Relaxed) {
+                        break;
                     }
-                    if batch.is_empty()
-                        && (permit_rx.recv().is_err() || quit_ref.load(Ordering::Relaxed))
+                    let label = show_path.then(|| display_path(&path, cwd, opts.explicit_dot));
+                    if let Some((out, count)) =
+                        search_one(searcher, matcher, &opts, &path, label.as_deref())
                     {
-                        break;
-                    }
-                    if let Some(c) = visited {
-                        c.fetch_add(1, Ordering::Relaxed);
-                    }
-                    batch.push(dent.into_path());
-                    if batch.len() >= SEARCH_BATCH_SIZE {
-                        let send_batch =
-                            std::mem::replace(&mut batch, Vec::with_capacity(SEARCH_BATCH_SIZE));
-                        if let Ok(mut guard) = queue_ref.0.lock() {
-                            guard.0.push_back((seq, send_batch));
-                            queue_ref.1.notify_one();
-                        } else {
-                            break;
-                        }
-                        seq += 1;
-                    }
-                }
-                if !batch.is_empty() && !quit_ref.load(Ordering::Relaxed) {
-                    if let Ok(mut guard) = queue_ref.0.lock() {
-                        guard.0.push_back((seq, batch));
-                        queue_ref.1.notify_one();
-                    }
-                }
-                if let Ok(mut guard) = queue_ref.0.lock() {
-                    guard.1 = true;
-                    queue_ref.1.notify_all();
-                }
-            });
-
-            for _ in 0..workers {
-                let res_tx = result_tx.clone();
-                s.spawn(move || {
-                    let matcher = matcher_ref.clone();
-                    let mut searcher = searcher_builder_ref.build();
-                    let explicit_dot = opts_ref.explicit_dot;
-                    let quiet = opts_ref.quiet;
-
-                    loop {
-                        if quit_ref.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let task = {
-                            let Ok(mut guard) = queue_ref.0.lock() else {
-                                break;
-                            };
-                            loop {
-                                if quit_ref.load(Ordering::Relaxed) {
-                                    break None;
-                                }
-                                if let Some(item) = guard.0.pop_front() {
-                                    break Some(item);
-                                }
-                                if guard.1 {
-                                    break None;
-                                }
-                                guard = match queue_ref.1.wait(guard) {
-                                    Ok(g) => g,
-                                    Err(_) => break None,
-                                };
-                            }
-                        };
-                        let Some((seq, paths)) = task else {
-                            break;
-                        };
-                        let mut hits = Vec::new();
-                        for path in paths {
-                            if quit_ref.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let label = show_path.then(|| display_path(&path, cwd, explicit_dot));
-                            if let Some((out, count)) = search_one(
-                                &mut searcher,
-                                &matcher,
-                                opts_ref,
-                                &path,
-                                label.as_deref(),
-                            ) {
-                                hits.push((path, out, count));
-                                if quiet {
-                                    quit_ref.store(true, Ordering::Relaxed);
-                                    break;
-                                }
-                            }
-                        }
-                        if res_tx.send((seq, hits)).is_err() {
+                        hits.push((path, out, count));
+                        if opts.quiet {
+                            quit.store(true, Ordering::Relaxed);
                             break;
                         }
                     }
-                });
-            }
-            drop(result_tx);
-
-            let mut pending: BTreeMap<usize, RgBatchResult> = BTreeMap::new();
-            let mut next_seq = 0usize;
-            let mut seen = BTreeSet::new();
-            let mut halted = false;
-
-            loop {
-                if stop() {
-                    quit_ref.store(true, Ordering::Relaxed);
-                    break;
                 }
-                let first = match result_rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok(msg) => msg,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                let mut batch_msg = Some(first);
-                while let Some((seq, hits)) = batch_msg.take().or_else(|| result_rx.try_recv().ok())
-                {
-                    if opts.quiet && !hits.is_empty() {
-                        matched_any = true;
-                        quit_ref.store(true, Ordering::Relaxed);
-                        halted = true;
-                        break;
+                hits
+            },
+            |hits| opts.quiet && !hits.is_empty(),
+            |batch_hits| {
+                for (path, buf, count) in batch_hits {
+                    matched_any = true;
+                    if opts.quiet {
+                        return ControlFlow::Break(());
                     }
-                    pending.insert(seq, hits);
-                    while let Some(batch_hits) = pending.remove(&next_seq) {
-                        next_seq += 1;
-                        for (path, buf, count) in batch_hits {
-                            matched_any = true;
-                            if opts.quiet {
-                                quit_ref.store(true, Ordering::Relaxed);
-                                halted = true;
-                                break;
-                            }
-                            if stop()
-                                || !emit_rg_match(
-                                    opts_ref, show_path, cwd, &mut seen, stdout, &path, &buf, count,
-                                )
-                            {
-                                quit_ref.store(true, Ordering::Relaxed);
-                                halted = true;
-                                break;
-                            }
-                        }
-                        if halted {
-                            break;
-                        }
-                        let _ = permit_tx.send(());
-                    }
-                    if halted {
-                        break;
+                    if stop()
+                        || !emit_rg_match(
+                            &opts, show_path, cwd, &mut seen, stdout, &path, &buf, count,
+                        )
+                    {
+                        return ControlFlow::Break(());
                     }
                 }
-                if halted {
-                    break;
-                }
-            }
-
-            if let Ok(mut guard) = queue_ref.0.lock() {
-                guard.1 = true;
-                queue_ref.1.notify_all();
-            }
-            drop(permit_tx);
-            drop(result_rx);
-        });
+                ControlFlow::Continue(())
+            },
+        );
+        if outcome == PoolOutcome::ShortCircuited {
+            matched_any = true;
+        }
     }
 
     if !matched_any {
