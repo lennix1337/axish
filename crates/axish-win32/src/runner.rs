@@ -1349,45 +1349,32 @@ pub fn spawn_piped_in_job(
     pipe_stdin: bool,
     pipe_stderr: bool,
 ) -> io::Result<SpawnedProcess> {
-    let (out_read, out_write) = os_pipe::pipe()?;
-    let (err_read_opt, err_stdio) = if pipe_stderr {
-        let (r, w) = os_pipe::pipe()?;
-        (Some(r), ChildStdio::Handle(w.into_file()))
-    } else {
-        (None, ChildStdio::Null)
-    };
-    let (in_write_opt, in_stdio) = if pipe_stdin {
-        let (r, w) = os_pipe::pipe()?;
-        (Some(w), ChildStdio::Handle(r.into_file()))
-    } else {
-        (None, ChildStdio::Null)
-    };
-
-    let child = spawn_with_stdio_in_job(
-        program,
-        args,
-        cwd,
-        env,
-        in_stdio,
-        ChildStdio::Handle(out_write.into_file()),
-        err_stdio,
-        None,
-    )?;
-
-    Ok(SpawnedProcess {
-        process: child.process,
-        job: child.job,
-        stdin: in_write_opt.map(PipeWriter::into_file),
-        stdout: out_read.into_file(),
-        stderr: err_read_opt.map(PipeReader::into_file),
-        pty: None,
-    })
+    let (app_path, cmdline) = resolve_app_and_cmdline(program, args, cwd, env)?;
+    spawn_piped_cmdline_in_job(app_path, cmdline, cwd, env, pipe_stdin, pipe_stderr)
 }
 
 /// Spawns a process with a verbatim command line and isolated standard handles.
 pub fn spawn_verbatim_in_job(
     program: &Path,
     raw_cmdline: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    pipe_stdin: bool,
+    pipe_stderr: bool,
+) -> io::Result<SpawnedProcess> {
+    spawn_piped_cmdline_in_job(
+        Some(program.to_path_buf()),
+        raw_cmdline.to_string(),
+        cwd,
+        env,
+        pipe_stdin,
+        pipe_stderr,
+    )
+}
+
+fn spawn_piped_cmdline_in_job(
+    app_path: Option<PathBuf>,
+    cmdline: String,
     cwd: Option<&Path>,
     env: Option<&BTreeMap<String, String>>,
     pipe_stdin: bool,
@@ -1406,9 +1393,10 @@ pub fn spawn_verbatim_in_job(
     } else {
         (None, ChildStdio::Null)
     };
+
     let child = spawn_with_stdio_cmdline_in_job(
-        Some(program.to_path_buf()),
-        raw_cmdline.to_string(),
+        app_path,
+        cmdline,
         cwd,
         env,
         in_stdio,
@@ -1416,6 +1404,7 @@ pub fn spawn_verbatim_in_job(
         err_stdio,
         None,
     )?;
+
     Ok(SpawnedProcess {
         process: child.process,
         job: child.job,
@@ -2524,6 +2513,133 @@ mod tests {
         );
         assert_eq!(cancelled, WaitOutcome::Cancelled);
         assert!(spawned.process.wait_ms(1000));
+    }
+
+    #[test]
+    fn spawn_piped_in_job_respects_stdin_and_stderr_pipe_toggles() {
+        let mut unpiped = spawn_piped_in_job(
+            "cmd.exe",
+            &[
+                "/D".into(),
+                "/C".into(),
+                "echo out-only& echo err-dropped 1>&2".into(),
+            ],
+            None,
+            None,
+            false,
+            false,
+        )
+        .expect("spawn unpiped child");
+        assert!(unpiped.stdin.is_none());
+        assert!(unpiped.stderr.is_none());
+        assert!(unpiped.pty.is_none());
+
+        let mut out = Vec::new();
+        unpiped.stdout.read_to_end(&mut out).unwrap();
+        assert_eq!(
+            wait_or_kill(
+                &unpiped.process,
+                &unpiped.job,
+                Duration::from_secs(10),
+                None
+            ),
+            WaitOutcome::Exited(0)
+        );
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "out-only");
+
+        let mut piped = spawn_piped_in_job(
+            "cmd.exe",
+            &[
+                "/D".into(),
+                "/C".into(),
+                "findstr hello & echo piped-err 1>&2".into(),
+            ],
+            None,
+            None,
+            true,
+            true,
+        )
+        .expect("spawn piped child");
+        assert!(piped.pty.is_none());
+
+        let mut stdin = piped.stdin.take().expect("piped stdin");
+        stdin.write_all(b"hello-piped\r\n").unwrap();
+        drop(stdin);
+
+        let mut stderr = piped.stderr.take().expect("piped stderr");
+        let err_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).unwrap();
+            buf
+        });
+
+        let mut out = Vec::new();
+        piped.stdout.read_to_end(&mut out).unwrap();
+        let err = err_reader.join().unwrap();
+
+        assert_eq!(
+            wait_or_kill(&piped.process, &piped.job, Duration::from_secs(10), None),
+            WaitOutcome::Exited(0)
+        );
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "hello-piped");
+        assert_eq!(String::from_utf8_lossy(&err).trim(), "piped-err");
+    }
+
+    #[test]
+    fn spawn_verbatim_in_job_respects_stdin_and_stderr_pipe_toggles() {
+        let cmd_exe = resolve_real_binary("cmd").expect("cmd.exe found");
+
+        let unpiped_cmdline =
+            build_verbatim_cmd_command_line(&cmd_exe, "echo verbatim-out& echo verbatim-err 1>&2")
+                .unwrap();
+        let mut unpiped =
+            spawn_verbatim_in_job(&cmd_exe, &unpiped_cmdline, None, None, false, false)
+                .expect("spawn unpiped verbatim child");
+        assert!(unpiped.stdin.is_none());
+        assert!(unpiped.stderr.is_none());
+        assert!(unpiped.pty.is_none());
+
+        let mut out = Vec::new();
+        unpiped.stdout.read_to_end(&mut out).unwrap();
+        assert_eq!(
+            wait_or_kill(
+                &unpiped.process,
+                &unpiped.job,
+                Duration::from_secs(10),
+                None
+            ),
+            WaitOutcome::Exited(0)
+        );
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "verbatim-out");
+
+        let piped_cmdline =
+            build_verbatim_cmd_command_line(&cmd_exe, "findstr hello & echo verbatim-err 1>&2")
+                .unwrap();
+        let mut piped = spawn_verbatim_in_job(&cmd_exe, &piped_cmdline, None, None, true, true)
+            .expect("spawn piped verbatim child");
+        assert!(piped.pty.is_none());
+
+        let mut stdin = piped.stdin.take().expect("piped stdin");
+        stdin.write_all(b"hello-verbatim\r\n").unwrap();
+        drop(stdin);
+
+        let mut stderr = piped.stderr.take().expect("piped stderr");
+        let err_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).unwrap();
+            buf
+        });
+
+        let mut out = Vec::new();
+        piped.stdout.read_to_end(&mut out).unwrap();
+        let err = err_reader.join().unwrap();
+
+        assert_eq!(
+            wait_or_kill(&piped.process, &piped.job, Duration::from_secs(10), None),
+            WaitOutcome::Exited(0)
+        );
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "hello-verbatim");
+        assert_eq!(String::from_utf8_lossy(&err).trim(), "verbatim-err");
     }
 
     #[test]
