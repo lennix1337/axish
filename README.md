@@ -348,7 +348,7 @@ axish reads each command line and picks the fastest engine that gives the same r
 - **Drive paths** work in both forms (`/c/Users` and `C:/Users`), and `/dev/null` is the null device.
 - **Restricted folders:** when `allowed_directories` is set, axish evaluates every line that it can parse in-process, because external shells do not check that list. Explicit shell selection is blocked in this mode.
 - `ls` and `wc` use a compact layout: `ls` marks folders with `/` when its output goes to the agent and not to another command, and `ls -la` shows type, size, date and name.
-- **Each command has the policy-filtered environment, the PATH and the folder of its caller.** By default, `axishd` strips host variables matching `*KEY*`, `*SECRET*`, and `*TOKEN*` (case-insensitively) before launching subprocesses, background jobs, and warm Python workers. The daemon serves many sessions, and nothing of one session reaches another.
+- **Each command has the environment, the PATH and the folder of its caller.** An optional environment policy (below) can filter it, for subprocesses, background jobs and warm Python workers. The daemon serves many sessions, and nothing of one session reaches another.
 - **Switches of Windows tools** work in both forms: `taskkill /F` and `taskkill //F`.
 - `/tmp` is the temporary folder of the user, and `rm` refuses a drive root, an empty name, `.` and `..`.
 
@@ -392,7 +392,7 @@ axish daemon status
 
 - **Default Windows blocklist**: `diskpart`, `format`, `bcdedit`, `reg`, `netsh`, `sc`, `shutdown`, `takeown`, `cipher` (advisory safety guardrail against accidental destructive commands across the in-process evaluator, Git Bash, PowerShell, and background jobs).
 - **Broken `config.json`**: a file that cannot be parsed or validated is ignored (defaults apply, including an empty `allowed_directories`). `axish daemon status` and `axish config get` report it, and `config set` refuses to overwrite it. A running daemon does not read the file again, so fix the file and run `axish daemon stop` (the next command starts a new daemon), or discard its settings with `axish config reset`.
-- **Environment policy**: `env_inherit` (`all` by default, `core` for essential Windows variables plus `env_include_only`, or `none`), `env_ignore_default_excludes` (`false` by default, stripping `*KEY*`, `*SECRET*`, and `*TOKEN*` case-insensitively), `env_exclude`, `env_include_only`, and `env_set`. Updating any `env_*` key takes effect on the next command and recycles idle warm Python workers.
+- **Environment policy**: `env_inherit` (`all` by default, `core` for essential Windows variables plus `env_include_only`, or `none`), `env_ignore_default_excludes` (`true` by default; set `false` to strip `*KEY*`, `*SECRET*`, and `*TOKEN*` case-insensitively), `env_exclude`, `env_include_only`, and `env_set`. Updating any `env_*` key takes effect on the next command and recycles idle warm Python workers.
 - **MCP security guardrails**: `set_config` over MCP cannot modify `blocked_commands`, `allowed_directories`, `allow_mcp_security_edits`, `env_inherit`, `env_ignore_default_excludes`, `env_exclude`, `env_include_only`, or `env_set` unless `allow_mcp_security_edits` is explicitly enabled locally.
 - **Startup environment overrides**:
 

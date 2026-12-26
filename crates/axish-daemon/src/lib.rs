@@ -2025,6 +2025,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         let log_dir = dir.join("logs");
+        std::fs::write(&cfg_path, r#"{"env_ignore_default_excludes": false}"#).unwrap();
 
         let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
         let mut host_env = current_env_map();

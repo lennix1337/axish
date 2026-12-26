@@ -146,6 +146,10 @@ fn default_blocked_commands() -> Vec<String> {
         .collect()
 }
 
+fn default_env_ignore_default_excludes() -> bool {
+    true
+}
+
 fn default_env_inherit() -> String {
     DEFAULT_ENV_INHERIT.to_string()
 }
@@ -175,7 +179,8 @@ pub struct RuntimeConfig {
     pub allow_mcp_security_edits: bool,
     #[serde(default = "default_env_inherit")]
     pub env_inherit: String,
-    #[serde(default)]
+    /// Secret-name stripping is opt-in: programs get the environment of their caller.
+    #[serde(default = "default_env_ignore_default_excludes")]
     pub env_ignore_default_excludes: bool,
     #[serde(default)]
     pub env_exclude: Vec<String>,
@@ -199,7 +204,7 @@ impl Default for RuntimeConfig {
             allowed_directories: Vec::new(),
             allow_mcp_security_edits: false,
             env_inherit: default_env_inherit(),
-            env_ignore_default_excludes: false,
+            env_ignore_default_excludes: default_env_ignore_default_excludes(),
             env_exclude: Vec::new(),
             env_include_only: Vec::new(),
             env_set: BTreeMap::new(),
@@ -1826,7 +1831,7 @@ mod tests {
         // Legacy config.json without env_* fields deserializes cleanly with defaults
         let legacy: RuntimeConfig = serde_json::from_str(r#"{"max_lines": 200}"#).unwrap();
         assert_eq!(legacy.env_inherit, "all");
-        assert!(!legacy.env_ignore_default_excludes);
+        assert!(legacy.env_ignore_default_excludes);
         assert!(legacy.env_exclude.is_empty());
         assert!(legacy.env_include_only.is_empty());
         assert!(legacy.env_set.is_empty());
