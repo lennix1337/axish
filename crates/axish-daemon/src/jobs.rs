@@ -27,7 +27,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axish_builtins::LineMatcher;
-use axish_core::axi::{clean_output, default_data_dir};
+use axish_core::axi::{
+    clean_output, clip_line_to_bytes, default_data_dir, DEFAULT_LOG_READ_MAX_BYTES,
+};
 use axish_core::ipc::{
     job_input_pipe_name, read_frame, write_frame, CallerInterface, JobInputAck, JobInputFrame,
     DEFAULT_TTY_COLS, DEFAULT_TTY_ROWS, MAX_TTY_DIM,
@@ -309,6 +311,24 @@ impl LogIndex {
     /// Returns the number of bytes read from disk.
     fn advance_with_offsets(&mut self, path: &Path) -> u64 {
         self.advance_inner(path, true)
+    }
+
+    /// Records the result of a full-file count-only scan from byte 0 to EOF without allocating
+    /// `line_offsets`. If `line_offsets` is already populated, it is left untouched so the offset
+    /// table stays synchronized with `completed_lines`/`committed_offset`/`scanned_len`.
+    fn record_count_only_scan(
+        &mut self,
+        completed_lines: usize,
+        committed_offset: u64,
+        scanned_len: u64,
+        trailing_non_empty: bool,
+    ) {
+        if self.line_offsets.is_none() {
+            self.completed_lines = completed_lines;
+            self.committed_offset = committed_offset;
+            self.scanned_len = scanned_len;
+            self.trailing_non_empty = trailing_non_empty;
+        }
     }
 
     fn advance_inner(&mut self, path: &Path, need_offsets: bool) -> u64 {
@@ -1337,7 +1357,11 @@ impl JobRegistry {
             let (initial_total, baseline_scanned_len) = {
                 let entry = self.log_index_for(&rec.id);
                 let mut idx = entry.lock().unwrap();
-                let read = idx.advance_with_offsets(&log_path);
+                let read = if wait_matcher.is_some() {
+                    idx.advance_with_offsets(&log_path)
+                } else {
+                    idx.advance_count_only(&log_path)
+                };
                 let total = idx.total_lines();
                 let scanned = idx.scanned_len;
                 drop(idx);
@@ -1859,8 +1883,9 @@ impl JobRegistry {
         Ok(out)
     }
 
-    /// Streams the requested line range and returns up to `MAX_OUTPUT_LINES` matching lines with
-    /// 1-based line numbers and a summary hint when more matches exist.
+    /// Streams the requested line range and returns up to `MAX_OUTPUT_LINES` matching lines
+    /// bounded by `DEFAULT_LOG_READ_MAX_BYTES`, with 1-based line numbers and a summary or
+    /// continuation hint when truncated.
     fn render_filtered(
         &self,
         id: &str,
@@ -1881,10 +1906,205 @@ impl JobRegistry {
             (resolved, status)
         };
         let log_path = file(&self.dir, id, "log");
+
+        let (total, collector) = if since_line.is_none() && tail.is_none() {
+            self.scan_filtered_single_pass(id, &log_path, &rec, status, matcher)
+        } else {
+            self.scan_filtered_indexed(id, &log_path, since_line, tail, matcher)
+        };
+
+        let mut out = self.header_with_status(&rec, status, total);
+        out.push('\n');
+        if collector.hits == 0 {
+            out.push_str("(no matches)\n");
+        } else {
+            out.push_str(&collector.matches_out);
+            if let Some(continue_since) = collector.continue_since {
+                let range_hint = match caller {
+                    CallerInterface::Cli => format!("--since-line {continue_since}"),
+                    CallerInterface::Mcp => format!("since_line={continue_since}"),
+                };
+                if let Some(clipped_no) = collector.clipped_line_no {
+                    let _ = writeln!(
+                        out,
+                        "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes (line {clipped_no} clipped); narrow the pattern or use {range_hint}]"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes; narrow the pattern or use {range_hint}]"
+                    );
+                }
+            } else if collector.hits > MAX_OUTPUT_LINES {
+                let range_hint = match caller {
+                    CallerInterface::Cli => format!("--since-line {}", collector.last_shown_line),
+                    CallerInterface::Mcp => format!("since_line={}", collector.last_shown_line),
+                };
+                let _ = writeln!(
+                    out,
+                    "[AXI: {} matches, first {MAX_OUTPUT_LINES} shown; narrow the pattern or use {range_hint}]",
+                    collector.hits
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Streams `<id>.log` from byte 0 in a single `BufReader` pass without building `line_offsets`.
+    /// Updates `LogIndex` in count-only mode when scanning reaches EOF.
+    fn scan_filtered_single_pass(
+        &self,
+        id: &str,
+        log_path: &Path,
+        rec: &JobRecord,
+        status: JobStatus,
+        matcher: &LineMatcher,
+    ) -> (usize, MatchCollector) {
+        let mut collector = MatchCollector::new(0, DEFAULT_LOG_READ_MAX_BYTES);
+        let f = match File::open(log_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let entry = self.log_index_for(id);
+                entry.lock().unwrap().reset();
+                return (0, collector);
+            }
+            Err(_) => {
+                let total = persisted_line_count(log_path, rec, status).unwrap_or(0);
+                return (total, collector);
+            }
+        };
+
+        let mut reader = BufReader::with_capacity(INDEX_CHUNK_SIZE, f);
+        let mut line_buf = Vec::new();
+        let mut line_no = 1usize;
+        let mut completed_lines = 0usize;
+        let mut committed_offset = 0u64;
+        let mut scanned_len = 0u64;
+        let mut trailing_non_empty = false;
+        let mut bytes_read = 0u64;
+        let mut byte_capped = false;
+
+        loop {
+            line_buf.clear();
+            match reader.read_until(b'\n', &mut line_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes_read += n as u64;
+                    scanned_len += n as u64;
+                    let ends_with_nl = line_buf.ends_with(b"\n");
+                    let cleaned = clean_single_line(&line_buf);
+                    if ends_with_nl {
+                        completed_lines += 1;
+                        committed_offset = scanned_len;
+                        trailing_non_empty = false;
+                    } else if cleaned.is_empty() {
+                        trailing_non_empty = false;
+                        break;
+                    } else {
+                        trailing_non_empty = true;
+                    }
+                    if matcher.is_match(&cleaned) && collector.record_match(line_no, &cleaned) {
+                        byte_capped = true;
+                        break;
+                    }
+                    line_no += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+
+        let total = if byte_capped {
+            if let Some(persisted) = persisted_line_count(log_path, rec, status) {
+                persisted
+            } else {
+                let file_len = reader.get_ref().metadata().ok().map(|m| m.len());
+                let cached_total = {
+                    let entry = self.log_index_for(id);
+                    let idx = entry.lock().unwrap();
+                    (file_len.is_some() && file_len == Some(idx.scanned_len))
+                        .then(|| idx.total_lines())
+                };
+                if let Some(cached) = cached_total {
+                    cached
+                } else {
+                    // Finish counting raw '\n' bytes in the same open handle without running
+                    // `clean_single_line` or `LineMatcher` on skipped tail bytes.
+                    let mut chunk = [0u8; INDEX_CHUNK_SIZE];
+                    let mut pos = scanned_len;
+                    let mut tail_bytes_read = 0u64;
+                    let mut tail_buf = Vec::new();
+                    loop {
+                        match reader.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                bytes_read += n as u64;
+                                tail_bytes_read += n as u64;
+                                let slice = &chunk[..n];
+                                let mut last_nl_end = None;
+                                for (i, &b) in slice.iter().enumerate() {
+                                    if b == b'\n' {
+                                        completed_lines += 1;
+                                        committed_offset = pos + i as u64 + 1;
+                                        last_nl_end = Some(i + 1);
+                                    }
+                                }
+                                if let Some(after_nl) = last_nl_end {
+                                    tail_buf.clear();
+                                    tail_buf.extend_from_slice(&slice[after_nl..]);
+                                } else {
+                                    tail_buf.extend_from_slice(slice);
+                                }
+                                pos += n as u64;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    scanned_len = pos;
+                    if tail_bytes_read > 0 {
+                        trailing_non_empty =
+                            !tail_buf.is_empty() && !clean_output(&tail_buf).is_empty();
+                    }
+                    let entry = self.log_index_for(id);
+                    entry.lock().unwrap().record_count_only_scan(
+                        completed_lines,
+                        committed_offset,
+                        scanned_len,
+                        trailing_non_empty,
+                    );
+                    completed_lines + usize::from(trailing_non_empty)
+                }
+            }
+        } else {
+            let entry = self.log_index_for(id);
+            entry.lock().unwrap().record_count_only_scan(
+                completed_lines,
+                committed_offset,
+                scanned_len,
+                trailing_non_empty,
+            );
+            completed_lines + usize::from(trailing_non_empty)
+        };
+
+        self.record_bytes_read(bytes_read);
+        (total, collector)
+    }
+
+    /// Uses `LogIndex` byte offsets to seek directly to the requested `since_line` or `tail`
+    /// range and filters matching lines under `DEFAULT_LOG_READ_MAX_BYTES`.
+    fn scan_filtered_indexed(
+        &self,
+        id: &str,
+        log_path: &Path,
+        since_line: Option<usize>,
+        tail: Option<usize>,
+        matcher: &LineMatcher,
+    ) -> (usize, MatchCollector) {
         let (total, start, span, index_read) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
-            let read = idx.advance_with_offsets(&log_path);
+            let read = idx.advance_with_offsets(log_path);
             let total = idx.total_lines();
             let start = match (since_line, tail) {
                 (Some(n), _) => n.min(total),
@@ -1896,13 +2116,14 @@ impl JobRegistry {
         };
         self.record_bytes_read(index_read);
 
-        let mut matches_out = String::new();
-        let mut hits = 0usize;
-        let mut last_shown_line = start;
+        let mut collector = MatchCollector::new(start, DEFAULT_LOG_READ_MAX_BYTES);
         if let Some((start_byte, end_byte)) = span {
-            if let Ok(mut f) = File::open(&log_path) {
+            if let Ok(mut f) = File::open(log_path) {
                 if f.seek(SeekFrom::Start(start_byte)).is_ok() {
-                    let mut reader = BufReader::new(f.take(end_byte.saturating_sub(start_byte)));
+                    let mut reader = BufReader::with_capacity(
+                        INDEX_CHUNK_SIZE,
+                        f.take(end_byte.saturating_sub(start_byte)),
+                    );
                     let mut line_buf = Vec::new();
                     let mut line_no = start + 1;
                     let mut bytes_read = 0u64;
@@ -1913,12 +2134,10 @@ impl JobRegistry {
                             Ok(n) => {
                                 bytes_read += n as u64;
                                 let cleaned = clean_single_line(&line_buf);
-                                if matcher.is_match(&cleaned) {
-                                    hits += 1;
-                                    if hits <= MAX_OUTPUT_LINES {
-                                        let _ = writeln!(matches_out, "{line_no}: {cleaned}");
-                                        last_shown_line = line_no;
-                                    }
+                                if matcher.is_match(&cleaned)
+                                    && collector.record_match(line_no, &cleaned)
+                                {
+                                    break;
                                 }
                                 line_no += 1;
                             }
@@ -1930,25 +2149,61 @@ impl JobRegistry {
                 }
             }
         }
+        (total, collector)
+    }
+}
 
-        let mut out = self.header_with_status(&rec, status, total);
-        out.push('\n');
-        if hits == 0 {
-            out.push_str("(no matches)\n");
-        } else {
-            out.push_str(&matches_out);
-            if hits > MAX_OUTPUT_LINES {
-                let range_hint = match caller {
-                    CallerInterface::Cli => format!("--since-line {last_shown_line}"),
-                    CallerInterface::Mcp => format!("since_line={last_shown_line}"),
-                };
-                let _ = writeln!(
-                    out,
-                    "[AXI: {hits} matches, first {MAX_OUTPUT_LINES} shown; narrow the pattern or use {range_hint}]"
-                );
-            }
+/// Accumulates numbered filtered matches while enforcing both `MAX_OUTPUT_LINES` and a byte budget.
+struct MatchCollector {
+    matches_out: String,
+    hits: usize,
+    last_shown_line: usize,
+    continue_since: Option<usize>,
+    clipped_line_no: Option<usize>,
+    max_bytes: usize,
+}
+
+impl MatchCollector {
+    fn new(start: usize, max_bytes: usize) -> Self {
+        Self {
+            matches_out: String::new(),
+            hits: 0,
+            last_shown_line: start,
+            continue_since: None,
+            clipped_line_no: None,
+            max_bytes,
         }
-        Ok(out)
+    }
+
+    /// Records a matching line (1-based `line_no`). Returns `true` when the byte budget is
+    /// reached and matching should stop immediately.
+    fn record_match(&mut self, line_no: usize, cleaned: &str) -> bool {
+        self.hits += 1;
+        if self.hits > MAX_OUTPUT_LINES {
+            return false;
+        }
+        let prefix = format!("{line_no}: ");
+        let needed = prefix.len() + cleaned.len() + 1;
+        if self.matches_out.len().saturating_add(needed) <= self.max_bytes {
+            self.matches_out.push_str(&prefix);
+            self.matches_out.push_str(cleaned);
+            self.matches_out.push('\n');
+            self.last_shown_line = line_no;
+            false
+        } else if self.matches_out.is_empty() {
+            let avail = self.max_bytes.saturating_sub(prefix.len() + 1);
+            let clipped = clip_line_to_bytes(cleaned, avail);
+            self.matches_out.push_str(&prefix);
+            self.matches_out.push_str(&clipped);
+            self.matches_out.push('\n');
+            self.last_shown_line = line_no;
+            self.clipped_line_no = Some(line_no);
+            self.continue_since = Some(line_no);
+            true
+        } else {
+            self.continue_since = Some(line_no.saturating_sub(1));
+            true
+        }
     }
 }
 
@@ -3598,6 +3853,323 @@ mod tests {
         );
 
         drop(_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_pattern_default_scans_single_pass_without_line_offsets() {
+        let dir = temp_job_dir("outfilter_single_pass");
+        let reg = JobRegistry::with_dir(dir.clone());
+
+        let total_lines = 60_000usize;
+        let mut raw = Vec::with_capacity(total_lines * 72);
+        for i in 1..=total_lines {
+            if i == 100 || i == 30_000 || i == 60_000 {
+                writeln!(
+                    raw,
+                    "ERROR-{i:06}: payload 0123456789abcdef0123456789abcdef0123456789"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    raw,
+                    "line-{i:06}: payload 0123456789abcdef0123456789abcdef0123456789"
+                )
+                .unwrap();
+            }
+        }
+        let file_len = raw.len() as u64;
+        assert!(file_len > 3 * 1024 * 1024);
+        seed_job(&dir, "j1", &raw);
+
+        // Cold LogIndex: default pattern query reads at most 1x file_len and keeps line_offsets None.
+        reg.take_bytes_read();
+        let cold = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("^ERROR-"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        let cold_read = reg.take_bytes_read();
+        assert!(
+            cold_read <= file_len,
+            "cold pattern query read {cold_read} bytes, expected <= {file_len}"
+        );
+        assert!(
+            reg.log_index_for("j1")
+                .lock()
+                .unwrap()
+                .line_offsets
+                .is_none(),
+            "default pattern query must not allocate line_offsets"
+        );
+        assert!(cold.text.contains("60000 lines"), "{}", cold.text);
+        assert!(cold.text.contains("100: ERROR-000100:"), "{}", cold.text);
+        assert!(cold.text.contains("30000: ERROR-030000:"), "{}", cold.text);
+        assert!(cold.text.contains("60000: ERROR-060000:"), "{}", cold.text);
+
+        // Count-only LogIndex (after list()): still single-pass and line_offsets stays None.
+        let _ = reg.list();
+        assert_eq!(reg.take_bytes_read(), 0);
+        let warm = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("^ERROR-"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        let warm_read = reg.take_bytes_read();
+        assert!(
+            warm_read <= file_len,
+            "count-only pattern query read {warm_read} bytes, expected <= {file_len}"
+        );
+        assert!(
+            reg.log_index_for("j1")
+                .lock()
+                .unwrap()
+                .line_offsets
+                .is_none(),
+            "count-only pattern query must keep line_offsets None"
+        );
+        assert_eq!(warm.text, cold.text);
+
+        // Wait setup with wait_ms > 0 and wait_for: None uses advance_count_only, keeping line_offsets None.
+        let waited = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    wait_ms: Some(1),
+                    pattern: Some("^ERROR-"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        assert!(
+            reg.log_index_for("j1")
+                .lock()
+                .unwrap()
+                .line_offsets
+                .is_none(),
+            "wait setup without wait_for must not allocate line_offsets"
+        );
+        assert_eq!(waited.text, cold.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_pattern_byte_cap_bounds_large_matches_and_hints() {
+        let dir = temp_job_dir("outfilter_bytecap");
+        let reg = JobRegistry::with_dir(dir.clone());
+
+        // 200 matching lines of 1 MiB each (~200 MiB total) must cap near DEFAULT_LOG_READ_MAX_BYTES
+        // and never approach the 64 MiB IPC frame limit.
+        let one_mib_line = format!("MATCH {}\n", "x".repeat(1024 * 1024 - 7));
+        let mut huge = Vec::with_capacity(200 * one_mib_line.len());
+        for _ in 0..200 {
+            huge.extend_from_slice(one_mib_line.as_bytes());
+        }
+        seed_job_with_metrics(&dir, "j1", &huge, now_ms());
+
+        reg.take_bytes_read();
+        let cli_res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("^MATCH"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        let cli_read = reg.take_bytes_read();
+        assert!(
+            cli_res.text.len() <= DEFAULT_LOG_READ_MAX_BYTES + 1024,
+            "CLI output len {} exceeded budget",
+            cli_res.text.len()
+        );
+        assert!(cli_res.text.contains("200 lines"), "{}", cli_res.text);
+        assert!(cli_res.text.contains(" ... [clipped]"), "{}", cli_res.text);
+        assert!(
+            cli_res.text.contains(&format!(
+                "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes (line 1 clipped); narrow the pattern or use --since-line 1]"
+            )),
+            "{}",
+            cli_res.text
+        );
+        assert!(
+            cli_read <= 2 * 1024 * 1024,
+            "persisted_line_count should stop reading early (read {cli_read} bytes)"
+        );
+
+        let mcp_res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("^MATCH"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(
+            mcp_res.text.len() <= DEFAULT_LOG_READ_MAX_BYTES + 1024,
+            "MCP output len {} exceeded budget",
+            mcp_res.text.len()
+        );
+        assert!(
+            mcp_res.text.contains(&format!(
+                "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes (line 1 clipped); narrow the pattern or use since_line=1]"
+            )),
+            "{}",
+            mcp_res.text
+        );
+
+        // Multi-line byte cap (between lines, no clipping) on a cold unpersisted job:
+        // counts exact total lines in a single pass and provides accurate continuation hint.
+        let mut multi = String::new();
+        let pad = "a".repeat(4000);
+        for i in 1..=30 {
+            let _ = writeln!(multi, "ERR-{i:02} {pad}");
+        }
+        let multi_len = multi.len() as u64;
+        seed_job(&dir, "j2", multi.as_bytes());
+
+        reg.take_bytes_read();
+        let page1 = reg
+            .output_with_options(
+                "j2",
+                JobOutputOptions {
+                    pattern: Some("^ERR-"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        let page1_read = reg.take_bytes_read();
+        assert!(
+            page1_read <= multi_len,
+            "cold multi-line capped scan read {page1_read} bytes, expected <= {multi_len}"
+        );
+        assert!(
+            reg.log_index_for("j2")
+                .lock()
+                .unwrap()
+                .line_offsets
+                .is_none(),
+            "byte-capped single-pass scan must keep line_offsets None"
+        );
+        assert!(page1.text.contains("30 lines"), "{}", page1.text);
+        assert!(page1.text.contains("1: ERR-01 "), "{}", page1.text);
+        assert!(page1.text.contains("8: ERR-08 "), "{}", page1.text);
+        assert!(!page1.text.contains("9: ERR-09 "), "{}", page1.text);
+        assert!(
+            page1.text.contains(&format!(
+                "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes; narrow the pattern or use --since-line 8]"
+            )),
+            "{}",
+            page1.text
+        );
+
+        // Following the continuation hint resumes at line 9 via indexed path and enforces the same byte cap.
+        let page2 = reg
+            .output_with_options(
+                "j2",
+                JobOutputOptions {
+                    since_line: Some(8),
+                    pattern: Some("^ERR-"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(page2.text.contains("9: ERR-09 "), "{}", page2.text);
+        assert!(!page2.text.contains("8: ERR-08 "), "{}", page2.text);
+        assert!(
+            page2.text.contains(&format!(
+                "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes; narrow the pattern or use since_line=16]"
+            )),
+            "{}",
+            page2.text
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_pattern_clips_oversized_first_match_on_utf8_boundary() {
+        let dir = temp_job_dir("outfilter_utf8_clip");
+        let reg = JobRegistry::with_dir(dir.clone());
+
+        // Single ~100 KiB matching line filled with multi-byte UTF-8 characters.
+        let unit = "é🚀"; // 6 UTF-8 bytes
+        let mut line = String::from("BOOM ");
+        while line.len() < 100 * 1024 {
+            line.push_str(unit);
+        }
+        line.push('\n');
+        seed_job(&dir, "j1", line.as_bytes());
+
+        let res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("^BOOM"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        assert!(
+            res.text.len() <= DEFAULT_LOG_READ_MAX_BYTES + 1024,
+            "clipped output len {} exceeded budget",
+            res.text.len()
+        );
+        assert!(res.text.contains("1 lines"), "{}", res.text);
+        let matched_line = res.text.lines().nth(1).expect("matched line");
+        assert!(matched_line.starts_with("1: BOOM "), "{matched_line}");
+        assert!(matched_line.ends_with(" ... [clipped]"), "{matched_line}");
+        assert!(
+            matched_line.len() < DEFAULT_LOG_READ_MAX_BYTES,
+            "matched line payload {} exceeded DEFAULT_LOG_READ_MAX_BYTES",
+            matched_line.len() + 1
+        );
+        assert!(
+            res.text.contains(&format!(
+                "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes (line 1 clipped); narrow the pattern or use --since-line 1]"
+            )),
+            "{}",
+            res.text
+        );
+
+        // Indexed path (since_line: Some(0)) applies the same UTF-8 clipping and hint.
+        let indexed = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(0),
+                    pattern: Some("^BOOM"),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(
+            indexed.text.contains(&format!(
+                "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes (line 1 clipped); narrow the pattern or use since_line=1]"
+            )),
+            "{}",
+            indexed.text
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
