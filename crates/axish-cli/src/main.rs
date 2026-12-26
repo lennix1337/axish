@@ -190,6 +190,9 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             yield_ms: None,
             on_timeout: None,
             interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
         };
         if let Some(code) = run_in_daemon(&req) {
             return code;

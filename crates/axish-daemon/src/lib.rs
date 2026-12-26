@@ -423,7 +423,16 @@ impl DaemonCore {
                 yield_ms,
                 on_timeout,
                 interactive,
+                tty,
+                cols,
+                rows,
             } => {
+                if !tty && (cols.is_some() || rows.is_some()) {
+                    return DaemonResponse::error_msg(
+                        "config",
+                        "[AXI: invalid_config] 'cols' and 'rows' require tty=true\n".to_string(),
+                    );
+                }
                 // `cmd &` asks for a background process: start a job instead of blocking.
                 if let Some(bg) = shell::strip_single_async(&command) {
                     if yield_ms.is_some() || on_timeout.is_some() {
@@ -451,12 +460,31 @@ impl DaemonCore {
                         DEFAULT_JOB_WAIT_MS,
                         owner_pid,
                         interactive,
-                        false,
-                        None,
-                        None,
+                        tty,
+                        cols,
+                        rows,
                         caller,
                     );
                 }
+                let (effective_cols, effective_rows) = if tty {
+                    let c = cols.unwrap_or(axish_win32::conpty::DEFAULT_CONPTY_COLS);
+                    let r = rows.unwrap_or(axish_win32::conpty::DEFAULT_CONPTY_ROWS);
+                    if let Err(e) = axish_win32::conpty::validate_size(c, r) {
+                        return DaemonResponse::error_msg(
+                            "config",
+                            format!("[AXI: invalid_config] {e}\n"),
+                        );
+                    }
+                    if let Err(e) = axish_win32::conpty::check_available() {
+                        return DaemonResponse::error_msg(
+                            "conpty",
+                            format!("[AXI: conpty_error] {e}\n"),
+                        );
+                    }
+                    (Some(c), Some(r))
+                } else {
+                    (None, None)
+                };
                 let cfg = self.config.read().unwrap().clone();
                 let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
                     Ok(s) => s,
@@ -483,7 +511,7 @@ impl DaemonCore {
                     Ok(timing) => timing,
                     Err(msg) => return DaemonResponse::error_msg("config", format!("{msg}\n")),
                 };
-                let effective_interactive = detach_on_timeout && interactive;
+                let effective_interactive = detach_on_timeout && (interactive || tty);
                 let cwd_path = PathBuf::from(&cwd);
                 let cancel: CancelFlag = match request_key {
                     Some(ref key) => self
@@ -508,6 +536,9 @@ impl DaemonCore {
                     EvalOptions {
                         detach_on_timeout,
                         interactive: effective_interactive,
+                        tty,
+                        cols: effective_cols,
+                        rows: effective_rows,
                     },
                 );
                 if let Some(ref key) = request_key {
@@ -545,6 +576,9 @@ impl DaemonCore {
                             &mut prefix_stderr,
                             owner_pid,
                             effective_interactive,
+                            tty,
+                            effective_cols,
+                            effective_rows,
                             elapsed_ms,
                             hard_timeout,
                             caller,
@@ -1293,6 +1327,9 @@ mod tests {
                     yield_ms: None,
                     on_timeout: None,
                     interactive: false,
+                    tty: false,
+                    cols: None,
+                    rows: None,
                 };
                 let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &req).unwrap();
                 assert_eq!(resp.exit_code, 0);
@@ -1396,6 +1433,9 @@ mod tests {
             yield_ms: None,
             on_timeout: None,
             interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
         });
         assert!(
             resp.cancelled,
@@ -1534,6 +1574,9 @@ mod tests {
                 yield_ms: None,
                 on_timeout: None,
                 interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
             },
             CallerInterface::Mcp,
         );
@@ -1555,6 +1598,9 @@ mod tests {
                 yield_ms: None,
                 on_timeout: None,
                 interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
             },
             CallerInterface::Mcp,
         );
@@ -1810,6 +1856,9 @@ mod tests {
                 yield_ms,
                 on_timeout,
                 interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
             });
             assert_ne!(resp.exit_code, 0, "{resp:?}");
             assert!(
@@ -1872,6 +1921,9 @@ mod tests {
             yield_ms: Some(250),
             on_timeout: Some(TimeoutPolicy::Detach),
             interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
         });
         assert_eq!(promoted.exit_code, 0, "{promoted:?}");
         assert_eq!(promoted.route, "job", "{promoted:?}");
@@ -1933,10 +1985,76 @@ mod tests {
             yield_ms: Some(10_000),
             on_timeout: Some(TimeoutPolicy::Detach),
             interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
         });
         assert!(resp.cancelled, "expected cancel, got {resp:?}");
         assert_ne!(resp.route, "job");
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn exec_shell_rejects_tty_dims_without_tty_or_invalid_dimensions() {
+        let core = DaemonCore::new();
+        for (tty, cols, rows) in [
+            (false, Some(100), None),
+            (false, None, Some(40)),
+            (true, Some(0), Some(30)),
+            (true, Some(120), Some(0)),
+            (true, Some(i16::MAX as u16 + 1), Some(30)),
+        ] {
+            let resp = core.handle(DaemonRequest::ExecShell {
+                command: "echo hi".into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+                tty,
+                cols,
+                rows,
+            });
+            assert_ne!(resp.exit_code, 0, "{resp:?}");
+            assert!(
+                resp.stderr.contains("[AXI: invalid_config]"),
+                "tty={tty} cols={cols:?} rows={rows:?}: {}",
+                resp.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn foreground_conpty_cancel_stops_process_without_deadlock() {
+        let core = DaemonCore::new();
+        core.handle(DaemonRequest::Cancel {
+            request_key: "tty-cancel".into(),
+        });
+        let t0 = Instant::now();
+        let resp = core.handle(DaemonRequest::ExecShell {
+            command: "ping -n 30 127.0.0.1".into(),
+            cwd: current_cwd_string(),
+            env: current_env_map(),
+            timeout_ms: 60_000,
+            raw_output: true,
+            request_key: Some("tty-cancel".into()),
+            owner_pid: None,
+            shell: None,
+            yield_ms: None,
+            on_timeout: Some(TimeoutPolicy::Kill),
+            interactive: false,
+            tty: true,
+            cols: Some(100),
+            rows: Some(30),
+        });
+        assert!(resp.cancelled, "expected cancel, got {resp:?}");
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        assert_eq!(core.jobs.in_daemon_live_count(), 0);
     }
 
     #[test]

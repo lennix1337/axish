@@ -643,8 +643,10 @@ impl Default for OutputCapture {
 pub struct YieldedProcess {
     pub process: ProcessHandle,
     pub job: Arc<JobGuard>,
-    /// Writable stdin handle when the command was launched with `interactive = true`.
+    /// Writable stdin handle when the command was launched with `interactive = true` or `tty = true`.
     pub stdin: Option<File>,
+    /// Native ConPTY handle when the command was launched with `tty = true`.
+    pub pty: Option<Arc<PseudoConsole>>,
     /// Shared sink currently receiving bytes from the live stdout/stderr reader threads.
     pub capture: OutputCapture,
     /// Live background pipe reader/writer threads to join once the promoted job terminates.
@@ -1634,7 +1636,8 @@ pub fn run_cmd_verbatim_with_cancel(
     Ok(finish_process(spawned, None, timeout, cancel))
 }
 
-/// Runs a command with optional non-destructive yield on timeout and optional interactive stdin.
+/// Runs a command with optional non-destructive yield on timeout, optional interactive stdin,
+/// and optional native Windows ConPTY allocation (`tty_size = Some((cols, rows))`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_command_or_yield(
     program: &str,
@@ -1646,10 +1649,17 @@ pub fn run_command_or_yield(
     cancel: Option<&AtomicBool>,
     kill_on_timeout: bool,
     interactive: bool,
+    tty_size: Option<(u16, u16)>,
 ) -> io::Result<ProcessOutcome> {
-    let keep_stdin = interactive && stdin_data.is_none();
-    let pipe_stdin = stdin_data.is_some() || keep_stdin;
-    let spawned = spawn_piped_in_job(program, args, cwd, env, pipe_stdin, true)?;
+    let (spawned, keep_stdin) = if let Some((cols, rows)) = tty_size {
+        let spawned = spawn_conpty_in_job(program, args, cwd, env, cols, rows)?;
+        (spawned, stdin_data.is_none())
+    } else {
+        let keep_stdin = interactive && stdin_data.is_none();
+        let pipe_stdin = stdin_data.is_some() || keep_stdin;
+        let spawned = spawn_piped_in_job(program, args, cwd, env, pipe_stdin, true)?;
+        (spawned, keep_stdin)
+    };
     Ok(finish_process_or_yield(
         spawned,
         stdin_data,
@@ -1660,7 +1670,8 @@ pub fn run_command_or_yield(
     ))
 }
 
-/// Runs `command` directly through `cmd_exe /D /S /C "<command>"` with optional yield on timeout.
+/// Runs `command` directly through `cmd_exe /D /S /C "<command>"` with optional yield on timeout
+/// and optional native Windows ConPTY allocation (`tty_size = Some((cols, rows))`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_cmd_verbatim_or_yield(
     cmd_exe: &Path,
@@ -1671,23 +1682,30 @@ pub fn run_cmd_verbatim_or_yield(
     cancel: Option<&AtomicBool>,
     kill_on_timeout: bool,
     interactive: bool,
+    tty_size: Option<(u16, u16)>,
 ) -> io::Result<ProcessOutcome> {
     let cmdline = build_verbatim_cmd_command_line(cmd_exe, command)?;
-    let spawned = spawn_verbatim_in_job(cmd_exe, &cmdline, cwd, env, interactive, true)?;
+    let (spawned, keep_stdin) = if let Some((cols, rows)) = tty_size {
+        let spawned = spawn_verbatim_conpty_in_job(cmd_exe, &cmdline, cwd, env, cols, rows)?;
+        (spawned, true)
+    } else {
+        let spawned = spawn_verbatim_in_job(cmd_exe, &cmdline, cwd, env, interactive, true)?;
+        (spawned, interactive)
+    };
     Ok(finish_process_or_yield(
         spawned,
         None,
         timeout,
         cancel,
         kill_on_timeout,
-        interactive,
+        keep_stdin,
     ))
 }
 
 /// Feeds stdin to a running process, drains stdout/stderr concurrently, and waits up to `timeout`.
 /// When `kill_on_timeout` is false and the wait expires before exit or cancel, returns
-/// [`ProcessOutcome::Yielded`] with the live process tree, optional writable stdin handle, and
-/// live pipe reader threads ready for promotion to a background job.
+/// [`ProcessOutcome::Yielded`] with the live process tree, optional writable stdin handle,
+/// optional ConPTY handle, and live pipe reader threads ready for promotion to a background job.
 pub fn finish_process_or_yield(
     mut spawned: SpawnedProcess,
     stdin_data: Option<&[u8]>,
@@ -1701,6 +1719,7 @@ pub fn finish_process_or_yield(
     }
 
     let mut io_threads = Vec::new();
+    let keep_stdin = keep_stdin || (spawned.pty.is_some() && stdin_data.is_none());
     let stdin_for_yield = if keep_stdin {
         spawned.stdin.take()
     } else {
@@ -1725,6 +1744,7 @@ pub fn finish_process_or_yield(
             process: spawned.process,
             job: spawned.job,
             stdin: stdin_for_yield,
+            pty: spawned.pty.take(),
             capture,
             io_threads,
         }),
@@ -1738,6 +1758,11 @@ pub fn finish_process_or_yield(
             drop(stdin_for_yield);
             drop(spawned.process);
             drop(spawned.job);
+            // Close the ConPTY handle while `io_threads` are actively draining the output pipe
+            // so ClosePseudoConsole flushes remaining bytes without deadlocking and signals EOF.
+            if let Some(pty) = spawned.pty.take() {
+                pty.close();
+            }
             for h in io_threads {
                 let _ = h.join();
             }
@@ -1762,13 +1787,21 @@ pub fn finish_process(
     cancel: Option<&AtomicBool>,
 ) -> ExecResult {
     let stdin_slice = stdin_data.unwrap_or(&[]);
+    let is_conpty = spawned.pty.is_some();
     let (exit_code, timed_out, cancelled, stdout, stderr) = thread::scope(|s| {
-        let in_handle = spawned.stdin.take().map(|mut in_file| {
-            s.spawn(move || {
-                let _ = in_file.write_all(stdin_slice);
-                let _ = in_file.flush();
-            })
-        });
+        // For ConPTY with no initial stdin payload, keep the input pipe open until the child
+        // exits or is killed so interactive programs do not observe an unexpected early EOF.
+        let (pty_stdin, in_handle) = if is_conpty && stdin_data.is_none() {
+            (spawned.stdin.take(), None)
+        } else {
+            let handle = spawned.stdin.take().map(|mut in_file| {
+                s.spawn(move || {
+                    let _ = in_file.write_all(stdin_slice);
+                    let _ = in_file.flush();
+                })
+            });
+            (None, handle)
+        };
 
         let mut out_file = spawned.stdout;
         let out_handle = s.spawn(move || {
@@ -1795,6 +1828,12 @@ pub fn finish_process(
 
         drop(spawned.process);
         drop(spawned.job);
+        drop(pty_stdin);
+        // Close the ConPTY handle while `out_handle` is actively draining the output pipe so
+        // ClosePseudoConsole flushes remaining bytes without deadlocking and signals EOF.
+        if let Some(pty) = spawned.pty.take() {
+            pty.close();
+        }
 
         if let Some(h) = in_handle {
             let _ = h.join();
@@ -2847,5 +2886,97 @@ mod tests {
         }
         assert_eq!(total_err, expected_each);
         let _ = push_elapsed;
+    }
+
+    #[test]
+    fn run_command_or_yield_conpty_completes_yields_and_kills_without_deadlock() {
+        let outcome = run_command_or_yield(
+            "cmd",
+            &["/D".into(), "/C".into(), "echo conpty-fast".into()],
+            None,
+            None,
+            None,
+            Duration::from_secs(10),
+            None,
+            true,
+            false,
+            Some((100, 30)),
+        )
+        .expect("conpty fast command ran");
+        match outcome {
+            ProcessOutcome::Finished(mut res) => {
+                assert_eq!(res.exit_code, 0);
+                assert!(!res.timed_out);
+                assert!(
+                    res.stdout.to_string_lossy().contains("conpty-fast"),
+                    "{}",
+                    res.stdout.to_string_lossy()
+                );
+            }
+            ProcessOutcome::Yielded(_) => panic!("kill_on_timeout=true must not yield"),
+        }
+
+        let t0 = Instant::now();
+        let outcome = run_command_or_yield(
+            "ping",
+            &["-n".into(), "30".into(), "127.0.0.1".into()],
+            None,
+            None,
+            None,
+            Duration::from_millis(300),
+            None,
+            true,
+            false,
+            Some((100, 30)),
+        )
+        .expect("conpty timeout ran");
+        match outcome {
+            ProcessOutcome::Finished(res) => {
+                assert!(res.timed_out);
+                assert_eq!(res.exit_code, 124);
+                assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+            }
+            ProcessOutcome::Yielded(_) => panic!("kill_on_timeout=true must not yield"),
+        }
+
+        let outcome = run_command_or_yield(
+            "ping",
+            &["-n".into(), "30".into(), "127.0.0.1".into()],
+            None,
+            None,
+            None,
+            Duration::from_millis(250),
+            None,
+            false,
+            false,
+            Some((100, 32)),
+        )
+        .expect("conpty yield ran");
+        match outcome {
+            ProcessOutcome::Yielded(mut yielded) => {
+                assert!(
+                    yielded.pty.is_some(),
+                    "yielded ConPTY must carry pty handle"
+                );
+                assert!(
+                    yielded.stdin.is_some(),
+                    "yielded ConPTY must carry writable stdin handle"
+                );
+                let pty = yielded.pty.take().unwrap();
+                pty.resize(110, 40).expect("resize yielded ConPTY");
+                let _ = yielded.job.terminate_tree(1);
+                let _ = yielded.process.wait_ms(2000);
+                drop(yielded.stdin);
+                drop(yielded.process);
+                drop(yielded.job);
+                pty.close();
+                for h in yielded.io_threads {
+                    let _ = h.join();
+                }
+            }
+            ProcessOutcome::Finished(res) => {
+                panic!("expected yielded ConPTY process, got finished: {res:?}");
+            }
+        }
     }
 }

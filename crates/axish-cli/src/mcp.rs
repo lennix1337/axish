@@ -27,10 +27,11 @@ Use `exec` for commands (bash or PowerShell) and `search` for code search. \
 Independent calls run in parallel. Long output is truncated with a run_id: read more with \
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
-add interactive=true for REPLs, prompts, or shells that read stdin (plus tty=true for a native \
-Windows ConPTY pseudoconsole with resize and Ctrl+C support), then use `job` to send input, \
-resize, read output, or kill it. Use `get_config` to inspect active limits, safety guardrails, \
-PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting.";
+add interactive=true for REPLs, prompts, or shells that read stdin, or tty=true (foreground, \
+with yield_ms/on_timeout=\"detach\", or with background=true) for a native Windows ConPTY \
+pseudoconsole with resize and Ctrl+C support, then use `job` to send input, resize, read output, \
+or kill it. Use `get_config` to inspect active limits, safety guardrails, PythonPool health, and \
+detected shells, or `set_config` to tune runtime limits without restarting.";
 
 pub fn run_mcp_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -257,9 +258,9 @@ fn tool_definitions() -> Value {
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
                     "interactive": { "type": "boolean", "description": "With background, yield_ms, or on_timeout=\"detach\": attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
-                    "tty": { "type": "boolean", "description": "With background: allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Default: false." },
-                    "cols": { "type": "integer", "description": "With background and tty=true: initial terminal width in columns (1..=32767). Default: 120." },
-                    "rows": { "type": "integer", "description": "With background and tty=true: initial terminal height in rows (1..=32767). Default: 30." },
+                    "tty": { "type": "boolean", "description": "Allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so colorized CLIs, REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Works in foreground (including with yield_ms or on_timeout=\"detach\") and with background=true. Default: false." },
+                    "cols": { "type": "integer", "description": "With tty=true: initial terminal width in columns (1..=32767). Default: 120." },
+                    "rows": { "type": "integer", "description": "With tty=true: initial terminal height in rows (1..=32767). Default: 30." },
                     "wait_for": { "type": "string", "description": "With background: regex that marks the job as ready (e.g. \"Local:|listening on\"). Returns as soon as a line matches." },
                     "wait_ms": { "type": "integer", "description": "With background: how long to wait for wait_for or early exit. Default: 30000 with wait_for, else 2000." },
                     "persist": { "type": "boolean", "description": "With background or detached jobs: keep the job running after this agent session ends. Default: the job stops with the session." }
@@ -463,6 +464,30 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     let tty = bool_arg(args, "tty");
     let raw_output = bool_arg(args, "raw");
 
+    if !tty {
+        let mut tty_conflicts = Vec::new();
+        if has_arg(args, "cols") {
+            tty_conflicts.push("cols");
+        }
+        if has_arg(args, "rows") {
+            tty_conflicts.push("rows");
+        }
+        if !tty_conflicts.is_empty() {
+            return tool_error(&format!(
+                "[AXI: invalid_config] {} require tty=true",
+                tty_conflicts.join(", ")
+            ));
+        }
+    }
+    let cols = match optional_tty_dim_arg(args, "cols") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
+    let rows = match optional_tty_dim_arg(args, "rows") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
+
     if background {
         let mut conflicts = Vec::new();
         if has_arg(args, "yield_ms") {
@@ -484,14 +509,6 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             ));
         }
 
-        let cols = match optional_tty_dim_arg(args, "cols") {
-            Ok(v) => v,
-            Err(msg) => return tool_error(&msg),
-        };
-        let rows = match optional_tty_dim_arg(args, "rows") {
-            Ok(v) => v,
-            Err(msg) => return tool_error(&msg),
-        };
         let wait_for = str_arg(args, "wait_for").map(str::to_string);
         let default_wait = if wait_for.is_some() {
             DEFAULT_READY_WAIT_MS
@@ -514,21 +531,12 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         return daemon_text_result(client.send(&req));
     }
 
-    if tty {
-        return tool_error("[AXI: invalid_config] tty=true requires background=true");
-    }
     let mut fg_conflicts = Vec::new();
     if has_arg(args, "wait_for") {
         fg_conflicts.push("wait_for");
     }
     if has_arg(args, "wait_ms") {
         fg_conflicts.push("wait_ms");
-    }
-    if has_arg(args, "cols") {
-        fg_conflicts.push("cols");
-    }
-    if has_arg(args, "rows") {
-        fg_conflicts.push("rows");
     }
     if !fg_conflicts.is_empty() {
         return tool_error(&format!(
@@ -609,6 +617,9 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         yield_ms,
         on_timeout,
         interactive: bool_arg(args, "interactive"),
+        tty,
+        cols,
+        rows,
     }) {
         Ok(r) => r,
         Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
@@ -1018,13 +1029,48 @@ mod tests {
             .unwrap()
             .contains("between 1 and"));
 
-        let fg_tty = exec_tool(
+        let cols_without_tty = exec_tool(
             &client,
-            &json!({"command": "python", "tty": true}),
-            "req-tty",
+            &json!({"command": "python", "cols": 100}),
+            "req-cols-no-tty",
         );
-        assert_eq!(fg_tty["isError"], true);
-        assert!(fg_tty["content"][0]["text"]
+        assert_eq!(cols_without_tty["isError"], true);
+        let cols_err = cols_without_tty["content"][0]["text"].as_str().unwrap();
+        assert!(
+            cols_err.contains("[AXI: invalid_config]") && cols_err.contains("tty=true"),
+            "{cols_err}"
+        );
+
+        let rows_without_tty = exec_tool(
+            &client,
+            &json!({"command": "python", "background": true, "rows": 40}),
+            "req-rows-no-tty",
+        );
+        assert_eq!(rows_without_tty["isError"], true);
+        let rows_err = rows_without_tty["content"][0]["text"].as_str().unwrap();
+        assert!(
+            rows_err.contains("[AXI: invalid_config]") && rows_err.contains("tty=true"),
+            "{rows_err}"
+        );
+
+        let fg_bad_cols = exec_tool(
+            &client,
+            &json!({"command": "python", "tty": true, "cols": 0}),
+            "req-fg-cols",
+        );
+        assert_eq!(fg_bad_cols["isError"], true);
+        assert!(fg_bad_cols["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("between 1 and"));
+
+        let fg_wait_for = exec_tool(
+            &client,
+            &json!({"command": "python", "tty": true, "wait_for": "ready"}),
+            "req-fg-wait",
+        );
+        assert_eq!(fg_wait_for["isError"], true);
+        assert!(fg_wait_for["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("background=true"));

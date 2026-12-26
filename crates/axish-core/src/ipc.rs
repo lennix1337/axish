@@ -191,6 +191,15 @@ pub enum DaemonRequest {
         /// When true and detach/yield handoff is active, attach a writable stdin pipe for `JobInput`.
         #[serde(default)]
         interactive: bool,
+        /// When true, allocate a native Windows ConPTY pseudoconsole for the foreground command.
+        #[serde(default)]
+        tty: bool,
+        /// Initial ConPTY width in columns (default 120 when `tty` is true).
+        #[serde(default)]
+        cols: Option<u16>,
+        /// Initial ConPTY height in rows (default 30 when `tty` is true).
+        #[serde(default)]
+        rows: Option<u16>,
     },
     /// Stops the in-flight `ExecShell` registered under `request_key` and kills its process trees.
     Cancel {
@@ -537,12 +546,18 @@ mod tests {
                 yield_ms,
                 on_timeout,
                 interactive,
+                tty,
+                cols,
+                rows,
                 ..
             } => {
                 assert_eq!(shell, None);
                 assert_eq!(yield_ms, None);
                 assert_eq!(on_timeout, None);
                 assert!(!interactive);
+                assert!(!tty);
+                assert_eq!(cols, None);
+                assert_eq!(rows, None);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -625,6 +640,9 @@ mod tests {
             yield_ms: Some(500),
             on_timeout: Some(TimeoutPolicy::Detach),
             interactive: true,
+            tty: true,
+            cols: Some(100),
+            rows: Some(32),
         };
         let encoded = serde_json::to_string(&explicit).unwrap();
         let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
@@ -634,12 +652,18 @@ mod tests {
                 yield_ms,
                 on_timeout,
                 interactive,
+                tty,
+                cols,
+                rows,
                 ..
             } => {
                 assert_eq!(shell.as_deref(), Some("cmd"));
                 assert_eq!(yield_ms, Some(500));
                 assert_eq!(on_timeout, Some(TimeoutPolicy::Detach));
                 assert!(interactive);
+                assert!(tty);
+                assert_eq!(cols, Some(100));
+                assert_eq!(rows, Some(32));
             }
             other => panic!("unexpected: {other:?}"),
         }
