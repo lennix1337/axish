@@ -23,6 +23,7 @@ use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
     DaemonDiagnostics, PyPoolDiagnostics, RuntimeConfig, ShellKind,
 };
+use axish_core::env_policy::validate_env_overrides;
 use axish_core::ipc::{
     pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
     IpcEnvelope, TimeoutPolicy, BUILD_ID, REQUEST_STARTED,
@@ -163,10 +164,11 @@ impl DaemonCore {
             Err(err) => (RuntimeConfig::default(), Some(err)),
         };
         config.apply_env_overrides(|k| std::env::var(k).ok());
-        let (pypool, pypool_error) = match PythonPool::with_default_size() {
-            Ok(pool) => (Some(pool), None),
-            Err(err) => (None, Some(err.to_string())),
-        };
+        let (pypool, pypool_error) =
+            match PythonPool::with_default_size_and_policy(config.to_env_policy()) {
+                Ok(pool) => (Some(pool), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
         let detected_shells = probe_shells();
 
         // Trigger coalesced async spill log GC on daemon startup
@@ -379,6 +381,11 @@ impl DaemonCore {
                 if key == "idle_secs" {
                     self.idle_secs_override.store(true, Ordering::SeqCst);
                 }
+                if RuntimeConfig::is_env_policy_key(&key) {
+                    if let Some(ref pool) = self.pypool {
+                        pool.update_env_policy(candidate.to_env_policy());
+                    }
+                }
                 *guard = candidate;
                 let json = serde_json::to_string_pretty(&*guard).unwrap_or_default();
                 DaemonResponse::ok_msg("config", json)
@@ -401,6 +408,9 @@ impl DaemonCore {
                         ),
                     );
                 }
+                if let Some(ref pool) = self.pypool {
+                    pool.update_env_policy(fresh.to_env_policy());
+                }
                 *guard = fresh;
                 *self.startup_config_error.lock().unwrap() = None;
                 let json = serde_json::to_string_pretty(&*guard).unwrap_or_default();
@@ -415,6 +425,7 @@ impl DaemonCore {
                 command,
                 cwd,
                 env,
+                env_overrides,
                 timeout_ms,
                 raw_output,
                 request_key,
@@ -446,6 +457,7 @@ impl DaemonCore {
                         &bg,
                         &cwd,
                         env,
+                        env_overrides,
                         shell.as_deref(),
                         None,
                         DEFAULT_JOB_WAIT_MS,
@@ -457,7 +469,11 @@ impl DaemonCore {
                         caller,
                     );
                 }
+                if let Err(err) = validate_env_overrides(&env_overrides) {
+                    return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
+                }
                 let cfg = self.config.read().unwrap().clone();
+                let effective_env = cfg.to_env_policy().apply(&env, Some(&env_overrides));
                 let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
                     Ok(s) => s,
                     Err(err) => {
@@ -499,7 +515,7 @@ impl DaemonCore {
                 let outcome = shell::eval_posix_command_with_options(
                     &command,
                     &cwd_path,
-                    env,
+                    effective_env,
                     Duration::from_millis(wait_ms.max(1)),
                     self.pypool.as_ref(),
                     Some(cancel),
@@ -570,6 +586,7 @@ impl DaemonCore {
                 command,
                 cwd,
                 env,
+                env_overrides,
                 wait_for,
                 wait_ms,
                 owner_pid,
@@ -582,6 +599,7 @@ impl DaemonCore {
                 &command,
                 &cwd,
                 env,
+                env_overrides,
                 shell.as_deref(),
                 wait_for.as_deref(),
                 wait_ms,
@@ -752,6 +770,7 @@ impl DaemonCore {
                         &self.build_id,
                     );
                 }
+                let effective_env = cfg.to_env_policy().apply(&env, None);
                 let effective_timeout_ms = if timeout_ms == 0 {
                     cfg.default_timeout_ms
                 } else {
@@ -765,7 +784,7 @@ impl DaemonCore {
                         if let Some(mut res) = pool.try_execute(
                             &job_spec,
                             &cwd_path,
-                            &env,
+                            &effective_env,
                             stdin_data.as_deref(),
                             timeout,
                             None,
@@ -788,7 +807,7 @@ impl DaemonCore {
                     "python",
                     &args,
                     Some(&cwd_path),
-                    Some(&env),
+                    Some(&effective_env),
                     stdin_data.as_deref(),
                     timeout,
                 ) {
@@ -824,6 +843,7 @@ impl DaemonCore {
         command: &str,
         cwd: &str,
         env: BTreeMap<String, String>,
+        env_overrides: BTreeMap<String, String>,
         shell: Option<&str>,
         wait_for: Option<&str>,
         wait_ms: u64,
@@ -834,7 +854,11 @@ impl DaemonCore {
         rows: Option<u16>,
         caller: CallerInterface,
     ) -> DaemonResponse {
+        if let Err(err) = validate_env_overrides(&env_overrides) {
+            return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
+        }
         let cfg = self.config.read().unwrap().clone();
+        let effective_env = cfg.to_env_policy().apply(&env, Some(&env_overrides));
         if let Err(msg) = cfg.check_allowed_directory(Path::new(cwd)) {
             return blocked_daemon_response(msg, &self.build_id);
         }
@@ -847,22 +871,23 @@ impl DaemonCore {
         if let Err(msg) = shell::check_shell_guardrails(&cfg, command, effective_shell) {
             return blocked_daemon_response(msg, &self.build_id);
         }
-        let plan = match shell::plan_background(command, Path::new(cwd), env, effective_shell) {
-            Ok(plan) => plan,
-            Err(stderr) => {
-                let route = if stderr.contains("[AXI: shell_not_found]") {
-                    "shell-not-found"
-                } else {
-                    "job"
-                };
-                return DaemonResponse {
-                    exit_code: SHELL_NOT_FOUND_EXIT_CODE,
-                    stderr,
-                    build_id: self.build_id.clone(),
-                    ..DaemonResponse::ok_msg(route, String::new())
-                };
-            }
-        };
+        let plan =
+            match shell::plan_background(command, Path::new(cwd), effective_env, effective_shell) {
+                Ok(plan) => plan,
+                Err(stderr) => {
+                    let route = if stderr.contains("[AXI: shell_not_found]") {
+                        "shell-not-found"
+                    } else {
+                        "job"
+                    };
+                    return DaemonResponse {
+                        exit_code: SHELL_NOT_FOUND_EXIT_CODE,
+                        stderr,
+                        build_id: self.build_id.clone(),
+                        ..DaemonResponse::ok_msg(route, String::new())
+                    };
+                }
+            };
         if let Err(msg) = cfg.check_allowed_directory(&plan.cwd) {
             return blocked_daemon_response(msg, &self.build_id);
         }
@@ -1285,6 +1310,7 @@ mod tests {
                     command: format!("echo worker-{i}"),
                     cwd: current_cwd_string(),
                     env: current_env_map(),
+                    env_overrides: BTreeMap::new(),
                     timeout_ms: 5000,
                     raw_output: true,
                     request_key: None,
@@ -1388,6 +1414,7 @@ mod tests {
             command: "ping -n 30 127.0.0.1".into(),
             cwd: current_cwd_string(),
             env: current_env_map(),
+            env_overrides: BTreeMap::new(),
             timeout_ms: 60_000,
             raw_output: true,
             request_key: Some("early".into()),
@@ -1526,6 +1553,7 @@ mod tests {
                 command: "set AX_TEST=42 && echo %AX_TEST%".to_string(),
                 cwd: current_cwd_string(),
                 env: cmd_env,
+                env_overrides: BTreeMap::new(),
                 timeout_ms: 15_000,
                 raw_output: true,
                 request_key: None,
@@ -1547,6 +1575,7 @@ mod tests {
                 command: "echo hi".to_string(),
                 cwd: current_cwd_string(),
                 env: current_env_map(),
+                env_overrides: BTreeMap::new(),
                 timeout_ms: 5_000,
                 raw_output: true,
                 request_key: None,
@@ -1618,6 +1647,7 @@ mod tests {
                 command: "custom_danger --now".to_string(),
                 cwd: current_cwd_string(),
                 env: BTreeMap::new(),
+                env_overrides: BTreeMap::new(),
                 wait_for: None,
                 wait_ms: 100,
                 owner_pid: None,
@@ -1802,6 +1832,7 @@ mod tests {
                 command: "echo hi &".into(),
                 cwd: current_cwd_string(),
                 env: current_env_map(),
+                env_overrides: BTreeMap::new(),
                 timeout_ms: 5_000,
                 raw_output: false,
                 request_key: None,
@@ -1864,6 +1895,7 @@ mod tests {
             command: "ping -n 30 127.0.0.1".into(),
             cwd: current_cwd_string(),
             env: current_env_map(),
+            env_overrides: BTreeMap::new(),
             timeout_ms: 0,
             raw_output: false,
             request_key: None,
@@ -1925,6 +1957,7 @@ mod tests {
             command: "ping -n 30 127.0.0.1".into(),
             cwd: current_cwd_string(),
             env: current_env_map(),
+            env_overrides: BTreeMap::new(),
             timeout_ms: 60_000,
             raw_output: true,
             request_key: Some("detach-cancel".into()),
@@ -1980,6 +2013,88 @@ mod tests {
         assert_eq!(
             core.stats.lock().unwrap().truncations,
             truncations_before + 1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_policy_strips_secrets_and_merges_per_call_overrides() {
+        let dir = std::env::temp_dir().join(format!("axish-denv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let log_dir = dir.join("logs");
+        std::fs::write(&cfg_path, r#"{"env_ignore_default_excludes": false}"#).unwrap();
+
+        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
+        let mut host_env = current_env_map();
+        host_env.insert("OPENAI_API_KEY".to_string(), "sk-leaked".to_string());
+        host_env.insert("GITHUB_TOKEN".to_string(), "ghp-leaked".to_string());
+        host_env.insert(
+            "AWS_SECRET_ACCESS_KEY".to_string(),
+            "aws-leaked".to_string(),
+        );
+        host_env.insert("SAFE_HOST_VAR".to_string(), "visible".to_string());
+
+        let resp = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "echo \"$OPENAI_API_KEY|$GITHUB_TOKEN|$AWS_SECRET_ACCESS_KEY|$SAFE_HOST_VAR|$FOO\"".to_string(),
+                cwd: current_cwd_string(),
+                env: host_env.clone(),
+                env_overrides: BTreeMap::from([("FOO".to_string(), "bar".to_string())]),
+                timeout_ms: 10_000,
+                raw_output: true,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(resp.exit_code, 0, "{}", resp.stderr);
+        assert_eq!(resp.stdout.trim(), "|||visible|bar");
+
+        // Invalid override key returns [AXI: invalid_config]
+        let bad = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "echo hi".to_string(),
+                cwd: current_cwd_string(),
+                env: host_env,
+                env_overrides: BTreeMap::from([("BAD=NAME".to_string(), "1".to_string())]),
+                timeout_ms: 10_000,
+                raw_output: true,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(bad.exit_code, 0);
+        assert!(
+            bad.stderr.contains("[AXI: invalid_config]"),
+            "{}",
+            bad.stderr
+        );
+
+        // MCP cannot relax env_inherit when allow_mcp_security_edits is false
+        let denied = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "env_ignore_default_excludes".to_string(),
+                value: serde_json::json!(true),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(denied.exit_code, 0);
+        assert!(
+            denied.stderr.contains("[AXI: permission_denied]"),
+            "{}",
+            denied.stderr
         );
 
         let _ = std::fs::remove_dir_all(&dir);

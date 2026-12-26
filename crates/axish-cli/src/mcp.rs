@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,6 +7,9 @@ use std::thread;
 
 use axish_core::axi::AxiPolicy;
 use axish_core::config::{ShellKind, VALID_SHELLS};
+use axish_core::env_policy::{
+    insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
+};
 use axish_core::ipc::{
     pipe_name, CallerInterface, DaemonRequest, DaemonResponse, TimeoutPolicy, BUILD_ID, MAX_TTY_DIM,
 };
@@ -250,6 +253,11 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "command": { "type": "string", "description": "Command line to run." },
                     "cwd": { "type": "string", "description": "Working directory. Default: the MCP server's directory." },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional per-call environment variable overrides (string keys to string values) merged on top of the policy-filtered host environment."
+                    },
                     "shell": { "type": "string", "enum": ["auto", "bash", "pwsh", "powershell", "cmd"], "description": "Shell to run the command in. Default: active config.default_shell (\"auto\")." },
                     "timeout_ms": { "type": "integer", "description": "Total time budget for the whole command line (or hard runtime ceiling when combined with yield_ms). Default: AXISH_TIMEOUT_MS or 120000." },
                     "yield_ms": { "type": "integer", "minimum": 1, "description": "Initial foreground wait window in ms. If still running at yield_ms, promote to a tracked background job and return partial output with job_id (defaults on_timeout to \"detach\")." },
@@ -332,7 +340,7 @@ fn tool_definitions() -> Value {
         {
             "name": "get_config",
             "title": "Get configuration and diagnostics",
-            "description": "Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories) and live daemon diagnostics (PythonPool health, active background jobs, detected shells).",
+            "description": "Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories, env_* environment policy) and live daemon diagnostics (PythonPool health, active background jobs, detected shells).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -343,7 +351,7 @@ fn tool_definitions() -> Value {
         {
             "name": "set_config",
             "title": "Update runtime configuration",
-            "description": "Update a runtime configuration key in axishd and persist it to config.json. Changes take effect on the next command without restarting. Security keys (blocked_commands, allowed_directories, allow_mcp_security_edits) cannot be modified over MCP unless allow_mcp_security_edits is enabled locally.",
+            "description": "Update a runtime configuration key in axishd and persist it to config.json. Changes take effect on the next command without restarting. Security keys (blocked_commands, allowed_directories, allow_mcp_security_edits, env_inherit, env_ignore_default_excludes, env_exclude, env_include_only, env_set) cannot be modified over MCP unless allow_mcp_security_edits is enabled locally.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -359,12 +367,17 @@ fn tool_definitions() -> Value {
                             "default_shell",
                             "blocked_commands",
                             "allowed_directories",
-                            "allow_mcp_security_edits"
+                            "allow_mcp_security_edits",
+                            "env_inherit",
+                            "env_ignore_default_excludes",
+                            "env_exclude",
+                            "env_include_only",
+                            "env_set"
                         ],
                         "description": "Configuration key to update."
                     },
                     "value": {
-                        "description": "New value for the key (string, integer, boolean, or array of strings depending on key)."
+                        "description": "New value for the key (string, integer, boolean, array of strings, or object of string values depending on key)."
                     }
                 },
                 "required": ["key", "value"]
@@ -420,6 +433,30 @@ fn optional_tty_dim_arg(args: &Value, key: &str) -> Result<Option<u16>, String> 
     }
 }
 
+fn optional_env_overrides_arg(args: &Value) -> Result<BTreeMap<String, String>, String> {
+    match args.get("env") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let Some(val) = v.as_str() else {
+                    return Err(format!(
+                        "[AXI: invalid_config] 'env.{k}' expects a string value"
+                    ));
+                };
+                validate_env_var_name(k).map_err(|e| e.format_axi())?;
+                validate_env_var_value(k, val).map_err(|e| e.format_axi())?;
+                insert_env_case_insensitive(&mut out, k.clone(), val.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(
+            "[AXI: invalid_config] 'env' expects an object mapping variable names to string values"
+                .to_string(),
+        ),
+    }
+}
+
 fn dispatch_tool(
     client: &PipeRpcClient,
     policy: &AxiPolicy,
@@ -445,6 +482,10 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     let cwd = str_arg(args, "cwd")
         .map(str::to_string)
         .unwrap_or_else(current_cwd_string);
+    let env_overrides = match optional_env_overrides_arg(args) {
+        Ok(map) => map,
+        Err(msg) => return tool_error(&msg),
+    };
     let shell = match args.get("shell") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => match ShellKind::parse(raw) {
@@ -502,6 +543,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             command: command.to_string(),
             cwd,
             env: current_env_map(),
+            env_overrides,
             wait_for,
             wait_ms: u64_arg(args, "wait_ms").unwrap_or(default_wait),
             owner_pid: session_owner(args),
@@ -601,6 +643,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         command: command.to_string(),
         cwd,
         env: current_env_map(),
+        env_overrides,
         timeout_ms,
         raw_output,
         request_key: Some(request_key.to_string()),
@@ -1565,5 +1608,62 @@ mod tests {
             &client,
         );
         stop_test_daemon(&client, srv);
+    }
+
+    #[test]
+    fn mcp_exec_and_set_config_schemas_expose_env_policy_and_overrides() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+
+        let exec = tools
+            .iter()
+            .find(|t| t["name"] == "exec")
+            .expect("exec tool present");
+        let env_prop = &exec["inputSchema"]["properties"]["env"];
+        assert_eq!(env_prop["type"], "object");
+        assert_eq!(env_prop["additionalProperties"]["type"], "string");
+
+        let set_cfg = tools
+            .iter()
+            .find(|t| t["name"] == "set_config")
+            .expect("set_config tool present");
+        let keys: Vec<&str> = set_cfg["inputSchema"]["properties"]["key"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for expected in [
+            "env_inherit",
+            "env_ignore_default_excludes",
+            "env_exclude",
+            "env_include_only",
+            "env_set",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "missing '{expected}' in set_config schema enum"
+            );
+        }
+
+        // Validate optional_env_overrides_arg rejects bad keys/values with [AXI: invalid_config]
+        assert!(optional_env_overrides_arg(&json!({})).unwrap().is_empty());
+        let ok = optional_env_overrides_arg(&json!({"env": {"FOO": "bar"}})).unwrap();
+        assert_eq!(ok.get("FOO").map(String::as_str), Some("bar"));
+
+        for bad in [
+            json!({"env": "not-an-object"}),
+            json!({"env": {"": "val"}}),
+            json!({"env": {"A=B": "val"}}),
+            json!({"env": {"A\0B": "val"}}),
+            json!({"env": {"A": "v\0al"}}),
+            json!({"env": {"A": 123}}),
+        ] {
+            let err = optional_env_overrides_arg(&bad).unwrap_err();
+            assert!(
+                err.contains("[AXI: invalid_config]"),
+                "expected [AXI: invalid_config] for {bad:?}, got {err}"
+            );
+        }
     }
 }

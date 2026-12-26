@@ -251,7 +251,7 @@ Cursor (`~/.cursor/mcp.json`) takes the same entry under `mcpServers`.
 
 | Tool | Purpose |
 | :--- | :--- |
-| `exec` | Run a command. Defaults to `config.default_shell` (`auto`: bash/PowerShell heuristics), or set `shell` to `auto`, `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `/D /S /C`). One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. Set `yield_ms` or `on_timeout="detach"` (optionally with `interactive=true`, `persist=true`, and `timeout_ms` as a hard ceiling) to promote a long-running foreground command into a tracked background job instead of killing it when the wait window expires. `background=true` starts a job immediately; `interactive=true` attaches a writable stdin pipe; `tty=true` (with optional `cols`/`rows`, default 120×30) allocates a native Windows ConPTY pseudoconsole; `wait_for` (regex) and `wait_ms` control how long the call waits for readiness. |
+| `exec` | Run a command. Defaults to `config.default_shell` (`auto`: bash/PowerShell heuristics), or set `shell` to `auto`, `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `/D /S /C`). Pass an optional `env` object (`{"KEY": "VALUE"}`) to inject per-call variables on top of the policy-filtered host environment. One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. Set `yield_ms` or `on_timeout="detach"` (optionally with `interactive=true`, `persist=true`, and `timeout_ms` as a hard ceiling) to promote a long-running foreground command into a tracked background job instead of killing it when the wait window expires. `background=true` starts a job immediately; `interactive=true` attaches a writable stdin pipe; `tty=true` (with optional `cols`/`rows`, default 120×30) allocates a native Windows ConPTY pseudoconsole; `wait_for` (regex) and `wait_ms` control how long the call waits for readiness. |
 | `search` | In-process ripgrep with `cwd`, `path`, `glob`, `type`, `fixed_strings`, `ignore_case`, `context`, `max_count`, `files_only`. |
 | `read_log` | Read a truncated output by `run_id`: a line range, or every line that matches `pattern`. |
 | `job` | `list`, `output` (`since_line` for new lines or `tail`, optional blocking wait with `wait_ms`/`wait_for`, or regex filtering with `pattern`/`ignore_case`), `input` (text, control bytes such as `\u0003` for Ctrl+C on `tty=true` jobs, and `eof` for `interactive=true` jobs), `resize` (`cols` and `rows` for `tty=true` ConPTY jobs), `kill` (whole process tree). |
@@ -351,7 +351,7 @@ axish reads each command line and picks the fastest engine that gives the same r
 - **Drive paths** work in both forms (`/c/Users` and `C:/Users`), and `/dev/null` is the null device.
 - **Restricted folders:** when `allowed_directories` is set, axish evaluates every line that it can parse in-process, because external shells do not check that list. Explicit shell selection is blocked in this mode.
 - `ls` and `wc` use a compact layout: `ls` marks folders with `/` when its output goes to the agent and not to another command, and `ls -la` shows type, size, date and name.
-- **Each command has the environment, the PATH and the folder of its caller.** The daemon serves many sessions, and nothing of one session reaches another.
+- **Each command has the environment, the PATH and the folder of its caller.** An optional environment policy (below) can filter it, for subprocesses, background jobs and warm Python workers. The daemon serves many sessions, and nothing of one session reaches another.
 - **Switches of Windows tools** work in both forms: `taskkill /F` and `taskkill //F`.
 - `/tmp` is the temporary folder of the user, and `rm` refuses a drive root, an empty name, `.` and `..`.
 
@@ -380,6 +380,12 @@ axish config set default_shell pwsh   # auto | bash | pwsh | powershell | cmd
 # Edit the advisory Windows command blocklist locally (MCP edits are blocked by default)
 axish config set blocked_commands "diskpart,format,bcdedit,reg,netsh,sc,shutdown,takeown,cipher"
 
+# Configure subprocess environment policy locally (MCP edits are blocked by default)
+axish config set env_inherit core             # all | core | none
+axish config set env_include_only "RUST_*,CARGO_*"
+axish config set env_exclude "*PASSWORD*"
+axish config set env_set "NODE_ENV=test,RUST_LOG=debug"
+
 # Reset config.json back to defaults
 axish config reset
 
@@ -389,7 +395,8 @@ axish daemon status
 
 - **Default Windows blocklist**: `diskpart`, `format`, `bcdedit`, `reg`, `netsh`, `sc`, `shutdown`, `takeown`, `cipher` (advisory safety guardrail against accidental destructive commands across the in-process evaluator, Git Bash, PowerShell, and background jobs).
 - **Broken `config.json`**: a file that cannot be parsed or validated is ignored (defaults apply, including an empty `allowed_directories`). `axish daemon status` and `axish config get` report it, and `config set` refuses to overwrite it. A running daemon does not read the file again, so fix the file and run `axish daemon stop` (the next command starts a new daemon), or discard its settings with `axish config reset`.
-- **MCP security guardrails**: `set_config` over MCP cannot modify `blocked_commands`, `allowed_directories`, or `allow_mcp_security_edits` unless `allow_mcp_security_edits` is explicitly enabled locally.
+- **Environment policy**: `env_inherit` (`all` by default, `core` for essential Windows variables plus `env_include_only`, or `none`), `env_ignore_default_excludes` (`true` by default; set `false` to strip `*KEY*`, `*SECRET*`, and `*TOKEN*` case-insensitively), `env_exclude`, `env_include_only`, and `env_set`. Updating any `env_*` key takes effect on the next command and recycles idle warm Python workers.
+- **MCP security guardrails**: `set_config` over MCP cannot modify `blocked_commands`, `allowed_directories`, `allow_mcp_security_edits`, `env_inherit`, `env_ignore_default_excludes`, `env_exclude`, `env_include_only`, or `env_set` unless `allow_mcp_security_edits` is explicitly enabled locally.
 - **Startup environment overrides**:
 
 | Variable | Default | Description |

@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axish_core::env_policy::ShellEnvironmentPolicy;
 use axish_win32::runner::{
     finish_process, finish_process_or_yield, resolve_program, spawn_piped_in_job, ExecResult,
     ProcessOutcome, SpawnedProcess,
@@ -116,6 +117,8 @@ pub struct PythonPool {
 struct PoolInner {
     pool_size: usize,
     idle_timeout: Duration,
+    env_policy: RwLock<ShellEnvironmentPolicy>,
+    policy_generation: AtomicU64,
     buckets: Mutex<HashMap<EnvKey, VecDeque<WarmWorker>>>,
     /// Workers to keep ready per key. A call that finds none adds one, so a single agent keeps one
     /// process and a burst grows the pool up to `pool_size`.
@@ -157,12 +160,24 @@ pub fn compute_env_delta(
 
 impl PythonPool {
     pub fn new(pool_size: usize) -> std::io::Result<Self> {
+        Self::new_with_policy(pool_size, ShellEnvironmentPolicy::default())
+    }
+
+    pub fn new_with_policy(
+        pool_size: usize,
+        env_policy: ShellEnvironmentPolicy,
+    ) -> std::io::Result<Self> {
         let prewarm = std::env::var("AXISH_PYPOOL_PREWARM").as_deref() == Ok("1");
         let idle_secs = std::env::var("AXISH_PYPOOL_IDLE_SECS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(DEFAULT_IDLE_SECS);
-        Self::with_config(pool_size, prewarm, Duration::from_secs(idle_secs))
+        Self::with_config_and_policy(
+            pool_size,
+            prewarm,
+            Duration::from_secs(idle_secs),
+            env_policy,
+        )
     }
 
     pub fn with_config(
@@ -170,10 +185,26 @@ impl PythonPool {
         prewarm: bool,
         idle_timeout: Duration,
     ) -> std::io::Result<Self> {
+        Self::with_config_and_policy(
+            pool_size,
+            prewarm,
+            idle_timeout,
+            ShellEnvironmentPolicy::default(),
+        )
+    }
+
+    pub fn with_config_and_policy(
+        pool_size: usize,
+        prewarm: bool,
+        idle_timeout: Duration,
+        env_policy: ShellEnvironmentPolicy,
+    ) -> std::io::Result<Self> {
         let pool = Self {
             inner: Arc::new(PoolInner {
                 pool_size: pool_size.max(1),
                 idle_timeout,
+                env_policy: RwLock::new(env_policy),
+                policy_generation: AtomicU64::new(0),
                 buckets: Mutex::new(HashMap::new()),
                 targets: Mutex::new(HashMap::new()),
                 inflight_spawns: Mutex::new(HashMap::new()),
@@ -205,7 +236,9 @@ impl PythonPool {
         if prewarm {
             let pool_bg = pool.clone();
             thread::spawn(move || {
-                let default_env: BTreeMap<String, String> = std::env::vars().collect();
+                let policy = pool_bg.inner.env_policy.read().unwrap().clone();
+                let host_env: BTreeMap<String, String> = std::env::vars().collect();
+                let default_env = policy.apply(&host_env, None);
                 if let Some(key) = EnvKey::resolve("python", Path::new("."), &default_env, &[]) {
                     pool_bg.replenish_count(key, 1);
                 }
@@ -216,12 +249,34 @@ impl PythonPool {
     }
 
     pub fn with_default_size() -> std::io::Result<Self> {
+        Self::with_default_size_and_policy(ShellEnvironmentPolicy::default())
+    }
+
+    pub fn with_default_size_and_policy(
+        env_policy: ShellEnvironmentPolicy,
+    ) -> std::io::Result<Self> {
         let size = std::env::var("AXISH_PYPOOL_SIZE")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|n| n.clamp(1, 32))
             .unwrap_or(DEFAULT_POOL_SIZE);
-        Self::new(size)
+        Self::new_with_policy(size, env_policy)
+    }
+
+    /// Updates the environment policy for newly spawned warm workers and recycles all idle warm
+    /// workers so no worker retains a stale environment from an earlier policy.
+    pub fn update_env_policy(&self, policy: ShellEnvironmentPolicy) {
+        {
+            let mut guard = self.inner.env_policy.write().unwrap();
+            if *guard == policy {
+                return;
+            }
+            *guard = policy;
+        }
+        self.inner.policy_generation.fetch_add(1, Ordering::SeqCst);
+        let mut buckets = self.inner.buckets.lock().unwrap();
+        buckets.clear();
+        self.inner.targets.lock().unwrap().clear();
     }
 
     pub fn warm_count(&self, key: &EnvKey) -> usize {
@@ -266,8 +321,10 @@ impl PythonPool {
         for _ in 0..missing {
             let pool = self.clone();
             let k = key.clone();
+            let spawn_gen = self.inner.policy_generation.load(Ordering::SeqCst);
+            let policy = self.inner.env_policy.read().unwrap().clone();
             thread::spawn(move || {
-                let worker = spawn_warm_worker(&k);
+                let worker = spawn_warm_worker(&k, &policy);
                 {
                     let mut inflight = pool.inner.inflight_spawns.lock().unwrap();
                     if let Some(c) = inflight.get_mut(&k) {
@@ -276,7 +333,9 @@ impl PythonPool {
                 }
                 if let Ok(w) = worker {
                     let mut buckets = pool.inner.buckets.lock().unwrap();
-                    buckets.entry(k).or_default().push_back(w);
+                    if pool.inner.policy_generation.load(Ordering::SeqCst) == spawn_gen {
+                        buckets.entry(k).or_default().push_back(w);
+                    }
                 }
             });
         }
@@ -433,9 +492,14 @@ fn is_startup_variable(name: &str) -> bool {
     name.starts_with("PYTHON") && name != "PYTHONUTF8" && name != "PYTHONIOENCODING"
 }
 
-fn capture_worker_base_env(key: &EnvKey) -> BTreeMap<String, (String, String)> {
+fn filter_worker_base_env(
+    host_env: &BTreeMap<String, String>,
+    key: &EnvKey,
+    policy: &ShellEnvironmentPolicy,
+) -> BTreeMap<String, (String, String)> {
+    let filtered = policy.apply(host_env, None);
     let mut base = BTreeMap::new();
-    for (k, v) in std::env::vars() {
+    for (k, v) in filtered {
         base.insert(k.to_ascii_uppercase(), (k, v));
     }
     base.insert(
@@ -461,8 +525,16 @@ fn capture_worker_base_env(key: &EnvKey) -> BTreeMap<String, (String, String)> {
     base
 }
 
-fn spawn_warm_worker(key: &EnvKey) -> std::io::Result<WarmWorker> {
-    let base_env = capture_worker_base_env(key);
+fn capture_worker_base_env(
+    key: &EnvKey,
+    policy: &ShellEnvironmentPolicy,
+) -> BTreeMap<String, (String, String)> {
+    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+    filter_worker_base_env(&host_env, key, policy)
+}
+
+fn spawn_warm_worker(key: &EnvKey, policy: &ShellEnvironmentPolicy) -> std::io::Result<WarmWorker> {
+    let base_env = capture_worker_base_env(key, policy);
     let env = base_env.values().cloned().collect();
 
     let mut args = key.flags.clone();
@@ -573,7 +645,8 @@ mod tests {
         let job = parse_python_fastpath("python", &words(args), stdin.is_some()).expect("warm job");
         let key = EnvKey::resolve("python", dir, &env, &job.flags).expect("python");
         if pool.warm_count(&key) == 0 {
-            let worker = spawn_warm_worker(&key).expect("worker starts");
+            let policy = pool.inner.env_policy.read().unwrap().clone();
+            let worker = spawn_warm_worker(&key, &policy).expect("worker starts");
             let mut buckets = pool.inner.buckets.lock().unwrap();
             buckets.entry(key).or_default().push_back(worker);
         }
@@ -683,6 +756,61 @@ mod tests {
             pool.total_warm_count(),
             0,
             "pool did not shrink to 0 after idle"
+        );
+    }
+
+    #[test]
+    fn worker_base_env_filters_secrets_and_policy_update_recycles_workers() {
+        let host = BTreeMap::from([
+            ("PATH".to_string(), r"C:\Windows\System32".to_string()),
+            ("OPENAI_API_KEY".to_string(), "sk-secret".to_string()),
+            ("GITHUB_TOKEN".to_string(), "ghp-secret".to_string()),
+            (
+                "AWS_SECRET_ACCESS_KEY".to_string(),
+                "aws-secret".to_string(),
+            ),
+            ("SAFE_VAR".to_string(), "ok".to_string()),
+        ]);
+        let key = EnvKey {
+            python_exe: PathBuf::from("python.exe"),
+            virtual_env: String::new(),
+            python_path: String::new(),
+            flags: Vec::new(),
+        };
+        let base = filter_worker_base_env(&host, &key, &ShellEnvironmentPolicy::default());
+        assert!(base.contains_key("PATH"));
+        assert!(base.contains_key("SAFE_VAR"));
+        assert!(base.contains_key("PYTHONUTF8"));
+        assert!(!base.contains_key("OPENAI_API_KEY"));
+        assert!(!base.contains_key("GITHUB_TOKEN"));
+        assert!(!base.contains_key("AWS_SECRET_ACCESS_KEY"));
+
+        // Verify policy update clears idle warm workers and bumps generation.
+        let pool = PythonPool::with_config(2, false, Duration::from_secs(60)).expect("pool init");
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let job = parse_python_fastpath("python", &words(&["-c", "pass"]), false).unwrap();
+        let env_key = EnvKey::resolve("python", Path::new("."), &env, &[]).expect("python");
+        let _ = pool.try_execute(
+            &job,
+            Path::new("."),
+            &env,
+            None,
+            Duration::from_secs(5),
+            None,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.warm_count(&env_key) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pool.warm_count(&env_key) > 0, "worker did not warm up");
+
+        let mut next_policy = ShellEnvironmentPolicy::default();
+        next_policy.exclude.push("CUSTOM_*".to_string());
+        pool.update_env_policy(next_policy);
+        assert_eq!(
+            pool.total_warm_count(),
+            0,
+            "idle warm workers must be recycled after policy update"
         );
     }
 }
