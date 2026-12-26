@@ -120,10 +120,13 @@ impl McpClient {
                 .appdata
                 .map(|a| a.join("Code").join("User").join("mcp.json"))
                 .ok_or_else(|| "APPDATA not set; cannot locate config directory".to_string()),
+            // Devin Desktop (the renamed Windsurf) reads `%APPDATA%\devin`; older builds read
+            // `~/.codeium/windsurf`.
             Self::Windsurf => Ok(roots
-                .home
-                .join(".codeium")
-                .join("windsurf")
+                .appdata
+                .map(|a| a.join("devin"))
+                .filter(|dir| dir.is_dir())
+                .unwrap_or_else(|| roots.home.join(".codeium").join("windsurf"))
                 .join("mcp_config.json")),
             Self::ClaudeDesktop => roots
                 .appdata
@@ -164,8 +167,8 @@ impl McpClient {
                 dir.join("mcp.json").exists() || dir.is_dir()
             }),
             Self::Windsurf => {
-                let dir = roots.home.join(".codeium").join("windsurf");
-                dir.join("mcp_config.json").exists() || dir.is_dir()
+                roots.appdata.is_some_and(|a| a.join("devin").is_dir())
+                    || roots.home.join(".codeium").join("windsurf").is_dir()
             }
             Self::ClaudeDesktop => roots.appdata.is_some_and(|a| {
                 let dir = a.join("Claude");
@@ -180,22 +183,21 @@ impl McpClient {
 
     fn json_schema(self) -> Option<JsonSchema> {
         match self {
-            Self::Claude => Some(JsonSchema {
+            // Cursor documents `type` as required for stdio servers.
+            Self::Claude | Self::Cursor => Some(JsonSchema {
                 container_key: "mcpServers",
                 shape: JsonEntryShape::CommandArgs {
                     include_stdio_type: true,
                 },
             }),
-            Self::Gemini
-            | Self::Antigravity
-            | Self::Cursor
-            | Self::Windsurf
-            | Self::ClaudeDesktop => Some(JsonSchema {
-                container_key: "mcpServers",
-                shape: JsonEntryShape::CommandArgs {
-                    include_stdio_type: false,
-                },
-            }),
+            Self::Gemini | Self::Antigravity | Self::Windsurf | Self::ClaudeDesktop => {
+                Some(JsonSchema {
+                    container_key: "mcpServers",
+                    shape: JsonEntryShape::CommandArgs {
+                        include_stdio_type: false,
+                    },
+                })
+            }
             Self::VsCode => Some(JsonSchema {
                 container_key: "servers",
                 shape: JsonEntryShape::CommandArgs {
@@ -884,11 +886,10 @@ mod tests {
         );
         assert_eq!(claude["mcpServers"]["axish"]["args"], json!(["--mcp"]));
 
-        // Verify Gemini, Antigravity, Cursor, Windsurf, and Claude Desktop JSON
+        // Verify Gemini, Antigravity, Windsurf, and Claude Desktop JSON
         for client in [
             McpClient::Gemini,
             McpClient::Antigravity,
-            McpClient::Cursor,
             McpClient::Windsurf,
             McpClient::ClaudeDesktop,
         ] {
@@ -1230,6 +1231,30 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
             McpTarget::Auto.resolve_for_install(&roots),
             McpClient::ALL.to_vec()
         );
+    }
+
+    #[test]
+    fn cursor_gets_stdio_type_and_devin_desktop_wins_over_legacy_windsurf() {
+        let tmp = TempRoots::new("cursor-devin");
+        let roots = tmp.roots();
+        let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
+        fs::create_dir_all(tmp.home.join(".codeium").join("windsurf")).unwrap();
+        fs::create_dir_all(tmp.appdata.join("devin")).unwrap();
+
+        let out = install_mcp_clients(
+            &roots,
+            bin,
+            &McpTarget::Clients(vec![McpClient::Cursor, McpClient::Windsurf]),
+            false,
+        );
+        assert!(!out.has_errors(), "{:?}", out.errors);
+
+        let cursor: Value = serde_json::from_str(
+            &fs::read_to_string(tmp.home.join(".cursor").join("mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cursor["mcpServers"]["axish"]["type"], "stdio");
+        assert!(tmp.appdata.join("devin").join("mcp_config.json").exists());
     }
 
     #[test]

@@ -201,7 +201,7 @@ command = "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe"
 args = ["--mcp"]
 ```
 
-#### Gemini CLI (`~/.gemini/settings.json`) / Antigravity CLI (`~/.gemini/config/mcp_config.json`) / Cursor (`~/.cursor/mcp.json`) / Windsurf (`~/.codeium/windsurf/mcp_config.json`) / Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`)
+#### Gemini CLI (`~/.gemini/settings.json`) / Antigravity CLI (`~/.gemini/config/mcp_config.json`) / Windsurf (`%APPDATA%\devin\mcp_config.json`, or `~/.codeium/windsurf/mcp_config.json` on older builds) / Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`)
 
 ```json
 {
@@ -227,6 +227,8 @@ args = ["--mcp"]
   }
 }
 ```
+
+Cursor (`~/.cursor/mcp.json`) takes the same entry under `mcpServers`.
 
 #### OpenCode (`~/.config/opencode/opencode.json`)
 
