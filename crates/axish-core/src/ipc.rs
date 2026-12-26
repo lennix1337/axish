@@ -155,7 +155,10 @@ pub struct IpcEnvelope {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
-    Shutdown,
+    Shutdown {
+        #[serde(default)]
+        force: bool,
+    },
     Stats,
     GetConfig,
     SetConfig {
@@ -706,6 +709,19 @@ mod tests {
                 assert_eq!(request_key.as_deref(), Some("mcp-1-2"));
             }
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shutdown_request_defaults_force_to_false_and_round_trips() {
+        let legacy = r#"{"kind":"shutdown"}"#;
+        let req: DaemonRequest = serde_json::from_str(legacy).unwrap();
+        assert!(matches!(req, DaemonRequest::Shutdown { force: false }));
+
+        for force in [false, true] {
+            let encoded = serde_json::to_string(&DaemonRequest::Shutdown { force }).unwrap();
+            let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+            assert!(matches!(decoded, DaemonRequest::Shutdown { force: f } if f == force));
         }
     }
 }
