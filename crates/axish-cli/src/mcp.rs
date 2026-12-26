@@ -1347,16 +1347,15 @@ mod tests {
         let (pipe, srv) = start_test_daemon("jobwaitcancel");
         let client = PipeRpcClient::new(pipe, false);
 
-        // Start a long-running background job.
+        // Start a long-running job. It must be a promoted one: a `background=true` job needs
+        // `axish --job-host`, which the test binary is not, so it never leaves `starting`.
         let started = run_lines(
             &call(
                 1,
                 "exec",
                 json!({
                     "command": "ping -n 30 127.0.0.1",
-                    "background": true,
-                    "wait_for": "127\\.0\\.0\\.1",
-                    "wait_ms": 10_000
+                    "yield_ms": 200
                 }),
             ),
             &client,
