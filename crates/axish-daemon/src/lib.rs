@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
-    cleanup_spill_logs, default_data_dir, format_axi_output_reader, format_rg_axi_output_reader,
-    format_spill_error_fallback, AxiPolicy, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
+    default_data_dir, format_axi_output_reader, format_rg_axi_output_reader,
+    format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -167,11 +167,8 @@ impl DaemonCore {
         };
         let detected_shells = probe_shells();
 
-        // One-time async spill log GC on daemon startup
-        let gc_log_dir = log_dir.clone();
-        thread::spawn(move || {
-            let _ = cleanup_spill_logs(&gc_log_dir, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES);
-        });
+        // Trigger coalesced async spill log GC on daemon startup
+        maybe_gc_spill_logs(&log_dir);
 
         Self {
             build_id,
