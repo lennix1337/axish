@@ -965,3 +965,172 @@ fn tty_conpty_rejects_resize_on_non_tty_and_cleans_up_on_session_end() {
     let listed = sb.cli(&["job", "list"]);
     assert!(listed.contains("j2 · killed (session ended)"), "{listed}");
 }
+
+#[test]
+fn foreground_tty_conpty_completes_inline_with_requested_size() {
+    let sb = Sandbox::new("fgtty");
+    let mut mcp = sb.mcp();
+
+    let (out, is_err) = mcp.call(
+        "exec",
+        json!({
+            "command": "python -c \"import os, sys; sz = os.get_terminal_size(); print(f'ISATTY={sys.stdout.isatty()} SZ={sz.columns}x{sz.lines}')\"",
+            "tty": true,
+            "cols": 100,
+            "rows": 32,
+            "yield_ms": 10000
+        }),
+    );
+    assert!(!is_err, "{out}");
+    assert!(out.contains("ISATTY=True SZ=100x32"), "{out}");
+    assert!(
+        !out.contains("[AXI: job "),
+        "fast foreground ConPTY command should complete inline without creating a job: {out}"
+    );
+
+    let (listed, is_err) = mcp.call("job", json!({"action": "list"}));
+    assert!(!is_err, "{listed}");
+    assert!(
+        !listed.contains("j1"),
+        "expected no background job for fast foreground ConPTY command: {listed}"
+    );
+}
+
+#[test]
+fn foreground_tty_conpty_yield_promotion_supports_input_resize_ctrl_c_and_kill() {
+    let sb = Sandbox::new("fgttyyield");
+    let mut mcp = sb.mcp();
+
+    let (promoted, is_err) = mcp.call(
+        "exec",
+        json!({
+            "command": "python",
+            "tty": true,
+            "cols": 100,
+            "rows": 32,
+            "yield_ms": 800
+        }),
+    );
+    assert!(!is_err, "{promoted}");
+    assert!(promoted.contains("[AXI: job j1 · running"), "{promoted}");
+    assert!(promoted.contains("yielded after "), "{promoted}");
+    assert!(
+        promoted.contains("job(action=\"input\", id=\"j1\""),
+        "{promoted}"
+    );
+    let pid = header_pid(&promoted);
+
+    let (check_tty, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "import os, sys; sz = os.get_terminal_size(); print(f'ISATTY={sys.stdout.isatty()} SZ={sz.columns}x{sz.lines}')\n",
+            "wait_for": "ISATTY=True SZ=100x32",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{check_tty}");
+    assert!(check_tty.contains("ISATTY=True SZ=100x32"), "{check_tty}");
+
+    let (resized, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "resize",
+            "id": "j1",
+            "cols": 110,
+            "rows": 42
+        }),
+    );
+    assert!(!is_err, "{resized}");
+    assert!(resized.contains("resized to 110x42"), "{resized}");
+
+    let (after_resize, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "sz = os.get_terminal_size(); print(f'RESIZED={sz.columns}x{sz.lines}')\n",
+            "wait_for": "RESIZED=110x42",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{after_resize}");
+    assert!(after_resize.contains("RESIZED=110x42"), "{after_resize}");
+
+    let (_sleeping, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "import time; print('SLEEPING', flush=True); time.sleep(60)\n",
+            "wait_for": "SLEEPING",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err);
+
+    let (interrupted, is_err) = mcp.call(
+        "job",
+        json!({
+            "action": "input",
+            "id": "j1",
+            "input": "\u{0003}",
+            "wait_for": "KeyboardInterrupt",
+            "wait_ms": 5000
+        }),
+    );
+    assert!(!is_err, "{interrupted}");
+    assert!(interrupted.contains("KeyboardInterrupt"), "{interrupted}");
+
+    let (killed, is_err) = mcp.call("job", json!({"action": "kill", "id": "j1"}));
+    assert!(!is_err, "{killed}");
+    assert!(killed.contains("· killed ·"), "{killed}");
+    assert!(
+        wait_until(Duration::from_secs(3), || !process_alive(pid)),
+        "promoted ConPTY job process {pid} survived kill"
+    );
+}
+
+#[test]
+fn foreground_tty_conpty_timeout_kill_cleans_up_without_deadlock_or_job() {
+    let sb = Sandbox::new("fgttykill");
+    let mut mcp = sb.mcp();
+
+    let (bad, is_err) = mcp.call(
+        "exec",
+        json!({
+            "command": "echo hi",
+            "cols": 100
+        }),
+    );
+    assert!(is_err, "{bad}");
+    assert!(bad.contains("[AXI: invalid_config]"), "{bad}");
+
+    let t0 = Instant::now();
+    let (out, is_err) = mcp.call(
+        "exec",
+        json!({
+            "command": "ping -n 30 127.0.0.1",
+            "tty": true,
+            "cols": 100,
+            "rows": 30,
+            "timeout_ms": 500,
+            "on_timeout": "kill"
+        }),
+    );
+    assert!(is_err, "{out}");
+    assert!(out.contains("[AXI: timeout after"), "{out}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "ConPTY timeout took too long (possible ClosePseudoConsole deadlock): {:?}",
+        t0.elapsed()
+    );
+
+    let (listed, is_err) = mcp.call("job", json!({"action": "list"}));
+    assert!(!is_err, "{listed}");
+    assert!(
+        !listed.contains("j1"),
+        "expected no active job after on_timeout=kill: {listed}"
+    );
+}

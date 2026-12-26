@@ -898,20 +898,37 @@ impl JobRegistry {
         prefix_stderr: &mut SpillBuffer,
         owner_pid: Option<u32>,
         interactive: bool,
+        tty: bool,
+        cols: Option<u16>,
+        rows: Option<u16>,
         yielded_after_ms: u64,
         hard_timeout: Option<(Instant, u64)>,
         caller: CallerInterface,
     ) -> Result<String, String> {
-        let abort_yielded = |yielded: YieldedProcess| {
+        let abort_yielded = |mut yielded: YieldedProcess| {
             let _ = yielded.job.terminate_tree(1);
             let _ = yielded.process.wait_ms(1000);
             drop(yielded.stdin);
             drop(yielded.process);
             drop(yielded.job);
+            if let Some(pty) = yielded.pty.take() {
+                pty.close();
+            }
             for h in yielded.io_threads {
                 let _ = h.join();
             }
         };
+
+        let effective_tty = tty || yielded.pty.is_some();
+        let (effective_cols, effective_rows) = if effective_tty {
+            (
+                Some(cols.unwrap_or(DEFAULT_TTY_COLS)),
+                Some(rows.unwrap_or(DEFAULT_TTY_ROWS)),
+            )
+        } else {
+            (None, None)
+        };
+        let effective_interactive = interactive || effective_tty;
 
         if let Err(e) = fs::create_dir_all(&self.dir) {
             abort_yielded(yielded);
@@ -919,7 +936,15 @@ impl JobRegistry {
         }
         self.trigger_gc();
 
-        let mut rec = match self.claim(command, cwd, owner_pid, interactive, false, None, None) {
+        let mut rec = match self.claim(
+            command,
+            cwd,
+            owner_pid,
+            effective_interactive,
+            effective_tty,
+            effective_cols,
+            effective_rows,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 abort_yielded(yielded);
@@ -1027,9 +1052,9 @@ impl JobRegistry {
             None => None,
         };
 
-        let input_server = if interactive {
+        let input_server = if effective_interactive {
             let pipe = job_input_pipe_name(&rec.id, rec.started_ms);
-            match start_input_pipe_server(pipe, yielded.stdin.take(), None) {
+            match start_input_pipe_server(pipe, yielded.stdin.take(), yielded.pty.clone()) {
                 Ok(srv) => Some(srv),
                 Err(e) => {
                     {
@@ -1120,6 +1145,11 @@ impl JobRegistry {
                 srv.shutdown.store(true, Ordering::SeqCst);
             }
             let _ = yielded.job.terminate_tree(1);
+            // Close the ConPTY handle while `yielded.io_threads` is actively draining the output
+            // pipe so ClosePseudoConsole flushes remaining bytes without deadlocking and signals EOF.
+            if let Some(pty) = yielded.pty.take() {
+                pty.close();
+            }
             if let Some(srv) = input_server {
                 srv.stop();
             }
@@ -1154,7 +1184,7 @@ impl JobRegistry {
             )),
         }
         if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
-            text.push_str(&format_job_start_hint(&id, caller, interactive));
+            text.push_str(&format_job_start_hint(&id, caller, effective_interactive));
         }
         Ok(text)
     }
