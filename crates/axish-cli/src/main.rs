@@ -17,7 +17,10 @@ use crate::cli::{
 
 use axish_builtins::pwsh::translate_trivial_pwsh;
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
-use axish_core::axi::{default_data_dir, format_axi_output_reader, AxiPolicy};
+use axish_core::axi::{
+    default_data_dir, format_axi_output_reader, format_spill_error_fallback, AxiFormatted,
+    AxiPolicy,
+};
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
     RuntimeConfig, ShellKind,
@@ -354,6 +357,20 @@ fn emit_daemon_response(resp: DaemonResponse) -> ExitCode {
     ExitCode::from((resp.exit_code.clamp(0, 255)) as u8)
 }
 
+fn format_cli_buffer(buf: &mut SpillBuffer, policy: &AxiPolicy) -> AxiFormatted {
+    match buf
+        .reader()
+        .and_then(|mut reader| format_axi_output_reader(&mut reader, policy, CallerInterface::Cli))
+    {
+        Ok(f) => f,
+        Err(err) => {
+            let preview = buf.to_vec_capped(policy.max_bytes);
+            let raw_bytes = usize::try_from(buf.len()).unwrap_or(usize::MAX);
+            format_spill_error_fallback(&preview, raw_bytes, &err, policy)
+        }
+    }
+}
+
 fn emit_raw_buffers(
     exit_code: i32,
     stdout: &mut SpillBuffer,
@@ -365,19 +382,17 @@ fn emit_raw_buffers(
     if !stdout.is_empty() {
         if raw_output {
             let _ = stdout.copy_to(&mut std::io::stdout());
-        } else if let Ok(mut reader) = stdout.reader() {
-            if let Ok(f) = format_axi_output_reader(&mut reader, policy, CallerInterface::Cli) {
-                print!("{}", f.text);
-            }
+        } else {
+            let f = format_cli_buffer(stdout, policy);
+            print!("{}", f.text);
         }
     }
     if !stderr.is_empty() {
         if raw_output {
             let _ = stderr.copy_to(&mut std::io::stderr());
-        } else if let Ok(mut reader) = stderr.reader() {
-            if let Ok(f) = format_axi_output_reader(&mut reader, policy, CallerInterface::Cli) {
-                eprint!("{}", f.text);
-            }
+        } else {
+            let f = format_cli_buffer(stderr, policy);
+            eprint!("{}", f.text);
         }
     }
     if timed_out {
@@ -1337,5 +1352,41 @@ mod tests {
         assert!(retry.messages.iter().any(|m| m.contains("Binary: removed")));
 
         let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn format_cli_buffer_falls_back_with_banner_when_spill_log_write_fails() {
+        let blocker =
+            std::env::temp_dir().join(format!("axish-cli-spill-blocker-{}", std::process::id()));
+        let _ = fs::remove_file(&blocker);
+        fs::write(&blocker, b"not-a-dir").unwrap();
+
+        let policy = AxiPolicy {
+            max_lines: 2,
+            head_lines: 1,
+            tail_lines: 1,
+            max_bytes: 64,
+            log_dir: blocker.clone(),
+        };
+        let payload = "line1\nline2\nline3\nline4\n".repeat(20);
+        let mut buf = SpillBuffer::from_vec(payload.as_bytes().to_vec());
+        let formatted = format_cli_buffer(&mut buf, &policy);
+
+        assert!(formatted.truncated);
+        assert_eq!(formatted.run_id, None);
+        assert_eq!(formatted.raw_bytes, payload.len());
+        assert!(formatted.text.contains("line1"), "{}", formatted.text);
+        assert!(
+            formatted.text.contains("[AXI: spill_format_error"),
+            "{}",
+            formatted.text
+        );
+        assert!(
+            formatted.emitted_bytes <= policy.max_bytes + 256,
+            "emitted_bytes={}",
+            formatted.emitted_bytes
+        );
+
+        let _ = fs::remove_file(&blocker);
     }
 }

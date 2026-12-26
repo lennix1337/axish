@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
     cleanup_spill_logs, default_data_dir, format_axi_output_reader, format_rg_axi_output_reader,
-    AxiPolicy, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
+    format_spill_error_fallback, AxiPolicy, DEFAULT_SPILL_MAX_AGE, DEFAULT_SPILL_MAX_BYTES,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -812,10 +812,11 @@ impl DaemonCore {
             });
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
-                Err(_) => {
-                    let s = raw_out.to_string_lossy_capped(policy.max_bytes.max(64 * 1024));
-                    let len = s.len();
-                    (s, len, len, false)
+                Err(err) => {
+                    let preview = raw_out.to_vec_capped(policy.max_bytes);
+                    let raw_bytes = usize::try_from(raw_out.len()).unwrap_or(usize::MAX);
+                    let f = format_spill_error_fallback(&preview, raw_bytes, &err, &policy);
+                    (f.text, f.raw_bytes, f.emitted_bytes, f.truncated)
                 }
             }
         };
@@ -830,10 +831,11 @@ impl DaemonCore {
                 .and_then(|mut reader| format_axi_output_reader(&mut reader, &policy, caller));
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
-                Err(_) => {
-                    let s = raw_err.to_string_lossy_capped(policy.max_bytes.max(64 * 1024));
-                    let len = s.len();
-                    (s, len, len, false)
+                Err(err) => {
+                    let preview = raw_err.to_vec_capped(policy.max_bytes);
+                    let raw_bytes = usize::try_from(raw_err.len()).unwrap_or(usize::MAX);
+                    let f = format_spill_error_fallback(&preview, raw_bytes, &err, &policy);
+                    (f.text, f.raw_bytes, f.emitted_bytes, f.truncated)
                 }
             }
         };
@@ -1654,5 +1656,46 @@ mod tests {
         assert!(resp.cancelled, "expected cancel, got {resp:?}");
         assert_ne!(resp.route, "job");
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn finalize_response_falls_back_with_banner_and_records_truncated_on_spill_error() {
+        let dir = std::env::temp_dir().join(format!("axish-dfallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        // Point log_dir to an existing regular file so spill-log creation deterministically fails.
+        let blocker = dir.join("logs-blocker");
+        std::fs::write(&blocker, b"not-a-dir").unwrap();
+
+        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, blocker);
+        let payload = "stdout-line\n".repeat(5_000);
+        let mut raw_out = SpillBuffer::from_vec(payload.as_bytes().to_vec());
+        let mut raw_err = SpillBuffer::new();
+
+        let resp = core.finalize_response(
+            0,
+            &mut raw_out,
+            &mut raw_err,
+            false,
+            "exec",
+            false,
+            5,
+            CallerInterface::Mcp,
+        );
+        assert!(resp.stdout.contains("stdout-line"), "{}", resp.stdout);
+        assert!(
+            resp.stdout.contains("[AXI: spill_format_error"),
+            "{}",
+            resp.stdout
+        );
+        assert!(
+            resp.stdout.len() <= core.active_policy().max_bytes + 256,
+            "stdout len={}",
+            resp.stdout.len()
+        );
+        assert_eq!(core.stats.lock().unwrap().truncations, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
