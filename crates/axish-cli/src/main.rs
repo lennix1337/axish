@@ -769,9 +769,13 @@ fn handle_install_cmd(cmd: InstallCmd) -> ExitCode {
     }
 
     let home = env::var_os("USERPROFILE").map(PathBuf::from);
+    let appdata = env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     if let Some(ref mcp_target) = cmd.mcp {
         if let Some(ref home) = home {
-            let outcome = mcp_setup::install_mcp_clients(home, &dst_exe, mcp_target, dry_run);
+            let roots = mcp_setup::McpRoots::new(home, appdata.as_deref());
+            let outcome = mcp_setup::install_mcp_clients(&roots, &dst_exe, mcp_target, dry_run);
             for m in outcome.messages {
                 println!("{m}");
                 succeeded += 1;
@@ -847,8 +851,12 @@ fn handle_uninstall_cmd(cmd: UninstallCmd) -> ExitCode {
 
     if cmd.mcp.is_some() || cmd.remove_hooks {
         if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+            let appdata = env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
             if let Some(ref mcp_target) = cmd.mcp {
-                let outcome = mcp_setup::uninstall_mcp_clients(&home, mcp_target, dry_run);
+                let roots = mcp_setup::McpRoots::new(&home, appdata.as_deref());
+                let outcome = mcp_setup::uninstall_mcp_clients(&roots, mcp_target, dry_run);
                 for m in outcome.messages {
                     println!("{m}");
                     succeeded += 1;

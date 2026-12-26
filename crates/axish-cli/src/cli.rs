@@ -197,7 +197,7 @@ pub const COMMANDS: &[CommandSpec] = &[
                 short: None,
                 long: "--mcp",
                 value: Some("[=<clients>]"),
-                description: "Register MCP server (auto-detect clients, or claude,codex,gemini,antigravity,all)",
+                description: "Register MCP server (auto-detect clients, or claude,codex,gemini,antigravity,cursor,vscode,windsurf,claude-desktop,opencode,all)",
             },
             FlagSpec {
                 short: None,
@@ -1819,6 +1819,51 @@ mod tests {
                 dry_run: true,
             }))
         );
+        assert_eq!(
+            parse(&s(&[
+                "install",
+                "--mcp=cursor,vscode,windsurf,claude-desktop,opencode",
+                "--dry-run"
+            ])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::Clients(vec![
+                    crate::mcp_setup::McpClient::Cursor,
+                    crate::mcp_setup::McpClient::VsCode,
+                    crate::mcp_setup::McpClient::Windsurf,
+                    crate::mcp_setup::McpClient::ClaudeDesktop,
+                    crate::mcp_setup::McpClient::OpenCode,
+                ])),
+                with_shims: false,
+                dry_run: true,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["uninstall", "--mcp=cursor,claude-desktop"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: None,
+                mcp: Some(McpTarget::Clients(vec![
+                    crate::mcp_setup::McpClient::Cursor,
+                    crate::mcp_setup::McpClient::ClaudeDesktop,
+                ])),
+                remove_hooks: false,
+                remove_shims: false,
+                remove_binary: false,
+                dry_run: false,
+            }))
+        );
+        let install_spec = COMMANDS
+            .iter()
+            .find(|c| c.name == "install")
+            .expect("install command spec");
+        let install_help = render_subcommand_help(install_spec);
+        for client in crate::mcp_setup::McpClient::ALL {
+            assert!(
+                install_help.contains(client.id()),
+                "install help missing client '{}':\n{install_help}",
+                client.id()
+            );
+        }
         assert_eq!(
             parse(&s(&["install", "--mcp=all"])),
             Ok(CliAction::Install(InstallCmd {

@@ -4,20 +4,62 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
+const SUPPORTED_CLIENTS_LIST: &str =
+    "claude, codex, gemini, antigravity, cursor, vscode, windsurf, claude-desktop, opencode";
+const SUPPORTED_CLIENTS_CSV: &str =
+    "claude,codex,gemini,antigravity,cursor,vscode,windsurf,claude-desktop,opencode";
+
+/// Root directories used to resolve MCP client configuration paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpRoots<'a> {
+    pub home: &'a Path,
+    pub appdata: Option<&'a Path>,
+}
+
+impl<'a> McpRoots<'a> {
+    pub fn new(home: &'a Path, appdata: Option<&'a Path>) -> Self {
+        Self { home, appdata }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonEntryShape {
+    /// `{ "command": "<bin>", "args": ["--mcp"] }` with optional `"type": "stdio"`.
+    CommandArgs { include_stdio_type: bool },
+    /// `{ "type": "local", "command": ["<bin>", "--mcp"], "enabled": true }`.
+    OpenCodeLocal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JsonSchema {
+    container_key: &'static str,
+    shape: JsonEntryShape,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpClient {
     Claude,
     Codex,
     Gemini,
     Antigravity,
+    Cursor,
+    VsCode,
+    Windsurf,
+    ClaudeDesktop,
+    OpenCode,
 }
 
 impl McpClient {
-    pub const ALL: [McpClient; 4] = [
+    pub const ALL: [McpClient; 9] = [
         McpClient::Claude,
         McpClient::Codex,
         McpClient::Gemini,
         McpClient::Antigravity,
+        McpClient::Cursor,
+        McpClient::VsCode,
+        McpClient::Windsurf,
+        McpClient::ClaudeDesktop,
+        McpClient::OpenCode,
     ];
 
     pub fn from_name(raw: &str) -> Option<Self> {
@@ -26,6 +68,11 @@ impl McpClient {
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
             "antigravity" => Some(Self::Antigravity),
+            "cursor" => Some(Self::Cursor),
+            "vscode" => Some(Self::VsCode),
+            "windsurf" => Some(Self::Windsurf),
+            "claude-desktop" => Some(Self::ClaudeDesktop),
+            "opencode" => Some(Self::OpenCode),
             _ => None,
         }
     }
@@ -36,6 +83,11 @@ impl McpClient {
             Self::Codex => "codex",
             Self::Gemini => "gemini",
             Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
+            Self::VsCode => "vscode",
+            Self::Windsurf => "windsurf",
+            Self::ClaudeDesktop => "claude-desktop",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -45,38 +97,117 @@ impl McpClient {
             Self::Codex => "Codex CLI",
             Self::Gemini => "Gemini CLI",
             Self::Antigravity => "Antigravity CLI",
+            Self::Cursor => "Cursor",
+            Self::VsCode => "VS Code",
+            Self::Windsurf => "Windsurf",
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::OpenCode => "OpenCode",
         }
     }
 
-    pub fn config_path(self, home: &Path) -> PathBuf {
+    pub fn config_path(self, roots: &McpRoots<'_>) -> Result<PathBuf, String> {
         match self {
-            Self::Claude => home.join(".claude.json"),
-            Self::Codex => home.join(".codex").join("config.toml"),
-            Self::Gemini => home.join(".gemini").join("settings.json"),
-            Self::Antigravity => home.join(".gemini").join("config").join("mcp_config.json"),
+            Self::Claude => Ok(roots.home.join(".claude.json")),
+            Self::Codex => Ok(roots.home.join(".codex").join("config.toml")),
+            Self::Gemini => Ok(roots.home.join(".gemini").join("settings.json")),
+            Self::Antigravity => Ok(roots
+                .home
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json")),
+            Self::Cursor => Ok(roots.home.join(".cursor").join("mcp.json")),
+            Self::VsCode => roots
+                .appdata
+                .map(|a| a.join("Code").join("User").join("mcp.json"))
+                .ok_or_else(|| "APPDATA not set; cannot locate config directory".to_string()),
+            Self::Windsurf => Ok(roots
+                .home
+                .join(".codeium")
+                .join("windsurf")
+                .join("mcp_config.json")),
+            Self::ClaudeDesktop => roots
+                .appdata
+                .map(|a| a.join("Claude").join("claude_desktop_config.json"))
+                .ok_or_else(|| "APPDATA not set; cannot locate config directory".to_string()),
+            Self::OpenCode => Ok(roots
+                .home
+                .join(".config")
+                .join("opencode")
+                .join("opencode.json")),
         }
     }
 
-    pub fn is_detected(self, home: &Path) -> bool {
+    pub fn is_detected(self, roots: &McpRoots<'_>) -> bool {
         match self {
-            Self::Claude => home.join(".claude.json").exists() || home.join(".claude").is_dir(),
+            Self::Claude => {
+                roots.home.join(".claude.json").exists() || roots.home.join(".claude").is_dir()
+            }
             Self::Codex => {
-                home.join(".codex").join("config.toml").exists() || home.join(".codex").is_dir()
+                roots.home.join(".codex").join("config.toml").exists()
+                    || roots.home.join(".codex").is_dir()
             }
             Self::Gemini => {
-                let gemini_dir = home.join(".gemini");
+                let gemini_dir = roots.home.join(".gemini");
                 gemini_dir.join("settings.json").exists()
                     || is_gemini_dir_with_cli_presence(&gemini_dir)
             }
             Self::Antigravity => {
-                let cfg_dir = home.join(".gemini").join("config");
+                let cfg_dir = roots.home.join(".gemini").join("config");
                 cfg_dir.join("mcp_config.json").exists() || cfg_dir.is_dir()
+            }
+            Self::Cursor => {
+                let dir = roots.home.join(".cursor");
+                dir.join("mcp.json").exists() || dir.is_dir()
+            }
+            Self::VsCode => roots.appdata.is_some_and(|a| {
+                let dir = a.join("Code").join("User");
+                dir.join("mcp.json").exists() || dir.is_dir()
+            }),
+            Self::Windsurf => {
+                let dir = roots.home.join(".codeium").join("windsurf");
+                dir.join("mcp_config.json").exists() || dir.is_dir()
+            }
+            Self::ClaudeDesktop => roots.appdata.is_some_and(|a| {
+                let dir = a.join("Claude");
+                dir.join("claude_desktop_config.json").exists() || dir.is_dir()
+            }),
+            Self::OpenCode => {
+                let dir = roots.home.join(".config").join("opencode");
+                dir.join("opencode.json").exists() || dir.is_dir()
             }
         }
     }
 
-    fn includes_stdio_type(self) -> bool {
-        matches!(self, Self::Claude)
+    fn json_schema(self) -> Option<JsonSchema> {
+        match self {
+            Self::Claude => Some(JsonSchema {
+                container_key: "mcpServers",
+                shape: JsonEntryShape::CommandArgs {
+                    include_stdio_type: true,
+                },
+            }),
+            Self::Gemini
+            | Self::Antigravity
+            | Self::Cursor
+            | Self::Windsurf
+            | Self::ClaudeDesktop => Some(JsonSchema {
+                container_key: "mcpServers",
+                shape: JsonEntryShape::CommandArgs {
+                    include_stdio_type: false,
+                },
+            }),
+            Self::VsCode => Some(JsonSchema {
+                container_key: "servers",
+                shape: JsonEntryShape::CommandArgs {
+                    include_stdio_type: true,
+                },
+            }),
+            Self::OpenCode => Some(JsonSchema {
+                container_key: "mcp",
+                shape: JsonEntryShape::OpenCodeLocal,
+            }),
+            Self::Codex => None,
+        }
     }
 }
 
@@ -109,10 +240,9 @@ impl McpTarget {
     pub fn parse_clients(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(
-                "empty client list for '--mcp=' (expected claude, codex, gemini, antigravity, or all)"
-                    .to_string(),
-            );
+            return Err(format!(
+                "empty client list for '--mcp=' (expected {SUPPORTED_CLIENTS_LIST}, or all)"
+            ));
         }
 
         let mut clients = Vec::new();
@@ -121,7 +251,7 @@ impl McpTarget {
             let token = part.trim();
             if token.is_empty() {
                 return Err(format!(
-                    "empty client name in '--mcp={raw}' (expected claude, codex, gemini, antigravity, or all)"
+                    "empty client name in '--mcp={raw}' (expected {SUPPORTED_CLIENTS_LIST}, or all)"
                 ));
             }
             if token.eq_ignore_ascii_case("all") {
@@ -130,7 +260,7 @@ impl McpTarget {
             }
             let Some(client) = McpClient::from_name(token) else {
                 return Err(format!(
-                    "unknown MCP client '{token}' (expected claude, codex, gemini, antigravity, or all)"
+                    "unknown MCP client '{token}' (expected {SUPPORTED_CLIENTS_LIST}, or all)"
                 ));
             };
             if !clients.contains(&client) {
@@ -145,12 +275,12 @@ impl McpTarget {
         }
     }
 
-    pub fn resolve_for_install(&self, home: &Path) -> Vec<McpClient> {
+    pub fn resolve_for_install(&self, roots: &McpRoots<'_>) -> Vec<McpClient> {
         match self {
             Self::Auto => McpClient::ALL
                 .iter()
                 .copied()
-                .filter(|c| c.is_detected(home))
+                .filter(|c| c.is_detected(roots))
                 .collect(),
             Self::All => McpClient::ALL.to_vec(),
             Self::Clients(list) => list.clone(),
@@ -204,22 +334,25 @@ impl McpBatchOutcome {
     }
 }
 
-/// Registers `axish --mcp` for all targeted MCP clients under `home`.
+/// Registers `axish --mcp` for all targeted MCP clients under `roots`.
 ///
 /// Continues through every targeted client even when one config fails to parse or write,
 /// returning all completed messages alongside any per-client errors.
 pub fn install_mcp_clients(
-    home: &Path,
+    roots: &McpRoots<'_>,
     bin_path: &Path,
     target: &McpTarget,
     dry_run: bool,
 ) -> McpBatchOutcome {
-    let clients = target.resolve_for_install(home);
+    let clients = target.resolve_for_install(roots);
     if clients.is_empty() {
+        let searched = match roots.appdata {
+            Some(appdata) => format!("{} or {}", roots.home.display(), appdata.display()),
+            None => format!("{}", roots.home.display()),
+        };
         return McpBatchOutcome {
             messages: vec![format!(
-                "MCP: no supported client directories detected under {} (use --mcp=claude,codex,gemini,antigravity or --mcp=all)",
-                home.display()
+                "MCP: no supported client directories detected under {searched} (use --mcp={SUPPORTED_CLIENTS_CSV} or --mcp=all)"
             )],
             errors: Vec::new(),
         };
@@ -230,12 +363,21 @@ pub fn install_mcp_clients(
         errors: Vec::new(),
     };
     for client in clients {
-        let path = client.config_path(home);
-        let res = match client {
-            McpClient::Claude | McpClient::Gemini | McpClient::Antigravity => {
-                patch_json_install(&path, bin_path, client.includes_stdio_type(), dry_run)
+        let path = match client.config_path(roots) {
+            Ok(p) => p,
+            Err(e) => {
+                let prefix = if dry_run { "[dry-run] " } else { "" };
+                outcome.errors.push(format!(
+                    "{prefix}MCP ({} / {}): {e}",
+                    client.display_name(),
+                    client.id()
+                ));
+                continue;
             }
-            McpClient::Codex => patch_toml_install(&path, bin_path, dry_run),
+        };
+        let res = match client.json_schema() {
+            Some(schema) => patch_json_install(&path, bin_path, schema, dry_run),
+            None => patch_toml_install(&path, bin_path, dry_run),
         };
         match res {
             Ok(action) => {
@@ -271,18 +413,33 @@ pub fn install_mcp_clients(
     outcome
 }
 
-/// Removes `axish` MCP entries for targeted clients under `home`.
+/// Removes `axish` MCP entries for targeted clients under `roots`.
 ///
 /// Continues through every targeted client even when one config fails to parse or write,
 /// returning all completed messages alongside any per-client errors.
-pub fn uninstall_mcp_clients(home: &Path, target: &McpTarget, dry_run: bool) -> McpBatchOutcome {
+pub fn uninstall_mcp_clients(
+    roots: &McpRoots<'_>,
+    target: &McpTarget,
+    dry_run: bool,
+) -> McpBatchOutcome {
     let clients = target.resolve_for_uninstall();
     let mut outcome = McpBatchOutcome {
         messages: Vec::with_capacity(clients.len()),
         errors: Vec::new(),
     };
     for client in clients {
-        let path = client.config_path(home);
+        let path = match client.config_path(roots) {
+            Ok(p) => p,
+            Err(e) => {
+                let prefix = if dry_run { "[dry-run] " } else { "" };
+                outcome.errors.push(format!(
+                    "{prefix}MCP ({} / {}): {e}",
+                    client.display_name(),
+                    client.id()
+                ));
+                continue;
+            }
+        };
         if !path.exists() {
             let prefix = if dry_run { "[dry-run] " } else { "" };
             outcome.messages.push(format!(
@@ -293,11 +450,9 @@ pub fn uninstall_mcp_clients(home: &Path, target: &McpTarget, dry_run: bool) -> 
             ));
             continue;
         }
-        let res = match client {
-            McpClient::Claude | McpClient::Gemini | McpClient::Antigravity => {
-                patch_json_uninstall(&path, dry_run)
-            }
-            McpClient::Codex => patch_toml_uninstall(&path, dry_run),
+        let res = match client.json_schema() {
+            Some(schema) => patch_json_uninstall(&path, schema.container_key, dry_run),
+            None => patch_toml_uninstall(&path, dry_run),
         };
         match res {
             Ok(removed) => {
@@ -340,16 +495,30 @@ pub fn uninstall_mcp_clients(home: &Path, target: &McpTarget, dry_run: bool) -> 
 
 fn format_entry_preview(client: McpClient, bin_path: &Path) -> String {
     let cmd = bin_path.to_string_lossy();
-    match client {
-        McpClient::Claude => format!(
-            "mcpServers.axish = {{\"type\": \"stdio\", \"command\": {cmd:?}, \"args\": [\"--mcp\"]}}"
+    match client.json_schema() {
+        Some(JsonSchema {
+            container_key,
+            shape:
+                JsonEntryShape::CommandArgs {
+                    include_stdio_type: true,
+                },
+        }) => format!(
+            "{container_key}.axish = {{\"type\": \"stdio\", \"command\": {cmd:?}, \"args\": [\"--mcp\"]}}"
         ),
-        McpClient::Gemini | McpClient::Antigravity => {
-            format!("mcpServers.axish = {{\"command\": {cmd:?}, \"args\": [\"--mcp\"]}}")
-        }
-        McpClient::Codex => {
-            format!("[mcp_servers.axish] command = {cmd:?}, args = [\"--mcp\"]")
-        }
+        Some(JsonSchema {
+            container_key,
+            shape:
+                JsonEntryShape::CommandArgs {
+                    include_stdio_type: false,
+                },
+        }) => format!("{container_key}.axish = {{\"command\": {cmd:?}, \"args\": [\"--mcp\"]}}"),
+        Some(JsonSchema {
+            container_key,
+            shape: JsonEntryShape::OpenCodeLocal,
+        }) => format!(
+            "{container_key}.axish = {{\"type\": \"local\", \"command\": [{cmd:?}, \"--mcp\"], \"enabled\": true}}"
+        ),
+        None => format!("[mcp_servers.axish] command = {cmd:?}, args = [\"--mcp\"]"),
     }
 }
 
@@ -369,43 +538,68 @@ fn read_json_object(path: &Path) -> Result<Value, String> {
 fn patch_json_install(
     path: &Path,
     bin_path: &Path,
-    include_stdio_type: bool,
+    schema: JsonSchema,
     dry_run: bool,
 ) -> Result<PatchAction, String> {
     let mut root = read_json_object(path)?;
     let bin_str = bin_path.to_string_lossy().into_owned();
+    let container_key = schema.container_key;
 
     let root_obj = root
         .as_object_mut()
         .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
     let servers = root_obj
-        .entry("mcpServers")
+        .entry(container_key)
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
-        .ok_or_else(|| format!("{}: 'mcpServers' is not a JSON object", path.display()))?;
+        .ok_or_else(|| format!("{}: '{container_key}' is not a JSON object", path.display()))?;
 
-    let desired_args = json!(["--mcp"]);
     let action = match servers.get_mut("axish") {
         Some(existing) => {
             let obj = existing.as_object_mut().ok_or_else(|| {
                 format!(
-                    "{}: 'mcpServers.axish' is not a JSON object",
+                    "{}: '{container_key}.axish' is not a JSON object",
                     path.display()
                 )
             })?;
-            let mut changed = false;
-            if include_stdio_type && obj.get("type").and_then(Value::as_str) != Some("stdio") {
-                obj.insert("type".to_string(), Value::String("stdio".to_string()));
-                changed = true;
-            }
-            if obj.get("command").and_then(Value::as_str) != Some(bin_str.as_str()) {
-                obj.insert("command".to_string(), Value::String(bin_str));
-                changed = true;
-            }
-            if obj.get("args") != Some(&desired_args) {
-                obj.insert("args".to_string(), desired_args);
-                changed = true;
-            }
+            let changed = match schema.shape {
+                JsonEntryShape::CommandArgs { include_stdio_type } => {
+                    let desired_args = json!(["--mcp"]);
+                    let mut changed = false;
+                    if include_stdio_type
+                        && obj.get("type").and_then(Value::as_str) != Some("stdio")
+                    {
+                        obj.insert("type".to_string(), Value::String("stdio".to_string()));
+                        changed = true;
+                    }
+                    if obj.get("command").and_then(Value::as_str) != Some(bin_str.as_str()) {
+                        obj.insert("command".to_string(), Value::String(bin_str));
+                        changed = true;
+                    }
+                    if obj.get("args") != Some(&desired_args) {
+                        obj.insert("args".to_string(), desired_args);
+                        changed = true;
+                    }
+                    changed
+                }
+                JsonEntryShape::OpenCodeLocal => {
+                    let desired_cmd = json!([bin_str, "--mcp"]);
+                    let mut changed = false;
+                    if obj.get("type").and_then(Value::as_str) != Some("local") {
+                        obj.insert("type".to_string(), Value::String("local".to_string()));
+                        changed = true;
+                    }
+                    if obj.get("command") != Some(&desired_cmd) {
+                        obj.insert("command".to_string(), desired_cmd);
+                        changed = true;
+                    }
+                    if obj.get("enabled").and_then(Value::as_bool) != Some(true) {
+                        obj.insert("enabled".to_string(), Value::Bool(true));
+                        changed = true;
+                    }
+                    changed
+                }
+            };
             if changed {
                 PatchAction::Updated
             } else {
@@ -414,11 +608,20 @@ fn patch_json_install(
         }
         None => {
             let mut entry = Map::new();
-            if include_stdio_type {
-                entry.insert("type".to_string(), Value::String("stdio".to_string()));
+            match schema.shape {
+                JsonEntryShape::CommandArgs { include_stdio_type } => {
+                    if include_stdio_type {
+                        entry.insert("type".to_string(), Value::String("stdio".to_string()));
+                    }
+                    entry.insert("command".to_string(), Value::String(bin_str));
+                    entry.insert("args".to_string(), json!(["--mcp"]));
+                }
+                JsonEntryShape::OpenCodeLocal => {
+                    entry.insert("type".to_string(), Value::String("local".to_string()));
+                    entry.insert("command".to_string(), json!([bin_str, "--mcp"]));
+                    entry.insert("enabled".to_string(), Value::Bool(true));
+                }
             }
-            entry.insert("command".to_string(), Value::String(bin_str));
-            entry.insert("args".to_string(), desired_args);
             servers.insert("axish".to_string(), Value::Object(entry));
             PatchAction::Installed
         }
@@ -432,24 +635,24 @@ fn patch_json_install(
     Ok(action)
 }
 
-fn patch_json_uninstall(path: &Path, dry_run: bool) -> Result<bool, String> {
+fn patch_json_uninstall(path: &Path, container_key: &str, dry_run: bool) -> Result<bool, String> {
     let mut root = read_json_object(path)?;
     let root_obj = root
         .as_object_mut()
         .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
 
-    let Some(servers_val) = root_obj.get_mut("mcpServers") else {
+    let Some(servers_val) = root_obj.get_mut(container_key) else {
         return Ok(false);
     };
     let servers = servers_val
         .as_object_mut()
-        .ok_or_else(|| format!("{}: 'mcpServers' is not a JSON object", path.display()))?;
+        .ok_or_else(|| format!("{}: '{container_key}' is not a JSON object", path.display()))?;
 
     if servers.remove("axish").is_none() {
         return Ok(false);
     }
     if servers.is_empty() {
-        root_obj.remove("mcpServers");
+        root_obj.remove(container_key);
     }
 
     if !dry_run {
@@ -577,13 +780,43 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    fn temp_home(tag: &str) -> PathBuf {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("axish-mcp-{tag}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TempRoots {
+        base: PathBuf,
+        home: PathBuf,
+        appdata: PathBuf,
+    }
+
+    impl TempRoots {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let base =
+                std::env::temp_dir().join(format!("axish-mcp-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let home = base.join("home");
+            let appdata = base.join("appdata");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&appdata).unwrap();
+            Self {
+                base,
+                home,
+                appdata,
+            }
+        }
+
+        fn roots(&self) -> McpRoots<'_> {
+            McpRoots::new(&self.home, Some(&self.appdata))
+        }
+
+        fn roots_without_appdata(&self) -> McpRoots<'_> {
+            McpRoots::new(&self.home, None)
+        }
+    }
+
+    impl Drop for TempRoots {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
     }
 
     #[test]
@@ -604,28 +837,44 @@ mod tests {
                 McpClient::Antigravity
             ]))
         );
+        assert_eq!(
+            McpTarget::parse_clients("cursor, vscode, windsurf, claude-desktop, OpenCode, cursor"),
+            Ok(McpTarget::Clients(vec![
+                McpClient::Cursor,
+                McpClient::VsCode,
+                McpClient::Windsurf,
+                McpClient::ClaudeDesktop,
+                McpClient::OpenCode,
+            ]))
+        );
         for bad in ["", "   ", "claude,", ",codex", "unknown", "claude,bogus"] {
-            assert!(
-                McpTarget::parse_clients(bad).is_err(),
-                "expected error for '{bad}'"
-            );
+            let err =
+                McpTarget::parse_clients(bad).expect_err(&format!("expected error for '{bad}'"));
+            for client in McpClient::ALL {
+                assert!(
+                    err.contains(client.id()),
+                    "error for '{bad}' missing client '{}': {err}",
+                    client.id()
+                );
+            }
         }
     }
 
     #[test]
-    fn install_all_four_clients_is_idempotent_and_updates_on_path_change() {
-        let home = temp_home("all4");
+    fn install_all_clients_is_idempotent_and_updates_on_path_change() {
+        let tmp = TempRoots::new("all9");
+        let roots = tmp.roots();
         let bin1 = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
         let bin2 = Path::new(r"D:\tools\axish\axish.exe");
 
-        let out1 = install_mcp_clients(&home, bin1, &McpTarget::All, false);
+        let out1 = install_mcp_clients(&roots, bin1, &McpTarget::All, false);
         assert!(!out1.has_errors(), "unexpected errors: {:?}", out1.errors);
-        assert_eq!(out1.messages.len(), 4);
+        assert_eq!(out1.messages.len(), McpClient::ALL.len());
         assert!(out1.messages.iter().all(|m| m.contains("installed")));
 
-        // Verify Claude JSON includes type = stdio
+        // Verify Claude JSON includes type = stdio under mcpServers
         let claude: Value = serde_json::from_str(
-            &fs::read_to_string(McpClient::Claude.config_path(&home)).unwrap(),
+            &fs::read_to_string(McpClient::Claude.config_path(&roots).unwrap()).unwrap(),
         )
         .unwrap();
         assert_eq!(claude["mcpServers"]["axish"]["type"], "stdio");
@@ -635,12 +884,23 @@ mod tests {
         );
         assert_eq!(claude["mcpServers"]["axish"]["args"], json!(["--mcp"]));
 
-        // Verify Gemini & Antigravity JSON
-        for client in [McpClient::Gemini, McpClient::Antigravity] {
-            let parsed: Value =
-                serde_json::from_str(&fs::read_to_string(client.config_path(&home)).unwrap())
-                    .unwrap();
-            assert!(parsed["mcpServers"]["axish"].get("type").is_none());
+        // Verify Gemini, Antigravity, Cursor, Windsurf, and Claude Desktop JSON
+        for client in [
+            McpClient::Gemini,
+            McpClient::Antigravity,
+            McpClient::Cursor,
+            McpClient::Windsurf,
+            McpClient::ClaudeDesktop,
+        ] {
+            let parsed: Value = serde_json::from_str(
+                &fs::read_to_string(client.config_path(&roots).unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                parsed["mcpServers"]["axish"].get("type").is_none(),
+                "unexpected type field for {:?}",
+                client
+            );
             assert_eq!(
                 parsed["mcpServers"]["axish"]["command"],
                 r"C:\Users\dev\AppData\Local\axish\bin\axish.exe"
@@ -648,8 +908,32 @@ mod tests {
             assert_eq!(parsed["mcpServers"]["axish"]["args"], json!(["--mcp"]));
         }
 
+        // Verify VS Code JSON uses servers container and type = stdio
+        let vscode: Value = serde_json::from_str(
+            &fs::read_to_string(McpClient::VsCode.config_path(&roots).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(vscode["servers"]["axish"]["type"], "stdio");
+        assert_eq!(
+            vscode["servers"]["axish"]["command"],
+            r"C:\Users\dev\AppData\Local\axish\bin\axish.exe"
+        );
+        assert_eq!(vscode["servers"]["axish"]["args"], json!(["--mcp"]));
+
+        // Verify OpenCode JSON uses mcp container with local array command and enabled = true
+        let opencode: Value = serde_json::from_str(
+            &fs::read_to_string(McpClient::OpenCode.config_path(&roots).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(opencode["mcp"]["axish"]["type"], "local");
+        assert_eq!(
+            opencode["mcp"]["axish"]["command"],
+            json!([r"C:\Users\dev\AppData\Local\axish\bin\axish.exe", "--mcp"])
+        );
+        assert_eq!(opencode["mcp"]["axish"]["enabled"], true);
+
         // Verify Codex TOML
-        let codex_raw = fs::read_to_string(McpClient::Codex.config_path(&home)).unwrap();
+        let codex_raw = fs::read_to_string(McpClient::Codex.config_path(&roots).unwrap()).unwrap();
         assert!(codex_raw.contains("[mcp_servers.axish]"));
         let codex_doc: DocumentMut = codex_raw.parse().unwrap();
         assert_eq!(
@@ -658,20 +942,22 @@ mod tests {
         );
 
         // Second run with same path is idempotent
-        let out2 = install_mcp_clients(&home, bin1, &McpTarget::All, false);
+        let out2 = install_mcp_clients(&roots, bin1, &McpTarget::All, false);
         assert!(!out2.has_errors(), "unexpected errors: {:?}", out2.errors);
+        assert_eq!(out2.messages.len(), McpClient::ALL.len());
         assert!(out2
             .messages
             .iter()
             .all(|m| m.contains("already up to date")));
 
         // Re-running with new path updates in place
-        let out3 = install_mcp_clients(&home, bin2, &McpTarget::All, false);
+        let out3 = install_mcp_clients(&roots, bin2, &McpTarget::All, false);
         assert!(!out3.has_errors(), "unexpected errors: {:?}", out3.errors);
+        assert_eq!(out3.messages.len(), McpClient::ALL.len());
         assert!(out3.messages.iter().all(|m| m.contains("updated")));
 
         let claude_after: Value = serde_json::from_str(
-            &fs::read_to_string(McpClient::Claude.config_path(&home)).unwrap(),
+            &fs::read_to_string(McpClient::Claude.config_path(&roots).unwrap()).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -679,16 +965,33 @@ mod tests {
             r"D:\tools\axish\axish.exe"
         );
 
-        let _ = fs::remove_dir_all(&home);
+        let vscode_after: Value = serde_json::from_str(
+            &fs::read_to_string(McpClient::VsCode.config_path(&roots).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            vscode_after["servers"]["axish"]["command"],
+            r"D:\tools\axish\axish.exe"
+        );
+
+        let opencode_after: Value = serde_json::from_str(
+            &fs::read_to_string(McpClient::OpenCode.config_path(&roots).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            opencode_after["mcp"]["axish"]["command"],
+            json!([r"D:\tools\axish\axish.exe", "--mcp"])
+        );
     }
 
     #[test]
     fn preserves_json_key_order_toml_comments_and_sibling_servers() {
-        let home = temp_home("preserve");
+        let tmp = TempRoots::new("preserve");
+        let roots = tmp.roots();
         let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
 
         // Claude JSON with custom key order and sibling MCP server
-        let claude_path = McpClient::Claude.config_path(&home);
+        let claude_path = McpClient::Claude.config_path(&roots).unwrap();
         fs::write(
             &claude_path,
             r#"{
@@ -705,8 +1008,47 @@ mod tests {
         )
         .unwrap();
 
+        // VS Code JSON with custom key order and sibling server under "servers"
+        let vscode_path = McpClient::VsCode.config_path(&roots).unwrap();
+        fs::create_dir_all(vscode_path.parent().unwrap()).unwrap();
+        fs::write(
+            &vscode_path,
+            r#"{
+  "inputs": [],
+  "servers": {
+    "sibling": {
+      "type": "stdio",
+      "command": "sibling.exe",
+      "args": []
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        // OpenCode JSON with custom key order and sibling server under "mcp"
+        let opencode_path = McpClient::OpenCode.config_path(&roots).unwrap();
+        fs::create_dir_all(opencode_path.parent().unwrap()).unwrap();
+        fs::write(
+            &opencode_path,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "docs": {
+      "type": "local",
+      "command": ["docs-mcp"],
+      "enabled": true
+    }
+  },
+  "theme": "dark"
+}
+"#,
+        )
+        .unwrap();
+
         // Codex TOML with comments and sibling server
-        let codex_path = McpClient::Codex.config_path(&home);
+        let codex_path = McpClient::Codex.config_path(&roots).unwrap();
         fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
         let original_toml = "\
 # Top-level user comment
@@ -720,9 +1062,14 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
         fs::write(&codex_path, original_toml).unwrap();
 
         let out = install_mcp_clients(
-            &home,
+            &roots,
             bin,
-            &McpTarget::Clients(vec![McpClient::Claude, McpClient::Codex]),
+            &McpTarget::Clients(vec![
+                McpClient::Claude,
+                McpClient::VsCode,
+                McpClient::OpenCode,
+                McpClient::Codex,
+            ]),
             false,
         );
         assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
@@ -733,6 +1080,19 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
         assert_eq!(claude_val["mcpServers"]["other"]["command"], "other.exe");
         assert_eq!(claude_val["mcpServers"]["axish"]["type"], "stdio");
 
+        let vscode_val: Value =
+            serde_json::from_str(&fs::read_to_string(&vscode_path).unwrap()).unwrap();
+        assert_eq!(vscode_val["servers"]["sibling"]["command"], "sibling.exe");
+        assert_eq!(vscode_val["servers"]["axish"]["type"], "stdio");
+
+        let opencode_after = fs::read_to_string(&opencode_path).unwrap();
+        assert!(
+            opencode_after.find("\"$schema\"").unwrap() < opencode_after.find("\"theme\"").unwrap()
+        );
+        let opencode_val: Value = serde_json::from_str(&opencode_after).unwrap();
+        assert_eq!(opencode_val["mcp"]["docs"]["command"], json!(["docs-mcp"]));
+        assert_eq!(opencode_val["mcp"]["axish"]["type"], "local");
+
         let codex_after = fs::read_to_string(&codex_path).unwrap();
         assert!(codex_after.contains("# Top-level user comment"));
         assert!(codex_after.contains("# Keep this sibling server comment"));
@@ -740,7 +1100,7 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
         assert!(codex_after.contains("[mcp_servers.axish]"));
 
         // Uninstall removes only axish and preserves siblings & comments
-        let uout = uninstall_mcp_clients(&home, &McpTarget::All, false);
+        let uout = uninstall_mcp_clients(&roots, &McpTarget::All, false);
         assert!(!uout.has_errors(), "unexpected errors: {:?}", uout.errors);
 
         let claude_uninstalled: Value =
@@ -751,120 +1111,181 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
             "other.exe"
         );
 
+        let vscode_uninstalled: Value =
+            serde_json::from_str(&fs::read_to_string(&vscode_path).unwrap()).unwrap();
+        assert!(vscode_uninstalled["servers"].get("axish").is_none());
+        assert_eq!(
+            vscode_uninstalled["servers"]["sibling"]["command"],
+            "sibling.exe"
+        );
+
+        let opencode_uninstalled: Value =
+            serde_json::from_str(&fs::read_to_string(&opencode_path).unwrap()).unwrap();
+        assert!(opencode_uninstalled["mcp"].get("axish").is_none());
+        assert_eq!(
+            opencode_uninstalled["mcp"]["docs"]["command"],
+            json!(["docs-mcp"])
+        );
+
         let codex_uninstalled = fs::read_to_string(&codex_path).unwrap();
         assert!(codex_uninstalled.contains("# Top-level user comment"));
         assert!(codex_uninstalled.contains("# Keep this sibling server comment"));
         assert!(codex_uninstalled.contains("[mcp_servers.filesystem]"));
         assert!(!codex_uninstalled.contains("axish"));
-
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
     fn uninstall_cleans_up_empty_containers_only_when_empty() {
-        let home = temp_home("cleanup");
+        let tmp = TempRoots::new("cleanup");
+        let roots = tmp.roots();
         let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
 
-        let iout = install_mcp_clients(&home, bin, &McpTarget::All, false);
+        let iout = install_mcp_clients(&roots, bin, &McpTarget::All, false);
         assert!(!iout.has_errors(), "unexpected errors: {:?}", iout.errors);
-        let uout = uninstall_mcp_clients(&home, &McpTarget::All, false);
+        let uout = uninstall_mcp_clients(&roots, &McpTarget::All, false);
         assert!(!uout.has_errors(), "unexpected errors: {:?}", uout.errors);
 
-        for client in [McpClient::Claude, McpClient::Gemini, McpClient::Antigravity] {
-            let parsed: Value =
-                serde_json::from_str(&fs::read_to_string(client.config_path(&home)).unwrap())
-                    .unwrap();
-            assert!(
-                parsed.get("mcpServers").is_none(),
-                "expected empty mcpServers removed for {:?}",
-                client
-            );
+        for client in McpClient::ALL {
+            let path = client.config_path(&roots).unwrap();
+            if let Some(schema) = client.json_schema() {
+                let parsed: Value =
+                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                assert!(
+                    parsed.get(schema.container_key).is_none(),
+                    "expected empty '{}' removed for {:?}",
+                    schema.container_key,
+                    client
+                );
+            } else {
+                let codex_raw = fs::read_to_string(&path).unwrap();
+                assert!(!codex_raw.contains("mcp_servers"));
+            }
         }
-
-        let codex_raw = fs::read_to_string(McpClient::Codex.config_path(&home)).unwrap();
-        assert!(!codex_raw.contains("mcp_servers"));
-
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn auto_detection_distinguishes_clients_including_gemini_and_antigravity() {
-        let home = temp_home("detect");
-        assert!(McpTarget::Auto.resolve_for_install(&home).is_empty());
+    fn auto_detection_distinguishes_clients_across_home_and_appdata() {
+        let tmp = TempRoots::new("detect");
+        let roots = tmp.roots();
+        let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
+
+        assert!(McpTarget::Auto.resolve_for_install(&roots).is_empty());
+        let empty_out = install_mcp_clients(&roots, bin, &McpTarget::Auto, false);
+        assert!(!empty_out.has_errors());
+        assert_eq!(empty_out.messages.len(), 1);
+        for client in McpClient::ALL {
+            assert!(
+                empty_out.messages[0].contains(client.id()),
+                "zero-clients message missing '{}': {}",
+                client.id(),
+                empty_out.messages[0]
+            );
+            assert!(!client.config_path(&roots).unwrap().exists());
+        }
 
         // Only ~/.gemini/config -> Antigravity only
-        fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+        fs::create_dir_all(tmp.home.join(".gemini").join("config")).unwrap();
         assert_eq!(
-            McpTarget::Auto.resolve_for_install(&home),
+            McpTarget::Auto.resolve_for_install(&roots),
             vec![McpClient::Antigravity]
         );
 
         // Adding ~/.gemini/settings.json -> both Gemini and Antigravity
-        fs::write(home.join(".gemini").join("settings.json"), "{}\n").unwrap();
+        fs::write(tmp.home.join(".gemini").join("settings.json"), "{}\n").unwrap();
         assert_eq!(
-            McpTarget::Auto.resolve_for_install(&home),
+            McpTarget::Auto.resolve_for_install(&roots),
             vec![McpClient::Gemini, McpClient::Antigravity]
         );
 
-        // Adding ~/.claude and ~/.codex -> all four
-        fs::create_dir_all(home.join(".claude")).unwrap();
-        fs::create_dir_all(home.join(".codex")).unwrap();
+        // Adding IDE and OpenCode directories under home and appdata
+        fs::create_dir_all(tmp.home.join(".cursor")).unwrap();
+        fs::create_dir_all(tmp.appdata.join("Code").join("User")).unwrap();
+        fs::create_dir_all(tmp.home.join(".codeium").join("windsurf")).unwrap();
+        fs::create_dir_all(tmp.appdata.join("Claude")).unwrap();
+        fs::create_dir_all(tmp.home.join(".config").join("opencode")).unwrap();
         assert_eq!(
-            McpTarget::Auto.resolve_for_install(&home),
-            McpClient::ALL.to_vec()
+            McpTarget::Auto.resolve_for_install(&roots),
+            vec![
+                McpClient::Gemini,
+                McpClient::Antigravity,
+                McpClient::Cursor,
+                McpClient::VsCode,
+                McpClient::Windsurf,
+                McpClient::ClaudeDesktop,
+                McpClient::OpenCode,
+            ]
         );
 
-        let _ = fs::remove_dir_all(&home);
+        // Auto install writes only detected clients and does not create files for undetected ones
+        let partial_out = install_mcp_clients(&roots, bin, &McpTarget::Auto, false);
+        assert!(!partial_out.has_errors());
+        assert_eq!(partial_out.messages.len(), 7);
+        assert!(!McpClient::Claude.config_path(&roots).unwrap().exists());
+        assert!(!McpClient::Codex.config_path(&roots).unwrap().exists());
+
+        // Adding ~/.claude and ~/.codex -> all nine
+        fs::create_dir_all(tmp.home.join(".claude")).unwrap();
+        fs::create_dir_all(tmp.home.join(".codex")).unwrap();
+        assert_eq!(
+            McpTarget::Auto.resolve_for_install(&roots),
+            McpClient::ALL.to_vec()
+        );
     }
 
     #[test]
     fn dry_run_makes_zero_filesystem_modifications() {
-        let home = temp_home("dryrun");
+        let tmp = TempRoots::new("dryrun");
+        let roots = tmp.roots();
         let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
 
-        let out = install_mcp_clients(&home, bin, &McpTarget::All, true);
+        let out = install_mcp_clients(&roots, bin, &McpTarget::All, true);
         assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
-        assert_eq!(out.messages.len(), 4);
+        assert_eq!(out.messages.len(), McpClient::ALL.len());
         assert!(out.messages.iter().all(|m| m.starts_with("[dry-run]")));
+        assert!(out
+            .messages
+            .iter()
+            .any(|m| m.contains("vscode") && m.contains("servers.axish")));
+        assert!(out
+            .messages
+            .iter()
+            .any(|m| m.contains("opencode") && m.contains("mcp.axish") && m.contains("\"local\"")));
         for client in McpClient::ALL {
-            assert!(
-                !client.config_path(&home).exists(),
-                "dry-run created {:?}",
-                client.config_path(&home)
-            );
+            let path = client.config_path(&roots).unwrap();
+            assert!(!path.exists(), "dry-run created {:?}", path);
         }
 
         // Now install for real, then dry-run uninstall and verify files are untouched
-        let real_out = install_mcp_clients(&home, bin, &McpTarget::All, false);
+        let real_out = install_mcp_clients(&roots, bin, &McpTarget::All, false);
         assert!(!real_out.has_errors());
         let before: Vec<String> = McpClient::ALL
             .iter()
-            .map(|c| fs::read_to_string(c.config_path(&home)).unwrap())
+            .map(|c| fs::read_to_string(c.config_path(&roots).unwrap()).unwrap())
             .collect();
 
-        let uout = uninstall_mcp_clients(&home, &McpTarget::All, true);
+        let uout = uninstall_mcp_clients(&roots, &McpTarget::All, true);
         assert!(!uout.has_errors(), "unexpected errors: {:?}", uout.errors);
+        assert_eq!(uout.messages.len(), McpClient::ALL.len());
         assert!(uout.messages.iter().all(|m| m.starts_with("[dry-run]")));
 
         let after: Vec<String> = McpClient::ALL
             .iter()
-            .map(|c| fs::read_to_string(c.config_path(&home)).unwrap())
+            .map(|c| fs::read_to_string(c.config_path(&roots).unwrap()).unwrap())
             .collect();
         assert_eq!(before, after);
-
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
     fn invalid_json_or_toml_fails_fast_and_leaves_file_untouched() {
-        let home = temp_home("corrupt");
+        let tmp = TempRoots::new("corrupt");
+        let roots = tmp.roots();
         let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
 
-        let claude_path = McpClient::Claude.config_path(&home);
+        let claude_path = McpClient::Claude.config_path(&roots).unwrap();
         let bad_json = "{ not valid json";
         fs::write(&claude_path, bad_json).unwrap();
         let out = install_mcp_clients(
-            &home,
+            &roots,
             bin,
             &McpTarget::Clients(vec![McpClient::Claude]),
             false,
@@ -878,12 +1299,12 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
         );
         assert_eq!(fs::read_to_string(&claude_path).unwrap(), bad_json);
 
-        let codex_path = McpClient::Codex.config_path(&home);
+        let codex_path = McpClient::Codex.config_path(&roots).unwrap();
         fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
         let bad_toml = "[mcp_servers\nbroken = ";
         fs::write(&codex_path, bad_toml).unwrap();
         let out = install_mcp_clients(
-            &home,
+            &roots,
             bin,
             &McpTarget::Clients(vec![McpClient::Codex]),
             false,
@@ -898,7 +1319,8 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
         assert_eq!(fs::read_to_string(&codex_path).unwrap(), bad_toml);
 
         // Uninstall also records the error without overwriting corrupted files
-        let uout = uninstall_mcp_clients(&home, &McpTarget::Clients(vec![McpClient::Codex]), false);
+        let uout =
+            uninstall_mcp_clients(&roots, &McpTarget::Clients(vec![McpClient::Codex]), false);
         assert!(uout.messages.is_empty());
         assert_eq!(uout.errors.len(), 1);
         assert!(
@@ -907,23 +1329,27 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
             uout.errors[0]
         );
         assert_eq!(fs::read_to_string(&codex_path).unwrap(), bad_toml);
-
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
     fn multi_client_install_continues_past_corrupt_config_and_reports_both_outcomes() {
-        let home = temp_home("multi-install-partial");
+        let tmp = TempRoots::new("multi-install-partial");
+        let roots = tmp.roots();
         let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
 
         // Corrupt Codex TOML in the middle of McpClient::ALL
-        let codex_path = McpClient::Codex.config_path(&home);
+        let codex_path = McpClient::Codex.config_path(&roots).unwrap();
         fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
         let bad_toml = "[mcp_servers\nbroken = ";
         fs::write(&codex_path, bad_toml).unwrap();
 
-        let out = install_mcp_clients(&home, bin, &McpTarget::All, false);
-        assert_eq!(out.messages.len(), 3, "messages: {:?}", out.messages);
+        let out = install_mcp_clients(&roots, bin, &McpTarget::All, false);
+        assert_eq!(
+            out.messages.len(),
+            McpClient::ALL.len() - 1,
+            "messages: {:?}",
+            out.messages
+        );
         assert_eq!(out.errors.len(), 1, "errors: {:?}", out.errors);
         assert!(
             out.errors[0].contains("config.toml") && out.errors[0].contains("codex"),
@@ -932,35 +1358,45 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
         );
         assert_eq!(fs::read_to_string(&codex_path).unwrap(), bad_toml);
 
-        // All three healthy clients were updated on disk
-        for client in [McpClient::Claude, McpClient::Gemini, McpClient::Antigravity] {
-            let parsed: Value =
-                serde_json::from_str(&fs::read_to_string(client.config_path(&home)).unwrap())
-                    .unwrap();
-            assert_eq!(
-                parsed["mcpServers"]["axish"]["command"],
-                r"C:\Users\dev\AppData\Local\axish\bin\axish.exe"
+        // All healthy JSON clients were updated on disk
+        for client in McpClient::ALL
+            .into_iter()
+            .filter(|c| *c != McpClient::Codex)
+        {
+            let schema = client.json_schema().unwrap();
+            let parsed: Value = serde_json::from_str(
+                &fs::read_to_string(client.config_path(&roots).unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                parsed[schema.container_key].get("axish").is_some(),
+                "missing axish entry for {:?}",
+                client
             );
         }
-
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
     fn multi_client_uninstall_continues_past_corrupt_config_and_reports_both_outcomes() {
-        let home = temp_home("multi-uninstall-partial");
+        let tmp = TempRoots::new("multi-uninstall-partial");
+        let roots = tmp.roots();
         let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
 
-        let setup = install_mcp_clients(&home, bin, &McpTarget::All, false);
+        let setup = install_mcp_clients(&roots, bin, &McpTarget::All, false);
         assert!(!setup.has_errors());
 
         // Corrupt Claude JSON (first client in McpClient::ALL)
-        let claude_path = McpClient::Claude.config_path(&home);
+        let claude_path = McpClient::Claude.config_path(&roots).unwrap();
         let bad_json = "{ broken json";
         fs::write(&claude_path, bad_json).unwrap();
 
-        let out = uninstall_mcp_clients(&home, &McpTarget::All, false);
-        assert_eq!(out.messages.len(), 3, "messages: {:?}", out.messages);
+        let out = uninstall_mcp_clients(&roots, &McpTarget::All, false);
+        assert_eq!(
+            out.messages.len(),
+            McpClient::ALL.len() - 1,
+            "messages: {:?}",
+            out.messages
+        );
         assert_eq!(out.errors.len(), 1, "errors: {:?}", out.errors);
         assert!(
             out.errors[0].contains(".claude.json") && out.errors[0].contains("claude"),
@@ -971,45 +1407,129 @@ args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]
         assert_eq!(fs::read_to_string(&claude_path).unwrap(), bad_json);
 
         // Remaining healthy clients had axish removed
-        for client in [McpClient::Gemini, McpClient::Antigravity] {
-            let parsed: Value =
-                serde_json::from_str(&fs::read_to_string(client.config_path(&home)).unwrap())
-                    .unwrap();
-            assert!(parsed.get("mcpServers").is_none());
+        for client in McpClient::ALL
+            .into_iter()
+            .filter(|c| *c != McpClient::Claude)
+        {
+            let path = client.config_path(&roots).unwrap();
+            if let Some(schema) = client.json_schema() {
+                let parsed: Value =
+                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                assert!(
+                    parsed.get(schema.container_key).is_none(),
+                    "expected '{}' removed for {:?}",
+                    schema.container_key,
+                    client
+                );
+            } else {
+                let codex_raw = fs::read_to_string(&path).unwrap();
+                assert!(!codex_raw.contains("axish"));
+            }
         }
-        let codex_raw = fs::read_to_string(McpClient::Codex.config_path(&home)).unwrap();
-        assert!(!codex_raw.contains("axish"));
-
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
     fn dry_run_with_corrupt_config_reports_healthy_previews_and_error_without_writes() {
-        let home = temp_home("dryrun-corrupt");
+        let tmp = TempRoots::new("dryrun-corrupt");
+        let roots = tmp.roots();
         let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
 
-        let gemini_path = McpClient::Gemini.config_path(&home);
+        let gemini_path = McpClient::Gemini.config_path(&roots).unwrap();
         fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
         let bad_json = "{ not json";
         fs::write(&gemini_path, bad_json).unwrap();
 
-        let iout = install_mcp_clients(&home, bin, &McpTarget::All, true);
-        assert_eq!(iout.messages.len(), 3, "messages: {:?}", iout.messages);
+        let iout = install_mcp_clients(&roots, bin, &McpTarget::All, true);
+        assert_eq!(
+            iout.messages.len(),
+            McpClient::ALL.len() - 1,
+            "messages: {:?}",
+            iout.messages
+        );
         assert!(iout.messages.iter().all(|m| m.starts_with("[dry-run]")));
         assert_eq!(iout.errors.len(), 1, "errors: {:?}", iout.errors);
         assert!(iout.errors[0].contains("settings.json"));
         assert_eq!(fs::read_to_string(&gemini_path).unwrap(), bad_json);
-        for client in [McpClient::Claude, McpClient::Codex, McpClient::Antigravity] {
-            assert!(!client.config_path(&home).exists());
+        for client in McpClient::ALL
+            .into_iter()
+            .filter(|c| *c != McpClient::Gemini)
+        {
+            assert!(!client.config_path(&roots).unwrap().exists());
         }
 
-        let uout = uninstall_mcp_clients(&home, &McpTarget::All, true);
-        assert_eq!(uout.messages.len(), 3, "messages: {:?}", uout.messages);
+        let uout = uninstall_mcp_clients(&roots, &McpTarget::All, true);
+        assert_eq!(
+            uout.messages.len(),
+            McpClient::ALL.len() - 1,
+            "messages: {:?}",
+            uout.messages
+        );
         assert!(uout.messages.iter().all(|m| m.starts_with("[dry-run]")));
         assert_eq!(uout.errors.len(), 1, "errors: {:?}", uout.errors);
         assert!(uout.errors[0].contains("settings.json"));
         assert_eq!(fs::read_to_string(&gemini_path).unwrap(), bad_json);
+    }
 
-        let _ = fs::remove_dir_all(&home);
+    #[test]
+    fn missing_appdata_reports_per_client_errors_and_processes_userprofile_targets() {
+        let tmp = TempRoots::new("no-appdata");
+        let roots = tmp.roots_without_appdata();
+        let bin = Path::new(r"C:\Users\dev\AppData\Local\axish\bin\axish.exe");
+
+        // Auto-detect only sees USERPROFILE clients and does not error on missing APPDATA
+        fs::create_dir_all(tmp.home.join(".cursor")).unwrap();
+        fs::create_dir_all(tmp.home.join(".config").join("opencode")).unwrap();
+        assert_eq!(
+            McpTarget::Auto.resolve_for_install(&roots),
+            vec![McpClient::Cursor, McpClient::OpenCode]
+        );
+
+        // Dry-run install for All reports errors for APPDATA clients and previews USERPROFILE clients
+        let dry_out = install_mcp_clients(&roots, bin, &McpTarget::All, true);
+        assert_eq!(dry_out.messages.len(), McpClient::ALL.len() - 2);
+        assert!(dry_out.messages.iter().all(|m| m.starts_with("[dry-run]")));
+        assert_eq!(dry_out.errors.len(), 2, "errors: {:?}", dry_out.errors);
+        assert!(dry_out
+            .errors
+            .iter()
+            .all(|e| e.starts_with("[dry-run]") && e.contains("APPDATA")));
+
+        // Real install for All installs USERPROFILE clients and reports per-client APPDATA errors
+        let install_out = install_mcp_clients(&roots, bin, &McpTarget::All, false);
+        assert_eq!(install_out.messages.len(), McpClient::ALL.len() - 2);
+        assert_eq!(
+            install_out.errors.len(),
+            2,
+            "errors: {:?}",
+            install_out.errors
+        );
+        assert!(install_out
+            .errors
+            .iter()
+            .any(|e| e.contains("vscode") && e.contains("APPDATA")));
+        assert!(install_out
+            .errors
+            .iter()
+            .any(|e| e.contains("claude-desktop") && e.contains("APPDATA")));
+        assert!(McpClient::Cursor.config_path(&roots).unwrap().exists());
+        assert!(McpClient::OpenCode.config_path(&roots).unwrap().exists());
+
+        // Uninstall for All cleans USERPROFILE clients and reports per-client APPDATA errors
+        let uninstall_out = uninstall_mcp_clients(&roots, &McpTarget::All, false);
+        assert_eq!(uninstall_out.messages.len(), McpClient::ALL.len() - 2);
+        assert_eq!(
+            uninstall_out.errors.len(),
+            2,
+            "errors: {:?}",
+            uninstall_out.errors
+        );
+        assert!(uninstall_out
+            .errors
+            .iter()
+            .any(|e| e.contains("vscode") && e.contains("APPDATA")));
+        assert!(uninstall_out
+            .errors
+            .iter()
+            .any(|e| e.contains("claude-desktop") && e.contains("APPDATA")));
     }
 }

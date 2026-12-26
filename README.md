@@ -149,7 +149,7 @@ Using MCP mode avoids modifying your global `PATH` and eliminates per-call proce
 
 ### Automatic Setup & Removal (Recommended)
 
-Run one command to install `axish.exe` to `%LOCALAPPDATA%\axish\bin\axish.exe` and register it with your installed MCP clients (Claude Code, Codex CLI, Gemini CLI, Antigravity CLI):
+Run one command to install `axish.exe` to `%LOCALAPPDATA%\axish\bin\axish.exe` and register it with your installed MCP clients (Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Cursor, VS Code, Windsurf, Claude Desktop, OpenCode):
 
 ```powershell
 # Auto-detect installed clients and register axish MCP server
@@ -161,19 +161,21 @@ npx @lennix1337/axish install --mcp
 # Preview planned config changes without writing to disk
 axish install --mcp --dry-run
 
-# Target specific clients (claude, codex, gemini, antigravity, or all)
+# Target specific clients (claude, codex, gemini, antigravity, cursor, vscode, windsurf, claude-desktop, opencode, or all)
 axish install --mcp=claude,codex
+axish install --mcp=cursor,vscode,windsurf,claude-desktop,opencode
 axish install --mcp=all
 
 # Remove axish MCP entries and Claude Code hooks (keeps all other servers, hooks, and comments)
 axish uninstall
+axish uninstall --mcp=cursor,claude-desktop
 
 # Full removal: stop axishd and remove MCP entries, hooks, shims, and installed binary
 axish uninstall --all
 axish uninstall --all --dry-run
 ```
 
-Config updates preserve JSON key order, TOML comments, and sibling MCP servers, and write atomically via temp-file-and-rename.
+Config updates resolve both `%USERPROFILE%` and `%APPDATA%` on Windows, preserve JSON key order, TOML comments, and sibling MCP servers, and write atomically via temp-file-and-rename.
 
 ### Manual Configuration (Fallback Reference)
 
@@ -199,7 +201,7 @@ command = "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe"
 args = ["--mcp"]
 ```
 
-#### Gemini CLI (`~/.gemini/settings.json`) / Antigravity CLI (`~/.gemini/config/mcp_config.json`)
+#### Gemini CLI (`~/.gemini/settings.json`) / Antigravity CLI (`~/.gemini/config/mcp_config.json`) / Cursor (`~/.cursor/mcp.json`) / Windsurf (`~/.codeium/windsurf/mcp_config.json`) / Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`)
 
 ```json
 {
@@ -207,6 +209,34 @@ args = ["--mcp"]
     "axish": {
       "command": "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe",
       "args": ["--mcp"]
+    }
+  }
+}
+```
+
+#### VS Code (`%APPDATA%\Code\User\mcp.json`)
+
+```json
+{
+  "servers": {
+    "axish": {
+      "type": "stdio",
+      "command": "C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+#### OpenCode (`~/.config/opencode/opencode.json`)
+
+```json
+{
+  "mcp": {
+    "axish": {
+      "type": "local",
+      "command": ["C:\\Users\\<USER>\\AppData\\Local\\axish\\bin\\axish.exe", "--mcp"],
+      "enabled": true
     }
   }
 }
