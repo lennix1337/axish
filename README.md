@@ -272,8 +272,9 @@ axish bench
 axish job list
 axish job kill all
 
-# Stop resident daemon cleanly (running commands finish first)
+# Stop resident daemon cleanly (pass --force to terminate active promoted jobs)
 axish daemon stop
+axish daemon stop --force
 
 # Register MCP server for detected clients (or --mcp=claude,codex / --dry-run)
 axish install --mcp
@@ -323,7 +324,7 @@ axish reads each command line and picks the fastest engine that gives the same r
 
 The daemon sends a "started" signal right before it runs a command. If the connection breaks before that signal, axish safely tries again. If it breaks after, axish reports an error that says the command may have run, and does not repeat it.
 
-`axish daemon stop` lets running commands finish. If they need more than 2 s, it says so and exits with code 1, and the daemon stops after the last one. An MCP session that was open during an upgrade works while its old daemon is alive (`AXISH_IDLE_SECS`, 30 minutes without use by default); after that, its tools ask you to restart the session.
+`axish daemon stop` lets running commands finish and refuses to exit while promoted foreground jobs are still supervised by `axishd` (pass `--force` to terminate promoted jobs cleanly with reason `daemon stopped` and stop the daemon). If commands need more than 2 s, it says so and exits with code 1, and the daemon stops after the last one. An MCP session that was open during an upgrade works while its old daemon is alive (`AXISH_IDLE_SECS`, 30 minutes without use by default); after that, its tools ask you to restart the session.
 
 ---
 

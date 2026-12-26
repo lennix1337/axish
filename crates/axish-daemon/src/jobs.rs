@@ -529,6 +529,8 @@ pub struct JobRegistry {
     gc_in_flight: Arc<AtomicBool>,
     /// Number of promoted foreground jobs currently supervised by in-daemon threads.
     in_daemon_jobs: Arc<AtomicUsize>,
+    /// Signals in-daemon promoted job supervisors to terminate cleanly during forced daemon shutdown.
+    daemon_stopping: Arc<AtomicBool>,
     #[cfg(test)]
     bytes_read: AtomicU64,
     #[cfg(test)]
@@ -556,6 +558,7 @@ impl JobRegistry {
             meta: Arc::new(Mutex::new(JobMetaCache::default())),
             gc_in_flight: Arc::new(AtomicBool::new(false)),
             in_daemon_jobs: Arc::new(AtomicUsize::new(0)),
+            daemon_stopping: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             bytes_read: AtomicU64::new(0),
             #[cfg(test)]
@@ -566,6 +569,24 @@ impl JobRegistry {
     /// Number of promoted foreground jobs still supervised by threads inside this daemon.
     pub fn in_daemon_live_count(&self) -> usize {
         self.in_daemon_jobs.load(Ordering::SeqCst)
+    }
+
+    /// Signals all in-daemon promoted job supervisors to terminate their process trees with
+    /// reason `"daemon stopped"` and waits up to `timeout` for them to finish cleanup.
+    /// Returns `(initial_live_count, all_stopped)`.
+    pub fn stop_in_daemon_jobs(&self, timeout: Duration) -> (usize, bool) {
+        let initial = self.in_daemon_live_count();
+        self.daemon_stopping.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + timeout;
+        while self.in_daemon_live_count() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        (initial, self.in_daemon_live_count() == 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_daemon_jobs_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.in_daemon_jobs)
     }
 
     #[cfg(test)]
@@ -1022,24 +1043,31 @@ impl JobRegistry {
 
         let dir = self.dir.clone();
         let meta = Arc::clone(&self.meta);
+        let daemon_stopping = Arc::clone(&self.daemon_stopping);
         let mut supervisor_rec = rec;
         self.in_daemon_jobs.fetch_add(1, Ordering::SeqCst);
         let in_daemon_guard = InDaemonJobGuard(Arc::clone(&self.in_daemon_jobs));
         thread::spawn(move || {
-            let _lock = lock;
+            // Declare `_guard` before `_lock` so `_lock` is released before `in_daemon_jobs`
+            // decrements, ensuring `live_count()` never sees a finished promoted job as live.
             let _guard = in_daemon_guard;
+            let _lock = lock;
             let kill_path = file(&dir, &supervisor_rec.id, "kill");
             loop {
-                let wait_slice = match hard_timeout {
-                    Some((deadline, _)) => {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            0
-                        } else {
-                            KILL_POLL_MS.min(rem.as_millis().clamp(1, u32::MAX as u128) as u32)
+                let wait_slice = if daemon_stopping.load(Ordering::SeqCst) {
+                    0
+                } else {
+                    match hard_timeout {
+                        Some((deadline, _)) => {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                0
+                            } else {
+                                KILL_POLL_MS.min(rem.as_millis().clamp(1, u32::MAX as u128) as u32)
+                            }
                         }
+                        None => KILL_POLL_MS,
                     }
-                    None => KILL_POLL_MS,
                 };
                 if yielded.process.wait_ms(wait_slice) {
                     supervisor_rec.status = JobStatus::Exited;
@@ -1049,7 +1077,8 @@ impl JobRegistry {
                 let timed_out =
                     hard_timeout.is_some_and(|(deadline, _)| Instant::now() >= deadline);
                 let session_ended = owner.as_ref().is_some_and(|o| o.wait_ms(0));
-                if timed_out || session_ended || kill_path.exists() {
+                let daemon_stopped = daemon_stopping.load(Ordering::SeqCst);
+                if timed_out || session_ended || daemon_stopped || kill_path.exists() {
                     let kill_code = if timed_out { 124 } else { 1 };
                     let _ = yielded.job.terminate_tree(kill_code);
                     let _ = yielded.process.wait_ms(2000);
@@ -1058,6 +1087,8 @@ impl JobRegistry {
                         supervisor_rec.reason = Some(format!("timeout after {total_ms}ms"));
                     } else if session_ended {
                         supervisor_rec.reason = Some("session ended".to_string());
+                    } else if daemon_stopped {
+                        supervisor_rec.reason = Some("daemon stopped".to_string());
                     }
                     break;
                 }

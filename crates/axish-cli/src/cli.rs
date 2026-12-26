@@ -297,7 +297,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "daemon",
         summary: "Control the resident axishd daemon",
-        usage: "axish daemon <status | start | stop>",
+        usage: "axish daemon <status | start | stop [--force]>",
         args: &[
             ArgSpec {
                 name: "status",
@@ -308,11 +308,19 @@ pub const COMMANDS: &[CommandSpec] = &[
                 description: "Start axishd if not already running",
             },
             ArgSpec {
-                name: "stop",
-                description: "Stop the running axishd instance",
+                name: "stop [--force]",
+                description: "Stop the running axishd instance (--force terminates active promoted jobs)",
             },
         ],
-        flags: &[HELP_FLAG],
+        flags: &[
+            FlagSpec {
+                short: Some("-f"),
+                long: "--force",
+                value: None,
+                description: "With stop: terminate active in-daemon promoted jobs and stop axishd",
+            },
+            HELP_FLAG,
+        ],
     },
     CommandSpec {
         name: "config",
@@ -512,7 +520,7 @@ pub enum HookCmd {
 pub enum DaemonCmd {
     Status,
     Start,
-    Stop,
+    Stop { force: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1279,8 +1287,28 @@ fn parse_daemon_cmd(args: &[String]) -> Result<CliAction, CliError> {
     match args {
         [action] if action == "status" => Ok(CliAction::Daemon(DaemonCmd::Status)),
         [action] if action == "start" => Ok(CliAction::Daemon(DaemonCmd::Start)),
-        [action] if action == "stop" => Ok(CliAction::Daemon(DaemonCmd::Stop)),
-        [action, extra, ..] if matches!(action.as_str(), "status" | "start" | "stop") => {
+        [action, rest @ ..] if action == "stop" => {
+            let mut force = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--force" | "-f" => {
+                        if force {
+                            return Err(CliError::usage(format!(
+                                "duplicate '{arg}' flag for 'daemon stop'; usage: {usage}"
+                            )));
+                        }
+                        force = true;
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unexpected argument '{other}' for 'daemon stop'; usage: {usage}"
+                        )));
+                    }
+                }
+            }
+            Ok(CliAction::Daemon(DaemonCmd::Stop { force }))
+        }
+        [action, extra, ..] if matches!(action.as_str(), "status" | "start") => {
             Err(CliError::usage(format!(
                 "unexpected argument '{extra}' for 'daemon {action}'; usage: {usage}"
             )))
@@ -1712,12 +1740,23 @@ mod tests {
         );
         assert_eq!(
             parse(&s(&["daemon", "stop"])),
-            Ok(CliAction::Daemon(DaemonCmd::Stop))
+            Ok(CliAction::Daemon(DaemonCmd::Stop { force: false }))
+        );
+        assert_eq!(
+            parse(&s(&["daemon", "stop", "--force"])),
+            Ok(CliAction::Daemon(DaemonCmd::Stop { force: true }))
+        );
+        assert_eq!(
+            parse(&s(&["daemon", "stop", "-f"])),
+            Ok(CliAction::Daemon(DaemonCmd::Stop { force: true }))
         );
         for bad in [
             s(&["daemon"]),
             s(&["daemon", "restart"]),
             s(&["daemon", "stop", "extra"]),
+            s(&["daemon", "stop", "--force", "--force"]),
+            s(&["daemon", "stop", "--force", "extra"]),
+            s(&["daemon", "status", "--force"]),
         ] {
             assert!(parse(&bad).is_err(), "expected error for {bad:?}");
         }
