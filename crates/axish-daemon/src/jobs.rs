@@ -1308,9 +1308,14 @@ impl JobRegistry {
         opts: JobOutputOptions<'_>,
         caller: CallerInterface,
     ) -> Result<JobOutputResult, String> {
+        if opts.since_line.is_some() && opts.tail.is_some() {
+            return Err("cannot combine 'since_line' and 'tail'; pass only one".to_string());
+        }
         let wait_matcher = opts
             .wait_for
-            .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
+            .map(|p| {
+                LineMatcher::new(p, opts.ignore_case).map_err(|e| format!("invalid wait_for: {e}"))
+            })
             .transpose()?;
         let filter_matcher = opts
             .pattern
@@ -1332,7 +1337,6 @@ impl JobRegistry {
             };
             let wait = Duration::from_millis(wait_ms);
             let deadline = Instant::now() + wait;
-            let min_line = opts.since_line.unwrap_or(0);
             let log_path = file(&self.dir, &rec.id, "log");
             let (initial_total, baseline_scanned_len) = {
                 let entry = self.log_index_for(&rec.id);
@@ -1344,6 +1348,7 @@ impl JobRegistry {
                 self.record_bytes_read(read);
                 (total, scanned)
             };
+            let min_line = opts.since_line.unwrap_or(initial_total);
 
             let mut checked_lines = min_line;
             let mut last_scanned_len = 0u64;
@@ -3595,6 +3600,160 @@ mod tests {
         assert!(
             !file(&dir, "j1", "kill").exists(),
             "cancelling output wait must never kill the job"
+        );
+
+        drop(_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_with_options_rejects_combining_since_line_and_tail() {
+        let dir = temp_job_dir("outconflict");
+        let reg = JobRegistry::with_dir(dir.clone());
+        seed_job(&dir, "j1", b"line 1\nline 2\n");
+
+        let err = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(1),
+                    tail: Some(5),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("since_line") && err.contains("tail"),
+            "expected error naming since_line and tail: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_wait_for_without_since_line_ignores_stale_lines_and_honors_ignore_case() {
+        let dir = temp_job_dir("outwaitnew");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        // Seed a live job whose log already contains a matching "READY" line.
+        seed_job(&dir, "j1", b"old READY v1\n");
+        let mut rec = read_record(&dir, "j1").unwrap();
+        rec.status = JobStatus::Running;
+        rec.exit_code = None;
+        rec.ended_ms = None;
+        write_record(&dir, &rec).unwrap();
+        let _lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j1", "lock"))
+            .unwrap();
+
+        // 1. Omitting since_line ignores stale "old READY v1" and times out if nothing new arrives.
+        let stale_miss = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    wait_for: Some("ready"),
+                    ignore_case: true,
+                    wait_ms: Some(60),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(
+            stale_miss
+                .text
+                .contains("[AXI: wait_for \"ready\" not matched after 60ms; job still running]"),
+            "stale line should not match when since_line is omitted: {}",
+            stale_miss.text
+        );
+
+        // 2. Explicit since_line=0 still matches pre-existing lines (and honors ignore_case).
+        let explicit_zero = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(0),
+                    wait_for: Some("ready"),
+                    ignore_case: true,
+                    wait_ms: Some(1000),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(
+            explicit_zero
+                .text
+                .contains("[AXI: ready — matched: old READY v1]"),
+            "since_line=0 should match pre-existing output case-insensitively: {}",
+            explicit_zero.text
+        );
+
+        // 3. Omitting since_line waits for a new line and applies ignore_case to wait_for.
+        let dir_w = dir.clone();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(file(&dir_w, "j1", "log"))
+                .unwrap();
+            writeln!(f, "Server READY v2").unwrap();
+        });
+        let matched = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    wait_for: Some("ready v2"),
+                    ignore_case: true,
+                    wait_ms: Some(5000),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        writer.join().unwrap();
+        assert!(
+            matched
+                .text
+                .contains("[AXI: ready — matched: Server READY v2]"),
+            "expected case-insensitive match on new line: {}",
+            matched.text
+        );
+
+        // 4. Case-sensitive wait_for (ignore_case=false) does not match wrong-case new output.
+        let dir_w2 = dir.clone();
+        let writer2 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(file(&dir_w2, "j1", "log"))
+                .unwrap();
+            writeln!(f, "Server READY v3").unwrap();
+        });
+        let sensitive_miss = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    wait_for: Some("ready v3"),
+                    ignore_case: false,
+                    wait_ms: Some(100),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        writer2.join().unwrap();
+        assert!(
+            sensitive_miss.text.contains(
+                "[AXI: wait_for \"ready v3\" not matched after 100ms; job still running]"
+            ),
+            "case-sensitive wait_for should not match READY v3: {}",
+            sensitive_miss.text
         );
 
         drop(_lock);

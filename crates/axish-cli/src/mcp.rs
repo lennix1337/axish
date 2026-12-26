@@ -318,7 +318,7 @@ fn tool_definitions() -> Value {
                     "since_line": { "type": "integer", "description": "For output: return lines after this line number." },
                     "tail": { "type": "integer", "description": "For output: number of last lines. Default 40." },
                     "pattern": { "type": "string", "description": "For output: regex to filter matching lines (max 200, with 1-based line numbers)." },
-                    "ignore_case": { "type": "boolean", "description": "For output: match pattern case-insensitively." },
+                    "ignore_case": { "type": "boolean", "description": "For output: match pattern and wait_for case-insensitively." },
                     "input": { "type": "string", "description": "For input: text or control bytes to write to the interactive job's stdin (include \\n for Enter; \\u0003 for Ctrl+C on tty=true jobs)." },
                     "eof": { "type": "boolean", "description": "For input: close the job's stdin pipe (send EOF) after writing any input." },
                     "cols": { "type": "integer", "description": "For resize: new terminal width in columns (1..=32767)." },
@@ -399,6 +399,45 @@ fn bool_arg(args: &Value, key: &str) -> bool {
 
 fn u64_arg(args: &Value, key: &str) -> Option<u64> {
     args.get(key).and_then(Value::as_u64)
+}
+
+fn optional_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a string")),
+    }
+}
+
+fn optional_bool_arg(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
+}
+
+fn optional_u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a non-negative integer")),
+    }
+}
+
+fn optional_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    let Some(n) = optional_u64_arg(args, key)? else {
+        return Ok(None);
+    };
+    usize::try_from(n)
+        .map(Some)
+        .map_err(|_| format!("'{key}' is out of range"))
 }
 
 fn optional_tty_dim_arg(args: &Value, key: &str) -> Result<Option<u16>, String> {
@@ -751,14 +790,41 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
             let Some(id) = id() else {
                 return tool_error("job output needs an id");
             };
+            let since_line = match optional_usize_arg(args, "since_line") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
+            let tail = match optional_usize_arg(args, "tail") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
+            if since_line.is_some() && tail.is_some() {
+                return tool_error("cannot combine 'since_line' and 'tail'; pass only one");
+            }
+            let wait_for = match optional_str_arg(args, "wait_for") {
+                Ok(v) => v.map(str::to_string),
+                Err(msg) => return tool_error(&msg),
+            };
+            let wait_ms = match optional_u64_arg(args, "wait_ms") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
+            let pattern = match optional_str_arg(args, "pattern") {
+                Ok(v) => v.map(str::to_string),
+                Err(msg) => return tool_error(&msg),
+            };
+            let ignore_case = match optional_bool_arg(args, "ignore_case") {
+                Ok(v) => v.unwrap_or(false),
+                Err(msg) => return tool_error(&msg),
+            };
             DaemonRequest::JobOutput {
                 id,
-                since_line: u64_arg(args, "since_line").map(|n| n as usize),
-                tail: u64_arg(args, "tail").map(|n| n as usize),
-                wait_for: str_arg(args, "wait_for").map(str::to_string),
-                wait_ms: u64_arg(args, "wait_ms"),
-                pattern: str_arg(args, "pattern").map(str::to_string),
-                ignore_case: bool_arg(args, "ignore_case"),
+                since_line,
+                tail,
+                wait_for,
+                wait_ms,
+                pattern,
+                ignore_case,
                 request_key: request_key.map(str::to_string),
             }
         }
@@ -766,8 +832,22 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
             let Some(id) = id() else {
                 return tool_error("job input needs an id");
             };
-            let input = str_arg(args, "input").map(str::to_string);
-            let eof = bool_arg(args, "eof");
+            let input = match optional_str_arg(args, "input") {
+                Ok(v) => v.map(str::to_string),
+                Err(msg) => return tool_error(&msg),
+            };
+            let eof = match optional_bool_arg(args, "eof") {
+                Ok(v) => v.unwrap_or(false),
+                Err(msg) => return tool_error(&msg),
+            };
+            let wait_for = match optional_str_arg(args, "wait_for") {
+                Ok(v) => v.map(str::to_string),
+                Err(msg) => return tool_error(&msg),
+            };
+            let wait_ms = match optional_u64_arg(args, "wait_ms") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
             if input.as_deref().unwrap_or("").is_empty() && !eof {
                 return tool_error("job input needs `input` text or `eof=true`");
             }
@@ -775,8 +855,8 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 id,
                 input,
                 eof,
-                wait_for: str_arg(args, "wait_for").map(str::to_string),
-                wait_ms: u64_arg(args, "wait_ms"),
+                wait_for,
+                wait_ms,
             }
         }
         Some("resize") => {
@@ -1470,6 +1550,11 @@ mod tests {
         }
         assert_eq!(props["pattern"]["type"], "string");
         assert_eq!(props["ignore_case"]["type"], "boolean");
+        let ignore_case_desc = props["ignore_case"]["description"].as_str().unwrap_or("");
+        assert!(
+            ignore_case_desc.contains("pattern") && ignore_case_desc.contains("wait_for"),
+            "ignore_case description must cover both pattern and wait_for: {ignore_case_desc}"
+        );
         assert!(props["wait_for"]["description"]
             .as_str()
             .unwrap_or("")
@@ -1478,6 +1563,93 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("output"));
+    }
+
+    #[test]
+    fn job_tool_rejects_conflicting_and_wrong_type_arguments_before_ipc() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+
+        // Combining since_line and tail is rejected before IPC.
+        let conflict = job_tool(
+            &client,
+            &json!({"action": "output", "id": "j1", "since_line": 5, "tail": 10}),
+        );
+        assert_eq!(conflict["isError"], true);
+        let conflict_msg = conflict["content"][0]["text"].as_str().unwrap();
+        assert!(
+            conflict_msg.contains("since_line") && conflict_msg.contains("tail"),
+            "{conflict_msg}"
+        );
+
+        // Wrong-type and negative values on job output return isError=true naming the field.
+        let bad_output_cases = [
+            (
+                json!({"action": "output", "id": "j1", "since_line": -1}),
+                "since_line",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "since_line": "5"}),
+                "since_line",
+            ),
+            (json!({"action": "output", "id": "j1", "tail": -3}), "tail"),
+            (
+                json!({"action": "output", "id": "j1", "tail": "10"}),
+                "tail",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "wait_ms": -100}),
+                "wait_ms",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "wait_ms": "1000"}),
+                "wait_ms",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "wait_for": 123}),
+                "wait_for",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "pattern": true}),
+                "pattern",
+            ),
+            (
+                json!({"action": "output", "id": "j1", "ignore_case": "yes"}),
+                "ignore_case",
+            ),
+        ];
+        for (args, field) in bad_output_cases {
+            let res = job_tool(&client, &args);
+            assert_eq!(res["isError"], true, "{args:?}");
+            let msg = res["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(field), "{args:?}: {msg}");
+        }
+
+        // Wrong-type and negative values on job input return isError=true naming the field.
+        let bad_input_cases = [
+            (json!({"action": "input", "id": "j1", "input": 42}), "input"),
+            (
+                json!({"action": "input", "id": "j1", "input": "hi\n", "eof": "true"}),
+                "eof",
+            ),
+            (
+                json!({"action": "input", "id": "j1", "input": "hi\n", "wait_for": false}),
+                "wait_for",
+            ),
+            (
+                json!({"action": "input", "id": "j1", "input": "hi\n", "wait_ms": -5}),
+                "wait_ms",
+            ),
+            (
+                json!({"action": "input", "id": "j1", "input": "hi\n", "wait_ms": "500"}),
+                "wait_ms",
+            ),
+        ];
+        for (args, field) in bad_input_cases {
+            let res = job_tool(&client, &args);
+            assert_eq!(res["isError"], true, "{args:?}");
+            let msg = res["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(field), "{args:?}: {msg}");
+        }
     }
 
     #[test]
