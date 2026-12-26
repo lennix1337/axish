@@ -162,20 +162,23 @@ npx @lennix1337/axish install --mcp
 axish install --mcp --dry-run
 
 # Target specific clients (claude, codex, gemini, antigravity, cursor, vscode, windsurf, claude-desktop, opencode, or all)
-axish install --mcp=claude,codex
+axish install --mcp claude,codex
 axish install --mcp=cursor,vscode,windsurf,claude-desktop,opencode
 axish install --mcp=all
 
+# Install into a custom directory with auto-detected MCP clients
+axish install --dir C:\tools\axish --mcp
+
 # Remove axish MCP entries and Claude Code hooks (keeps all other servers, hooks, and comments)
 axish uninstall
-axish uninstall --mcp=cursor,claude-desktop
+axish uninstall --mcp cursor,claude-desktop
 
 # Full removal: stop axishd and remove MCP entries, hooks, shims, and installed binary
 axish uninstall --all
 axish uninstall --all --dry-run
 ```
 
-Config updates resolve both `%USERPROFILE%` and `%APPDATA%` on Windows, preserve JSON key order, TOML comments, and sibling MCP servers, and write atomically via temp-file-and-rename.
+Config updates resolve both `%USERPROFILE%` and `%APPDATA%` on Windows (cleaning both Devin Desktop and legacy Windsurf config paths on uninstall), preserve JSON/JSONC comments, trailing commas, key order, TOML comments, and sibling MCP servers, and write atomically via temp-file-and-rename.
 
 ### Manual Configuration (Fallback Reference)
 
