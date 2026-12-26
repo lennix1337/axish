@@ -368,9 +368,16 @@ mod tests {
             stop_bg.stop();
         });
         let t0 = Instant::now();
-        let stopped = watcher
-            .wait_changes(None)
-            .expect("wait_changes should return Stopped cleanly");
+        // One write raises several notifications; the kernel buffers those of the gap between calls.
+        let stopped = loop {
+            match watcher
+                .wait_changes(None)
+                .expect("wait_changes should return Stopped cleanly")
+            {
+                DirWatchEvent::Changed(_) | DirWatchEvent::Overflow => continue,
+                other => break other,
+            }
+        };
         stopper.join().unwrap();
         assert_eq!(stopped, DirWatchEvent::Stopped);
         assert!(
