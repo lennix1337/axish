@@ -564,6 +564,8 @@ impl DaemonCore {
                     .entry(request_key)
                     .or_insert_with(|| (Arc::new(AtomicBool::new(false)), Instant::now()));
                 flag.store(true, Ordering::SeqCst);
+                drop(inflight);
+                self.jobs.notify_waiters();
                 DaemonResponse::ok_msg("cancel", "cancelled".to_string())
             }
             DaemonRequest::JobStart {
