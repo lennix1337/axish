@@ -6,6 +6,9 @@ use std::time::Duration;
 
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 8;
 pub(crate) const DEFAULT_WINDOW_BATCHES: usize = 16;
+/// Once the output has taken a batch, the window is this many times larger: one slow file (a pack
+/// of Git) must not hold the other workers, and a closed pipe must still stop the walk early.
+const WINDOW_GROWTH: usize = 16;
 
 pub(crate) fn default_worker_count() -> usize {
     std::thread::available_parallelism()
@@ -60,7 +63,9 @@ where
     let window_batches = config.window_batches.max(1);
 
     let quit = AtomicBool::new(false);
-    let (permit_tx, permit_rx) = mpsc::sync_channel::<()>(window_batches);
+    let max_window = window_batches * WINDOW_GROWTH;
+    let mut window = window_batches;
+    let (permit_tx, permit_rx) = mpsc::sync_channel::<()>(max_window);
     for _ in 0..window_batches {
         let _ = permit_tx.send(());
     }
@@ -195,6 +200,10 @@ where
                         break;
                     }
                     let _ = permit_tx.send(());
+                    while window < max_window {
+                        window += 1;
+                        let _ = permit_tx.send(());
+                    }
                 }
                 if halted {
                     break;
