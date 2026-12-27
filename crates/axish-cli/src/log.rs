@@ -5,7 +5,7 @@ use std::path::Path;
 
 use axish_builtins::LineMatcher;
 use axish_core::axi::{
-    clip_line_to_bytes, format_log_pattern_hint, format_log_range_hint, read_log_range_capped,
+    clip_line_to_bytes, format_log_filtered_hint, format_log_pattern_hint, read_log_range_capped,
     visit_log_range_while, DEFAULT_LOG_PAGE_LINES, DEFAULT_LOG_READ_MAX_BYTES,
 };
 use axish_core::ipc::CallerInterface;
@@ -58,13 +58,15 @@ pub fn read_log_filtered_with_cap(
     if let Some(pattern) = pattern {
         let matcher =
             LineMatcher::new(pattern, ignore_case).map_err(ReadLogError::InvalidPattern)?;
-        let end = end.unwrap_or(usize::MAX);
+        let requested_end = end;
+        let scan_end = requested_end.unwrap_or(usize::MAX);
         let mut out = String::new();
         let mut hits = 0usize;
+        let mut last_shown_line = 0usize;
         let mut capped_next_line: Option<usize> = None;
         let mut clipped_line_no: Option<usize> = None;
 
-        visit_log_range_while(log_dir, run_id, start, end, |line_no, line| {
+        visit_log_range_while(log_dir, run_id, start, scan_end, |line_no, line| {
             if matcher.is_match(line) {
                 hits += 1;
                 if hits <= MAX_PATTERN_MATCHES {
@@ -74,12 +76,14 @@ pub fn read_log_filtered_with_cap(
                         out.push_str(&prefix);
                         out.push_str(line);
                         out.push('\n');
+                        last_shown_line = line_no;
                     } else if out.is_empty() {
                         let avail = max_bytes.saturating_sub(prefix.len() + 1);
                         let clipped = clip_line_to_bytes(line, avail);
                         out.push_str(&prefix);
                         out.push_str(&clipped);
                         out.push('\n');
+                        last_shown_line = line_no;
                         clipped_line_no = Some(line_no);
                         capped_next_line = Some(line_no.saturating_add(1));
                         return ControlFlow::Break(());
@@ -98,29 +102,43 @@ pub fn read_log_filtered_with_cap(
         }
         if let Some(next_line) = capped_next_line {
             let pattern_hint = format_log_pattern_hint(run_id, caller);
-            if next_line <= end {
-                let next_end = end.min(next_line.saturating_add(DEFAULT_LOG_PAGE_LINES - 1));
-                let next_hint = format_log_range_hint(run_id, next_line, next_end, caller);
-                let _ = writeln!(
-                    out,
-                    "[AXI: log read capped at {max_bytes} bytes -> continue: {next_hint} or {pattern_hint}]"
+            let clip_note = clipped_line_no
+                .map(|n| format!(" (line {n} clipped)"))
+                .unwrap_or_default();
+            if next_line <= scan_end {
+                let next_hint = format_log_filtered_hint(
+                    run_id,
+                    next_line,
+                    requested_end,
+                    pattern,
+                    ignore_case,
+                    caller,
                 );
-            } else if let Some(clipped_no) = clipped_line_no {
                 let _ = writeln!(
                     out,
-                    "[AXI: log read capped at {max_bytes} bytes (line {clipped_no} clipped) -> narrow with {pattern_hint}]"
+                    "[AXI: log read capped at {max_bytes} bytes{clip_note} -> continue: {next_hint} or {pattern_hint}]"
+                );
+            } else if !clip_note.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "[AXI: log read capped at {max_bytes} bytes{clip_note} -> narrow with {pattern_hint}]"
                 );
             }
             return Ok(out);
         }
         if hits > MAX_PATTERN_MATCHES {
-            let range_hint = match caller {
-                CallerInterface::Cli => "--lines",
-                CallerInterface::Mcp => "start_line",
-            };
+            let next_line = last_shown_line.saturating_add(1);
+            let next_hint = format_log_filtered_hint(
+                run_id,
+                next_line,
+                requested_end,
+                pattern,
+                ignore_case,
+                caller,
+            );
             let _ = writeln!(
                 out,
-                "[AXI: {hits} matches, first {MAX_PATTERN_MATCHES} shown; narrow the pattern or use {range_hint}]"
+                "[AXI: {hits} matches, first {MAX_PATTERN_MATCHES} shown -> continue: {next_hint} or narrow the pattern]"
             );
         }
         return Ok(out);
@@ -180,7 +198,7 @@ mod tests {
         .unwrap();
         assert!(insensitive.contains("5: Error: mixed case"));
 
-        // Match cap truncation uses caller-appropriate range hint
+        // Match cap truncation emits pattern-preserving continuation hint at last_shown_line + 1
         let cli_capped = read_log_filtered(
             &dir,
             "run1",
@@ -191,8 +209,12 @@ mod tests {
             CallerInterface::Cli,
         )
         .unwrap();
-        assert!(cli_capped
-            .contains("[AXI: 250 matches, first 200 shown; narrow the pattern or use --lines]"));
+        assert!(
+            cli_capped.contains(
+                "[AXI: 250 matches, first 200 shown -> continue: axish log run1 --lines 201.. --pattern \"error\" -i or narrow the pattern]"
+            ),
+            "{cli_capped}"
+        );
 
         let mcp_capped = read_log_filtered(
             &dir,
@@ -204,8 +226,12 @@ mod tests {
             CallerInterface::Mcp,
         )
         .unwrap();
-        assert!(mcp_capped
-            .contains("[AXI: 250 matches, first 200 shown; narrow the pattern or use start_line]"));
+        assert!(
+            mcp_capped.contains(
+                "[AXI: 250 matches, first 200 shown -> continue: read_log(run_id=\"run1\", start_line=201, pattern=\"error\", ignore_case=true) or narrow the pattern]"
+            ),
+            "{mcp_capped}"
+        );
 
         // No matches
         let none = read_log_filtered(
@@ -371,7 +397,7 @@ mod tests {
             "{range_res}"
         );
 
-        // Pattern read capped at 500 bytes stops early and emits MCP continuation hint.
+        // Pattern read capped at 500 bytes stops early and emits pattern-preserving MCP continuation hint.
         let pat_res = read_log_filtered_with_cap(
             &dir,
             "big",
@@ -387,12 +413,178 @@ mod tests {
         assert!(pat_res.contains("2: error-2:"), "{pat_res}");
         assert!(!pat_res.contains("3: error-3:"), "{pat_res}");
         assert!(
-            pat_res.contains("read_log(run_id=\"big\", start_line=3, end_line=202)"),
+            pat_res.contains("read_log(run_id=\"big\", start_line=3, pattern=\"^error-\")"),
             "{pat_res}"
+        );
+        assert!(
+            !pat_res.contains("end_line="),
+            "open-ended filtered read should not cap end_line: {pat_res}"
         );
         assert!(
             pat_res.contains("read_log(run_id=\"big\", pattern=\"<regex>\")"),
             "{pat_res}"
+        );
+
+        // Explicit upper bound and ignore_case are preserved without truncating to next_line + 199.
+        let bounded_cli = read_log_filtered_with_cap(
+            &dir,
+            "big",
+            1,
+            Some(500),
+            Some("^error-"),
+            true,
+            CallerInterface::Cli,
+            500,
+        )
+        .unwrap();
+        assert!(
+            bounded_cli.contains("axish log big --lines 3..500 --pattern \"^error-\" -i"),
+            "{bounded_cli}"
+        );
+
+        let bounded_mcp = read_log_filtered_with_cap(
+            &dir,
+            "big",
+            1,
+            Some(500),
+            Some("^error-"),
+            true,
+            CallerInterface::Mcp,
+            500,
+        )
+        .unwrap();
+        assert!(
+            bounded_mcp.contains(
+                "read_log(run_id=\"big\", start_line=3, end_line=500, pattern=\"^error-\", ignore_case=true)"
+            ),
+            "{bounded_mcp}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filtered_match_cap_tracks_sparse_last_shown_line_and_explicit_end() {
+        let dir = std::env::temp_dir().join(format!("axish-logsparse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Only even lines match: 200th match is at line 400, 201st at line 402.
+        let mut content = String::new();
+        for i in 1..=420 {
+            if i % 2 == 0 {
+                content.push_str(&format!("ERR \"item\" {i}\n"));
+            } else {
+                content.push_str(&format!("info {i}\n"));
+            }
+        }
+        fs::write(dir.join("sparse.log"), &content).unwrap();
+
+        let cli_open = read_log_filtered(
+            &dir,
+            "sparse",
+            1,
+            None,
+            Some("ERR \"item\""),
+            false,
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        assert!(cli_open.contains("400: ERR \"item\" 400\n"), "{cli_open}");
+        assert!(!cli_open.contains("402: ERR \"item\" 402"), "{cli_open}");
+        assert!(
+            cli_open.contains(
+                "[AXI: 210 matches, first 200 shown -> continue: axish log sparse --lines 401.. --pattern \"ERR \\\"item\\\"\" or narrow the pattern]"
+            ),
+            "{cli_open}"
+        );
+
+        let mcp_bounded = read_log_filtered(
+            &dir,
+            "sparse",
+            1,
+            Some(410),
+            Some("err \"item\""),
+            true,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert!(
+            mcp_bounded.contains(
+                "[AXI: 205 matches, first 200 shown -> continue: read_log(run_id=\"sparse\", start_line=401, end_line=410, pattern=\"err \\\"item\\\"\", ignore_case=true) or narrow the pattern]"
+            ),
+            "{mcp_bounded}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filtered_read_reports_clipped_oversized_line_with_remaining_lines() {
+        let dir = std::env::temp_dir().join(format!("axish-logclip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let content = format!("err: {}\nerr: second\n", "z".repeat(1000));
+        fs::write(dir.join("clip.log"), &content).unwrap();
+
+        // Open-ended filtered read clips line 1 and emits both clip notice and continuation hint.
+        let cli_res = read_log_filtered_with_cap(
+            &dir,
+            "clip",
+            1,
+            None,
+            Some("^err:"),
+            true,
+            CallerInterface::Cli,
+            200,
+        )
+        .unwrap();
+        assert!(cli_res.contains("(line 1 clipped)"), "{cli_res}");
+        assert!(
+            cli_res.contains("axish log clip --lines 2.. --pattern \"^err:\" -i"),
+            "{cli_res}"
+        );
+
+        // Bounded filtered read with remaining lines emits clip notice and preserves end_line.
+        let mcp_res = read_log_filtered_with_cap(
+            &dir,
+            "clip",
+            1,
+            Some(10),
+            Some("^err:"),
+            false,
+            CallerInterface::Mcp,
+            200,
+        )
+        .unwrap();
+        assert!(mcp_res.contains("(line 1 clipped)"), "{mcp_res}");
+        assert!(
+            mcp_res.contains(
+                "read_log(run_id=\"clip\", start_line=2, end_line=10, pattern=\"^err:\")"
+            ),
+            "{mcp_res}"
+        );
+
+        // Bounded filtered read where clipped line is the last line in range emits clip notice without continue.
+        let last_line_res = read_log_filtered_with_cap(
+            &dir,
+            "clip",
+            1,
+            Some(1),
+            Some("^err:"),
+            false,
+            CallerInterface::Cli,
+            200,
+        )
+        .unwrap();
+        assert!(
+            last_line_res.contains("(line 1 clipped)"),
+            "{last_line_res}"
+        );
+        assert!(
+            last_line_res.contains("narrow with axish log clip --pattern <regex>"),
+            "{last_line_res}"
         );
 
         let _ = fs::remove_dir_all(&dir);
