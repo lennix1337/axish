@@ -2,6 +2,7 @@
 name = "axish-pypool"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 axish-core = { path = "../axish-core" }

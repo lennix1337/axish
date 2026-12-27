@@ -184,7 +184,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "log",
         summary: "Read truncated spill logs by run ID",
-        usage: "axish log <run_id> [--lines <start>..<end>] [--pattern <regex>] [-i|--ignore-case]",
+        usage: "axish log <run_id> [--lines <start>..[<end>]] [--pattern <regex>] [-i|--ignore-case]",
         args: &[ArgSpec {
             name: "<run_id>",
             description: "Spill log identifier emitted in truncated AXI output",
@@ -193,8 +193,8 @@ pub const COMMANDS: &[CommandSpec] = &[
             FlagSpec {
                 short: None,
                 long: "--lines",
-                value: Some("<start>..<end>"),
-                description: "1-based inclusive line range to display (default: 1..200)",
+                value: Some("<start>..[<end>]"),
+                description: "1-based inclusive line range (<start>..<end>) or open-ended start (<start>..); default: 1..200",
             },
             FlagSpec {
                 short: None,
@@ -1055,24 +1055,37 @@ fn parse_job_cmd(args: &[String]) -> Result<CliAction, CliError> {
     }
 }
 
-fn parse_line_range(raw: &str) -> Result<(usize, usize), CliError> {
+fn parse_line_range(raw: &str) -> Result<(usize, Option<usize>), CliError> {
     let usage = subcommand_usage("log");
     let Some((a, b)) = raw.split_once("..") else {
         return Err(CliError::usage(format!(
-            "invalid --lines range '{raw}' (expected <start>..<end>, e.g. 1..200); usage: {usage}"
+            "invalid --lines range '{raw}' (expected <start>..<end> or <start>.., e.g. 1..200 or 413..); usage: {usage}"
         )));
     };
-    let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) else {
+    let Ok(start) = a.parse::<usize>() else {
         return Err(CliError::usage(format!(
-            "invalid --lines range '{raw}' (expected positive integers <start>..<end>); usage: {usage}"
+            "invalid --lines range '{raw}' (expected positive integers <start>..<end> or <start>..); usage: {usage}"
         )));
     };
-    if start == 0 || start > end {
+    if start == 0 {
+        return Err(CliError::usage(format!(
+            "invalid --lines range '{raw}' (expected 1 <= start); usage: {usage}"
+        )));
+    }
+    if b.is_empty() {
+        return Ok((start, None));
+    }
+    let Ok(end) = b.parse::<usize>() else {
+        return Err(CliError::usage(format!(
+            "invalid --lines range '{raw}' (expected positive integers <start>..<end> or <start>..); usage: {usage}"
+        )));
+    };
+    if start > end {
         return Err(CliError::usage(format!(
             "invalid --lines range '{raw}' (expected 1 <= start <= end); usage: {usage}"
         )));
     }
-    Ok((start, end))
+    Ok((start, Some(end)))
 }
 
 fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
@@ -1081,7 +1094,7 @@ fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
     }
     let usage = subcommand_usage("log");
     let mut run_id: Option<String> = None;
-    let mut lines: Option<(usize, usize)> = None;
+    let mut lines: Option<(usize, Option<usize>)> = None;
     let mut pattern: Option<String> = None;
     let mut ignore_case = false;
     let mut i = 0;
@@ -1096,7 +1109,7 @@ fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
             }
             let Some(val) = args.get(i + 1) else {
                 return Err(CliError::usage(format!(
-                    "missing value for '--lines' (expected <start>..<end>); usage: {usage}"
+                    "missing value for '--lines' (expected <start>..<end> or <start>..); usage: {usage}"
                 )));
             };
             lines = Some(parse_line_range(val)?);
@@ -1148,7 +1161,7 @@ fn parse_log_cmd(args: &[String]) -> Result<CliAction, CliError> {
     let Some(run_id) = run_id else {
         return Err(CliError::usage(usage));
     };
-    let (start, end) = lines.map_or((1, None), |(s, e)| (s, Some(e)));
+    let (start, end) = lines.unwrap_or((1, None));
     Ok(CliAction::Log(LogCmd {
         run_id,
         start,
@@ -1796,11 +1809,49 @@ mod tests {
                 ignore_case: false,
             }))
         );
+        assert_eq!(
+            parse(&s(&[
+                "log",
+                "run-123",
+                "--lines",
+                "413..",
+                "--pattern",
+                "err"
+            ])),
+            Ok(CliAction::Log(LogCmd {
+                run_id: "run-123".into(),
+                start: 413,
+                end: None,
+                pattern: Some("err".into()),
+                ignore_case: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "log",
+                "run-123",
+                "--lines=413..",
+                "-i",
+                "--pattern",
+                "err"
+            ])),
+            Ok(CliAction::Log(LogCmd {
+                run_id: "run-123".into(),
+                start: 413,
+                end: None,
+                pattern: Some("err".into()),
+                ignore_case: true,
+            }))
+        );
 
         for bad in [
             s(&["log"]),
             s(&["log", "abc", "--lines", "bad"]),
             s(&["log", "abc", "--lines", "0..10"]),
+            s(&["log", "abc", "--lines", "0.."]),
+            s(&["log", "abc", "--lines", ".."]),
+            s(&["log", "abc", "--lines", "..10"]),
+            s(&["log", "abc", "--lines", "1..2..3"]),
             s(&["log", "abc", "--lines", "50..10"]),
             s(&["log", "abc", "--lines"]),
             s(&["log", "abc", "--pattern"]),

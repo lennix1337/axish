@@ -266,7 +266,7 @@ struct LogIndex {
     scanned_len: u64,
     /// Whether the bytes in `committed_offset..scanned_len` produce a non-empty cleaned line.
     trailing_non_empty: bool,
-    /// Watcher `dir_gen` observed during the most recent `fs::metadata` call in a wait loop.
+    /// Per-job watcher `log_gen` observed during the most recent `fs::metadata` call in a wait loop.
     last_meta_gen: Option<u64>,
     /// Timestamp of the most recent `fs::metadata` call for coalescing concurrent fallback probes.
     last_meta_at: Option<Instant>,
@@ -330,9 +330,9 @@ impl LogIndex {
     }
 
     /// Advances line counts inside a wait loop, coalescing fallback metadata checks across
-    /// concurrent waiters when `dir_gen` has not changed within `META_COALESCE_WINDOW`.
-    fn advance_count_only_with_gen(&mut self, path: &Path, dir_gen: Option<u64>) -> AdvanceStats {
-        self.advance_inner(path, false, dir_gen)
+    /// concurrent waiters when `log_gen` has not changed within `META_COALESCE_WINDOW`.
+    fn advance_count_only_with_gen(&mut self, path: &Path, log_gen: Option<u64>) -> AdvanceStats {
+        self.advance_inner(path, false, log_gen)
     }
 
     /// Advances the index and ensures the `Vec<u64>` byte-offset table is populated.
@@ -359,19 +359,19 @@ impl LogIndex {
     }
 
     /// Advances the index with offsets inside a wait loop, coalescing fallback metadata checks
-    /// across concurrent waiters when `dir_gen` has not changed within `META_COALESCE_WINDOW`.
-    fn advance_with_offsets_with_gen(&mut self, path: &Path, dir_gen: Option<u64>) -> AdvanceStats {
-        self.advance_inner(path, true, dir_gen)
+    /// across concurrent waiters when `log_gen` has not changed within `META_COALESCE_WINDOW`.
+    fn advance_with_offsets_with_gen(&mut self, path: &Path, log_gen: Option<u64>) -> AdvanceStats {
+        self.advance_inner(path, true, log_gen)
     }
 
     fn advance_inner(
         &mut self,
         path: &Path,
         need_offsets: bool,
-        dir_gen: Option<u64>,
+        log_gen: Option<u64>,
     ) -> AdvanceStats {
-        if dir_gen.is_some()
-            && dir_gen == self.last_meta_gen
+        if log_gen.is_some()
+            && log_gen == self.last_meta_gen
             && self
                 .last_meta_at
                 .is_some_and(|t| t.elapsed() < META_COALESCE_WINDOW)
@@ -389,7 +389,7 @@ impl LogIndex {
             Ok(m) => m.len(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.reset();
-                self.last_meta_gen = dir_gen;
+                self.last_meta_gen = log_gen;
                 self.last_meta_at = Some(now);
                 if need_offsets {
                     self.line_offsets = Some(vec![0]);
@@ -400,7 +400,7 @@ impl LogIndex {
                 };
             }
             Err(_) => {
-                self.last_meta_gen = dir_gen;
+                self.last_meta_gen = log_gen;
                 self.last_meta_at = Some(now);
                 return AdvanceStats {
                     bytes_read: 0,
@@ -408,18 +408,18 @@ impl LogIndex {
                 };
             }
         };
-        self.last_meta_gen = dir_gen;
+        self.last_meta_gen = log_gen;
         self.last_meta_at = Some(now);
 
         if meta_len < self.scanned_len {
             self.reset();
-            self.last_meta_gen = dir_gen;
+            self.last_meta_gen = log_gen;
             self.last_meta_at = Some(now);
         }
         if need_offsets && self.line_offsets.is_none() {
             // Promote from count-only mode to full offset indexing from byte 0.
             self.reset();
-            self.last_meta_gen = dir_gen;
+            self.last_meta_gen = log_gen;
             self.last_meta_at = Some(now);
             self.line_offsets = Some(vec![0]);
             if meta_len == 0 {
@@ -435,7 +435,7 @@ impl LogIndex {
             };
         } else if meta_len == 0 {
             self.reset();
-            self.last_meta_gen = dir_gen;
+            self.last_meta_gen = log_gen;
             self.last_meta_at = Some(now);
             if need_offsets {
                 self.line_offsets = Some(vec![0]);
@@ -638,21 +638,108 @@ fn run_gc(
 #[derive(Debug, Clone, Copy)]
 struct WaitSnapshot {
     dir_gen: u64,
+    log_gen: u64,
     json_gen: u64,
     lock_gen: u64,
+}
+
+#[derive(Debug)]
+struct JobWaiterEntry {
+    condvar: Arc<Condvar>,
+    waiters: usize,
 }
 
 #[derive(Debug, Default)]
 struct WaiterState {
     dir_gen: u64,
+    log_gen: u64,
     json_gen: u64,
     lock_gen: u64,
+    job_log_gen: HashMap<String, u64>,
+    global_log_gen: u64,
     job_json_gen: HashMap<String, u64>,
     global_json_gen: u64,
     job_lock_gen: HashMap<String, u64>,
     global_lock_gen: u64,
+    job_waiters: HashMap<String, JobWaiterEntry>,
     watcher_running: bool,
     shutting_down: bool,
+}
+
+impl WaiterState {
+    fn log_gen_for(&self, id: &str) -> u64 {
+        self.job_log_gen
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+            .max(self.global_log_gen)
+    }
+
+    fn json_gen_for(&self, id: &str) -> u64 {
+        self.job_json_gen
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+            .max(self.global_json_gen)
+    }
+
+    fn lock_gen_for(&self, id: &str) -> u64 {
+        self.job_lock_gen
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+            .max(self.global_lock_gen)
+    }
+
+    fn snapshot_for(&self, id: &str) -> WaitSnapshot {
+        WaitSnapshot {
+            dir_gen: self.dir_gen,
+            log_gen: self.log_gen_for(id),
+            json_gen: self.json_gen_for(id),
+            lock_gen: self.lock_gen_for(id),
+        }
+    }
+
+    fn has_changed(&self, id: &str, snapshot: WaitSnapshot) -> bool {
+        self.dir_gen != snapshot.dir_gen
+            || self.log_gen_for(id) != snapshot.log_gen
+            || self.json_gen_for(id) != snapshot.json_gen
+            || self.lock_gen_for(id) != snapshot.lock_gen
+    }
+}
+
+struct JobWaiterGuard<'a> {
+    state: &'a Mutex<WaiterState>,
+    id: &'a str,
+    active: bool,
+}
+
+impl<'a> JobWaiterGuard<'a> {
+    fn unregister_locked(&mut self, state: &mut WaiterState) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(entry) = state.job_waiters.get_mut(self.id) {
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.waiters == 0 {
+                state.job_waiters.remove(self.id);
+            }
+        }
+    }
+}
+
+impl Drop for JobWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = match self.state.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.unregister_locked(&mut state);
+    }
 }
 
 struct WatcherThread {
@@ -666,9 +753,9 @@ struct WatcherThread {
 /// - Never hold `state` while performing filesystem I/O, locking `log_index`, locking `live_probes`,
 ///   locking `meta`, or calling `host_alive`.
 /// - Never acquire `watcher` while holding `state`.
+/// - Always release `state` before calling `notify_all` on per-job condvars.
 struct WaiterHub {
     state: Mutex<WaiterState>,
-    condvar: Condvar,
     watcher_active: AtomicBool,
     watcher: Mutex<Option<WatcherThread>>,
 }
@@ -677,29 +764,13 @@ impl WaiterHub {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(WaiterState::default()),
-            condvar: Condvar::new(),
             watcher_active: AtomicBool::new(false),
             watcher: Mutex::new(None),
         })
     }
 
     fn snapshot(&self, id: &str) -> WaitSnapshot {
-        let s = self.state.lock().unwrap();
-        WaitSnapshot {
-            dir_gen: s.dir_gen,
-            json_gen: s
-                .job_json_gen
-                .get(id)
-                .copied()
-                .unwrap_or(0)
-                .max(s.global_json_gen),
-            lock_gen: s
-                .job_lock_gen
-                .get(id)
-                .copied()
-                .unwrap_or(0)
-                .max(s.global_lock_gen),
-        }
+        self.state.lock().unwrap().snapshot_for(id)
     }
 
     fn ensure_watcher(self: &Arc<Self>, dir: &Path) {
@@ -738,47 +809,88 @@ impl WaiterHub {
         }
     }
 
-    fn wait_since(self: &Arc<Self>, dir: &Path, snapshot: WaitSnapshot, timeout: Duration) -> bool {
+    fn wait_since(
+        self: &Arc<Self>,
+        dir: &Path,
+        id: &str,
+        snapshot: WaitSnapshot,
+        timeout: Duration,
+    ) -> bool {
         self.ensure_watcher(dir);
+        // Declared before `guard` so that on unwind, `guard` releases `self.state` before
+        // `waiter_guard`'s `Drop` re-acquires `self.state` to decrement the waiter count.
+        let mut waiter_guard = JobWaiterGuard {
+            state: &self.state,
+            id,
+            active: false,
+        };
         let mut guard = self.state.lock().unwrap();
-        if guard.dir_gen != snapshot.dir_gen {
+        if guard.has_changed(id, snapshot) {
             return true;
         }
         if timeout.is_zero() || guard.shutting_down {
             return false;
         }
+        let condvar = {
+            let entry = guard
+                .job_waiters
+                .entry(id.to_string())
+                .or_insert_with(|| JobWaiterEntry {
+                    condvar: Arc::new(Condvar::new()),
+                    waiters: 0,
+                });
+            entry.waiters += 1;
+            waiter_guard.active = true;
+            Arc::clone(&entry.condvar)
+        };
         let target = Instant::now() + timeout;
-        loop {
+        let changed = loop {
             let rem = target.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return guard.dir_gen != snapshot.dir_gen;
+                break guard.has_changed(id, snapshot);
             }
-            let (next_guard, wait_res) = self.condvar.wait_timeout(guard, rem).unwrap();
+            let (next_guard, wait_res) = condvar.wait_timeout(guard, rem).unwrap();
             guard = next_guard;
-            if guard.dir_gen != snapshot.dir_gen {
-                return true;
+            if guard.has_changed(id, snapshot) {
+                break true;
             }
             if wait_res.timed_out() || guard.shutting_down {
-                return false;
+                break false;
             }
-        }
+        };
+        waiter_guard.unregister_locked(&mut guard);
+        changed
     }
 
     fn notify_dir_change(
         &self,
+        changed_log_ids: &[String],
         changed_json_ids: &[String],
         changed_lock_ids: &[String],
         overflow: bool,
     ) {
-        {
+        let to_wake: Vec<Arc<Condvar>> = {
             let mut s = self.state.lock().unwrap();
-            s.dir_gen = s.dir_gen.wrapping_add(1);
             if overflow {
+                s.dir_gen = s.dir_gen.wrapping_add(1);
+                s.log_gen = s.log_gen.wrapping_add(1);
+                s.global_log_gen = s.log_gen;
                 s.json_gen = s.json_gen.wrapping_add(1);
                 s.global_json_gen = s.json_gen;
                 s.lock_gen = s.lock_gen.wrapping_add(1);
                 s.global_lock_gen = s.lock_gen;
+                s.job_waiters
+                    .values()
+                    .map(|e| Arc::clone(&e.condvar))
+                    .collect()
             } else {
+                if !changed_log_ids.is_empty() {
+                    s.log_gen = s.log_gen.wrapping_add(1);
+                    let g = s.log_gen;
+                    for id in changed_log_ids {
+                        s.job_log_gen.insert(id.clone(), g);
+                    }
+                }
                 if !changed_json_ids.is_empty() {
                     s.json_gen = s.json_gen.wrapping_add(1);
                     let g = s.json_gen;
@@ -793,48 +905,81 @@ impl WaiterHub {
                         s.job_lock_gen.insert(id.clone(), g);
                     }
                 }
+                let mut cvs: Vec<Arc<Condvar>> = Vec::new();
+                for id in changed_log_ids
+                    .iter()
+                    .chain(changed_json_ids.iter())
+                    .chain(changed_lock_ids.iter())
+                {
+                    if let Some(entry) = s.job_waiters.get(id) {
+                        if !cvs
+                            .iter()
+                            .any(|existing| Arc::ptr_eq(existing, &entry.condvar))
+                        {
+                            cvs.push(Arc::clone(&entry.condvar));
+                        }
+                    }
+                }
+                cvs
             }
+        };
+        for cv in to_wake {
+            cv.notify_all();
         }
-        self.condvar.notify_all();
     }
 
     fn notify_job_record_written(&self, id: &str) {
-        {
+        let cv = {
             let mut s = self.state.lock().unwrap();
-            s.dir_gen = s.dir_gen.wrapping_add(1);
             s.json_gen = s.json_gen.wrapping_add(1);
             let jg = s.json_gen;
             s.job_json_gen.insert(id.to_string(), jg);
             s.lock_gen = s.lock_gen.wrapping_add(1);
             let lg = s.lock_gen;
             s.job_lock_gen.insert(id.to_string(), lg);
+            s.job_waiters.get(id).map(|e| Arc::clone(&e.condvar))
+        };
+        if let Some(cv) = cv {
+            cv.notify_all();
         }
-        self.condvar.notify_all();
     }
 
     fn notify_all(&self) {
-        {
+        let to_wake: Vec<Arc<Condvar>> = {
             let mut s = self.state.lock().unwrap();
             s.dir_gen = s.dir_gen.wrapping_add(1);
+            s.job_waiters
+                .values()
+                .map(|e| Arc::clone(&e.condvar))
+                .collect()
+        };
+        for cv in to_wake {
+            cv.notify_all();
         }
-        self.condvar.notify_all();
     }
 
     fn evict_job(&self, id: &str) {
         let mut s = self.state.lock().unwrap();
+        s.job_log_gen.remove(id);
         s.job_json_gen.remove(id);
         s.job_lock_gen.remove(id);
     }
 
     fn shutdown(&self) {
-        {
+        let to_wake: Vec<Arc<Condvar>> = {
             let mut s = self.state.lock().unwrap();
             s.shutting_down = true;
             s.watcher_running = false;
             s.dir_gen = s.dir_gen.wrapping_add(1);
-        }
+            s.job_waiters
+                .values()
+                .map(|e| Arc::clone(&e.condvar))
+                .collect()
+        };
         self.watcher_active.store(false, Ordering::Release);
-        self.condvar.notify_all();
+        for cv in to_wake {
+            cv.notify_all();
+        }
         if let Some(wt) = self.watcher.lock().unwrap().take() {
             wt.stop.stop();
             let _ = wt.handle.join();
@@ -846,33 +991,39 @@ fn run_watcher_loop(mut watcher: DirWatcher, hub: Arc<WaiterHub>) {
     loop {
         match watcher.wait_changes(None) {
             Ok(DirWatchEvent::Changed(names)) => {
-                let mut relevant = false;
+                let mut changed_log_ids = Vec::new();
                 let mut changed_json_ids = Vec::new();
                 let mut changed_lock_ids = Vec::new();
                 for name in names {
                     let lower = name.to_ascii_lowercase();
                     if let Some(id) = lower.strip_suffix(".json") {
                         if job_number(id).is_some() {
-                            relevant = true;
                             changed_json_ids.push(id.to_string());
                         }
                     } else if let Some(id) = lower.strip_suffix(".lock") {
                         if job_number(id).is_some() {
-                            relevant = true;
                             changed_lock_ids.push(id.to_string());
                         }
                     } else if let Some(id) = lower.strip_suffix(".log") {
                         if job_number(id).is_some() {
-                            relevant = true;
+                            changed_log_ids.push(id.to_string());
                         }
                     }
                 }
-                if relevant {
-                    hub.notify_dir_change(&changed_json_ids, &changed_lock_ids, false);
+                if !changed_log_ids.is_empty()
+                    || !changed_json_ids.is_empty()
+                    || !changed_lock_ids.is_empty()
+                {
+                    hub.notify_dir_change(
+                        &changed_log_ids,
+                        &changed_json_ids,
+                        &changed_lock_ids,
+                        false,
+                    );
                 }
             }
             Ok(DirWatchEvent::Overflow) => {
-                hub.notify_dir_change(&[], &[], true);
+                hub.notify_dir_change(&[], &[], &[], true);
             }
             Ok(DirWatchEvent::Stopped) => break,
             Ok(DirWatchEvent::Timeout) => continue,
@@ -1172,12 +1323,13 @@ impl JobRegistry {
 
     fn wait_for_change(
         &self,
+        id: &str,
         snapshot: WaitSnapshot,
         deadline: Instant,
         last_change: Option<Instant>,
     ) -> bool {
         let timeout = next_wait_timeout(deadline, last_change, Instant::now());
-        self.waiters.wait_since(&self.dir, snapshot, timeout)
+        self.waiters.wait_since(&self.dir, id, snapshot, timeout)
     }
 
     fn cache_finished_record(&self, rec: JobRecord) {
@@ -1406,7 +1558,7 @@ impl JobRegistry {
                     0,
                     &mut checked_lines,
                     &mut last_scanned_len,
-                    Some(snap.dir_gen),
+                    Some(snap.log_gen),
                 ) {
                     ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
                     break;
@@ -1426,7 +1578,7 @@ impl JobRegistry {
                 }
                 break;
             }
-            self.wait_for_change(snap, deadline, None);
+            self.wait_for_change(&id, snap, deadline, None);
         }
 
         let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
@@ -1804,13 +1956,13 @@ impl JobRegistry {
         min_line: usize,
         checked_lines: &mut usize,
         last_scanned_len: &mut u64,
-        dir_gen: Option<u64>,
+        log_gen: Option<u64>,
     ) -> Option<String> {
         let log_path = file(&self.dir, id, "log");
         let (span, index_stats) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
-            let stats = idx.advance_with_offsets_with_gen(&log_path, dir_gen);
+            let stats = idx.advance_with_offsets_with_gen(&log_path, log_gen);
             let completed = idx.completed_lines();
             let total = idx.total_lines();
             let scanned_len = idx.scanned_len;
@@ -1960,9 +2112,9 @@ impl JobRegistry {
                 let entry = self.log_index_for(&rec.id);
                 let mut idx = entry.lock().unwrap();
                 let stats = if wait_matcher.is_some() {
-                    idx.advance_with_offsets_with_gen(&log_path, Some(pre_meta_snap.dir_gen))
+                    idx.advance_with_offsets_with_gen(&log_path, Some(pre_meta_snap.log_gen))
                 } else {
-                    idx.advance_count_only_with_gen(&log_path, Some(pre_meta_snap.dir_gen))
+                    idx.advance_count_only_with_gen(&log_path, Some(pre_meta_snap.log_gen))
                 };
                 let total = idx.total_lines();
                 let scanned = idx.scanned_len;
@@ -2002,7 +2154,7 @@ impl JobRegistry {
                             min_line,
                             &mut checked_lines,
                             &mut last_scanned_len,
-                            Some(snap.dir_gen),
+                            Some(snap.log_gen),
                         ) {
                             ready_note =
                                 format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
@@ -2017,7 +2169,7 @@ impl JobRegistry {
                             let entry = self.log_index_for(&rec.id);
                             let mut idx = entry.lock().unwrap();
                             let stats =
-                                idx.advance_count_only_with_gen(&log_path, Some(snap.dir_gen));
+                                idx.advance_count_only_with_gen(&log_path, Some(snap.log_gen));
                             let total = idx.total_lines();
                             let len = idx.scanned_len;
                             drop(idx);
@@ -2047,7 +2199,7 @@ impl JobRegistry {
                         }
                         break;
                     }
-                    self.wait_for_change(snap, deadline, last_change);
+                    self.wait_for_change(&rec.id, snap, deadline, last_change);
                 }
             }
         }
@@ -2164,7 +2316,7 @@ impl JobRegistry {
                     0,
                     &mut checked_lines,
                     &mut last_scanned_len,
-                    Some(snap.dir_gen),
+                    Some(snap.log_gen),
                 ) {
                     ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
                     break;
@@ -2174,7 +2326,7 @@ impl JobRegistry {
                 break;
             }
             if matcher.is_none() && !eof {
-                let cur_len = self.advance_scanned_len_with_gen(&rec.id, Some(snap.dir_gen));
+                let cur_len = self.advance_scanned_len_with_gen(&rec.id, Some(snap.log_gen));
                 if cur_len > prev_len {
                     prev_len = cur_len;
                     last_change = Some(Instant::now());
@@ -2194,7 +2346,7 @@ impl JobRegistry {
                 }
                 break;
             }
-            self.wait_for_change(snap, deadline, last_change);
+            self.wait_for_change(&rec.id, snap, deadline, last_change);
         }
 
         let mut text = self.render(&rec.id, Some(baseline_line), MAX_OUTPUT_LINES, caller)?;
@@ -2262,11 +2414,11 @@ impl JobRegistry {
         ))
     }
 
-    fn advance_scanned_len_with_gen(&self, id: &str, dir_gen: Option<u64>) -> u64 {
+    fn advance_scanned_len_with_gen(&self, id: &str, log_gen: Option<u64>) -> u64 {
         let log_path = file(&self.dir, id, "log");
         let entry = self.log_index_for(id);
         let mut idx = entry.lock().unwrap();
-        let stats = idx.advance_count_only_with_gen(&log_path, dir_gen);
+        let stats = idx.advance_count_only_with_gen(&log_path, log_gen);
         let len = idx.scanned_len;
         drop(idx);
         self.record_advance_stats(stats);
@@ -5270,6 +5422,395 @@ mod tests {
 
         drop(_lock);
         drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiter_hub_routes_notifications_only_to_target_job() {
+        let dir = temp_job_dir("waiterroute");
+        let hub = WaiterHub::new();
+
+        // Unrelated .log, .json, .lock, and record-written notifications for j2 must not wake j1.
+        let snap = hub.snapshot("j1");
+        let hub_bg = Arc::clone(&hub);
+        let notifier = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            hub_bg.notify_dir_change(&["j2".to_string()], &[], &[], false);
+            thread::sleep(Duration::from_millis(25));
+            hub_bg.notify_dir_change(&[], &["j2".to_string()], &[], false);
+            thread::sleep(Duration::from_millis(25));
+            hub_bg.notify_dir_change(&[], &[], &["j2".to_string()], false);
+            thread::sleep(Duration::from_millis(25));
+            hub_bg.notify_job_record_written("j2");
+        });
+        let t0 = Instant::now();
+        let woke = hub.wait_since(&dir, "j1", snap, Duration::from_millis(200));
+        notifier.join().unwrap();
+        assert!(
+            !woke,
+            "unrelated notifications for j2 must not wake waiter on j1"
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_millis(160),
+            "waiter on j1 should have slept until timeout, elapsed={:?}",
+            t0.elapsed()
+        );
+        let after_j2 = hub.snapshot("j1");
+        assert_eq!(after_j2.dir_gen, snap.dir_gen);
+        assert_eq!(after_j2.log_gen, snap.log_gen);
+        assert_eq!(after_j2.json_gen, snap.json_gen);
+        assert_eq!(after_j2.lock_gen, snap.lock_gen);
+
+        // Targeted .log, .json, .lock, and notify_job_record_written for j1 must wake j1 promptly.
+        for case in 0..4 {
+            let snap = hub.snapshot("j1");
+            let hub_bg = Arc::clone(&hub);
+            let notifier = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                match case {
+                    0 => hub_bg.notify_dir_change(&["j1".to_string()], &[], &[], false),
+                    1 => hub_bg.notify_dir_change(&[], &["j1".to_string()], &[], false),
+                    2 => hub_bg.notify_dir_change(&[], &[], &["j1".to_string()], false),
+                    _ => hub_bg.notify_job_record_written("j1"),
+                }
+            });
+            let t = Instant::now();
+            let woke = hub.wait_since(&dir, "j1", snap, Duration::from_secs(5));
+            notifier.join().unwrap();
+            assert!(woke, "targeted case {case} should wake waiter on j1");
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "targeted case {case} woke too slowly: {:?}",
+                t.elapsed()
+            );
+        }
+
+        hub.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_waiters_do_not_wake_or_poll_metadata_during_noisy_job_log_bursts() {
+        let dir = temp_job_dir("noisyisolation");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        let idle_ids = ["j1", "j2", "j3", "j4"];
+        let noisy_id = "j5";
+        let mut locks = Vec::new();
+        for id in idle_ids.iter().chain(std::iter::once(&noisy_id)) {
+            seed_job(&dir, id, b"boot\n");
+            let mut rec = read_record(&dir, id).unwrap();
+            rec.status = JobStatus::Running;
+            rec.exit_code = None;
+            rec.ended_ms = None;
+            write_record(&dir, &rec).unwrap();
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .share_mode(0)
+                .open(file(&dir, id, "lock"))
+                .unwrap();
+            locks.push(lock);
+        }
+
+        // 1. Direct WaiterHub check: W idle waiters stay asleep with 0 spurious wakeups
+        //    during R rapid log notifications for an unrelated noisy job.
+        let hub = Arc::clone(&reg.waiters);
+        let dir_w = dir.clone();
+        let direct_handles: Vec<_> = idle_ids
+            .iter()
+            .map(|&id| {
+                let hub_bg = Arc::clone(&hub);
+                let dir_bg = dir_w.clone();
+                let snap = hub_bg.snapshot(id);
+                thread::spawn(move || {
+                    hub_bg.wait_since(&dir_bg, id, snap, Duration::from_millis(300))
+                })
+            })
+            .collect();
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(5));
+            hub.notify_dir_change(&[noisy_id.to_string()], &[], &[], false);
+        }
+        for (id, h) in idle_ids.iter().zip(direct_handles) {
+            assert!(
+                !h.join().unwrap(),
+                "idle waiter on {id} had a spurious wakeup from noisy job {noisy_id}"
+            );
+        }
+
+        // 2. End-to-end JobRegistry wait-loop check: W=4 idle waiters for 1s while noisy job j5
+        //    writes R=40 log bursts. Metadata checks must stay bounded by fallback intervals
+        //    rather than scaling as O(W * R).
+        reg.take_json_reads();
+        reg.take_lock_opens();
+        reg.take_metadata_checks();
+
+        let waiter_handles: Vec<_> = idle_ids
+            .iter()
+            .map(|&id| {
+                let reg_bg = Arc::clone(&reg);
+                thread::spawn(move || {
+                    reg_bg
+                        .output_with_options(
+                            id,
+                            JobOutputOptions {
+                                since_line: Some(1),
+                                wait_for: Some("NEVER_APPEARS"),
+                                wait_ms: Some(1_000),
+                                ..JobOutputOptions::default()
+                            },
+                            CallerInterface::Mcp,
+                        )
+                        .unwrap()
+                })
+            })
+            .collect();
+
+        let noisy_log = file(&dir, noisy_id, "log");
+        let writer = thread::spawn(move || {
+            let mut f = OpenOptions::new().append(true).open(&noisy_log).unwrap();
+            for i in 0..40 {
+                writeln!(f, "noisy burst line {i}").unwrap();
+                f.flush().unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        writer.join().unwrap();
+        for h in waiter_handles {
+            assert!(!h.join().unwrap().cancelled);
+        }
+
+        let json_reads = reg.take_json_reads();
+        let lock_opens = reg.take_lock_opens();
+        let meta_checks = reg.take_metadata_checks();
+        assert!(
+            meta_checks <= 32,
+            "expected <= 32 fallback metadata checks across 4 idle 1s waiters during 40 noisy \
+             bursts (O(W*R) would be ~160+), got {meta_checks}"
+        );
+        assert!(
+            json_reads <= 8,
+            "expected <= 8 JSON reads across 4 idle waiters, got {json_reads}"
+        );
+        assert!(
+            lock_opens <= 16,
+            "expected <= 16 lock opens across 4 idle waiters, got {lock_opens}"
+        );
+
+        drop(locks);
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_overflow_and_shutdown_wake_blocked_waiters_immediately() {
+        let dir = temp_job_dir("globalwake");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        seed_job(&dir, "j1", b"boot\n");
+        let mut rec = read_record(&dir, "j1").unwrap();
+        rec.status = JobStatus::Running;
+        rec.exit_code = None;
+        rec.ended_ms = None;
+        write_record(&dir, &rec).unwrap();
+        let _lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j1", "lock"))
+            .unwrap();
+
+        // 1. Cooperative cancellation (same path as DaemonRequest::Cancel: set flag + notify_waiters).
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let reg_bg = Arc::clone(&reg);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel_bg.store(true, Ordering::SeqCst);
+            reg_bg.notify_waiters();
+        });
+        let t_cancel = Instant::now();
+        let res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(1),
+                    wait_for: Some("NEVER_APPEARS"),
+                    wait_ms: Some(10_000),
+                    cancel: Some(cancel.as_ref()),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        canceller.join().unwrap();
+        assert!(res.cancelled, "expected cancelled=true");
+        assert!(
+            t_cancel.elapsed() < Duration::from_secs(2),
+            "cancel wakeup too slow: {:?}",
+            t_cancel.elapsed()
+        );
+
+        // 2. DirWatchEvent::Overflow wakes all blocked per-job waiters and advances all generations.
+        let hub = WaiterHub::new();
+        let snap1 = hub.snapshot("j1");
+        let snap2 = hub.snapshot("j2");
+        let h1 = {
+            let hub_bg = Arc::clone(&hub);
+            let dir_bg = dir.clone();
+            thread::spawn(move || hub_bg.wait_since(&dir_bg, "j1", snap1, Duration::from_secs(10)))
+        };
+        let h2 = {
+            let hub_bg = Arc::clone(&hub);
+            let dir_bg = dir.clone();
+            thread::spawn(move || hub_bg.wait_since(&dir_bg, "j2", snap2, Duration::from_secs(10)))
+        };
+        thread::sleep(Duration::from_millis(50));
+        let t_overflow = Instant::now();
+        hub.notify_dir_change(&[], &[], &[], true);
+        assert!(h1.join().unwrap(), "overflow must wake j1");
+        assert!(h2.join().unwrap(), "overflow must wake j2");
+        assert!(
+            t_overflow.elapsed() < Duration::from_secs(2),
+            "overflow wakeup too slow: {:?}",
+            t_overflow.elapsed()
+        );
+        let post1 = hub.snapshot("j1");
+        assert!(post1.dir_gen > snap1.dir_gen);
+        assert!(post1.log_gen > snap1.log_gen);
+        assert!(post1.json_gen > snap1.json_gen);
+        assert!(post1.lock_gen > snap1.lock_gen);
+
+        // 3. WaiterHub::shutdown wakes all blocked per-job waiters immediately.
+        let snap1 = hub.snapshot("j1");
+        let snap2 = hub.snapshot("j2");
+        let s1 = {
+            let hub_bg = Arc::clone(&hub);
+            let dir_bg = dir.clone();
+            thread::spawn(move || hub_bg.wait_since(&dir_bg, "j1", snap1, Duration::from_secs(10)))
+        };
+        let s2 = {
+            let hub_bg = Arc::clone(&hub);
+            let dir_bg = dir.clone();
+            thread::spawn(move || hub_bg.wait_since(&dir_bg, "j2", snap2, Duration::from_secs(10)))
+        };
+        thread::sleep(Duration::from_millis(50));
+        let t_shut = Instant::now();
+        hub.shutdown();
+        let _ = s1.join().unwrap();
+        let _ = s2.join().unwrap();
+        assert!(
+            t_shut.elapsed() < Duration::from_secs(2),
+            "shutdown wakeup too slow: {:?}",
+            t_shut.elapsed()
+        );
+
+        drop(_lock);
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiter_hub_prunes_condvars_and_evicts_job_log_gen() {
+        let dir = temp_job_dir("waiterprune");
+        let hub = WaiterHub::new();
+
+        // 1. Concurrent waiters on the same job share one entry, which is removed when count hits 0.
+        let snap = hub.snapshot("j1");
+        let h1 = {
+            let hub_bg = Arc::clone(&hub);
+            let dir_bg = dir.clone();
+            thread::spawn(move || hub_bg.wait_since(&dir_bg, "j1", snap, Duration::from_secs(10)))
+        };
+        let h2 = {
+            let hub_bg = Arc::clone(&hub);
+            let dir_bg = dir.clone();
+            thread::spawn(move || hub_bg.wait_since(&dir_bg, "j1", snap, Duration::from_secs(10)))
+        };
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = hub
+                .state
+                .lock()
+                .unwrap()
+                .job_waiters
+                .get("j1")
+                .map(|e| e.waiters)
+                .unwrap_or(0);
+            if count == 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_until,
+                "expected 2 registered waiters for j1, got {count}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        hub.notify_dir_change(&["j1".to_string()], &[], &[], false);
+        assert!(h1.join().unwrap());
+        assert!(h2.join().unwrap());
+        assert!(
+            !hub.state.lock().unwrap().job_waiters.contains_key("j1"),
+            "per-job condvar entry should be pruned once all waiters exit"
+        );
+
+        // 2. Drop guard decrements waiter count and prunes the entry even when a thread unwinds.
+        let unwind_hub = WaiterHub::new();
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut waiter_guard = JobWaiterGuard {
+                state: &unwind_hub.state,
+                id: "j9",
+                active: false,
+            };
+            let mut guard = unwind_hub.state.lock().unwrap();
+            let entry = guard
+                .job_waiters
+                .entry("j9".to_string())
+                .or_insert_with(|| JobWaiterEntry {
+                    condvar: Arc::new(Condvar::new()),
+                    waiters: 0,
+                });
+            entry.waiters += 1;
+            waiter_guard.active = true;
+            panic!("simulated unwind while waiting");
+        }));
+        assert!(unwind_res.is_err());
+        let unwind_state = unwind_hub
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            !unwind_state.job_waiters.contains_key("j9"),
+            "JobWaiterGuard should prune condvar entry on unwind without deadlocking"
+        );
+        drop(unwind_state);
+
+        // 3. evict_job removes job_log_gen, job_json_gen, and job_lock_gen entries.
+        hub.notify_dir_change(
+            &["j1".to_string()],
+            &["j1".to_string()],
+            &["j1".to_string()],
+            false,
+        );
+        {
+            let s = hub.state.lock().unwrap();
+            assert!(s.job_log_gen.contains_key("j1"));
+            assert!(s.job_json_gen.contains_key("j1"));
+            assert!(s.job_lock_gen.contains_key("j1"));
+        }
+        hub.evict_job("j1");
+        {
+            let s = hub.state.lock().unwrap();
+            assert!(!s.job_log_gen.contains_key("j1"));
+            assert!(!s.job_json_gen.contains_key("j1"));
+            assert!(!s.job_lock_gen.contains_key("j1"));
+        }
+
+        hub.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }
