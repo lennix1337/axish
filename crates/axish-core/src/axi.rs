@@ -2234,7 +2234,15 @@ mod tests {
         );
 
         // Single-line range (end == 1) also emits clip notice with narrow-only hint.
-        let single_capped = read_log_range(&dir, "big", 1, 1).unwrap();
+        let single_capped = read_log_range_capped(
+            &dir,
+            "big",
+            1,
+            1,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap();
         assert!(
             single_capped.contains("(line 1 clipped)"),
             "{single_capped}"
