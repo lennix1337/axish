@@ -1,13 +1,14 @@
-//! File lists of folder trees, kept by the daemon between commands.
+//! File lists of folder trees, kept by the daemon between commands, and the way to the file
+//! contents that it keeps.
 //!
-//! Only names are kept: every search reads the file contents from disk. A list is used only when
-//! the kernel reports no change that can alter it, and the pending changes are read right before
-//! each use. Anything doubtful drops the list.
+//! A list is used only when the kernel reports no change that can alter it, and the pending
+//! changes are read right before each use. Anything doubtful drops the list. The notifications
+//! are not used for contents: [`axish_win32::file_cache`] guards those with oplocks.
 
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use axish_win32::dir_watch::{
     can_watch_reliably, folder_identity, is_link, TreeChanges, TreeWatch,
 };
+use axish_win32::file_cache::{Cached, FileCache, Limits};
 
 /// An open watch blocks the rename of the parent folders, so unused ones are closed.
 const IDLE: Duration = Duration::from_secs(60);
@@ -26,6 +28,41 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Only a long-lived process gains from the cache.
 pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// The file contents below one folder, as they are since [`contents`] was called.
+#[derive(Clone, Copy)]
+pub(crate) struct Contents {
+    cache: &'static FileCache,
+    /// The top folder of the drive: after a drive letter is mapped elsewhere, its number differs.
+    drive: (u32, u64),
+    /// From [`names_state`]; zero outside a Git repository.
+    names: u64,
+}
+
+impl Contents {
+    /// `path` must come from the walk of the folder, which follows no links.
+    pub(crate) fn get(&self, path: &Path) -> Option<Arc<Cached>> {
+        self.cache.get(path, self.drive, self.names)
+    }
+}
+
+/// Call once before a search of `root`.
+pub(crate) fn contents(root: &Path) -> Option<Contents> {
+    static CACHE: OnceLock<Option<FileCache>> = OnceLock::new();
+    if !ENABLED.load(Ordering::Relaxed) || !can_watch_reliably(root) {
+        return None;
+    }
+    let cache = CACHE
+        .get_or_init(|| FileCache::start(Limits::default()).ok())
+        .as_ref()?;
+    let drive = folder_identity(root.ancestors().last()?)?;
+    let names = names_state(root).unwrap_or(0);
+    cache.sync().then_some(Contents {
+        cache,
+        drive,
+        names,
+    })
 }
 
 /// What a list depends on, besides the names in its folder.
@@ -53,6 +90,8 @@ struct Root {
     /// Counts the changes that alter any list, and those that alter lists without hidden files.
     all: u64,
     visible: u64,
+    /// A new number for every new state of the names, never used twice.
+    state: u64,
     used: Instant,
     lists: HashMap<String, List>,
 }
@@ -65,6 +104,7 @@ impl Root {
             writes: TreeWatch::new(path, TreeChanges::Writes).ok()?,
             all: 0,
             visible: 0,
+            state: new_state(),
             used: Instant::now(),
             lists: HashMap::new(),
         })
@@ -83,6 +123,9 @@ impl Root {
                 visible = true;
             }
         });
+        if all {
+            self.state = new_state();
+        }
         self.all += u64::from(all);
         self.visible += u64::from(visible);
         names.is_ok() && writes.is_ok()
@@ -95,6 +138,54 @@ impl Root {
             self.visible
         }
     }
+}
+
+fn new_state() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The watched state of the folder `repository`, with the pending changes read. Opens the watch
+/// when there is none.
+fn watched<'a>(
+    roots: &'a mut HashMap<PathBuf, Root>,
+    repository: &Path,
+    identity: (u32, u64),
+) -> Option<&'a mut Root> {
+    // Lost changes, or another folder at this path: watch it again from here on.
+    let stale = roots
+        .get_mut(repository)
+        .is_some_and(|state| state.identity != identity || !state.refresh());
+    if stale {
+        roots.remove(repository);
+    }
+    if !roots.contains_key(repository) {
+        if roots.len() >= MAX_ROOTS {
+            let oldest = roots.iter().min_by_key(|(_, r)| r.used);
+            if let Some(oldest) = oldest.map(|(path, _)| path.clone()) {
+                roots.remove(&oldest);
+            }
+        }
+        let state = Root::open(repository, identity)?;
+        roots.insert(repository.to_path_buf(), state);
+        close_idle_roots_later();
+    }
+    let state = roots.get_mut(repository)?;
+    state.used = Instant::now();
+    Some(state)
+}
+
+fn repository_of(folder: &Path) -> Option<&Path> {
+    folder
+        .ancestors()
+        .find(|folder| folder.join(".git").exists())
+}
+
+/// A number that stays the same while no name changes in the repository of `folder`.
+fn names_state(folder: &Path) -> Option<u64> {
+    let repository = repository_of(folder)?;
+    let identity = folder_identity(repository)?;
+    watched(&mut roots(), repository, identity).map(|root| root.state)
 }
 
 fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
@@ -173,7 +264,7 @@ pub(crate) fn lookup<T: Send + Sync + 'static>(
     if !ENABLED.load(Ordering::Relaxed) || !can_watch_reliably(root) {
         return Lookup::Miss(None);
     }
-    let Some(repository) = root.ancestors().find(|folder| folder.join(".git").exists()) else {
+    let Some(repository) = repository_of(root) else {
         return Lookup::Miss(None);
     };
     let Some(identity) = folder_identity(repository) else {
@@ -188,30 +279,9 @@ pub(crate) fn lookup<T: Send + Sync + 'static>(
     });
     let hidden = depends.hidden || in_git_folder;
     let mut roots = roots();
-    // Lost changes, or another folder at this path: watch it again from here on.
-    let stale = roots
-        .get_mut(repository)
-        .is_some_and(|state| state.identity != identity || !state.refresh());
-    if stale {
-        roots.remove(repository);
-    }
-    if !roots.contains_key(repository) {
-        if roots.len() >= MAX_ROOTS {
-            let oldest = roots.iter().min_by_key(|(_, r)| r.used);
-            if let Some(oldest) = oldest.map(|(path, _)| path.clone()) {
-                roots.remove(&oldest);
-            }
-        }
-        let Some(state) = Root::open(repository, identity) else {
-            return Lookup::Miss(None);
-        };
-        roots.insert(repository.to_path_buf(), state);
-        close_idle_roots_later();
-    }
-    let Some(state) = roots.get_mut(repository) else {
+    let Some(state) = watched(&mut roots, repository, identity) else {
         return Lookup::Miss(None);
     };
-    state.used = Instant::now();
     let generation = state.generation(hidden);
     let hit = state
         .lists

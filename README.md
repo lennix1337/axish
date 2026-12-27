@@ -28,12 +28,12 @@ Both are resident Windows shells for agents. Measured through MCP on a `django/d
 | `pwsh` cmdlets | 227 ms | 238 ms |
 | `echo`, `pwd`, `ls`, `$((..))`, short loops | 0.4–0.5 ms | 0.3–0.4 ms |
 | `fd` | 2.2 ms | 2.0 ms |
-| `cat` of a large file | 3.1 ms | **1.7 ms** |
-| repeated `rg` / `grep -r` over 7,000 files | 5–12 ms | **0.6–2.3 ms** |
+| `cat` of a large file | 2.1 ms | **1.7 ms** |
+| repeated `rg` / `grep -r` over 7,000 files | 1.6–2.9 ms | **0.6–1.9 ms** |
 
 **Pick axish when the answer has to match Git Bash.** Of the 501 `grep`, `sed`, `cut` and pipeline cases in our own parity suite, axish differs from Git Bash in **0** and fastsh in **59** (not counting line-ending differences). For example, `grep -n 'end$ ^top' a.txt` finds nothing in fastsh, with exit code 1, and `grep '\d' a.txt` returns another line. An agent cannot tell that such a result is wrong.
 
-fastsh is the better choice if repeated search over a large repository dominates your work (it caches more than axish, which reads file contents from disk on every search), or if you want its built-in web fetch and dashboard.
+axish also answers with what is on disk now. It keeps file contents only while it holds a Windows oplock on each file, which the kernel breaks before any change. A search issued right after a write sees it, also while the writer keeps the file open. fastsh is still somewhat faster on a repeated search (it has a trigram index), and it has built-in web fetch and a dashboard.
 
 Reproduce: `python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django checkout>` and `python bench/git_bash_parity.py <axish.exe or fastsh.exe>`.
 
@@ -45,7 +45,7 @@ Reproduce: `python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django chec
 | :--- | :--- |
 | Slow shell cold starts (`pwsh` ~300 ms) | Single static ~3 MB Rust binary + resident daemon (`axishd`) over Win32 Named Pipes |
 | Repeated `CreateProcess` for `rg`, `grep`, `sed` & coreutils | In-process Ripgrep engine, `grep`, `sed -n` line ranges, `cut -c` and coreutils (`cat`, `head`, `tail`, `ls`, `fd`, `wc`, etc.) |
-| Each search walks the whole tree again | Inside a Git repository the daemon keeps the file lists of `rg`, `fd`, `grep -r` and `find` until a name or an ignore rule changes (`ReadDirectoryChangesW`, read right before each use). File contents are always read from disk |
+| Each search walks the whole tree again | Inside a Git repository the daemon keeps the file lists of `rg`, `fd`, `grep -r` and `find` until a name or an ignore rule changes (`ReadDirectoryChangesW`, read right before each use). The contents that recursive `rg` and `grep -r` read are kept under oplocks, so a kept file is never older than the disk |
 | Agents write bash, and PowerShell answers with an error or a wrong result | Lists, pipelines, variables and heredocs run in-process with the rules of bash. Simple loops, `$((..))` and common `awk`, `jq`, `find` and `sort` forms also run without a process; the rest runs in Git Bash (kept warm), chosen per command line. PowerShell runs only PowerShell |
 | Slow `python -c`, scripts and heredocs | One warm Python process (~10 MB) waits for the next call. It runs one program and exits like `python.exe`, with the same output, traceback and exit code |
 | A broken connection or an upgrade repeats a `git push` or a deploy | A command that may have started is never run twice: the daemon confirms each start, and the caller gets an error instead of a second run |
@@ -130,6 +130,10 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
 ### File list cache
 
 The daemon watches a repository only while it is searched: after 60 idle seconds it closes the watch. While a watch is open, Windows refuses to rename the folders **above** the repository; the repository itself and everything inside it can be renamed and deleted. Folders outside a Git repository, network and removable drives, and paths that go through a junction or symbolic link are never cached. `find` runs in-process with start folders, `-name`, `-iname`, `-type f|d`, `-maxdepth`, `-mindepth`, `!` and `-o`, and goes to GNU find for anything else.
+
+### File content cache
+
+After a recursive `rg` or `grep -r`, the daemon reads the searched files in the background and keeps them (up to 256 MB, 32 MB per file). Each entry holds a read and handle oplock: the kernel breaks it before a write, a truncation, a writable mapping, a rename or a delete, and the entry is dropped. A rename with POSIX semantics over a file (`mv` of Git Bash) does not always break it, so the name of the held file is compared after every change of names. A file with a writable mapping is never kept. Renaming or deleting waits for the daemon to close its handle; after 8 such breaks in 200 ms it closes all of them at once. Renaming a folder of 3,700 kept files takes about 40 ms. Unused contents are released after 10 minutes. Only local NTFS and ReFS drives are cached.
 
 ---
 

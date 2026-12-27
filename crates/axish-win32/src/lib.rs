@@ -3,6 +3,7 @@ use std::os::windows::ffi::OsStrExt;
 
 pub mod conpty;
 pub mod dir_watch;
+pub mod file_cache;
 pub mod job;
 pub mod lock;
 pub mod os_pipe;

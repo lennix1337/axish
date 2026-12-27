@@ -13,6 +13,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
@@ -20,3 +21,6 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Threading",
     "Win32_System_Time",
 ] }
+
+[dev-dependencies]
+windows-sys = { version = "0.101", features = ["Win32_System_Memory"] }

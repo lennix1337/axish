@@ -105,6 +105,10 @@ fn decode_utf8_or_win1252(bytes: &[u8]) -> String {
 }
 
 fn collapse_cr_and_strip(line: &[u8]) -> String {
+    // Nearly every line: printable ASCII has nothing to decode or strip.
+    if line.iter().all(|b| (0x20..0x7f).contains(b)) {
+        return line.iter().map(|&b| b as char).collect();
+    }
     if !line.contains(&b'\r') {
         // Decode legacy CP1252 before ANSI stripping so `vte` does not replace 0x80..0xFF with U+FFFD
         let decoded = decode_utf8_or_win1252(line);
@@ -611,8 +615,22 @@ fn is_salient_line(line: &str) -> bool {
     ];
     // Summary lines such as "0 failed" or "0 errors" report success, not a failure.
     const BENIGN: &[&str] = &["0 failed", "0 errors", "0 error", "no errors", "0 failures"];
+    // Every line of a large output comes here, and almost none has a marker: find that out
+    // without a lowercase copy.
+    let bytes = line.as_bytes();
+    let marked = (0..bytes.len()).any(|at| {
+        matches!(bytes[at] | 0x20, b'e' | b'f' | b'p' | b't' | b'a')
+            && MARKERS.iter().any(|m| {
+                bytes[at..]
+                    .get(..m.len())
+                    .is_some_and(|part| part.eq_ignore_ascii_case(m.as_bytes()))
+            })
+    });
+    if !marked {
+        return false;
+    }
     let lower = line.to_ascii_lowercase();
-    MARKERS.iter().any(|m| lower.contains(m)) && !BENIGN.iter().any(|b| lower.contains(b))
+    !BENIGN.iter().any(|b| lower.contains(b))
 }
 
 fn open_spill_log(log_dir: &Path) -> io::Result<(String, BufWriter<File>)> {

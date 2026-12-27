@@ -13,7 +13,7 @@ use ignore::types::TypesBuilder;
 use ignore::WalkBuilder;
 
 use crate::ordered_pool::{self, PoolConfig, PoolOutcome};
-use crate::walk_cache::{self, Depends, Items, Lookup};
+use crate::walk_cache::{self, Contents, Depends, Items, Lookup};
 use crate::{is_broken_pipe, write_all_checked, StreamBuiltinOutcome};
 
 #[derive(Debug, Default)]
@@ -164,7 +164,6 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
                     b'n' => opts.line_number = Some(true),
                     b'N' => opts.line_number = Some(false),
                     b'H' => opts.with_filename = Some(true),
-                    b'h' => opts.with_filename = Some(false),
                     b'i' => opts.ignore_case = true,
                     b's' => {
                         opts.ignore_case = false;
@@ -267,12 +266,29 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
 
 /// Output and number of matches of one file, or `None` without a match. With `-c`, `-l` and `-q`
 /// the output is empty.
+/// `search_path`, from the kept bytes when there are any.
+fn search_file<S: grep_searcher::Sink>(
+    searcher: &mut Searcher,
+    matcher: &RegexMatcher,
+    path: &Path,
+    contents: Option<Contents>,
+    sink: S,
+) -> Result<(), S::Error> {
+    match contents.and_then(|contents| contents.get(path)) {
+        // The search of a slice looks for a NUL byte in other places than that of a file does.
+        Some(file) if file.has_nul => searcher.search_reader(matcher, &file.bytes[..], sink),
+        Some(file) => searcher.search_slice(matcher, &file.bytes, sink),
+        None => searcher.search_path(matcher, path, sink),
+    }
+}
+
 fn search_one(
     searcher: &mut Searcher,
     matcher: &RegexMatcher,
     opts: &RgOpts,
     path: &Path,
     label: Option<&Path>,
+    contents: Option<Contents>,
 ) -> Option<(Vec<u8>, u64)> {
     let mut out = Vec::new();
     let mut count = 0;
@@ -282,7 +298,7 @@ fn search_one(
             count += 1;
             Ok(limit.is_none_or(|limit| count < limit))
         });
-        let _ = searcher.search_path(matcher, path, sink);
+        let _ = search_file(searcher, matcher, path, contents, sink);
     } else {
         let mut printer = StandardBuilder::new()
             .only_matching(opts.only_matching)
@@ -291,11 +307,11 @@ fn search_one(
         match label {
             Some(label) => {
                 let sink = printer.sink_with_path(matcher, label);
-                let _ = searcher.search_path(matcher, path, sink);
+                let _ = search_file(searcher, matcher, path, contents, sink);
             }
             None => {
                 let sink = printer.sink(matcher);
-                let _ = searcher.search_path(matcher, path, sink);
+                let _ = search_file(searcher, matcher, path, contents, sink);
             }
         }
     }
@@ -486,6 +502,7 @@ fn run_rg_stream_inner(
         [root] if !use_stdin && root.is_dir() => Some(root.clone()),
         _ => None,
     };
+    let searched_root = cached_root.clone();
     let walk_key = format!(
         "rg|{}|{}|{:?}|{:?}|{:?}|{}",
         opts.hidden,
@@ -639,6 +656,7 @@ fn run_rg_stream_inner(
         };
     }
 
+    let contents = searched_root.as_deref().and_then(walk_cache::contents);
     let workers = ordered_pool::default_worker_count();
     let single_file = resolved_paths.len() == 1 && resolved_paths[0].is_file();
     let mut matched_any = false;
@@ -657,9 +675,14 @@ fn run_rg_stream_inner(
             }
             let path = path.as_path();
             let label = show_path.then(|| display_path(path, cwd, opts.explicit_dot));
-            if let Some((buf, count)) =
-                search_one(&mut searcher, &matcher, &opts, path, label.as_deref())
-            {
+            if let Some((buf, count)) = search_one(
+                &mut searcher,
+                &matcher,
+                &opts,
+                path,
+                label.as_deref(),
+                contents,
+            ) {
                 matched_any = true;
                 if opts.quiet {
                     break;
@@ -691,7 +714,7 @@ fn run_rg_stream_inner(
                     }
                     let label = show_path.then(|| display_path(&path, cwd, opts.explicit_dot));
                     if let Some((out, count)) =
-                        search_one(searcher, matcher, &opts, &path, label.as_deref())
+                        search_one(searcher, matcher, &opts, &path, label.as_deref(), contents)
                     {
                         hits.push((path, out, count));
                         if opts.quiet {
@@ -781,6 +804,8 @@ fn emit_rg_match(
     }
 }
 
+const FILES_BLOCK: usize = 8 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn run_files_only_stream(
     files: impl Iterator<Item = Option<PathBuf>>,
@@ -793,6 +818,8 @@ fn run_files_only_stream(
     visited: Option<&AtomicUsize>,
 ) -> StreamBuiltinOutcome {
     let mut found_any = false;
+    // The first line goes out at once, so a closed pipe stops the walk; the others go in blocks.
+    let mut block = Vec::with_capacity(FILES_BLOCK);
     for path in files.flatten() {
         if stop() {
             break;
@@ -800,13 +827,21 @@ fn run_files_only_stream(
         if let Some(c) = visited {
             c.fetch_add(1, Ordering::Relaxed);
         }
-        found_any = true;
         let rel = display_path(&path, cwd, explicit_dot);
-        let mut line = rel.to_string_lossy().into_owned();
-        line.push('\n');
-        if !write_all_checked(stdout, line.as_bytes()) {
-            break;
+        block.extend_from_slice(rel.to_string_lossy().as_bytes());
+        block.push(b'\n');
+        if !found_any || block.len() >= FILES_BLOCK {
+            found_any = true;
+            if !write_all_checked(stdout, &block) {
+                block.clear();
+                break;
+            }
+            block.clear();
         }
+    }
+    if !block.is_empty() {
+        // A reader that is gone needs no more lines.
+        write_all_checked(stdout, &block);
     }
     if !errors.is_empty() {
         let _ = stderr.write_all(errors.as_bytes());

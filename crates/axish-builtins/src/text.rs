@@ -4,13 +4,14 @@
 //! the real tool. Both checks matter: `supports` decides from the arguments alone, before the line
 //! starts, and `run` can still decline when a file has content that the real tool treats specially.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::walk_cache::{self, Depends, Items, Lookup, Step};
+use crate::walk_cache::{self, Contents, Depends, Items, Lookup, Step};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -987,6 +988,11 @@ fn run_grep_stream_inner(
         }
     }
 
+    let contents = match initial_items.front() {
+        Some(WalkItem::Dir { path, .. }) if operands.len() == 1 => walk_cache::contents(path),
+        _ => None,
+    };
+
     // The files of one folder are the same until a name changes.
     let cached_root = match initial_items.front() {
         Some(WalkItem::Dir { path, shown }) if operands.len() == 1 => {
@@ -1041,6 +1047,7 @@ fn run_grep_stream_inner(
     };
 
     if workers == 1 || single_file {
+        let searcher = &mut grep_searcher(opts);
         for item in files() {
             if stop() {
                 break;
@@ -1050,7 +1057,7 @@ fn run_grep_stream_inner(
                     if let Some(c) = visited {
                         c.fetch_add(1, Ordering::Relaxed);
                     }
-                    search_one_grep_file(opts, file, show_name)
+                    search_one_grep_file(searcher, opts, file, show_name, contents)
                 }
                 Err(we) => GrepFileOutcome::WalkError(we),
             };
@@ -1075,8 +1082,8 @@ fn run_grep_stream_inner(
                     }
                 }
             },
-            || (),
-            |(), items, quit| {
+            || grep_searcher(opts),
+            |searcher, items, quit| {
                 let mut outcomes = Vec::new();
                 for item in items {
                     if quit.load(Ordering::Relaxed) || stop() {
@@ -1084,7 +1091,7 @@ fn run_grep_stream_inner(
                         break;
                     }
                     let outcome = match item {
-                        Ok(file) => search_one_grep_file(opts, file, show_name),
+                        Ok(file) => search_one_grep_file(searcher, opts, file, show_name, contents),
                         Err(we) => GrepFileOutcome::WalkError(we),
                     };
                     if opts.output == Output::Quiet && outcome.has_match() {
@@ -1292,17 +1299,27 @@ enum EmitAction {
     Fallback,
 }
 
-fn search_one_grep_file(opts: &GrepOpts, file: GrepFile, show_name: bool) -> GrepFileOutcome {
+fn search_one_grep_file(
+    searcher: &mut Searcher,
+    opts: &GrepOpts,
+    file: GrepFile,
+    show_name: bool,
+    contents: Option<Contents>,
+) -> GrepFileOutcome {
+    let kept = contents.and_then(|contents| contents.get(&file.path));
     // One open for the size and the content.
-    let read = fs::File::open(&file.path).and_then(|mut open| {
-        let len = open.metadata()?.len();
-        if len > MAX_FILE_BYTES {
-            return Ok(None);
-        }
-        let mut bytes = Vec::with_capacity(len as usize);
-        Read::read_to_end(&mut open, &mut bytes)?;
-        Ok(Some(bytes))
-    });
+    let read = match &kept {
+        Some(kept) => Ok(Some(Cow::Borrowed(&kept.bytes[..]))),
+        None => fs::File::open(&file.path).and_then(|mut open| {
+            let len = open.metadata()?.len();
+            if len > MAX_FILE_BYTES {
+                return Ok(None);
+            }
+            let mut bytes = Vec::with_capacity(len as usize);
+            Read::read_to_end(&mut open, &mut bytes)?;
+            Ok(Some(Cow::Owned(bytes)))
+        }),
+    };
     let bytes = match read {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -1318,8 +1335,14 @@ fn search_one_grep_file(opts: &GrepOpts, file: GrepFile, show_name: bool) -> Gre
             };
         }
     };
-    let text = without_cr(bytes);
-    match search(opts, &text, &file.shown, show_name) {
+    let text = match &kept {
+        Some(kept) if kept.has_cr => {
+            Cow::Borrowed(&kept.lf.get_or_init(|| without_cr(kept.bytes.clone()))[..])
+        }
+        Some(_) => bytes,
+        None => Cow::Owned(without_cr(bytes.into_owned())),
+    };
+    match search(searcher, opts, &text, &file.shown, show_name) {
         Some(res) => GrepFileOutcome::Result(res),
         None => {
             if text.contains(&0) {
@@ -1614,20 +1637,18 @@ fn search_files(
                 });
             }
             let text = without_cr(read_bytes(&file.path).ok()?);
-            search(opts, &text, &file.shown, show_name)
+            search(
+                &mut grep_searcher(opts),
+                opts,
+                &text,
+                &file.shown,
+                show_name,
+            )
         })
         .collect()
 }
 
-/// `None` when the file has a selected line and a NUL byte: the real grep then prints
-/// `Binary file .. matches` instead of the lines.
-fn search(opts: &GrepOpts, text: &[u8], name: &str, show_name: bool) -> Option<FileResult> {
-    let mut printer = GrepPrinter {
-        opts,
-        name: show_name.then_some(name),
-        out: Vec::new(),
-        selected: 0,
-    };
+fn grep_searcher(opts: &GrepOpts) -> Searcher {
     let stop_after_first = matches!(opts.output, Output::Files | Output::Quiet);
     SearcherBuilder::new()
         .line_number(true)
@@ -1636,6 +1657,24 @@ fn search(opts: &GrepOpts, text: &[u8], name: &str, show_name: bool) -> Option<F
         .after_context(opts.after)
         .max_matches(if stop_after_first { Some(1) } else { opts.max })
         .build()
+}
+
+/// `None` when the file has a selected line and a NUL byte: the real grep then prints
+/// `Binary file .. matches` instead of the lines.
+fn search(
+    searcher: &mut Searcher,
+    opts: &GrepOpts,
+    text: &[u8],
+    name: &str,
+    show_name: bool,
+) -> Option<FileResult> {
+    let mut printer = GrepPrinter {
+        opts,
+        name: show_name.then_some(name),
+        out: Vec::new(),
+        selected: 0,
+    };
+    searcher
         .search_slice(&opts.matcher, text, &mut printer)
         .ok()?;
     let GrepPrinter {
