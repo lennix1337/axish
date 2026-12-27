@@ -2,6 +2,7 @@
 name = "axish-builtins"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 axish-win32 = { path = "../axish-win32" }

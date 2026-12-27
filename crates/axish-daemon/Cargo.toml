@@ -2,6 +2,7 @@
 name = "axish-daemon"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 axish-builtins = { path = "../axish-builtins" }
