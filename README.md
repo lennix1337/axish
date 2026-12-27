@@ -33,7 +33,7 @@ Both are resident Windows shells for agents. Measured through MCP on a `django/d
 
 **Pick axish when the answer has to match Git Bash.** Of the 501 `grep`, `sed`, `cut` and pipeline cases in our own parity suite, axish differs from Git Bash in **0** and fastsh in **59** (not counting line-ending differences). For example, `grep -n 'end$ ^top' a.txt` finds nothing in fastsh, with exit code 1, and `grep '\d' a.txt` returns another line. An agent cannot tell that such a result is wrong.
 
-axish also answers with what is on disk now. It keeps file contents only while it holds a Windows oplock on each file, which the kernel breaks before any change. In our test, a search issued right after a write through a handle that stayed open returned the old contents in fastsh every time, and in axish never. fastsh is still somewhat faster on a repeated search (it has a trigram index), and it has built-in web fetch and a dashboard.
+axish also answers with what is on disk now. It keeps file contents only while it holds a Windows oplock on each file, which the kernel breaks before any change. A search issued right after a write sees it, also while the writer keeps the file open. fastsh is still somewhat faster on a repeated search (it has a trigram index), and it has built-in web fetch and a dashboard.
 
 Reproduce: `python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django checkout>` and `python bench/git_bash_parity.py <axish.exe or fastsh.exe>`.
 
