@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use axish_core::env_policy::ShellEnvironmentPolicy;
 use axish_win32::runner::{
-    finish_process, finish_process_or_yield, resolve_program, spawn_piped_in_job, ExecResult,
-    ProcessOutcome, SpawnedProcess,
+    finish_process_or_yield, resolve_program, spawn_piped_in_job, ExecResult, ProcessOutcome,
+    SpawnedProcess,
 };
 use serde::Serialize;
 
@@ -348,6 +348,28 @@ impl PythonPool {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Option<ExecResult> {
+        match self.try_execute_or_yield(job, cwd, env, stdin_data, timeout, cancel, true)? {
+            ProcessOutcome::Finished(result) => Some(result),
+            ProcessOutcome::Yielded(_) => {
+                unreachable!("kill_on_timeout = true never yields a running process")
+            }
+        }
+    }
+
+    /// Like [`Self::try_execute`], but when `kill_on_timeout` is false and the script is still running
+    /// when `timeout` elapses, returns [`ProcessOutcome::Yielded`] with the live Python worker
+    /// process instead of killing it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_execute_or_yield(
+        &self,
+        job: &PythonJob,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        stdin_data: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        kill_on_timeout: bool,
+    ) -> Option<ProcessOutcome> {
         let (mode, target) = match &job.program {
             PythonProgram::Code(code) => ("code", code.as_str()),
             // Python reports a missing script itself, and it also runs folders and zip files.
@@ -393,82 +415,19 @@ impl PythonPool {
         input.extend_from_slice(&request);
         input.extend_from_slice(stdin_data.unwrap_or(&[]));
 
-        let mut result = finish_process(worker.process, Some(&input), timeout, cancel);
-        *self.inner.last_used.lock().unwrap() = Instant::now();
-        // The first byte of stdout tells that the program started. A worker that died before that
-        // did nothing; any other outcome is the outcome of the program.
-        if !result.stdout.strip_leading_byte(b'S') && !result.timed_out && !result.cancelled {
-            return None;
-        }
-        Some(result)
-    }
-
-    /// Like [`try_execute`], but when `kill_on_timeout` is false and the script is still running
-    /// when `timeout` elapses, returns [`ProcessOutcome::Yielded`] with the live Python worker
-    /// process instead of killing it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_execute_or_yield(
-        &self,
-        job: &PythonJob,
-        cwd: &Path,
-        env: &BTreeMap<String, String>,
-        stdin_data: Option<&[u8]>,
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-        kill_on_timeout: bool,
-    ) -> Option<ProcessOutcome> {
-        if kill_on_timeout {
-            return self
-                .try_execute(job, cwd, env, stdin_data, timeout, cancel)
-                .map(ProcessOutcome::Finished);
-        }
-        let (mode, target) = match &job.program {
-            PythonProgram::Code(code) => ("code", code.as_str()),
-            PythonProgram::File(path) if cwd.join(path).is_file() && !path.ends_with(".pyz") => {
-                ("file", path.as_str())
-            }
-            PythonProgram::File(_) => return None,
-            PythonProgram::Stdin => ("stdin", ""),
-        };
-        *self.inner.last_used.lock().unwrap() = Instant::now();
-        let key = EnvKey::resolve(&job.python, cwd, env, &job.flags)?;
-        let worker = {
-            let mut buckets = self.inner.buckets.lock().unwrap();
-            buckets.get_mut(&key).and_then(VecDeque::pop_front)
-        };
-        let target_count = {
-            let mut targets = self.inner.targets.lock().unwrap();
-            let count = targets.entry(key.clone()).or_insert(0);
-            if worker.is_none() {
-                *count = (*count + 1).min(self.inner.pool_size);
-            }
-            *count
-        };
-        self.replenish_count(key, target_count);
-        let worker = worker?;
-
-        let (env_set, env_unset) = compute_env_delta(&worker.base_env, env);
-        if env_set.keys().any(|k| is_startup_variable(k)) {
-            return None;
-        }
-        let request = serde_json::to_vec(&WorkerRequest {
-            mode,
-            target,
-            argv: &job.argv,
-            cwd: &cwd.to_string_lossy(),
-            env_set,
-            env_unset,
-        })
-        .ok()?;
-        let mut input = u32::try_from(request.len()).ok()?.to_le_bytes().to_vec();
-        input.extend_from_slice(&request);
-        input.extend_from_slice(stdin_data.unwrap_or(&[]));
-
-        let outcome =
-            finish_process_or_yield(worker.process, Some(&input), timeout, cancel, false, false);
+        let outcome = finish_process_or_yield(
+            worker.process,
+            Some(&input),
+            timeout,
+            cancel,
+            kill_on_timeout,
+            false,
+        );
         *self.inner.last_used.lock().unwrap() = Instant::now();
         match outcome {
             ProcessOutcome::Finished(mut result) => {
+                // The first byte of stdout tells that the program started. A worker that died
+                // before that did nothing; any other outcome is the outcome of the program.
                 if !result.stdout.strip_leading_byte(b'S') && !result.timed_out && !result.cancelled
                 {
                     return None;
@@ -753,6 +712,104 @@ mod tests {
             0,
             "pool did not shrink to 0 after idle"
         );
+    }
+
+    /// Runs `args` in a warm worker of `pool` via `try_execute_or_yield`, starting one first when
+    /// none is ready.
+    fn run_warm_or_yield(
+        pool: &PythonPool,
+        dir: &Path,
+        args: &[&str],
+        stdin: Option<&str>,
+        timeout: Duration,
+        kill_on_timeout: bool,
+    ) -> ProcessOutcome {
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let job = parse_python_fastpath("python", &words(args), stdin.is_some()).expect("warm job");
+        let key = EnvKey::resolve("python", dir, &env, &job.flags).expect("python");
+        if pool.warm_count(&key) == 0 {
+            let policy = pool.inner.env_policy.read().unwrap().clone();
+            let worker = spawn_warm_worker(&key, &policy).expect("worker starts");
+            let mut buckets = pool.inner.buckets.lock().unwrap();
+            buckets.entry(key).or_default().push_back(worker);
+        }
+        let stdin = stdin.map(str::as_bytes);
+        pool.try_execute_or_yield(&job, dir, &env, stdin, timeout, None, kill_on_timeout)
+            .expect("ran in the warm worker")
+    }
+
+    #[test]
+    fn try_execute_or_yield_respects_kill_on_timeout() {
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool");
+        let dir = Path::new(".");
+
+        let ProcessOutcome::Finished(mut res) = run_warm_or_yield(
+            &pool,
+            dir,
+            &["-c", "print('kill-fast')"],
+            None,
+            Duration::from_secs(10),
+            true,
+        ) else {
+            panic!("expected fast script with kill_on_timeout=true to finish");
+        };
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert_eq!(res.stdout.to_string_lossy().trim(), "kill-fast");
+
+        let slow = "import time; print('partial', flush=True); time.sleep(30)";
+        let ProcessOutcome::Finished(mut res) = run_warm_or_yield(
+            &pool,
+            dir,
+            &["-c", slow],
+            None,
+            Duration::from_millis(1500),
+            true,
+        ) else {
+            panic!("expected slow script with kill_on_timeout=true to finish timed out");
+        };
+        assert!(res.timed_out);
+        assert_eq!(res.stdout.to_string_lossy().trim(), "partial");
+
+        let ProcessOutcome::Finished(mut res) = run_warm_or_yield(
+            &pool,
+            dir,
+            &["-c", "print('yield-fast')"],
+            None,
+            Duration::from_secs(10),
+            false,
+        ) else {
+            panic!("expected fast script with kill_on_timeout=false to finish");
+        };
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert_eq!(res.stdout.to_string_lossy().trim(), "yield-fast");
+
+        let ProcessOutcome::Yielded(yielded) = run_warm_or_yield(
+            &pool,
+            dir,
+            &[
+                "-c",
+                "import time; print('alive', flush=True); time.sleep(30)",
+            ],
+            None,
+            Duration::from_millis(1500),
+            false,
+        ) else {
+            panic!("expected slow script with kill_on_timeout=false to yield");
+        };
+        assert!(
+            !yielded.process.wait_ms(0),
+            "yielded worker should still be running"
+        );
+        drop(yielded.stdin);
+        drop(yielded.process);
+        drop(yielded.job);
+        for handle in yielded.io_threads {
+            let _ = handle.join();
+        }
+        let (mut stdout, _stderr) = yielded.capture.take_spill_buffers();
+        assert_eq!(stdout.to_string_lossy().trim(), "alive");
     }
 
     #[test]
