@@ -1162,6 +1162,17 @@ where
     Ok(())
 }
 
+/// Structured result of reading a line range from a spill log with a byte cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadLogRangeResult {
+    pub text: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub lines_returned: usize,
+    pub truncated: bool,
+    pub next_line: Option<usize>,
+}
+
 /// Reads lines in `[start.max(1), end]` from `{run_id}.log`, stopping once `max_bytes` is reached.
 /// Clips a single oversized line on a UTF-8 boundary and appends a continuation hint when capped.
 pub fn read_log_range_capped(
@@ -1172,6 +1183,20 @@ pub fn read_log_range_capped(
     max_bytes: usize,
     caller: CallerInterface,
 ) -> io::Result<String> {
+    read_log_range_capped_detailed(log_dir, run_id, start, end, max_bytes, caller)
+        .map(|res| res.text)
+}
+
+/// Reads lines in `[start.max(1), end]` from `{run_id}.log`, returning both the rendered text and
+/// typed pagination/truncation metadata.
+pub fn read_log_range_capped_detailed(
+    log_dir: &Path,
+    run_id: &str,
+    start: usize,
+    end: usize,
+    max_bytes: usize,
+    caller: CallerInterface,
+) -> io::Result<ReadLogRangeResult> {
     const MAX_PREALLOC_LINES: usize = 512;
     const EST_BYTES_PER_LINE: usize = 80;
 
@@ -1189,6 +1214,7 @@ pub fn read_log_range_capped(
     let mut out = String::with_capacity(prealloc);
     let mut capped_next_line: Option<usize> = None;
     let mut clipped_line_no: Option<usize> = None;
+    let mut lines_returned = 0usize;
 
     visit_log_range_while(log_dir, run_id, start, end, |line_no, line| {
         let prefix = format!("{line_no}: ");
@@ -1197,6 +1223,7 @@ pub fn read_log_range_capped(
             out.push_str(&prefix);
             out.push_str(line);
             out.push('\n');
+            lines_returned += 1;
             std::ops::ControlFlow::Continue(())
         } else if out.is_empty() {
             let avail = max_bytes.saturating_sub(prefix.len() + 1);
@@ -1204,6 +1231,7 @@ pub fn read_log_range_capped(
             out.push_str(&prefix);
             out.push_str(&clipped);
             out.push('\n');
+            lines_returned += 1;
             clipped_line_no = Some(line_no);
             capped_next_line = Some(line_no.saturating_add(1));
             std::ops::ControlFlow::Break(())
@@ -1213,12 +1241,16 @@ pub fn read_log_range_capped(
         }
     })?;
 
+    let mut truncated = false;
+    let mut next_line_out = None;
     if let Some(next_line) = capped_next_line {
+        truncated = true;
         let pattern_hint = format_log_pattern_hint(run_id, caller);
         let clip_note = clipped_line_no
             .map(|n| format!(" (line {n} clipped)"))
             .unwrap_or_default();
         if next_line <= end {
+            next_line_out = Some(next_line);
             let next_end = bounded_page_end(next_line, end);
             let next_hint = format_log_range_hint(run_id, next_line, next_end, caller);
             let _ = writeln!(
@@ -1233,7 +1265,14 @@ pub fn read_log_range_capped(
         }
     }
 
-    Ok(out)
+    Ok(ReadLogRangeResult {
+        text: out,
+        start_line: first_line,
+        end_line: end,
+        lines_returned,
+        truncated,
+        next_line: next_line_out,
+    })
 }
 
 fn next_run_id() -> String {
@@ -2234,7 +2273,15 @@ mod tests {
         );
 
         // Single-line range (end == 1) also emits clip notice with narrow-only hint.
-        let single_capped = read_log_range(&dir, "big", 1, 1).unwrap();
+        let single_capped = read_log_range_capped(
+            &dir,
+            "big",
+            1,
+            1,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap();
         assert!(
             single_capped.contains("(line 1 clipped)"),
             "{single_capped}"

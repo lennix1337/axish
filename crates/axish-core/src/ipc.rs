@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
+use crate::config::{ConfigSnapshot, RuntimeConfig};
+
 pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
 
 /// Byte the daemon sends right before it executes a request. A client that never received it knows
@@ -294,6 +296,103 @@ pub enum DaemonRequest {
     },
 }
 
+/// Summary metadata for a single background job entry (used in `list` and `kill all`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobEntry {
+    pub job_id: String,
+    pub status: String,
+    pub pid: u32,
+    pub command: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub line_count: usize,
+    pub duration_ms: u64,
+    pub interactive: bool,
+    pub tty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Typed metadata attached to daemon responses for background job operations (`list`, `start`,
+/// `promote`, `output`, `input`, `resize`, `kill`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobMetadata {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_since_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_matches: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yielded_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ceiling_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_written: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eof: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Vec<JobEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed_job_ids: Option<Vec<String>>,
+}
+
+/// Optional tool-specific typed payload carried on `DaemonResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DaemonPayload {
+    Job(Box<JobMetadata>),
+    ConfigSnapshot(Box<ConfigSnapshot>),
+    ConfigUpdated {
+        key: String,
+        config: Box<RuntimeConfig>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonResponse {
     pub exit_code: i32,
@@ -307,6 +406,12 @@ pub struct DaemonResponse {
     pub bytes_saved: u64,
     #[serde(default)]
     pub build_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<DaemonPayload>,
 }
 
 impl DaemonResponse {
@@ -329,6 +434,9 @@ impl DaemonResponse {
             duration_ms: 0,
             bytes_saved: 0,
             build_id: BUILD_ID.to_string(),
+            truncated: None,
+            run_id: None,
+            payload: None,
         }
     }
 
@@ -343,6 +451,9 @@ impl DaemonResponse {
             duration_ms: 0,
             bytes_saved: 0,
             build_id: server_build_id.to_string(),
+            truncated: None,
+            run_id: None,
+            payload: None,
         }
     }
 }
@@ -768,5 +879,39 @@ mod tests {
             let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
             assert!(matches!(decoded, DaemonRequest::Shutdown { force: f } if f == force));
         }
+    }
+
+    #[test]
+    fn daemon_response_defaults_optional_metadata_and_round_trips_payload() {
+        let legacy = r#"{"exit_code":0,"stdout":"ok\n","stderr":"","timed_out":false,"route":"builtin","duration_ms":4,"bytes_saved":0}"#;
+        let decoded: DaemonResponse = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.exit_code, 0);
+        assert_eq!(decoded.truncated, None);
+        assert_eq!(decoded.run_id, None);
+        assert_eq!(decoded.payload, None);
+
+        let plain = DaemonResponse::ok_msg("ping", "pong".into());
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("\"truncated\""), "{plain_json}");
+        assert!(!plain_json.contains("\"run_id\""), "{plain_json}");
+        assert!(!plain_json.contains("\"payload\""), "{plain_json}");
+
+        let mut rich = DaemonResponse::ok_msg("job", "[AXI: job j1]\n".into());
+        rich.truncated = Some(true);
+        rich.run_id = Some("run-42".into());
+        rich.payload = Some(DaemonPayload::Job(Box::new(JobMetadata {
+            action: "start".into(),
+            job_id: Some("j1".into()),
+            status: Some("running".into()),
+            pid: Some(1234),
+            total_lines: Some(5),
+            truncated: Some(false),
+            ..JobMetadata::default()
+        })));
+        let encoded = serde_json::to_string(&rich).unwrap();
+        let round: DaemonResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(round.truncated, Some(true));
+        assert_eq!(round.run_id.as_deref(), Some("run-42"));
+        assert_eq!(round.payload, rich.payload);
     }
 }

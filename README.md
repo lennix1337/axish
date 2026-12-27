@@ -258,7 +258,7 @@ Cursor (`~/.cursor/mcp.json`) takes the same entry under `mcpServers`.
 | `get_config` | Active limits, timeouts and guardrails, plus daemon diagnostics (Python pool, jobs, shells). |
 | `set_config` | Change a runtime limit without a restart. Security keys are locked by default. |
 
-The server negotiates MCP protocol `2025-06-18`, `2025-03-26` or `2024-11-05`, and sends usage `instructions` in `initialize`, so agents learn about `read_log` and background jobs without extra prompt text.
+The server negotiates MCP protocol `2025-06-18`, `2025-03-26` or `2024-11-05`, and sends usage `instructions` in `initialize`, so agents learn about `read_log` and background jobs without extra prompt text. On `2025-06-18`, all six tools declare `outputSchema` in `tools/list` and return typed `structuredContent` alongside `content` text (legacy `2025-03-26` and `2024-11-05` sessions omit both).
 
 Each background job runs under its own detached supervisor (`axish --job-host`), so a daemon restart or an `axish` upgrade does not stop it. The supervisor owns the job's Job Object: the whole process tree stops when:
 

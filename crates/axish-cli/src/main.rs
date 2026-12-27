@@ -422,10 +422,10 @@ fn handle_log_cmd(cmd: LogCmd) -> ExitCode {
         cmd.ignore_case,
         CallerInterface::Cli,
     ) {
-        Ok(text) => {
-            if !text.is_empty() {
-                print!("{text}");
-                if !text.ends_with('\n') {
+        Ok(res) => {
+            if !res.text.is_empty() {
+                print!("{}", res.text);
+                if !res.text.ends_with('\n') {
                     println!();
                 }
             }

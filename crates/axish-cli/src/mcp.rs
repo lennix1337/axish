@@ -6,12 +6,13 @@ use std::sync::Mutex;
 use std::thread;
 
 use axish_core::axi::AxiPolicy;
-use axish_core::config::{ShellKind, VALID_SHELLS};
+use axish_core::config::{ConfigSnapshot, RuntimeConfig, ShellKind, VALID_SHELLS};
 use axish_core::env_policy::{
     insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
 };
 use axish_core::ipc::{
-    pipe_name, CallerInterface, DaemonRequest, DaemonResponse, TimeoutPolicy, BUILD_ID, MAX_TTY_DIM,
+    pipe_name, CallerInterface, DaemonPayload, DaemonRequest, DaemonResponse, JobMetadata,
+    TimeoutPolicy, BUILD_ID, MAX_TTY_DIM,
 };
 use axish_daemon::{
     current_cwd_string, current_env_map, send_or_autostart_as, send_rpc_on_conn_as, RpcError,
@@ -22,6 +23,12 @@ use serde_json::{json, Value};
 
 /// MCP protocol revisions this server speaks, newest first.
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Earliest MCP protocol revision supporting tool `outputSchema` and `structuredContent`.
+const STRUCTURED_OUTPUT_PROTOCOL: &str = "2025-06-18";
+
+fn supports_structured_outputs(protocol: &str) -> bool {
+    protocol >= STRUCTURED_OUTPUT_PROTOCOL
+}
 /// Default wait after a background start when `wait_for` is given.
 const DEFAULT_READY_WAIT_MS: u64 = 30_000;
 
@@ -108,6 +115,7 @@ pub fn run_mcp_loop<R: BufRead, W: Write + Send>(
     let out = Mutex::new(out);
     let inflight: Mutex<HashMap<String, Inflight>> = Mutex::new(HashMap::new());
     let seq = AtomicU64::new(1);
+    let mut negotiated_protocol: &str = SUPPORTED_PROTOCOLS[0];
 
     thread::scope(|scope| -> io::Result<()> {
         for line in reader.lines() {
@@ -163,13 +171,15 @@ pub fn run_mcp_loop<R: BufRead, W: Write + Send>(
                     },
                 );
                 let (out, inflight, policy) = (&out, &inflight, &policy);
+                let structured = supports_structured_outputs(negotiated_protocol);
                 scope.spawn(move || {
                     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                     let args = params
                         .get("arguments")
                         .cloned()
                         .unwrap_or_else(|| json!({}));
-                    let result = dispatch_tool(client, policy, name, &args, &request_key);
+                    let result =
+                        dispatch_tool(client, policy, name, &args, &request_key, structured);
                     let cancelled = inflight
                         .lock()
                         .unwrap()
@@ -194,8 +204,10 @@ pub fn run_mcp_loop<R: BufRead, W: Write + Send>(
                         .unwrap_or("");
                     let version = SUPPORTED_PROTOCOLS
                         .iter()
-                        .find(|v| **v == requested)
-                        .unwrap_or(&SUPPORTED_PROTOCOLS[0]);
+                        .copied()
+                        .find(|v| *v == requested)
+                        .unwrap_or(SUPPORTED_PROTOCOLS[0]);
+                    negotiated_protocol = version;
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -211,7 +223,7 @@ pub fn run_mcp_loop<R: BufRead, W: Write + Send>(
                 "tools/list" => json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": { "tools": tool_definitions() }
+                    "result": { "tools": tool_definitions_for(supports_structured_outputs(negotiated_protocol)) }
                 }),
                 _ => json!({
                     "jsonrpc": "2.0",
@@ -243,9 +255,276 @@ fn cancel_call(client: &PipeRpcClient, inflight: &Mutex<HashMap<String, Inflight
     let _ = client.send(&DaemonRequest::Cancel { request_key: key });
 }
 
+fn job_status_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["starting", "running", "exited", "killed", "failed", "lost"]
+    })
+}
+
+fn job_entry_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "job_id": { "type": "string" },
+            "status": job_status_schema(),
+            "pid": { "type": "integer", "minimum": 0 },
+            "command": { "type": "string" },
+            "cwd": { "type": "string" },
+            "exit_code": { "type": "integer" },
+            "line_count": { "type": "integer", "minimum": 0 },
+            "duration_ms": { "type": "integer", "minimum": 0 },
+            "interactive": { "type": "boolean" },
+            "tty": { "type": "boolean" },
+            "cols": { "type": "integer", "minimum": 1 },
+            "rows": { "type": "integer", "minimum": 1 },
+            "reason": { "type": "string" }
+        },
+        "required": [
+            "job_id",
+            "status",
+            "pid",
+            "command",
+            "cwd",
+            "line_count",
+            "duration_ms",
+            "interactive",
+            "tty"
+        ],
+        "additionalProperties": false
+    })
+}
+
+fn runtime_config_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "max_lines": { "type": "integer", "minimum": 1 },
+            "head_lines": { "type": "integer", "minimum": 0 },
+            "tail_lines": { "type": "integer", "minimum": 0 },
+            "max_bytes": { "type": "integer", "minimum": 1 },
+            "default_timeout_ms": { "type": "integer", "minimum": 1 },
+            "idle_secs": { "type": "integer", "minimum": 1 },
+            "default_shell": { "type": "string", "enum": ["auto", "bash", "pwsh", "powershell", "cmd"] },
+            "blocked_commands": { "type": "array", "items": { "type": "string" } },
+            "allowed_directories": { "type": "array", "items": { "type": "string" } },
+            "allow_mcp_security_edits": { "type": "boolean" },
+            "env_inherit": { "type": "string", "enum": ["all", "core", "none"] },
+            "env_ignore_default_excludes": { "type": "boolean" },
+            "env_exclude": { "type": "array", "items": { "type": "string" } },
+            "env_include_only": { "type": "array", "items": { "type": "string" } },
+            "env_set": { "type": "object", "additionalProperties": { "type": "string" } }
+        },
+        "required": [
+            "max_lines",
+            "head_lines",
+            "tail_lines",
+            "max_bytes",
+            "default_timeout_ms",
+            "idle_secs",
+            "default_shell",
+            "blocked_commands",
+            "allowed_directories",
+            "allow_mcp_security_edits",
+            "env_inherit",
+            "env_ignore_default_excludes",
+            "env_exclude",
+            "env_include_only",
+            "env_set"
+        ],
+        "additionalProperties": false
+    })
+}
+
+fn exec_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "exit_code": { "type": "integer" },
+            "timed_out": { "type": "boolean" },
+            "cancelled": { "type": "boolean" },
+            "blocked": { "type": "boolean" },
+            "route": { "type": "string" },
+            "duration_ms": { "type": "integer", "minimum": 0 },
+            "bytes_saved": { "type": "integer", "minimum": 0 },
+            "truncated": { "type": "boolean" },
+            "run_id": { "type": "string" },
+            "job_id": { "type": "string" },
+            "status": job_status_schema(),
+            "pid": { "type": "integer", "minimum": 0 },
+            "job_exit_code": { "type": "integer" },
+            "command": { "type": "string" },
+            "cwd": { "type": "string" },
+            "total_lines": { "type": "integer", "minimum": 0 },
+            "shown_start_line": { "type": "integer", "minimum": 1 },
+            "shown_end_line": { "type": "integer", "minimum": 1 },
+            "next_since_line": { "type": "integer", "minimum": 0 },
+            "interactive": { "type": "boolean" },
+            "tty": { "type": "boolean" },
+            "cols": { "type": "integer", "minimum": 1 },
+            "rows": { "type": "integer", "minimum": 1 },
+            "promoted": { "type": "boolean" },
+            "yielded_after_ms": { "type": "integer", "minimum": 0 },
+            "timeout_ceiling_ms": { "type": "integer", "minimum": 1 },
+            "wait_for_matched": { "type": "boolean" },
+            "reason": { "type": "string" }
+        },
+        "required": [
+            "exit_code",
+            "timed_out",
+            "cancelled",
+            "blocked",
+            "route",
+            "duration_ms",
+            "bytes_saved",
+            "truncated"
+        ],
+        "additionalProperties": false
+    })
+}
+
+fn search_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "matched": { "type": "boolean" },
+            "exit_code": { "type": "integer" },
+            "blocked": { "type": "boolean" },
+            "route": { "type": "string" },
+            "duration_ms": { "type": "integer", "minimum": 0 },
+            "bytes_saved": { "type": "integer", "minimum": 0 },
+            "truncated": { "type": "boolean" },
+            "run_id": { "type": "string" }
+        },
+        "required": [
+            "matched",
+            "exit_code",
+            "blocked",
+            "route",
+            "duration_ms",
+            "bytes_saved",
+            "truncated"
+        ],
+        "additionalProperties": false
+    })
+}
+
+fn read_log_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "run_id": { "type": "string" },
+            "start_line": { "type": "integer", "minimum": 1 },
+            "end_line": { "type": "integer", "minimum": 1 },
+            "truncated": { "type": "boolean" },
+            "next_line": { "type": "integer", "minimum": 1 },
+            "lines_returned": { "type": "integer", "minimum": 0 },
+            "match_count": { "type": "integer", "minimum": 0 },
+            "shown_matches": { "type": "integer", "minimum": 0 }
+        },
+        "required": ["run_id", "start_line", "truncated", "lines_returned"],
+        "additionalProperties": false
+    })
+}
+
+fn job_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["list", "output", "input", "resize", "kill"] },
+            "ok": { "type": "boolean" },
+            "job_id": { "type": "string" },
+            "status": job_status_schema(),
+            "pid": { "type": "integer", "minimum": 0 },
+            "exit_code": { "type": "integer" },
+            "command": { "type": "string" },
+            "cwd": { "type": "string" },
+            "duration_ms": { "type": "integer", "minimum": 0 },
+            "interactive": { "type": "boolean" },
+            "tty": { "type": "boolean" },
+            "cols": { "type": "integer", "minimum": 1 },
+            "rows": { "type": "integer", "minimum": 1 },
+            "reason": { "type": "string" },
+            "total_lines": { "type": "integer", "minimum": 0 },
+            "shown_start_line": { "type": "integer", "minimum": 1 },
+            "shown_end_line": { "type": "integer", "minimum": 1 },
+            "truncated": { "type": "boolean" },
+            "next_since_line": { "type": "integer", "minimum": 0 },
+            "match_count": { "type": "integer", "minimum": 0 },
+            "shown_matches": { "type": "integer", "minimum": 0 },
+            "cancelled": { "type": "boolean" },
+            "wait_for_matched": { "type": "boolean" },
+            "bytes_written": { "type": "integer", "minimum": 0 },
+            "eof": { "type": "boolean" },
+            "jobs": { "type": "array", "items": job_entry_schema() },
+            "killed_job_ids": { "type": "array", "items": { "type": "string" } },
+            "error": { "type": "string" }
+        },
+        "required": ["action", "ok"],
+        "additionalProperties": false
+    })
+}
+
+fn get_config_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "config_path": { "type": "string" },
+            "config": runtime_config_schema(),
+            "diagnostics": {
+                "type": "object",
+                "properties": {
+                    "build_id": { "type": "string" },
+                    "config_path": { "type": "string" },
+                    "config_error": { "type": "string" },
+                    "pypool": {
+                        "type": "object",
+                        "properties": {
+                            "status": { "type": "string" },
+                            "warm_workers": { "type": "integer", "minimum": 0 },
+                            "error": { "type": "string" }
+                        },
+                        "required": ["status", "warm_workers"],
+                        "additionalProperties": false
+                    },
+                    "active_jobs": { "type": "integer", "minimum": 0 },
+                    "shells": {
+                        "type": "object",
+                        "additionalProperties": { "type": ["string", "null"] }
+                    }
+                },
+                "required": ["build_id", "config_path", "pypool", "active_jobs", "shells"],
+                "additionalProperties": false
+            }
+        },
+        "required": ["config_path", "config", "diagnostics"],
+        "additionalProperties": false
+    })
+}
+
+fn set_config_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "ok": { "type": "boolean" },
+            "key": { "type": "string" },
+            "config": runtime_config_schema(),
+            "error": { "type": "string" },
+            "permission_denied": { "type": "boolean" }
+        },
+        "required": ["ok", "key"],
+        "additionalProperties": false
+    })
+}
+
+#[cfg(test)]
 fn tool_definitions() -> Value {
-    json!([
-        {
+    tool_definitions_for(true)
+}
+
+fn tool_definitions_for(include_output_schema: bool) -> Value {
+    let mut tools = vec![
+        json!({
             "name": "exec",
             "title": "Run shell command",
             "description": "Run a command on Windows. Defaults to config.default_shell (\"auto\": bash in-process/Git Bash, PowerShell in pwsh), or pass shell=auto|bash|pwsh|powershell|cmd to target a specific shell directly. In-process rg and coreutils, warm Python pool, whole process tree killed on timeout or cancel. Output is ANSI-stripped and truncated with a run_id for read_log. Non-zero exit codes are reported as [AXI: exit N]. Set background=true for dev servers and watchers (or end the command with &).",
@@ -274,9 +553,10 @@ fn tool_definitions() -> Value {
                     "persist": { "type": "boolean", "description": "With background or detached jobs: keep the job running after this agent session ends. Default: the job stops with the session." }
                 },
                 "required": ["command"]
-            }
-        },
-        {
+            },
+            "outputSchema": exec_output_schema()
+        }),
+        json!({
             "name": "search",
             "title": "Search code (ripgrep)",
             "description": "In-process ripgrep: respects .gitignore, prints path:line:text. Large results are grouped by file with a run_id for read_log.",
@@ -296,9 +576,10 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["pattern"]
             },
+            "outputSchema": search_output_schema(),
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
-        },
-        {
+        }),
+        json!({
             "name": "read_log",
             "title": "Read truncated output",
             "description": "Read the full output of a truncated command by run_id: a line range, or every line matching `pattern` (regex) with its line number.",
@@ -313,9 +594,10 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["run_id"]
             },
+            "outputSchema": read_log_output_schema(),
             "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
-        },
-        {
+        }),
+        json!({
             "name": "job",
             "title": "Manage background jobs",
             "description": "Background jobs started by exec background=true. action=list shows all jobs; action=output returns new lines after since_line (or the last `tail` lines), optionally blocking with wait_ms/wait_for or regex-filtering with pattern/ignore_case; action=input writes text or raw control bytes (e.g. \\u0003 for Ctrl+C on tty=true jobs) and optional EOF to an interactive job and returns incremental output; action=resize updates the ConPTY dimensions of a tty=true job; action=kill stops the job and its whole process tree.",
@@ -336,9 +618,10 @@ fn tool_definitions() -> Value {
                     "wait_ms": { "type": "integer", "minimum": 0, "description": "For output or input: max milliseconds to wait for new output, wait_for, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." }
                 },
                 "required": ["action"]
-            }
-        },
-        {
+            },
+            "outputSchema": job_output_schema()
+        }),
+        json!({
             "name": "get_config",
             "title": "Get configuration and diagnostics",
             "description": "Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories, env_* environment policy) and live daemon diagnostics (PythonPool health, active background jobs, detected shells).",
@@ -347,9 +630,10 @@ fn tool_definitions() -> Value {
                 "properties": {},
                 "required": []
             },
+            "outputSchema": get_config_output_schema(),
             "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
-        },
-        {
+        }),
+        json!({
             "name": "set_config",
             "title": "Update runtime configuration",
             "description": "Update a runtime configuration key in axishd and persist it to config.json. Changes take effect on the next command without restarting. Security keys (blocked_commands, allowed_directories, allow_mcp_security_edits, env_inherit, env_ignore_default_excludes, env_exclude, env_include_only, env_set) cannot be modified over MCP unless allow_mcp_security_edits is enabled locally.",
@@ -382,9 +666,18 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["key", "value"]
+            },
+            "outputSchema": set_config_output_schema()
+        }),
+    ];
+    if !include_output_schema {
+        for tool in &mut tools {
+            if let Some(obj) = tool.as_object_mut() {
+                obj.remove("outputSchema");
             }
         }
-    ])
+    }
+    Value::Array(tools)
 }
 
 /// Jobs end with this MCP session (this process) unless the caller asks to `persist`.
@@ -519,8 +812,9 @@ fn dispatch_tool(
     name: &str,
     args: &Value,
     request_key: &str,
+    structured: bool,
 ) -> Value {
-    match name {
+    let mut result = match name {
         "exec" => exec_tool(client, args, request_key),
         "search" => search_tool(client, args),
         "read_log" => read_log_tool(policy, args),
@@ -528,7 +822,13 @@ fn dispatch_tool(
         "get_config" => get_config_tool(client),
         "set_config" => set_config_tool(client, args),
         _ => tool_error(&format!("unknown tool: {name}")),
+    };
+    if !structured {
+        if let Some(obj) = result.as_object_mut() {
+            obj.remove("structuredContent");
+        }
     }
+    result
 }
 
 fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
@@ -652,7 +952,17 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             rows,
             shell,
         };
-        return daemon_text_result(client.send(&req));
+        let resp = match client.send(&req) {
+            Ok(r) => r,
+            Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
+        };
+        let text = if resp.exit_code == 0 {
+            resp.stdout.clone()
+        } else {
+            resp.stderr.clone()
+        };
+        let structured = build_exec_structured(&resp);
+        return tool_result(text, resp.exit_code != 0, Some(structured));
     }
 
     let mut fg_conflicts = Vec::new();
@@ -753,10 +1063,124 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     };
 
     let text = render_exec_text(&resp);
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": resp.exit_code != 0
-    })
+    let structured = build_exec_structured(&resp);
+    tool_result(text, resp.exit_code != 0, Some(structured))
+}
+
+fn insert_opt<T: Into<Value>>(map: &mut serde_json::Map<String, Value>, key: &str, val: Option<T>) {
+    if let Some(v) = val {
+        map.insert(key.to_string(), v.into());
+    }
+}
+
+fn build_exec_structured(resp: &DaemonResponse) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("exit_code".into(), json!(resp.exit_code));
+    map.insert("timed_out".into(), json!(resp.timed_out));
+    map.insert("cancelled".into(), json!(resp.cancelled));
+    map.insert("blocked".into(), json!(resp.route == "blocked"));
+    map.insert("route".into(), json!(resp.route));
+    map.insert("duration_ms".into(), json!(resp.duration_ms));
+    map.insert("bytes_saved".into(), json!(resp.bytes_saved));
+    map.insert("truncated".into(), json!(resp.truncated.unwrap_or(false)));
+    insert_opt(&mut map, "run_id", resp.run_id.as_deref());
+    if let Some(DaemonPayload::Job(meta)) = &resp.payload {
+        insert_opt(&mut map, "job_id", meta.job_id.as_deref());
+        insert_opt(&mut map, "status", meta.status.as_deref());
+        insert_opt(&mut map, "pid", meta.pid);
+        insert_opt(&mut map, "job_exit_code", meta.exit_code);
+        insert_opt(&mut map, "command", meta.command.as_deref());
+        insert_opt(&mut map, "cwd", meta.cwd.as_deref());
+        insert_opt(&mut map, "total_lines", meta.total_lines);
+        insert_opt(&mut map, "shown_start_line", meta.shown_start_line);
+        insert_opt(&mut map, "shown_end_line", meta.shown_end_line);
+        insert_opt(&mut map, "next_since_line", meta.next_since_line);
+        insert_opt(&mut map, "interactive", meta.interactive);
+        insert_opt(&mut map, "tty", meta.tty);
+        insert_opt(&mut map, "cols", meta.cols);
+        insert_opt(&mut map, "rows", meta.rows);
+        insert_opt(&mut map, "promoted", meta.promoted);
+        insert_opt(&mut map, "yielded_after_ms", meta.yielded_after_ms);
+        insert_opt(&mut map, "timeout_ceiling_ms", meta.timeout_ceiling_ms);
+        insert_opt(&mut map, "wait_for_matched", meta.wait_for_matched);
+        insert_opt(&mut map, "reason", meta.reason.as_deref());
+    }
+    Value::Object(map)
+}
+
+fn build_search_structured(resp: &DaemonResponse) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("matched".into(), json!(resp.exit_code == 0));
+    map.insert("exit_code".into(), json!(resp.exit_code));
+    map.insert("blocked".into(), json!(resp.route == "blocked"));
+    map.insert("route".into(), json!(resp.route));
+    map.insert("duration_ms".into(), json!(resp.duration_ms));
+    map.insert("bytes_saved".into(), json!(resp.bytes_saved));
+    map.insert("truncated".into(), json!(resp.truncated.unwrap_or(false)));
+    insert_opt(&mut map, "run_id", resp.run_id.as_deref());
+    Value::Object(map)
+}
+
+fn build_read_log_structured(res: &crate::log::ReadLogResult) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("run_id".into(), json!(res.run_id));
+    map.insert("start_line".into(), json!(res.start_line));
+    insert_opt(&mut map, "end_line", res.end_line);
+    map.insert("truncated".into(), json!(res.truncated));
+    insert_opt(&mut map, "next_line", res.next_line);
+    map.insert("lines_returned".into(), json!(res.lines_returned));
+    insert_opt(&mut map, "match_count", res.match_count);
+    insert_opt(&mut map, "shown_matches", res.shown_matches);
+    Value::Object(map)
+}
+
+fn build_job_structured(action: &str, requested_id: Option<&str>, resp: &DaemonResponse) -> Value {
+    let ok = resp.exit_code == 0;
+    let mut map = serde_json::Map::new();
+    map.insert("action".into(), json!(action));
+    map.insert("ok".into(), json!(ok));
+    if let Some(DaemonPayload::Job(meta)) = &resp.payload {
+        insert_job_meta_fields(&mut map, meta);
+    } else if !ok {
+        insert_opt(&mut map, "job_id", requested_id);
+        let err_msg = resp.stderr.trim();
+        if !err_msg.is_empty() {
+            map.insert("error".into(), json!(err_msg));
+        }
+    }
+    Value::Object(map)
+}
+
+fn insert_job_meta_fields(map: &mut serde_json::Map<String, Value>, meta: &JobMetadata) {
+    insert_opt(map, "job_id", meta.job_id.as_deref());
+    insert_opt(map, "status", meta.status.as_deref());
+    insert_opt(map, "pid", meta.pid);
+    insert_opt(map, "exit_code", meta.exit_code);
+    insert_opt(map, "command", meta.command.as_deref());
+    insert_opt(map, "cwd", meta.cwd.as_deref());
+    insert_opt(map, "duration_ms", meta.duration_ms);
+    insert_opt(map, "interactive", meta.interactive);
+    insert_opt(map, "tty", meta.tty);
+    insert_opt(map, "cols", meta.cols);
+    insert_opt(map, "rows", meta.rows);
+    insert_opt(map, "reason", meta.reason.as_deref());
+    insert_opt(map, "total_lines", meta.total_lines);
+    insert_opt(map, "shown_start_line", meta.shown_start_line);
+    insert_opt(map, "shown_end_line", meta.shown_end_line);
+    insert_opt(map, "truncated", meta.truncated);
+    insert_opt(map, "next_since_line", meta.next_since_line);
+    insert_opt(map, "match_count", meta.match_count);
+    insert_opt(map, "shown_matches", meta.shown_matches);
+    insert_opt(map, "cancelled", meta.cancelled);
+    insert_opt(map, "wait_for_matched", meta.wait_for_matched);
+    insert_opt(map, "bytes_written", meta.bytes_written);
+    insert_opt(map, "eof", meta.eof);
+    if let Some(jobs) = &meta.jobs {
+        if let Ok(jv) = serde_json::to_value(jobs) {
+            map.insert("jobs".into(), jv);
+        }
+    }
+    insert_opt(map, "killed_job_ids", meta.killed_job_ids.as_deref());
 }
 
 /// Joins stdout and stderr and appends the status an agent needs: exit code, timeout, cancel.
@@ -855,14 +1279,12 @@ fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
     let text = if resp.stdout.is_empty() && resp.exit_code == 1 {
         "(no matches)".to_string()
     } else if resp.stderr.is_empty() {
-        resp.stdout
+        resp.stdout.clone()
     } else {
         format!("{}{}", resp.stdout, resp.stderr)
     };
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": resp.exit_code > 1
-    })
+    let structured = build_search_structured(&resp);
+    tool_result(text, resp.exit_code > 1, Some(structured))
 }
 
 fn read_log_tool(policy: &AxiPolicy, args: &Value) -> Value {
@@ -903,10 +1325,10 @@ fn read_log_tool(policy: &AxiPolicy, args: &Value) -> Value {
         ignore_case,
         CallerInterface::Mcp,
     ) {
-        Ok(text) => json!({
-            "content": [{ "type": "text", "text": text }],
-            "isError": false
-        }),
+        Ok(res) => {
+            let structured = build_read_log_structured(&res);
+            tool_result(res.text, false, Some(structured))
+        }
         Err(crate::log::ReadLogError::InvalidPattern(e)) => {
             tool_error(&format!("invalid pattern: {e}"))
         }
@@ -1032,11 +1454,49 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
         }
         _ => return tool_error("action must be one of: list, output, input, resize, kill"),
     };
-    daemon_text_result(client.send(&req))
+    let requested_id = match &req {
+        DaemonRequest::JobOutput { id, .. }
+        | DaemonRequest::JobInput { id, .. }
+        | DaemonRequest::JobResize { id, .. }
+        | DaemonRequest::JobKill { id } => Some(id.as_str()),
+        _ => None,
+    };
+    match client.send(&req) {
+        Ok(resp) => {
+            let text = if resp.exit_code == 0 {
+                resp.stdout.clone()
+            } else {
+                resp.stderr.clone()
+            };
+            let structured = build_job_structured(action, requested_id, &resp);
+            tool_result(text, resp.exit_code != 0, Some(structured))
+        }
+        Err(e) => tool_error(&format!("axishd IPC error: {e}")),
+    }
 }
 
 fn get_config_tool(client: &PipeRpcClient) -> Value {
-    daemon_text_result(client.send(&DaemonRequest::GetConfig))
+    match client.send(&DaemonRequest::GetConfig) {
+        Ok(resp) => {
+            let text = if resp.exit_code == 0 {
+                resp.stdout.clone()
+            } else {
+                resp.stderr.clone()
+            };
+            let structured = if resp.exit_code == 0 {
+                match &resp.payload {
+                    Some(DaemonPayload::ConfigSnapshot(snap)) => serde_json::to_value(snap).ok(),
+                    _ => serde_json::from_str::<ConfigSnapshot>(&resp.stdout)
+                        .ok()
+                        .and_then(|snap| serde_json::to_value(snap).ok()),
+                }
+            } else {
+                None
+            };
+            tool_result(text, resp.exit_code != 0, structured)
+        }
+        Err(e) => tool_error(&format!("axishd IPC error: {e}")),
+    }
 }
 
 fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
@@ -1047,23 +1507,55 @@ fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
     let Some(value) = args.get("value") else {
         return tool_error("missing required argument: value");
     };
-    daemon_text_result(client.send(&DaemonRequest::SetConfig {
+    match client.send(&DaemonRequest::SetConfig {
         key: key.to_string(),
         value: value.clone(),
-    }))
-}
-
-fn daemon_text_result(resp: Result<DaemonResponse, RpcError>) -> Value {
-    match resp {
-        Ok(r) => {
-            let text = if r.exit_code == 0 { r.stdout } else { r.stderr };
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "isError": r.exit_code != 0
-            })
+    }) {
+        Ok(resp) => {
+            let ok = resp.exit_code == 0;
+            let text = if ok {
+                resp.stdout.clone()
+            } else {
+                resp.stderr.clone()
+            };
+            let mut map = serde_json::Map::new();
+            map.insert("ok".into(), json!(ok));
+            map.insert("key".into(), json!(key));
+            if ok {
+                let cfg_val = match &resp.payload {
+                    Some(DaemonPayload::ConfigUpdated { config, .. }) => {
+                        serde_json::to_value(config).ok()
+                    }
+                    _ => serde_json::from_str::<RuntimeConfig>(&resp.stdout)
+                        .ok()
+                        .and_then(|cfg| serde_json::to_value(cfg).ok()),
+                };
+                if let Some(cfg) = cfg_val {
+                    map.insert("config".into(), cfg);
+                }
+            } else {
+                let err_msg = resp.stderr.trim();
+                if !err_msg.is_empty() {
+                    map.insert("error".into(), json!(err_msg));
+                }
+                if resp.stderr.contains("[AXI: permission_denied]") {
+                    map.insert("permission_denied".into(), json!(true));
+                }
+            }
+            tool_result(text, !ok, Some(Value::Object(map)))
         }
         Err(e) => tool_error(&format!("axishd IPC error: {e}")),
     }
+}
+
+fn tool_result(text: String, is_error: bool, structured: Option<Value>) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("content".into(), json!([{ "type": "text", "text": text }]));
+    if let Some(sc) = structured {
+        map.insert("structuredContent".into(), sc);
+    }
+    map.insert("isError".into(), json!(is_error));
+    Value::Object(map)
 }
 
 fn tool_error(msg: &str) -> Value {
@@ -2288,5 +2780,550 @@ mod tests {
             optional_positive_usize_arg(&args, "pos_usize_field").unwrap(),
             None
         );
+    }
+
+    /// Strict JSON Schema validator covering the subset used by `outputSchema` across all tools.
+    fn validate_against_schema(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
+        if let Some(expected_type) = schema.get("type") {
+            let matches_type = |t: &str| match t {
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "string" => value.is_string(),
+                "boolean" => value.is_boolean(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "number" => value.is_number(),
+                "null" => value.is_null(),
+                other => panic!("unsupported schema type {other} at {path}"),
+            };
+            let ok = match expected_type {
+                Value::String(t) => matches_type(t),
+                Value::Array(types) => types.iter().filter_map(Value::as_str).any(matches_type),
+                _ => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "{path}: expected type {expected_type}, got {value}"
+                ));
+            }
+        }
+
+        if let Some(Value::Array(allowed)) = schema.get("enum") {
+            if !allowed.contains(value) {
+                return Err(format!("{path}: value {value} not in enum {allowed:?}"));
+            }
+        }
+
+        if let Some(min) = schema.get("minimum").and_then(Value::as_i64) {
+            if let Some(n) = value.as_i64() {
+                if n < min {
+                    return Err(format!("{path}: {n} < minimum {min}"));
+                }
+            } else if let Some(n) = value.as_u64() {
+                if min > 0 && n < min as u64 {
+                    return Err(format!("{path}: {n} < minimum {min}"));
+                }
+            }
+        }
+
+        if let Some(obj) = value.as_object() {
+            if let Some(Value::Array(required)) = schema.get("required") {
+                for req in required {
+                    let key = req.as_str().unwrap();
+                    if !obj.contains_key(key) {
+                        return Err(format!("{path}: missing required key '{key}' in {value}"));
+                    }
+                }
+            }
+            let props = schema.get("properties").and_then(Value::as_object);
+            let addl = schema.get("additionalProperties");
+            for (k, v) in obj {
+                let child_path = format!("{path}.{k}");
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    validate_against_schema(v, prop_schema, &child_path)?;
+                } else if let Some(addl_schema) = addl {
+                    if addl_schema == &Value::Bool(false) {
+                        return Err(format!(
+                            "{child_path}: unexpected property (additionalProperties=false)"
+                        ));
+                    } else if addl_schema.is_object() {
+                        validate_against_schema(v, addl_schema, &child_path)?;
+                    }
+                }
+            }
+        }
+
+        if let Some(arr) = value.as_array() {
+            if let Some(item_schema) = schema.get("items") {
+                for (i, item) in arr.iter().enumerate() {
+                    validate_against_schema(item, item_schema, &format!("{path}[{i}]"))?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn schema_for_tool(name: &str) -> Value {
+        tool_definitions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .and_then(|t| t.get("outputSchema"))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing outputSchema for tool {name}"))
+    }
+
+    fn assert_matches_tool_schema(tool_name: &str, structured: &Value) {
+        let schema = schema_for_tool(tool_name);
+        if let Err(err) = validate_against_schema(structured, &schema, tool_name) {
+            panic!("schema mismatch for {tool_name}: {err}\nstructuredContent: {structured}");
+        }
+    }
+
+    #[test]
+    fn tools_list_declares_output_schema_for_2025_06_18_and_omits_for_legacy_protocols() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+
+        // 2025-06-18 includes outputSchema on all 6 tools.
+        let modern_in = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+        );
+        let modern = run_lines(modern_in, &client);
+        assert_eq!(modern[&1]["result"]["protocolVersion"], "2025-06-18");
+        let modern_tools = modern[&2]["result"]["tools"].as_array().unwrap();
+        assert_eq!(modern_tools.len(), 6);
+        for tool in modern_tools {
+            let schema = tool
+                .get("outputSchema")
+                .unwrap_or_else(|| panic!("missing outputSchema on {}", tool["name"]));
+            assert_eq!(schema["type"], "object", "{}", tool["name"]);
+            assert!(schema["properties"].is_object(), "{}", tool["name"]);
+            assert!(schema["required"].is_array(), "{}", tool["name"]);
+        }
+
+        // Legacy 2025-03-26 and 2024-11-05 omit outputSchema.
+        for legacy_ver in ["2025-03-26", "2024-11-05"] {
+            let legacy_in = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{legacy_ver}\"}}}}\n\
+                 {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{{}}}}\n"
+            );
+            let res = run_lines(&legacy_in, &client);
+            assert_eq!(res[&1]["result"]["protocolVersion"], legacy_ver);
+            for tool in res[&2]["result"]["tools"].as_array().unwrap() {
+                assert!(
+                    tool.get("outputSchema").is_none(),
+                    "legacy protocol {legacy_ver} should omit outputSchema on {}",
+                    tool["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_errors_omit_structured_content() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+        // Validation error
+        let bad_exec = exec_tool(&client, &json!({}), "req-missing-cmd");
+        assert_eq!(bad_exec["isError"], true);
+        assert!(bad_exec.get("structuredContent").is_none());
+
+        // IPC error (nonexistent pipe)
+        let ipc_err = exec_tool(&client, &json!({"command": "echo hi"}), "req-ipc-err");
+        assert_eq!(ipc_err["isError"], true);
+        assert!(ipc_err.get("structuredContent").is_none());
+
+        // Unknown tool
+        let unknown = dispatch_tool(
+            &client,
+            &AxiPolicy::default(),
+            "no_such_tool",
+            &json!({}),
+            "req-unknown",
+            true,
+        );
+        assert_eq!(unknown["isError"], true);
+        assert!(unknown.get("structuredContent").is_none());
+    }
+
+    #[test]
+    fn structured_builders_match_output_schemas_for_all_six_tools() {
+        use axish_core::config::{DaemonDiagnostics, PyPoolDiagnostics};
+        use axish_core::ipc::JobEntry;
+
+        // 1. exec: normal, timeout, cancelled, blocked, truncated, promoted job
+        let mut resp = DaemonResponse::ok_msg("builtin", "hello\n".into());
+        resp.duration_ms = 12;
+        resp.truncated = Some(false);
+        assert_matches_tool_schema("exec", &build_exec_structured(&resp));
+
+        let mut timeout_resp = DaemonResponse::error_msg("external", String::new());
+        timeout_resp.exit_code = 124;
+        timeout_resp.timed_out = true;
+        timeout_resp.duration_ms = 2500;
+        timeout_resp.truncated = Some(true);
+        timeout_resp.run_id = Some("run-timeout-1".into());
+        let sc = build_exec_structured(&timeout_resp);
+        assert_eq!(sc["timed_out"], true);
+        assert_eq!(sc["run_id"], "run-timeout-1");
+        assert_matches_tool_schema("exec", &sc);
+
+        let mut cancelled_resp = DaemonResponse::error_msg("external", String::new());
+        cancelled_resp.cancelled = true;
+        assert_matches_tool_schema("exec", &build_exec_structured(&cancelled_resp));
+
+        let mut blocked_resp =
+            DaemonResponse::error_msg("blocked", "[AXI: blocked_command]".into());
+        blocked_resp.exit_code = 126;
+        let sc = build_exec_structured(&blocked_resp);
+        assert_eq!(sc["blocked"], true);
+        assert_matches_tool_schema("exec", &sc);
+
+        let mut promoted_resp = DaemonResponse::ok_msg("job", "[AXI: job j1]\n".into());
+        promoted_resp.truncated = Some(false);
+        promoted_resp.payload = Some(DaemonPayload::Job(Box::new(JobMetadata {
+            action: "promote".into(),
+            job_id: Some("j1".into()),
+            status: Some("running".into()),
+            pid: Some(4242),
+            command: Some("sleep 30".into()),
+            cwd: Some(r"C:\work".into()),
+            total_lines: Some(3),
+            shown_start_line: Some(1),
+            shown_end_line: Some(3),
+            truncated: Some(false),
+            interactive: Some(true),
+            tty: Some(true),
+            cols: Some(120),
+            rows: Some(30),
+            promoted: Some(true),
+            yielded_after_ms: Some(1000),
+            timeout_ceiling_ms: Some(10000),
+            ..JobMetadata::default()
+        })));
+        let sc = build_exec_structured(&promoted_resp);
+        assert_eq!(sc["job_id"], "j1");
+        assert_eq!(sc["promoted"], true);
+        assert_matches_tool_schema("exec", &sc);
+
+        // 2. search: match, no-match, blocked
+        let mut search_ok = DaemonResponse::ok_msg("rg-inproc", "a.rs:1:foo\n".into());
+        search_ok.truncated = Some(true);
+        search_ok.run_id = Some("rg-run-1".into());
+        let sc = build_search_structured(&search_ok);
+        assert_eq!(sc["matched"], true);
+        assert_matches_tool_schema("search", &sc);
+
+        let mut search_none = DaemonResponse::ok_msg("rg-inproc", String::new());
+        search_none.exit_code = 1;
+        let sc = build_search_structured(&search_none);
+        assert_eq!(sc["matched"], false);
+        assert_matches_tool_schema("search", &sc);
+
+        // 3. read_log: range and pattern
+        let rl_range = crate::log::ReadLogResult {
+            text: "1: hello\n".into(),
+            run_id: "run-1".into(),
+            start_line: 1,
+            end_line: Some(200),
+            truncated: false,
+            next_line: None,
+            lines_returned: 1,
+            match_count: None,
+            shown_matches: None,
+        };
+        assert_matches_tool_schema("read_log", &build_read_log_structured(&rl_range));
+
+        let rl_pat = crate::log::ReadLogResult {
+            text: "10: err\n".into(),
+            run_id: "run-1".into(),
+            start_line: 1,
+            end_line: None,
+            truncated: true,
+            next_line: Some(201),
+            lines_returned: 200,
+            match_count: Some(250),
+            shown_matches: Some(200),
+        };
+        assert_matches_tool_schema("read_log", &build_read_log_structured(&rl_pat));
+
+        // 4. job: list, output, input, resize, kill, error
+        let entry = JobEntry {
+            job_id: "j1".into(),
+            status: "running".into(),
+            pid: 999,
+            command: "python -i".into(),
+            cwd: r"C:\work".into(),
+            exit_code: None,
+            line_count: 4,
+            duration_ms: 500,
+            interactive: true,
+            tty: true,
+            cols: Some(120),
+            rows: Some(30),
+            reason: None,
+        };
+        for (action, meta) in [
+            (
+                "list",
+                JobMetadata {
+                    action: "list".into(),
+                    jobs: Some(vec![entry.clone()]),
+                    ..JobMetadata::default()
+                },
+            ),
+            (
+                "output",
+                JobMetadata {
+                    action: "output".into(),
+                    job_id: Some("j1".into()),
+                    status: Some("running".into()),
+                    pid: Some(999),
+                    total_lines: Some(10),
+                    shown_start_line: Some(1),
+                    shown_end_line: Some(10),
+                    truncated: Some(false),
+                    cancelled: Some(false),
+                    wait_for_matched: Some(true),
+                    ..JobMetadata::default()
+                },
+            ),
+            (
+                "input",
+                JobMetadata {
+                    action: "input".into(),
+                    job_id: Some("j1".into()),
+                    status: Some("running".into()),
+                    pid: Some(999),
+                    bytes_written: Some(6),
+                    eof: Some(false),
+                    total_lines: Some(12),
+                    truncated: Some(false),
+                    ..JobMetadata::default()
+                },
+            ),
+            (
+                "resize",
+                JobMetadata {
+                    action: "resize".into(),
+                    job_id: Some("j1".into()),
+                    status: Some("running".into()),
+                    pid: Some(999),
+                    tty: Some(true),
+                    cols: Some(100),
+                    rows: Some(40),
+                    ..JobMetadata::default()
+                },
+            ),
+            (
+                "kill",
+                JobMetadata {
+                    action: "kill".into(),
+                    job_id: Some("j1".into()),
+                    status: Some("killed".into()),
+                    pid: Some(999),
+                    killed_job_ids: Some(vec!["j1".into()]),
+                    ..JobMetadata::default()
+                },
+            ),
+        ] {
+            let mut r = DaemonResponse::ok_msg("job", "ok\n".into());
+            r.payload = Some(DaemonPayload::Job(Box::new(meta)));
+            assert_matches_tool_schema("job", &build_job_structured(action, Some("j1"), &r));
+        }
+        let job_err =
+            DaemonResponse::error_msg("job", "[AXI: job_error] job j99 not found\n".into());
+        let sc = build_job_structured("output", Some("j99"), &job_err);
+        assert_eq!(sc["ok"], false);
+        assert_matches_tool_schema("job", &sc);
+
+        // 5. get_config
+        let mut shells = BTreeMap::new();
+        shells.insert(
+            "bash".into(),
+            Some(r"C:\Program Files\Git\bin\bash.exe".into()),
+        );
+        shells.insert("pwsh".into(), None);
+        let snap = ConfigSnapshot {
+            config_path: r"C:\Users\dev\AppData\Local\axish\config.json".into(),
+            config: RuntimeConfig::default(),
+            diagnostics: DaemonDiagnostics {
+                build_id: "test".into(),
+                config_path: r"C:\Users\dev\AppData\Local\axish\config.json".into(),
+                config_error: None,
+                pypool: PyPoolDiagnostics {
+                    status: "ready".into(),
+                    warm_workers: 2,
+                    error: None,
+                },
+                active_jobs: 0,
+                shells,
+            },
+        };
+        assert_matches_tool_schema("get_config", &serde_json::to_value(&snap).unwrap());
+
+        // 6. set_config: ok and permission_denied
+        assert_matches_tool_schema(
+            "set_config",
+            &json!({
+                "ok": true,
+                "key": "max_lines",
+                "config": RuntimeConfig::default()
+            }),
+        );
+        assert_matches_tool_schema(
+            "set_config",
+            &json!({
+                "ok": false,
+                "key": "blocked_commands",
+                "error": "[AXI: permission_denied] MCP cannot edit blocked_commands",
+                "permission_denied": true
+            }),
+        );
+    }
+
+    #[test]
+    fn end_to_end_structured_content_validates_across_all_tools_and_protocol_versions() {
+        let (pipe, srv) = start_test_daemon("structured-e2e");
+        let client = PipeRpcClient::new(pipe, false);
+        let crate_dir = env!("CARGO_MANIFEST_DIR");
+
+        // 1. Negotiate 2025-06-18 and exercise exec (ok, non-zero, blocked, truncated),
+        //    search (match, no-match), read_log, job (list, nonexistent error), get_config, set_config.
+        let init_2025 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n";
+        let py_big = "for i in range(1, 251): print('row %d' % i)";
+        let input = init_2025.to_string()
+            + &call(2, "exec", json!({"command": "echo structured_ok"}))
+            + &call(
+                3,
+                "exec",
+                json!({"command": "python -c \"import sys; sys.exit(7)\""}),
+            )
+            + &call(4, "exec", json!({"command": "diskpart /s script.txt"}))
+            + &call(
+                5,
+                "exec",
+                json!({"command": format!("python -c \"{py_big}\"")}),
+            )
+            + &call(
+                6,
+                "search",
+                json!({"pattern": "STRUCTURED_OUTPUT_PROTOCOL", "fixed_strings": true, "cwd": crate_dir, "path": "src/mcp.rs"}),
+            )
+            + &call(
+                7,
+                "search",
+                json!({"pattern": "NO_SUCH_TOKEN_XYZ_999", "fixed_strings": true, "cwd": crate_dir, "path": "src/mcp.rs"}),
+            )
+            + &call(8, "job", json!({"action": "list"}))
+            + &call(9, "job", json!({"action": "output", "id": "j99999"}))
+            + &call(10, "get_config", json!({}))
+            + &call(
+                11,
+                "set_config",
+                json!({"key": "blocked_commands", "value": []}),
+            );
+
+        let res = run_lines(&input, &client);
+
+        // exec ok
+        let sc2 = &res[&2]["result"]["structuredContent"];
+        assert_eq!(res[&2]["result"]["isError"], false);
+        assert_eq!(sc2["exit_code"], 0);
+        assert_eq!(sc2["timed_out"], false);
+        assert_eq!(sc2["cancelled"], false);
+        assert_eq!(sc2["blocked"], false);
+        assert_eq!(sc2["truncated"], false);
+        assert_matches_tool_schema("exec", sc2);
+
+        // exec non-zero (isError=true still carries structuredContent)
+        let sc3 = &res[&3]["result"]["structuredContent"];
+        assert_eq!(res[&3]["result"]["isError"], true);
+        assert_eq!(sc3["exit_code"], 7);
+        assert_matches_tool_schema("exec", sc3);
+
+        // exec blocked
+        let sc4 = &res[&4]["result"]["structuredContent"];
+        assert_eq!(res[&4]["result"]["isError"], true);
+        assert_eq!(sc4["blocked"], true);
+        assert_matches_tool_schema("exec", sc4);
+
+        // exec truncated -> read_log using structured run_id without parsing text
+        let sc5 = &res[&5]["result"]["structuredContent"];
+        assert_eq!(sc5["truncated"], true);
+        let run_id = sc5["run_id"]
+            .as_str()
+            .expect("truncated exec must return run_id in structuredContent")
+            .to_string();
+        assert_matches_tool_schema("exec", sc5);
+
+        let rl_res = run_lines(
+            &(init_2025.to_string()
+                + &call(
+                    20,
+                    "read_log",
+                    json!({"run_id": run_id, "start_line": 1, "end_line": 5}),
+                )
+                + &call(
+                    21,
+                    "read_log",
+                    json!({"run_id": run_id, "pattern": "^row 200$"}),
+                )),
+            &client,
+        );
+        let sc20 = &rl_res[&20]["result"]["structuredContent"];
+        assert_eq!(sc20["start_line"], 1);
+        assert_eq!(sc20["end_line"], 5);
+        assert_eq!(sc20["lines_returned"], 5);
+        assert_eq!(sc20["truncated"], false);
+        assert_matches_tool_schema("read_log", sc20);
+
+        let sc21 = &rl_res[&21]["result"]["structuredContent"];
+        assert_eq!(sc21["match_count"], 1);
+        assert_eq!(sc21["shown_matches"], 1);
+        assert_matches_tool_schema("read_log", sc21);
+
+        // search match & no-match
+        let sc6 = &res[&6]["result"]["structuredContent"];
+        assert_eq!(sc6["matched"], true);
+        assert_matches_tool_schema("search", sc6);
+        let sc7 = &res[&7]["result"]["structuredContent"];
+        assert_eq!(sc7["matched"], false);
+        assert_matches_tool_schema("search", sc7);
+
+        // job list & job error
+        let sc8 = &res[&8]["result"]["structuredContent"];
+        assert_eq!(sc8["action"], "list");
+        assert_eq!(sc8["ok"], true);
+        assert!(sc8["jobs"].is_array());
+        assert_matches_tool_schema("job", sc8);
+
+        let sc9 = &res[&9]["result"]["structuredContent"];
+        assert_eq!(res[&9]["result"]["isError"], true);
+        assert_eq!(sc9["action"], "output");
+        assert_eq!(sc9["ok"], false);
+        assert_eq!(sc9["job_id"], "j99999");
+        assert_matches_tool_schema("job", sc9);
+
+        // get_config & set_config permission_denied
+        assert_matches_tool_schema("get_config", &res[&10]["result"]["structuredContent"]);
+        let sc11 = &res[&11]["result"]["structuredContent"];
+        assert_eq!(res[&11]["result"]["isError"], true);
+        assert_eq!(sc11["ok"], false);
+        assert_eq!(sc11["permission_denied"], true);
+        assert_matches_tool_schema("set_config", sc11);
+
+        // 2. Legacy 2025-03-26 omits structuredContent while keeping text intact.
+        let legacy_in = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n"
+            .to_string()
+            + &call(2, "exec", json!({"command": "echo legacy_ok"}))
+            + &call(3, "get_config", json!({}));
+        let legacy = run_lines(&legacy_in, &client);
+        assert_eq!(text(&legacy[&2]), "legacy_ok\n");
+        assert!(legacy[&2]["result"].get("structuredContent").is_none());
+        assert!(legacy[&3]["result"].get("structuredContent").is_none());
+
+        stop_test_daemon(&client, srv);
     }
 }

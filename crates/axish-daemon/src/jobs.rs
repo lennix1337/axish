@@ -31,8 +31,8 @@ use axish_core::axi::{
     clean_output, clip_line_to_bytes, default_data_dir, DEFAULT_LOG_READ_MAX_BYTES,
 };
 use axish_core::ipc::{
-    job_input_pipe_name, read_frame, write_frame, CallerInterface, JobInputAck, JobInputFrame,
-    DEFAULT_TTY_COLS, DEFAULT_TTY_ROWS, MAX_TTY_DIM,
+    job_input_pipe_name, read_frame, write_frame, CallerInterface, JobEntry, JobInputAck,
+    JobInputFrame, JobMetadata, DEFAULT_TTY_COLS, DEFAULT_TTY_ROWS, MAX_TTY_DIM,
 };
 use axish_win32::conpty::{check_available as check_conpty_available, PseudoConsole};
 use axish_win32::dir_watch::{DirWatchEvent, DirWatchStop, DirWatcher};
@@ -94,6 +94,63 @@ pub enum JobStatus {
 impl JobStatus {
     fn is_live(self) -> bool {
         matches!(self, JobStatus::Starting | JobStatus::Running)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            JobStatus::Starting => "starting",
+            JobStatus::Running => "running",
+            JobStatus::Exited => "exited",
+            JobStatus::Killed => "killed",
+            JobStatus::Failed => "failed",
+            JobStatus::Lost => "lost",
+        }
+    }
+}
+
+fn job_duration_ms(rec: &JobRecord, status: JobStatus) -> u64 {
+    let end = if status.is_live() {
+        now_ms()
+    } else {
+        rec.ended_ms.unwrap_or_else(now_ms)
+    };
+    end.saturating_sub(rec.started_ms)
+}
+
+fn build_job_entry(rec: &JobRecord, status: JobStatus, line_count: usize) -> JobEntry {
+    JobEntry {
+        job_id: rec.id.clone(),
+        status: status.as_str().to_string(),
+        pid: rec.pid,
+        command: rec.command.clone(),
+        cwd: rec.cwd.clone(),
+        exit_code: rec.exit_code,
+        line_count,
+        duration_ms: job_duration_ms(rec, status),
+        interactive: rec.interactive,
+        tty: rec.tty,
+        cols: rec.cols,
+        rows: rec.rows,
+        reason: rec.reason.clone(),
+    }
+}
+
+fn build_job_metadata(action: &str, rec: &JobRecord, status: JobStatus) -> JobMetadata {
+    JobMetadata {
+        action: action.to_string(),
+        job_id: Some(rec.id.clone()),
+        status: Some(status.as_str().to_string()),
+        pid: Some(rec.pid),
+        exit_code: rec.exit_code,
+        command: Some(rec.command.clone()),
+        cwd: Some(rec.cwd.clone()),
+        duration_ms: Some(job_duration_ms(rec, status)),
+        interactive: Some(rec.interactive),
+        tty: Some(rec.tty),
+        cols: rec.cols,
+        rows: rec.rows,
+        reason: rec.reason.clone(),
+        ..JobMetadata::default()
     }
 }
 
@@ -1479,6 +1536,37 @@ impl JobRegistry {
         rows: Option<u16>,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        self.start_with_meta(
+            command,
+            plan,
+            wait_for,
+            wait,
+            owner_pid,
+            interactive,
+            tty,
+            cols,
+            rows,
+            caller,
+        )
+        .map(|res| res.text)
+    }
+
+    /// Starts `plan` under a detached supervisor and returns both rendered status text and typed
+    /// job metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_meta(
+        &self,
+        command: &str,
+        plan: &BackgroundPlan,
+        wait_for: Option<&str>,
+        wait: Duration,
+        owner_pid: Option<u32>,
+        interactive: bool,
+        tty: bool,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        caller: CallerInterface,
+    ) -> Result<JobActionResult, String> {
         let matcher = wait_for
             .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
             .transpose()?;
@@ -1546,6 +1634,7 @@ impl JobRegistry {
         };
         let deadline = Instant::now() + wait;
         let mut ready_note = String::new();
+        let mut wait_for_matched = wait_for.map(|_| false);
         let mut checked_lines: usize = 0;
         let mut last_scanned_len: u64 = 0;
         loop {
@@ -1561,6 +1650,7 @@ impl JobRegistry {
                     Some(snap.log_gen),
                 ) {
                     ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
+                    wait_for_matched = Some(true);
                     break;
                 }
             }
@@ -1581,12 +1671,14 @@ impl JobRegistry {
             self.wait_for_change(&id, snap, deadline, None);
         }
 
-        let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
-        text.push_str(&ready_note);
+        let mut res = self.render_with_meta("start", &id, None, DEFAULT_TAIL_LINES, caller)?;
+        res.text.push_str(&ready_note);
+        res.meta.wait_for_matched = wait_for_matched;
         if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
-            text.push_str(&format_job_start_hint(&id, caller, effective_interactive));
+            res.text
+                .push_str(&format_job_start_hint(&id, caller, effective_interactive));
         }
-        Ok(text)
+        Ok(res)
     }
 
     /// Promotes a live yielded foreground process into a tracked background job.
@@ -1601,7 +1693,7 @@ impl JobRegistry {
         &self,
         command: &str,
         cwd: &Path,
-        mut yielded: YieldedProcess,
+        yielded: YieldedProcess,
         prefix_stdout: &mut SpillBuffer,
         prefix_stderr: &mut SpillBuffer,
         owner_pid: Option<u32>,
@@ -1613,6 +1705,43 @@ impl JobRegistry {
         hard_timeout: Option<(Instant, u64)>,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        self.promote_with_meta(
+            command,
+            cwd,
+            yielded,
+            prefix_stdout,
+            prefix_stderr,
+            owner_pid,
+            interactive,
+            tty,
+            cols,
+            rows,
+            yielded_after_ms,
+            hard_timeout,
+            caller,
+        )
+        .map(|res| res.text)
+    }
+
+    /// Promotes a live yielded foreground process into a tracked background job and returns both
+    /// rendered status text and typed job metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_with_meta(
+        &self,
+        command: &str,
+        cwd: &Path,
+        mut yielded: YieldedProcess,
+        prefix_stdout: &mut SpillBuffer,
+        prefix_stderr: &mut SpillBuffer,
+        owner_pid: Option<u32>,
+        interactive: bool,
+        tty: bool,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        yielded_after_ms: u64,
+        hard_timeout: Option<(Instant, u64)>,
+        caller: CallerInterface,
+    ) -> Result<JobActionResult, String> {
         let abort_yielded = |mut yielded: YieldedProcess| {
             let _ = yielded.job.terminate_tree(1);
             let _ = yielded.process.wait_ms(1000);
@@ -1754,7 +1883,12 @@ impl JobRegistry {
                     rec.log_bytes = Some(bytes);
                     let _ = write_record(&self.dir, &rec);
                     self.cache_finished_record(rec);
-                    return self.render(&id, None, DEFAULT_TAIL_LINES, caller);
+                    let mut res =
+                        self.render_with_meta("promote", &id, None, DEFAULT_TAIL_LINES, caller)?;
+                    res.meta.promoted = Some(true);
+                    res.meta.yielded_after_ms = Some(yielded_after_ms);
+                    res.meta.timeout_ceiling_ms = hard_timeout.map(|(_, total_ms)| total_ms);
+                    return Ok(res);
                 }
             },
             None => None,
@@ -1884,19 +2018,23 @@ impl JobRegistry {
             let _ = fs::remove_file(kill_path);
         });
 
-        let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
+        let mut res = self.render_with_meta("promote", &id, None, DEFAULT_TAIL_LINES, caller)?;
+        res.meta.promoted = Some(true);
+        res.meta.yielded_after_ms = Some(yielded_after_ms);
+        res.meta.timeout_ceiling_ms = hard_timeout.map(|(_, total_ms)| total_ms);
         match hard_timeout {
-            Some((_, total_ms)) => text.push_str(&format!(
+            Some((_, total_ms)) => res.text.push_str(&format!(
                 "[AXI: yielded after {yielded_after_ms}ms — continuing as background job {id} (timeout ceiling {total_ms}ms)]\n"
             )),
-            None => text.push_str(&format!(
+            None => res.text.push_str(&format!(
                 "[AXI: yielded after {yielded_after_ms}ms — continuing as background job {id}]\n"
             )),
         }
         if read_record(&self.dir, &id).is_some_and(|r| effective_status(&self.dir, &r).is_live()) {
-            text.push_str(&format_job_start_hint(&id, caller, effective_interactive));
+            res.text
+                .push_str(&format_job_start_hint(&id, caller, effective_interactive));
         }
-        Ok(text)
+        Ok(res)
     }
 
     #[cfg(test)]
@@ -2090,6 +2228,7 @@ impl JobRegistry {
         let rec = self.record(id)?;
         let should_wait = wait_matcher.is_some() || opts.wait_ms.is_some_and(|ms| ms > 0);
         let mut ready_note = String::new();
+        let mut wait_for_matched = opts.wait_for.map(|_| false);
         let mut cancelled = false;
 
         if should_wait {
@@ -2152,6 +2291,7 @@ impl JobRegistry {
                         ) {
                             ready_note =
                                 format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
+                            wait_for_matched = Some(true);
                             break;
                         }
                     }
@@ -2198,18 +2338,32 @@ impl JobRegistry {
             }
         }
 
-        let mut text = if let Some(m) = &filter_matcher {
-            self.render_filtered(&rec.id, opts.since_line, opts.tail, m, caller)?
+        let mut res = if let Some(m) = &filter_matcher {
+            self.render_filtered_with_meta(
+                "output",
+                &rec.id,
+                opts.since_line,
+                opts.tail,
+                m,
+                caller,
+            )?
         } else {
-            self.render(
+            self.render_with_meta(
+                "output",
                 &rec.id,
                 opts.since_line,
                 opts.tail.unwrap_or(DEFAULT_TAIL_LINES),
                 caller,
             )?
         };
-        text.push_str(&ready_note);
-        Ok(JobOutputResult { text, cancelled })
+        res.text.push_str(&ready_note);
+        res.meta.cancelled = Some(cancelled);
+        res.meta.wait_for_matched = wait_for_matched;
+        Ok(JobOutputResult {
+            text: res.text,
+            cancelled,
+            meta: res.meta,
+        })
     }
 
     /// Writes `input` bytes (and optionally closes stdin when `eof` is true) to an interactive
@@ -2224,6 +2378,21 @@ impl JobRegistry {
         wait: Duration,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        self.input_with_meta(id, input, eof, wait_for, wait, caller)
+            .map(|res| res.text)
+    }
+
+    /// Writes `input` bytes (and optionally closes stdin) to an interactive background job and
+    /// returns both rendered incremental output and typed job metadata.
+    pub fn input_with_meta(
+        &self,
+        id: &str,
+        input: Option<&str>,
+        eof: bool,
+        wait_for: Option<&str>,
+        wait: Duration,
+        caller: CallerInterface,
+    ) -> Result<JobActionResult, String> {
         let matcher = wait_for
             .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
             .transpose()?;
@@ -2250,6 +2419,7 @@ impl JobRegistry {
             ));
         }
         let data = input.unwrap_or("").as_bytes().to_vec();
+        let bytes_written = data.len();
         if data.is_empty() && !eof {
             return Err("job input requires non-empty input or eof=true".to_string());
         }
@@ -2298,6 +2468,7 @@ impl JobRegistry {
         };
         let deadline = Instant::now() + wait;
         let mut ready_note = String::new();
+        let mut wait_for_matched = wait_for.map(|_| false);
         let mut prev_len = baseline_scanned_len;
         let mut last_change: Option<Instant> = None;
         loop {
@@ -2313,6 +2484,7 @@ impl JobRegistry {
                     Some(snap.log_gen),
                 ) {
                     ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
+                    wait_for_matched = Some(true);
                     break;
                 }
             }
@@ -2343,9 +2515,18 @@ impl JobRegistry {
             self.wait_for_change(&rec.id, snap, deadline, last_change);
         }
 
-        let mut text = self.render(&rec.id, Some(baseline_line), MAX_OUTPUT_LINES, caller)?;
-        text.push_str(&ready_note);
-        Ok(text)
+        let mut res = self.render_with_meta(
+            "input",
+            &rec.id,
+            Some(baseline_line),
+            MAX_OUTPUT_LINES,
+            caller,
+        )?;
+        res.text.push_str(&ready_note);
+        res.meta.wait_for_matched = wait_for_matched;
+        res.meta.bytes_written = Some(bytes_written);
+        res.meta.eof = Some(eof);
+        Ok(res)
     }
 
     /// Resizes the ConPTY pseudoconsole of a running `tty=true` background job.
@@ -2356,6 +2537,19 @@ impl JobRegistry {
         rows: u16,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        self.resize_with_meta(id, cols, rows, caller)
+            .map(|res| res.text)
+    }
+
+    /// Resizes the ConPTY pseudoconsole of a running `tty=true` background job and returns both
+    /// rendered confirmation text and typed job metadata.
+    pub fn resize_with_meta(
+        &self,
+        id: &str,
+        cols: u16,
+        rows: u16,
+        caller: CallerInterface,
+    ) -> Result<JobActionResult, String> {
         validate_tty_dims(cols, rows)?;
         let rec = self.record(id)?;
         if !rec.tty {
@@ -2402,10 +2596,13 @@ impl JobRegistry {
                 .error
                 .unwrap_or_else(|| format!("job {} rejected resize request", rec.id)));
         }
-        Ok(format!(
-            "[AXI: job {} · resized to {cols}x{rows}]\n",
-            rec.id
-        ))
+        let mut meta = build_job_metadata("resize", &rec, status);
+        meta.cols = Some(cols);
+        meta.rows = Some(rows);
+        Ok(JobActionResult {
+            text: format!("[AXI: job {} · resized to {cols}x{rows}]\n", rec.id),
+            meta,
+        })
     }
 
     fn advance_scanned_len_with_gen(&self, id: &str, log_gen: Option<u64>) -> u64 {
@@ -2426,8 +2623,20 @@ impl JobRegistry {
 
     /// Kills one job (or every live job for `all`) and waits for its supervisor to confirm.
     pub fn kill(&self, id: &str, caller: CallerInterface) -> Result<String, String> {
+        self.kill_with_meta(id, caller).map(|res| res.text)
+    }
+
+    /// Kills one job (or every live job for `all`) and returns both rendered status text and typed
+    /// job metadata.
+    pub fn kill_with_meta(
+        &self,
+        id: &str,
+        caller: CallerInterface,
+    ) -> Result<JobActionResult, String> {
         if id.trim() == "all" {
             let mut out = String::new();
+            let mut killed_entries = Vec::new();
+            let mut killed_ids = Vec::new();
             for jid in self.ids() {
                 if self.meta.lock().unwrap().finished.contains_key(&jid) {
                     continue;
@@ -2435,8 +2644,13 @@ impl JobRegistry {
                 if let Some(rec) = self.read_record_tracked(&jid) {
                     let (resolved, status) = resolve_status(&self.dir, rec);
                     if status.is_live() {
-                        out.push_str(self.kill(&jid, caller)?.lines().next().unwrap_or_default());
+                        let killed = self.kill_with_meta(&jid, caller)?;
+                        out.push_str(killed.text.lines().next().unwrap_or_default());
                         out.push('\n');
+                        killed_ids.push(jid.clone());
+                        if let Some(entry) = self.entry_from_meta(&killed.meta) {
+                            killed_entries.push(entry);
+                        }
                     } else {
                         self.cache_finished_record(resolved);
                     }
@@ -2445,7 +2659,15 @@ impl JobRegistry {
             if out.is_empty() {
                 out.push_str("(no running jobs)\n");
             }
-            return Ok(out);
+            return Ok(JobActionResult {
+                text: out,
+                meta: JobMetadata {
+                    action: "kill".to_string(),
+                    jobs: Some(killed_entries),
+                    killed_job_ids: Some(killed_ids),
+                    ..JobMetadata::default()
+                },
+            });
         }
 
         let rec = self.record(id)?;
@@ -2462,7 +2684,27 @@ impl JobRegistry {
                 thread::sleep(Duration::from_millis(25));
             }
         }
-        self.render(&rec.id, None, 10, caller)
+        let mut res = self.render_with_meta("kill", &rec.id, None, 10, caller)?;
+        res.meta.killed_job_ids = Some(vec![rec.id]);
+        Ok(res)
+    }
+
+    fn entry_from_meta(&self, meta: &JobMetadata) -> Option<JobEntry> {
+        Some(JobEntry {
+            job_id: meta.job_id.clone()?,
+            status: meta.status.clone()?,
+            pid: meta.pid.unwrap_or(0),
+            command: meta.command.clone().unwrap_or_default(),
+            cwd: meta.cwd.clone().unwrap_or_default(),
+            exit_code: meta.exit_code,
+            line_count: meta.total_lines.unwrap_or(0),
+            duration_ms: meta.duration_ms.unwrap_or(0),
+            interactive: meta.interactive.unwrap_or(false),
+            tty: meta.tty.unwrap_or(false),
+            cols: meta.cols,
+            rows: meta.rows,
+            reason: meta.reason.clone(),
+        })
     }
 
     /// Number of jobs whose supervisor is alive.
@@ -2516,6 +2758,10 @@ impl JobRegistry {
     }
 
     pub fn list(&self) -> String {
+        self.list_with_meta().text
+    }
+
+    pub fn list_with_meta(&self) -> JobActionResult {
         let disk_ids = self.ids();
         let disk_set: HashSet<&str> = disk_ids.iter().map(String::as_str).collect();
         let entries: Vec<(String, Option<JobRecord>)> = {
@@ -2535,6 +2781,7 @@ impl JobRegistry {
         };
 
         let mut out = String::new();
+        let mut job_entries = Vec::new();
         let mut newly_finished: Vec<JobRecord> = Vec::new();
         let mut still_live: Vec<String> = Vec::new();
         for (id, cached) in entries {
@@ -2554,6 +2801,7 @@ impl JobRegistry {
                 (resolved, status)
             };
             let lines = self.line_count_for_record(&rec, status);
+            job_entries.push(build_job_entry(&rec, status, lines));
             out.push_str(&self.header_with_status(&rec, status, lines));
             out.push_str(&format!(" cwd={}\n", rec.cwd));
         }
@@ -2571,7 +2819,14 @@ impl JobRegistry {
         if out.is_empty() {
             out.push_str("(no background jobs)\n");
         }
-        out
+        JobActionResult {
+            text: out,
+            meta: JobMetadata {
+                action: "list".to_string(),
+                jobs: Some(job_entries),
+                ..JobMetadata::default()
+            },
+        }
     }
 
     fn header_with_status(&self, rec: &JobRecord, status: JobStatus, line_count: usize) -> String {
@@ -2590,7 +2845,7 @@ impl JobRegistry {
         )
     }
 
-    /// Renders the header plus either lines after `since_line` (capped) or the last `tail` lines.
+    #[cfg(test)]
     fn render(
         &self,
         id: &str,
@@ -2598,6 +2853,20 @@ impl JobRegistry {
         tail: usize,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        self.render_with_meta("output", id, since_line, tail, caller)
+            .map(|res| res.text)
+    }
+
+    /// Renders the header plus either lines after `since_line` (capped) or the last `tail` lines,
+    /// returning both rendered text and typed job metadata.
+    fn render_with_meta(
+        &self,
+        action: &str,
+        id: &str,
+        since_line: Option<usize>,
+        tail: usize,
+        caller: CallerInterface,
+    ) -> Result<JobActionResult, String> {
         let rec = self.record(id)?;
         let (rec, status) = if !rec.status.is_live() {
             let status = rec.status;
@@ -2647,20 +2916,29 @@ impl JobRegistry {
         if end < total {
             out.push_str(&format_job_more_lines_hint(id, total - end, end, caller));
         }
-        Ok(out)
+        let mut meta = build_job_metadata(action, &rec, status);
+        meta.total_lines = Some(total);
+        if end > start {
+            meta.shown_start_line = Some(start + 1);
+            meta.shown_end_line = Some(end);
+        }
+        meta.truncated = Some(end < total);
+        meta.next_since_line = (end < total).then_some(end);
+        Ok(JobActionResult { text: out, meta })
     }
 
     /// Streams the requested line range and returns up to `MAX_OUTPUT_LINES` matching lines
-    /// bounded by `DEFAULT_LOG_READ_MAX_BYTES`, with 1-based line numbers and a summary or
-    /// continuation hint when truncated.
-    fn render_filtered(
+    /// bounded by `DEFAULT_LOG_READ_MAX_BYTES`, with 1-based line numbers, continuation hint, and
+    /// typed job metadata.
+    fn render_filtered_with_meta(
         &self,
+        action: &str,
         id: &str,
         since_line: Option<usize>,
         tail: Option<usize>,
         matcher: &LineMatcher,
         caller: CallerInterface,
-    ) -> Result<String, String> {
+    ) -> Result<JobActionResult, String> {
         let rec = self.record(id)?;
         let (rec, status) = if !rec.status.is_live() {
             let status = rec.status;
@@ -2682,11 +2960,15 @@ impl JobRegistry {
 
         let mut out = self.header_with_status(&rec, status, total);
         out.push('\n');
+        let mut truncated = false;
+        let mut next_since_line = None;
         if collector.hits == 0 {
             out.push_str("(no matches)\n");
         } else {
             out.push_str(&collector.matches_out);
             if let Some(continue_since) = collector.continue_since {
+                truncated = true;
+                next_since_line = Some(continue_since);
                 let range_hint = match caller {
                     CallerInterface::Cli => format!("--since-line {continue_since}"),
                     CallerInterface::Mcp => format!("since_line={continue_since}"),
@@ -2703,6 +2985,8 @@ impl JobRegistry {
                     );
                 }
             } else if collector.hits > MAX_OUTPUT_LINES {
+                truncated = true;
+                next_since_line = Some(collector.last_shown_line);
                 let range_hint = match caller {
                     CallerInterface::Cli => format!("--since-line {}", collector.last_shown_line),
                     CallerInterface::Mcp => format!("since_line={}", collector.last_shown_line),
@@ -2714,7 +2998,13 @@ impl JobRegistry {
                 );
             }
         }
-        Ok(out)
+        let mut meta = build_job_metadata(action, &rec, status);
+        meta.total_lines = Some(total);
+        meta.match_count = Some(collector.hits);
+        meta.shown_matches = Some(collector.shown_matches);
+        meta.truncated = Some(truncated);
+        meta.next_since_line = next_since_line;
+        Ok(JobActionResult { text: out, meta })
     }
 
     /// Streams `<id>.log` from byte 0 in a single `BufReader` pass without building `line_offsets`.
@@ -2924,6 +3214,7 @@ impl JobRegistry {
 struct MatchCollector {
     matches_out: String,
     hits: usize,
+    shown_matches: usize,
     last_shown_line: usize,
     continue_since: Option<usize>,
     clipped_line_no: Option<usize>,
@@ -2935,6 +3226,7 @@ impl MatchCollector {
         Self {
             matches_out: String::new(),
             hits: 0,
+            shown_matches: 0,
             last_shown_line: start,
             continue_since: None,
             clipped_line_no: None,
@@ -2955,6 +3247,7 @@ impl MatchCollector {
             self.matches_out.push_str(&prefix);
             self.matches_out.push_str(cleaned);
             self.matches_out.push('\n');
+            self.shown_matches += 1;
             self.last_shown_line = line_no;
             false
         } else if self.matches_out.is_empty() {
@@ -2963,6 +3256,7 @@ impl MatchCollector {
             self.matches_out.push_str(&prefix);
             self.matches_out.push_str(&clipped);
             self.matches_out.push('\n');
+            self.shown_matches += 1;
             self.last_shown_line = line_no;
             self.clipped_line_no = Some(line_no);
             self.continue_since = Some(line_no);
@@ -2972,6 +3266,13 @@ impl MatchCollector {
             true
         }
     }
+}
+
+/// Rendered text plus typed metadata returned by `JobRegistry` action methods.
+#[derive(Debug)]
+pub struct JobActionResult {
+    pub text: String,
+    pub meta: JobMetadata,
 }
 
 /// Options controlling `JobRegistry::output_with_options`.
@@ -2991,6 +3292,7 @@ pub struct JobOutputOptions<'a> {
 pub struct JobOutputResult {
     pub text: String,
     pub cancelled: bool,
+    pub meta: JobMetadata,
 }
 
 fn clean_single_line(raw_line: &[u8]) -> String {

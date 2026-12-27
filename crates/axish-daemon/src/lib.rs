@@ -25,8 +25,8 @@ use axish_core::config::{
 };
 use axish_core::env_policy::validate_env_overrides;
 use axish_core::ipc::{
-    pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
-    IpcEnvelope, TimeoutPolicy, BUILD_ID, REQUEST_STARTED,
+    pipe_name, read_frame, write_frame, CallerInterface, DaemonPayload, DaemonRequest,
+    DaemonResponse, IpcEnvelope, TimeoutPolicy, BUILD_ID, REQUEST_STARTED,
 };
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
@@ -36,7 +36,7 @@ use axish_win32::pipe::{
 };
 use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
 use axish_win32::SpillBuffer;
-use jobs::{JobOutputOptions, JobRegistry};
+use jobs::{JobActionResult, JobOutputOptions, JobRegistry};
 pub use jobs::{DEFAULT_JOB_INPUT_WAIT_MS, DEFAULT_JOB_OUTPUT_WAIT_FOR_MS};
 use shell::{
     CancelFlag, EvalOptions, ShellExecOutcome, BLOCKED_EXIT_CODE, SHELL_NOT_FOUND_EXIT_CODE,
@@ -355,7 +355,9 @@ impl DaemonCore {
                     diagnostics: self.diagnostics(),
                 };
                 let json = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
-                DaemonResponse::ok_msg("config", json)
+                let mut resp = DaemonResponse::ok_msg("config", json);
+                resp.payload = Some(DaemonPayload::ConfigSnapshot(Box::new(snapshot)));
+                resp
             }
             DaemonRequest::SetConfig { key, value } => {
                 let mut guard = self.config.write().unwrap();
@@ -388,7 +390,12 @@ impl DaemonCore {
                 }
                 *guard = candidate;
                 let json = serde_json::to_string_pretty(&*guard).unwrap_or_default();
-                DaemonResponse::ok_msg("config", json)
+                let mut resp = DaemonResponse::ok_msg("config", json);
+                resp.payload = Some(DaemonPayload::ConfigUpdated {
+                    key,
+                    config: Box::new(guard.clone()),
+                });
+                resp
             }
             DaemonRequest::ResetConfig => {
                 let mut guard = self.config.write().unwrap();
@@ -584,7 +591,7 @@ impl DaemonCore {
                         let elapsed_ms = start.elapsed().as_millis() as u64;
                         let hard_timeout = hard_timeout_ms
                             .map(|total| (start + Duration::from_millis(total), total));
-                        let mut resp = job_response(self.jobs.promote(
+                        let mut resp = job_response(self.jobs.promote_with_meta(
                             &command,
                             &cwd_path,
                             yielded,
@@ -692,6 +699,8 @@ impl DaemonCore {
                     Ok(res) => {
                         let mut resp = DaemonResponse::ok_msg("job", res.text);
                         resp.cancelled = res.cancelled;
+                        resp.truncated = res.meta.truncated;
+                        resp.payload = Some(DaemonPayload::Job(Box::new(res.meta)));
                         resp
                     }
                     Err(e) => DaemonResponse::error_msg("job", format!("[AXI: job_error] {e}\n")),
@@ -703,7 +712,7 @@ impl DaemonCore {
                 eof,
                 wait_for,
                 wait_ms,
-            } => job_response(self.jobs.input(
+            } => job_response(self.jobs.input_with_meta(
                 &id,
                 input.as_deref(),
                 eof,
@@ -712,10 +721,10 @@ impl DaemonCore {
                 caller,
             )),
             DaemonRequest::JobResize { id, cols, rows } => {
-                job_response(self.jobs.resize(&id, cols, rows, caller))
+                job_response(self.jobs.resize_with_meta(&id, cols, rows, caller))
             }
-            DaemonRequest::JobKill { id } => job_response(self.jobs.kill(&id, caller)),
-            DaemonRequest::JobList => DaemonResponse::ok_msg("job", self.jobs.list()),
+            DaemonRequest::JobKill { id } => job_response(self.jobs.kill_with_meta(&id, caller)),
+            DaemonRequest::JobList => job_response(Ok(self.jobs.list_with_meta())),
             DaemonRequest::ExecRg {
                 args,
                 cwd,
@@ -782,6 +791,9 @@ impl DaemonCore {
                                 duration_ms: start.elapsed().as_millis() as u64,
                                 bytes_saved: 0,
                                 build_id: self.build_id.clone(),
+                                truncated: Some(false),
+                                run_id: None,
+                                payload: None,
                             },
                         }
                     }
@@ -867,6 +879,9 @@ impl DaemonCore {
                         duration_ms: start.elapsed().as_millis() as u64,
                         bytes_saved: 0,
                         build_id: self.build_id.clone(),
+                        truncated: Some(false),
+                        run_id: None,
+                        payload: None,
                     },
                 }
             }
@@ -930,7 +945,7 @@ impl DaemonCore {
         if let Some(matched) = cfg.find_blocked_in_invocation(&plan.program, &plan.args) {
             return blocked_daemon_response(format_blocked_command_error(&matched), &self.build_id);
         }
-        job_response(self.jobs.start(
+        job_response(self.jobs.start_with_meta(
             command,
             &plan,
             wait_for,
@@ -957,10 +972,10 @@ impl DaemonCore {
         caller: CallerInterface,
     ) -> DaemonResponse {
         let policy = self.active_policy();
-        let (stdout, out_raw_b, out_emit_b, out_trunc) = if raw_output {
+        let (stdout, out_raw_b, out_emit_b, out_trunc, out_run_id) = if raw_output {
             let s = raw_out.to_string_lossy();
             let len = s.len();
-            (s, len, len, false)
+            (s, len, len, false, None)
         } else {
             let fmt_res = raw_out.reader().and_then(|mut reader| {
                 if route == "rg-inproc" {
@@ -970,31 +985,31 @@ impl DaemonCore {
                 }
             });
             match fmt_res {
-                Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
+                Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated, f.run_id),
                 Err(err) => {
                     let preview = raw_out.to_vec_capped(policy.max_bytes);
                     let raw_bytes = usize::try_from(raw_out.len()).unwrap_or(usize::MAX);
                     let f = format_spill_error_fallback(&preview, raw_bytes, &err, &policy);
-                    (f.text, f.raw_bytes, f.emitted_bytes, f.truncated)
+                    (f.text, f.raw_bytes, f.emitted_bytes, f.truncated, f.run_id)
                 }
             }
         };
 
-        let (stderr, err_raw_b, err_emit_b, err_trunc) = if raw_output {
+        let (stderr, err_raw_b, err_emit_b, err_trunc, err_run_id) = if raw_output {
             let s = raw_err.to_string_lossy();
             let len = s.len();
-            (s, len, len, false)
+            (s, len, len, false, None)
         } else {
             let fmt_res = raw_err
                 .reader()
                 .and_then(|mut reader| format_axi_output_reader(&mut reader, &policy, caller));
             match fmt_res {
-                Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
+                Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated, f.run_id),
                 Err(err) => {
                     let preview = raw_err.to_vec_capped(policy.max_bytes);
                     let raw_bytes = usize::try_from(raw_err.len()).unwrap_or(usize::MAX);
                     let f = format_spill_error_fallback(&preview, raw_bytes, &err, &policy);
-                    (f.text, f.raw_bytes, f.emitted_bytes, f.truncated)
+                    (f.text, f.raw_bytes, f.emitted_bytes, f.truncated, f.run_id)
                 }
             }
         };
@@ -1003,6 +1018,7 @@ impl DaemonCore {
         let emit_total = (out_emit_b + err_emit_b) as u64;
         let bytes_saved = raw_total.saturating_sub(emit_total);
         let any_trunc = out_trunc || err_trunc;
+        let run_id = out_run_id.or(err_run_id);
 
         {
             let mut stats = self.stats.lock().unwrap();
@@ -1022,6 +1038,9 @@ impl DaemonCore {
             duration_ms,
             bytes_saved,
             build_id: self.build_id.clone(),
+            truncated: Some(any_trunc),
+            run_id,
+            payload: None,
         }
     }
 }
@@ -1037,12 +1056,20 @@ fn blocked_daemon_response(stderr: String, build_id: &str) -> DaemonResponse {
         duration_ms: 0,
         bytes_saved: 0,
         build_id: build_id.to_string(),
+        truncated: Some(false),
+        run_id: None,
+        payload: None,
     }
 }
 
-fn job_response(res: Result<String, String>) -> DaemonResponse {
+fn job_response(res: Result<JobActionResult, String>) -> DaemonResponse {
     match res {
-        Ok(text) => DaemonResponse::ok_msg("job", text),
+        Ok(action) => {
+            let mut resp = DaemonResponse::ok_msg("job", action.text);
+            resp.truncated = action.meta.truncated;
+            resp.payload = Some(DaemonPayload::Job(Box::new(action.meta)));
+            resp
+        }
         Err(e) => DaemonResponse::error_msg("job", format!("[AXI: job_error] {e}\n")),
     }
 }
