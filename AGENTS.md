@@ -6,7 +6,7 @@
 
 - `crates/axish-core` — AXI sanitization, deterministic truncation, spill logs (`%LOCALAPPDATA%\axish\logs`), shell environment policy (`env_policy.rs`), IPC framing, and `stats`.
 - `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain and native ConPTY process runners, shim resolver, and Restart Manager (`RmGetList`).
-- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), and simple PowerShell translation.
+- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), `find` (`find.rs`), the file list cache of the daemon (`walk_cache.rs`), and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
 - `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
 - `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`). `hook claude` is a retired no-op.
@@ -57,6 +57,8 @@
    - `exit`, `&&`, `||`, subshells, word splitting and unexported variables follow bash. `cd x || exit 1; rm -rf y` depends on it. Cases go in `control_flow_and_variables_work_like_bash`.
    - Programs start with exactly the environment of the caller, and `resolve_program` finds them with the caller's PATH and folder. Never read PATH or the current folder of the daemon for a command.
    - Builtins (`rg`, coreutils, `pwsh`, `python`) are optimistic fast-paths. Any unsupported flag or edge case must delegate transparently to the real binary rather than failing or silently altering semantics.
+
+   - `walk_cache.rs` keeps names only, never file contents: NTFS does not report a write through an open handle. A list is used only after the pending changes are read, and a folder is watched at the root of its Git repository, so that folders inside it can still be renamed.
 
 7. **Safe Windows binary upgrades**
    - `axish install` targets `%LOCALAPPDATA%\axish\bin\axish.exe` (never point MCP configs at `target\release\axish.exe`). Preserve rename-to-`.old` swap behavior so upgrades work even while MCP servers are active.

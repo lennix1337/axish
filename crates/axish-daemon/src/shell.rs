@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::gitbash;
 use crate::heredoc;
 use axish_builtins::{
-    command_name, msys_to_windows, text, try_run_builtin_stream, StreamBuiltinOutcome,
+    command_name, find, msys_to_windows, text, try_run_builtin_stream, StreamBuiltinOutcome,
 };
 use axish_core::config::{format_blocked_command_error, RuntimeConfig, ShellKind};
 use axish_pypool::{parse_python_fastpath, PythonPool, PythonStdin};
@@ -1941,6 +1941,21 @@ fn run_words_io(
             ctx.fallback_used = true;
             run_external_with_job_io(python, args, env, stdin, stdout, stderr, ctx)
         }
+        "find" => {
+            let stop = ctx.stop_fn();
+            match find::run_find_stream(args, &ctx.cwd, stdout.as_writer(), &stop) {
+                StreamBuiltinOutcome::Handled { exit_code, route } => {
+                    ctx.routes.push(route.to_string());
+                    if ctx.budget().is_none() {
+                        return ctx.stop_code();
+                    }
+                    exit_code
+                }
+                StreamBuiltinOutcome::Fallback => {
+                    run_external_with_job_io(cmd, args, env, stdin, stdout, stderr, ctx)
+                }
+            }
+        }
         _ if is_text_tool(cmd) => {
             // GNU grep decides binary handling from buffered input, including bytes after a
             // matching line. Delegate before reading so the real tool receives every byte.
@@ -2269,7 +2284,7 @@ fn takes_paths_as_typed(cmd: &str) -> bool {
 }
 
 fn is_text_tool(cmd: &str) -> bool {
-    matches!(cmd, "grep" | "egrep" | "fgrep" | "sed" | "cut")
+    matches!(cmd, "grep" | "egrep" | "fgrep" | "sed" | "cut" | "find")
 }
 
 const GLOB_CHARS: [char; 3] = ['*', '?', '['];

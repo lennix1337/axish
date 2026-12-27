@@ -17,6 +17,7 @@ A native, agent-oriented Windows shell and MCP server written in Rust, built aro
 | :--- | :--- |
 | Slow shell cold starts (`pwsh` ~300 ms) | Single static ~3 MB Rust binary + resident daemon (`axishd`) over Win32 Named Pipes |
 | Repeated `CreateProcess` for `rg`, `grep`, `sed` & coreutils | In-process Ripgrep engine, `grep`, `sed -n` line ranges, `cut -c` and coreutils (`cat`, `head`, `tail`, `ls`, `fd`, `wc`, etc.) |
+| Each search walks the whole tree again | Inside a Git repository the daemon keeps the file lists of `rg`, `fd`, `grep -r` and `find` until a name or an ignore rule changes (`ReadDirectoryChangesW`, read right before each use). File contents are always read from disk |
 | Agents write bash, and PowerShell answers with an error or a wrong result | Lists, pipelines, variables and heredocs run in-process with the rules of bash. Loops, `$((..))`, `awk`, `find`, `sort` and the rest run in Git Bash, chosen per command line. PowerShell runs only PowerShell |
 | Slow `python -c`, scripts and heredocs | One warm Python process (~10 MB) waits for the next call. It runs one program and exits like `python.exe`, with the same output, traceback and exit code |
 | A broken connection or an upgrade repeats a `git push` or a deploy | A command that may have started is never run twice: the daemon confirms each start, and the caller gets an error instead of a second run |
@@ -95,6 +96,12 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
 - `crates/axish-pypool` — Warm one-shot Python worker pool. `worker.py` waits with the interpreter started and the common modules loaded, then gives its whole process to the program.
 - `crates/axish-daemon` — Concurrent Named Pipe server (one pipe per build), `deno_task_shell` command evaluator (`shell.rs`), Git Bash routing (`gitbash.rs`), and background jobs (`jobs.rs`).
 - `crates/axish-cli` — Single-binary entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`, `hook uninstall`).
+
+---
+
+### File list cache
+
+The daemon watches a repository only while it is searched: after 60 idle seconds it closes the watch. While a watch is open, Windows refuses to rename the folders **above** the repository; the repository itself and everything inside it can be renamed and deleted. Folders outside a Git repository, network and removable drives, and paths that go through a junction or symbolic link are never cached. `find` runs in-process with start folders, `-name`, `-iname`, `-type f|d`, `-maxdepth`, `-mindepth`, `!` and `-o`, and goes to GNU find for anything else.
 
 ---
 

@@ -1087,6 +1087,7 @@ pub fn run_daemon_server_with_build_id(
         let _ = tx.send(());
     }
     let core = Arc::new(DaemonCore::with_build_id(build_id));
+    axish_builtins::walk_cache::enable();
 
     {
         let core = core.clone();

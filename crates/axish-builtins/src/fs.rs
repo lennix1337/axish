@@ -9,6 +9,8 @@ use axish_win32::runner::resolve_program;
 use axish_win32::time::modified;
 use ignore::WalkBuilder;
 
+use crate::walk_cache::{self, Depends, Items, Lookup};
+
 use crate::{msys_to_windows, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -106,7 +108,7 @@ pub fn run_fs_builtin_stream(
         "tail" => cmd_tail_stream(args, cwd, stdin, stdout, stderr, stop),
         "wc" => cmd_wc_stream(args, cwd, stdin, stdout, stderr, stop),
         "ls" | "dir" => cmd_ls_stream(args, cwd, stdout, stderr, stop),
-        "fd" => cmd_fd_stream(args, cwd, stdout, stderr, stop),
+        "fd" => cmd_fd_stream(args, cwd, env, stdout, stderr, stop),
         "stat" => emit_outcome(cmd_stat(args, cwd), stdout, stderr),
         "mkdir" => emit_outcome(cmd_mkdir(args, cwd), stdout, stderr),
         "touch" => emit_outcome(cmd_touch(args, cwd), stdout, stderr),
@@ -900,65 +902,75 @@ fn cmd_ls_stream(
 fn cmd_fd_stream(
     args: &[String],
     cwd: &Path,
+    env: &BTreeMap<String, String>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> StreamBuiltinOutcome {
-    cmd_fd_stream_inner(args, cwd, stdout, stderr, stop, None)
+    cmd_fd_stream_inner(args, cwd, env, stdout, stderr, stop, None)
 }
 
 fn cmd_fd_stream_inner(
     args: &[String],
     cwd: &Path,
+    env: &BTreeMap<String, String>,
     stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    _stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
     visited: Option<&AtomicUsize>,
 ) -> StreamBuiltinOutcome {
+    // fd prints `/` when the caller is an MSYS shell.
+    let separator = if env.contains_key("MSYSTEM") {
+        "/"
+    } else {
+        "\\"
+    };
     let mut hidden = false;
     let mut no_ignore = false;
     let mut ext_filter: Option<String> = None;
     let mut type_filter: Option<char> = None;
     let mut positional = Vec::new();
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
             "-H" | "--hidden" => hidden = true,
             "-I" | "--no-ignore" => no_ignore = true,
-            "-e" | "--extension" => {
-                i += 1;
-                let Some(e) = args.get(i) else {
-                    return StreamBuiltinOutcome::Fallback;
+            "-e" | "--extension" if ext_filter.is_none() => {
+                match words.next() {
+                    Some(e) => ext_filter = Some(e.trim_start_matches('.').to_ascii_lowercase()),
+                    None => return StreamBuiltinOutcome::Fallback,
                 };
-                ext_filter = Some(e.trim_start_matches('.').to_ascii_lowercase());
             }
-            "-t" | "--type" => {
-                i += 1;
-                let Some(t) = args.get(i).and_then(|s| s.chars().next()) else {
-                    return StreamBuiltinOutcome::Fallback;
-                };
-                if t != 'f' && t != 'd' {
-                    return StreamBuiltinOutcome::Fallback;
-                }
-                type_filter = Some(t);
-            }
+            "-t" | "--type" if type_filter.is_none() => match words.next().map(String::as_str) {
+                Some("f") => type_filter = Some('f'),
+                Some("d") => type_filter = Some('d'),
+                _ => return StreamBuiltinOutcome::Fallback,
+            },
             a if a.starts_with('-') => return StreamBuiltinOutcome::Fallback,
-            _ => positional.push(args[i].clone()),
+            _ => positional.push(word.as_str()),
         }
-        i += 1;
     }
-
-    let pattern = positional.first().map(|s| s.to_ascii_lowercase());
-    let root = positional
-        .get(1)
-        .map(|p| resolve_path(cwd, p))
-        .unwrap_or_else(|| cwd.to_path_buf());
-
-    if !root.exists() {
-        let _ = stderr
-            .write_all(format!("fd: {}: No such file or directory\n", root.display()).as_bytes());
-        return stream_handled(1);
+    // The pattern of fd is a regex on the file name. Only "everything" and plain words are done
+    // here, and only below a folder that is named with plain relative words.
+    let plain = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let pattern = match positional.first() {
+        None | Some(&"." | &"") => None,
+        Some(p) if plain(p) => Some(*p),
+        Some(_) => return StreamBuiltinOutcome::Fallback,
+    };
+    let case_sensitive = pattern.is_some_and(|p| p.bytes().any(|b| b.is_ascii_uppercase()));
+    let root = match positional.get(1) {
+        None => cwd.to_path_buf(),
+        Some(p) if plain(p) => cwd.join(p),
+        Some(_) => return StreamBuiltinOutcome::Fallback,
+    };
+    let global_ignore = std::env::var_os("APPDATA")
+        .is_some_and(|data| Path::new(&data).join("fd").join("ignore").exists());
+    if positional.len() > 2 || !root.is_dir() || (global_ignore && !no_ignore) {
+        return StreamBuiltinOutcome::Fallback;
     }
 
     let mut wb = WalkBuilder::new(&root);
@@ -969,31 +981,42 @@ fn cmd_fd_stream_inner(
             .git_ignore(false)
             .git_global(false)
             .git_exclude(false);
+    } else {
+        wb.add_custom_ignore_filename(".fdignore");
     }
 
-    for entry in wb.build() {
+    let lookup = walk_cache::lookup(
+        &root,
+        format!("fd|{hidden}|{no_ignore}"),
+        Depends {
+            hidden,
+            outside: if no_ignore {
+                Vec::new()
+            } else {
+                walk_cache::outside_rules(&root, ".fdignore")
+            },
+        },
+    );
+    let stored = matches!(lookup, Lookup::Miss(Some(_)));
+    let entries = Items::new(lookup, || {
+        walk_cache::ignore_walk(wb.build(), stored, |dent| {
+            let kind = dent.file_type()?;
+            (dent.depth() > 0).then(|| (dent.path().to_path_buf(), kind.is_dir(), kind.is_file()))
+        })
+    });
+
+    for (path, is_dir, is_file) in entries.flatten() {
         if stop() {
             break;
-        }
-        let Ok(dent) = entry else {
-            continue;
-        };
-        if dent.path() == root {
-            continue;
         }
         if let Some(c) = visited {
             c.fetch_add(1, Ordering::Relaxed);
         }
-        let is_dir = dent.file_type().is_some_and(|ft| ft.is_dir());
-        let is_file = dent.file_type().is_some_and(|ft| ft.is_file());
-        if let Some(tf) = type_filter {
-            if (tf == 'f' && !is_file) || (tf == 'd' && !is_dir) {
-                continue;
-            }
+        if (type_filter == Some('f') && !is_file) || (type_filter == Some('d') && !is_dir) {
+            continue;
         }
         if let Some(ref ext) = ext_filter {
-            let matches_ext = dent
-                .path()
+            let matches_ext = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext));
@@ -1001,14 +1024,22 @@ fn cmd_fd_stream_inner(
                 continue;
             }
         }
-        if let Some(ref pat) = pattern {
-            let rel = dent.path().strip_prefix(&root).unwrap_or(dent.path());
-            if !rel.to_string_lossy().to_ascii_lowercase().contains(pat) {
+        if let Some(pat) = pattern {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let found = if case_sensitive {
+                name.contains(pat)
+            } else {
+                name.to_ascii_lowercase().contains(pat)
+            };
+            if !found {
                 continue;
             }
         }
-        let rel = dent.path().strip_prefix(cwd).unwrap_or(dent.path());
-        let mut line = rel.to_string_lossy().into_owned();
+        let rel = path.strip_prefix(cwd).unwrap_or(&path);
+        let mut line = rel.to_string_lossy().replace('\\', separator);
+        if is_dir {
+            line.push_str(separator);
+        }
         line.push('\n');
         if !write_all_checked(stdout, line.as_bytes()) {
             break;
@@ -1949,6 +1980,7 @@ mod tests {
         let outcome = cmd_fd_stream_inner(
             &["-t".into(), "f".into(), ".".into()],
             &dir,
+            &BTreeMap::new(),
             &mut writer,
             &mut err,
             &|| false,

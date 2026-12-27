@@ -8,6 +8,9 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use crate::walk_cache::{self, Depends, Items, Lookup, Step};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -752,6 +755,7 @@ fn translate_bracket(chars: &[char], mut i: usize, out: &mut String) -> Option<u
     }
 }
 
+#[derive(Clone)]
 struct GrepFile {
     /// Path as the output shows it.
     shown: String,
@@ -983,6 +987,14 @@ fn run_grep_stream_inner(
         }
     }
 
+    // The files of one folder are the same until a name changes.
+    let cached_root = match initial_items.front() {
+        Some(WalkItem::Dir { path, shown }) if operands.len() == 1 => {
+            Some((path.clone(), shown.clone()))
+        }
+        _ => None,
+    };
+
     let show_name = opts
         .with_name
         .unwrap_or(searched_dir || opts.files.len() > 1);
@@ -998,9 +1010,38 @@ fn run_grep_stream_inner(
         selected: false,
     };
 
+    let files = move || {
+        let lookup = match &cached_root {
+            Some((root, shown)) => {
+                let globs = |globs: &[GlobMatcher]| {
+                    let globs: Vec<&str> = globs.iter().map(|g| g.glob().glob()).collect();
+                    format!("{globs:?}")
+                };
+                let key = format!(
+                    "grep|{shown}|{}|{}|{}",
+                    globs(&opts.include),
+                    globs(&opts.exclude),
+                    globs(&opts.exclude_dir)
+                );
+                let depends = Depends {
+                    hidden: true,
+                    ..Depends::default()
+                };
+                walk_cache::lookup(root, key, depends)
+            }
+            None => Lookup::Miss(None),
+        };
+        Items::new(lookup, || {
+            LazyGrepWalk::new(opts, initial_items).map(|item| match item {
+                Ok(file) => Step::Keep(Ok(file)),
+                Err(error) => Step::Fail(Some(Err(Arc::new(error)))),
+            })
+        })
+        .flatten()
+    };
+
     if workers == 1 || single_file {
-        let walker = LazyGrepWalk::new(opts, initial_items);
-        for item in walker {
+        for item in files() {
             if stop() {
                 break;
             }
@@ -1026,7 +1067,7 @@ fn run_grep_stream_inner(
         let outcome = ordered_pool::run_ordered_pool(
             PoolConfig::new(workers),
             stop,
-            || LazyGrepWalk::new(opts, initial_items).map(Some),
+            || files().map(Some),
             |item| {
                 if item.is_ok() {
                     if let Some(c) = visited {
@@ -1212,7 +1253,7 @@ enum GrepFileOutcome {
     BinaryMatch { shown: String },
     TooLarge { path: PathBuf, shown: String },
     IoError { shown: String, err: io::Error },
-    WalkError(WalkError),
+    WalkError(Arc<WalkError>),
     Stopped,
 }
 
@@ -1252,23 +1293,24 @@ enum EmitAction {
 }
 
 fn search_one_grep_file(opts: &GrepOpts, file: GrepFile, show_name: bool) -> GrepFileOutcome {
-    match fs::metadata(&file.path) {
-        Ok(meta) if meta.len() > MAX_FILE_BYTES => {
+    // One open for the size and the content.
+    let read = fs::File::open(&file.path).and_then(|mut open| {
+        let len = open.metadata()?.len();
+        if len > MAX_FILE_BYTES {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        Read::read_to_end(&mut open, &mut bytes)?;
+        Ok(Some(bytes))
+    });
+    let bytes = match read {
+        Ok(Some(b)) => b,
+        Ok(None) => {
             return GrepFileOutcome::TooLarge {
                 path: file.path,
                 shown: file.shown,
             };
         }
-        Ok(_) => {}
-        Err(err) => {
-            return GrepFileOutcome::IoError {
-                shown: file.shown,
-                err,
-            };
-        }
-    }
-    let bytes = match fs::read(&file.path) {
-        Ok(b) => b,
         Err(err) => {
             return GrepFileOutcome::IoError {
                 shown: file.shown,
@@ -1393,7 +1435,7 @@ fn handle_grep_outcome(
             *state.failed = true;
             state.flush_err(stderr);
             if !opts.silent {
-                if let Some(err) = we.err {
+                if let Some(err) = &we.err {
                     let _ = stderr.write_all(format!("grep: {}: {err}\n", we.shown).as_bytes());
                 }
             }
