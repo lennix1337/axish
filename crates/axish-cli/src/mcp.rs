@@ -270,7 +270,8 @@ fn tool_definitions() -> Value {
                     "cols": { "type": "integer", "minimum": 1, "description": "With tty=true: initial terminal width in columns (1..=32767). Default: 120." },
                     "rows": { "type": "integer", "minimum": 1, "description": "With tty=true: initial terminal height in rows (1..=32767). Default: 30." },
                     "wait_for": { "type": "string", "description": "With background: regex that marks the job as ready (e.g. \"Local:|listening on\"). Returns as soon as a line matches." },
-                    "wait_ms": { "type": "integer", "minimum": 0, "description": "With background: how long to wait for wait_for or early exit. Default: 30000 with wait_for, else 2000." },
+                    "wait_ms": { "type": "integer", "minimum": 0, "description": "With background: how long to wait for wait_for, prompt detection, or early exit. Default: 30000 with wait_for, else 2000." },
+                    "wait_for_prompt": { "type": "boolean", "description": "With background: return early as soon as a shell or REPL prompt is detected (ignored when wait_for is set). Default: true when interactive=true or tty=true, else false." },
                     "persist": { "type": "boolean", "description": "With background or detached jobs: keep the job running after this agent session ends. Default: the job stops with the session." }
                 },
                 "required": ["command"]
@@ -333,7 +334,8 @@ fn tool_definitions() -> Value {
                     "cols": { "type": "integer", "minimum": 1, "description": "For resize: new terminal width in columns (1..=32767)." },
                     "rows": { "type": "integer", "minimum": 1, "description": "For resize: new terminal height in rows (1..=32767)." },
                     "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning. For output, only lines that arrive after the call match; pass since_line=0 to also match existing lines." },
-                    "wait_ms": { "type": "integer", "minimum": 0, "description": "For output or input: max milliseconds to wait for new output, wait_for, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." }
+                    "wait_ms": { "type": "integer", "minimum": 0, "description": "For output or input: max milliseconds to wait for new output, wait_for, prompt detection, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." },
+                    "wait_for_prompt": { "type": "boolean", "description": "For output or input: return early as soon as a shell or REPL prompt is detected instead of settling on the 150ms quiet window (ignored when wait_for is set). Default: true for interactive/tty jobs, else false." }
                 },
                 "required": ["action"]
             }
@@ -638,6 +640,10 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             Ok(v) => v.unwrap_or(default_wait),
             Err(msg) => return tool_error(&msg),
         };
+        let wait_for_prompt = match optional_bool_arg(args, "wait_for_prompt") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(&msg),
+        };
         let req = DaemonRequest::JobStart {
             command: command.to_string(),
             cwd,
@@ -645,6 +651,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             env_overrides,
             wait_for,
             wait_ms,
+            wait_for_prompt,
             owner_pid: session_owner(persist),
             interactive,
             tty,
@@ -661,6 +668,9 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     }
     if has_arg(args, "wait_ms") {
         fg_conflicts.push("wait_ms");
+    }
+    if has_arg(args, "wait_for_prompt") {
+        fg_conflicts.push("wait_for_prompt");
     }
     if !fg_conflicts.is_empty() {
         return tool_error(&format!(
@@ -955,6 +965,10 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 Ok(v) => v,
                 Err(msg) => return tool_error(&msg),
             };
+            let wait_for_prompt = match optional_bool_arg(args, "wait_for_prompt") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
             let pattern = match optional_str_arg(args, "pattern") {
                 Ok(v) => v.map(str::to_string),
                 Err(msg) => return tool_error(&msg),
@@ -969,6 +983,7 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 tail,
                 wait_for,
                 wait_ms,
+                wait_for_prompt,
                 pattern,
                 ignore_case,
                 request_key: request_key.map(str::to_string),
@@ -995,6 +1010,10 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 Ok(v) => v,
                 Err(msg) => return tool_error(&msg),
             };
+            let wait_for_prompt = match optional_bool_arg(args, "wait_for_prompt") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
             if input.as_deref().unwrap_or("").is_empty() && !eof {
                 return tool_error("job input needs `input` text or `eof=true`");
             }
@@ -1004,6 +1023,7 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 eof,
                 wait_for,
                 wait_ms,
+                wait_for_prompt,
             }
         }
         "resize" => {
@@ -2287,6 +2307,46 @@ mod tests {
         assert_eq!(
             optional_positive_usize_arg(&args, "pos_usize_field").unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn tool_definitions_expose_wait_for_prompt_and_exec_rejects_foreground_usage() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let exec_def = tools.iter().find(|t| t["name"] == "exec").unwrap();
+        assert_eq!(
+            exec_def["inputSchema"]["properties"]["wait_for_prompt"]["type"],
+            "boolean"
+        );
+        let job_def = tools.iter().find(|t| t["name"] == "job").unwrap();
+        assert_eq!(
+            job_def["inputSchema"]["properties"]["wait_for_prompt"]["type"],
+            "boolean"
+        );
+
+        let client = PipeRpcClient::new(r"\\.\pipe\axish-nonexistent-wfp-test".to_string(), false);
+        let fg_err = exec_tool(
+            &client,
+            &json!({"command": "echo hi", "wait_for_prompt": true}),
+            "req-wfp-fg",
+        );
+        assert_eq!(fg_err["isError"], true);
+        let msg = fg_err["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("wait_for_prompt") && msg.contains("background=true"),
+            "{msg}"
+        );
+
+        let bad_type = job_tool(
+            &client,
+            &json!({"action": "output", "id": "j1", "wait_for_prompt": "yes"}),
+        );
+        assert_eq!(bad_type["isError"], true);
+        let bad_msg = bad_type["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_msg.contains("wait_for_prompt") && bad_msg.contains("boolean"),
+            "{bad_msg}"
         );
     }
 }
