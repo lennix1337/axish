@@ -459,6 +459,7 @@ fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
             tail,
             wait_for,
             wait_ms,
+            wait_for_prompt: None,
             pattern,
             ignore_case,
             request_key: None,
@@ -502,6 +503,7 @@ fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
                 eof,
                 wait_for,
                 wait_ms,
+                wait_for_prompt: None,
             }
         }
         JobCmd::Resize { id, cols, rows } => DaemonRequest::JobResize { id, cols, rows },

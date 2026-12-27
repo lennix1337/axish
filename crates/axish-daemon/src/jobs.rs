@@ -46,6 +46,7 @@ use axish_win32::runner::{
 use axish_win32::SpillBuffer;
 use serde::{Deserialize, Serialize};
 
+use crate::prompt::{self, MAX_PROMPT_LINE_BYTES};
 use crate::shell::BackgroundPlan;
 
 /// A job log stops growing past this size; the child keeps running and its pipes keep draining.
@@ -266,6 +267,9 @@ struct LogIndex {
     scanned_len: u64,
     /// Whether the bytes in `committed_offset..scanned_len` produce a non-empty cleaned line.
     trailing_non_empty: bool,
+    /// ANSI-cleaned trailing line (`committed_offset..scanned_len`), bounded to
+    /// `MAX_PROMPT_LINE_BYTES` for read-only prompt detection.
+    trailing_line: String,
     /// Per-job watcher `log_gen` observed during the most recent `fs::metadata` call in a wait loop.
     last_meta_gen: Option<u64>,
     /// Timestamp of the most recent `fs::metadata` call for coalescing concurrent fallback probes.
@@ -286,6 +290,7 @@ impl LogIndex {
             committed_offset: 0,
             scanned_len: 0,
             trailing_non_empty: false,
+            trailing_line: String::new(),
             last_meta_gen: None,
             last_meta_at: None,
         }
@@ -297,6 +302,7 @@ impl LogIndex {
         self.committed_offset = 0;
         self.scanned_len = 0;
         self.trailing_non_empty = false;
+        self.trailing_line.clear();
         self.last_meta_gen = None;
         self.last_meta_at = None;
     }
@@ -307,6 +313,10 @@ impl LogIndex {
 
     fn total_lines(&self) -> usize {
         self.completed_lines + usize::from(self.trailing_non_empty)
+    }
+
+    fn trailing_line(&self) -> &str {
+        &self.trailing_line
     }
 
     fn byte_span(&self, start: usize, end: usize) -> Option<(u64, u64)> {
@@ -349,12 +359,14 @@ impl LogIndex {
         committed_offset: u64,
         scanned_len: u64,
         trailing_non_empty: bool,
+        trailing_line: String,
     ) {
         if self.line_offsets.is_none() {
             self.completed_lines = completed_lines;
             self.committed_offset = committed_offset;
             self.scanned_len = scanned_len;
             self.trailing_non_empty = trailing_non_empty;
+            self.trailing_line = trailing_line;
         }
     }
 
@@ -496,7 +508,17 @@ impl LogIndex {
         }
 
         self.scanned_len = pos;
-        self.trailing_non_empty = !tail_buf.is_empty() && !clean_output(&tail_buf).is_empty();
+        let cleaned_tail = if tail_buf.is_empty() {
+            String::new()
+        } else {
+            clean_output(&tail_buf)
+        };
+        self.trailing_non_empty = !cleaned_tail.is_empty();
+        self.trailing_line = if cleaned_tail.len() <= MAX_PROMPT_LINE_BYTES {
+            cleaned_tail
+        } else {
+            String::new()
+        };
         AdvanceStats {
             bytes_read,
             metadata_checked: true,
@@ -1472,6 +1494,7 @@ impl JobRegistry {
         plan: &BackgroundPlan,
         wait_for: Option<&str>,
         wait: Duration,
+        wait_for_prompt: Option<bool>,
         owner_pid: Option<u32>,
         interactive: bool,
         tty: bool,
@@ -1492,6 +1515,8 @@ impl JobRegistry {
             (None, None)
         };
         let effective_interactive = interactive || tty;
+        let use_prompt_detection =
+            resolve_wait_for_prompt(wait_for_prompt, matcher.is_some(), effective_interactive);
         fs::create_dir_all(&self.dir).map_err(|e| format!("create {}: {e}", self.dir.display()))?;
         self.trigger_gc();
 
@@ -1565,9 +1590,16 @@ impl JobRegistry {
                 }
             }
             // Without wait_for, return once the job runs (pid known) and the wait is over, or
-            // as soon as it ends.
+            // as soon as it ends, or as soon as a prompt appears when wait_for_prompt is active.
             if !status.is_live() {
                 break;
+            }
+            if use_prompt_detection {
+                let (cur_len, prompt_ready) =
+                    self.advance_len_and_prompt_with_gen(&id, Some(snap.log_gen));
+                if cur_len > 0 && prompt_ready {
+                    break;
+                }
             }
             if Instant::now() >= deadline {
                 if let Some(p) = wait_for {
@@ -1905,18 +1937,32 @@ impl JobRegistry {
         clean_output(&raw).lines().map(str::to_string).collect()
     }
 
-    fn line_count_for_record(&self, rec: &JobRecord, status: JobStatus) -> usize {
+    fn line_count_and_prompt_for_record(
+        &self,
+        rec: &JobRecord,
+        status: JobStatus,
+    ) -> (usize, Option<String>) {
         let log_path = file(&self.dir, &rec.id, "log");
         if let Some(lines) = persisted_line_count(&log_path, rec, status) {
-            return lines;
+            return (lines, None);
         }
         let entry = self.log_index_for(&rec.id);
         let mut idx = entry.lock().unwrap();
         let stats = idx.advance_count_only(&log_path);
         let total = idx.total_lines();
+        let detected_prompt = if status.is_live() && rec.interactive {
+            prompt::find_prompt(idx.trailing_line())
+        } else {
+            None
+        };
         drop(idx);
         self.record_advance_stats(stats);
-        total
+        (total, detected_prompt)
+    }
+
+    #[cfg(test)]
+    fn line_count_for_record(&self, rec: &JobRecord, status: JobStatus) -> usize {
+        self.line_count_and_prompt_for_record(rec, status).0
     }
 
     #[cfg(test)]
@@ -2088,6 +2134,11 @@ impl JobRegistry {
 
         let initial_snap = self.waiters.snapshot(id.trim());
         let rec = self.record(id)?;
+        let use_prompt_detection = resolve_wait_for_prompt(
+            opts.wait_for_prompt,
+            wait_matcher.is_some(),
+            rec.interactive,
+        );
         let should_wait = wait_matcher.is_some() || opts.wait_ms.is_some_and(|ms| ms > 0);
         let mut ready_note = String::new();
         let mut cancelled = false;
@@ -2102,7 +2153,7 @@ impl JobRegistry {
             let deadline = Instant::now() + wait;
             let log_path = file(&self.dir, &rec.id, "log");
             let pre_meta_snap = self.waiters.snapshot(&rec.id);
-            let (initial_total, baseline_scanned_len) = {
+            let (initial_total, baseline_scanned_len, initial_prompt_ready) = {
                 let entry = self.log_index_for(&rec.id);
                 let mut idx = entry.lock().unwrap();
                 let stats = if wait_matcher.is_some() {
@@ -2112,9 +2163,11 @@ impl JobRegistry {
                 };
                 let total = idx.total_lines();
                 let scanned = idx.scanned_len;
+                let prompt_ready = use_prompt_detection
+                    && prompt::analyze_trailing_line(idx.trailing_line()).waiting_for_input;
                 drop(idx);
                 self.record_advance_stats(stats);
-                (total, scanned)
+                (total, scanned, prompt_ready)
             };
             let min_line = opts.since_line.unwrap_or(initial_total);
 
@@ -2124,9 +2177,11 @@ impl JobRegistry {
             let mut last_change: Option<Instant> = None;
 
             // If caller asked for unread lines after `since_line` without `wait_for` and unread
-            // lines already exist, return immediately without sleeping.
+            // lines already exist, return immediately without sleeping (unless `wait_for_prompt`
+            // is active on a live job that has not yet reached a prompt).
             let unread_already_present = wait_matcher.is_none()
-                && opts.since_line.is_some_and(|since| initial_total > since);
+                && opts.since_line.is_some_and(|since| initial_total > since)
+                && (!use_prompt_detection || initial_prompt_ready || !rec.status.is_live());
 
             if !unread_already_present {
                 self.waiters.ensure_watcher(&self.dir);
@@ -2159,28 +2214,41 @@ impl JobRegistry {
                         break;
                     }
                     if wait_matcher.is_none() {
-                        let (cur_total, cur_len) = {
+                        let (cur_total, cur_len, prompt_ready) = {
                             let entry = self.log_index_for(&rec.id);
                             let mut idx = entry.lock().unwrap();
                             let stats =
                                 idx.advance_count_only_with_gen(&log_path, Some(snap.log_gen));
                             let total = idx.total_lines();
                             let len = idx.scanned_len;
+                            let ready = use_prompt_detection
+                                && prompt::analyze_trailing_line(idx.trailing_line())
+                                    .waiting_for_input;
                             drop(idx);
                             self.record_advance_stats(stats);
-                            (total, len)
+                            (total, len, ready)
                         };
-                        let has_new = match opts.since_line {
-                            Some(since) => cur_total > since || cur_len > prev_len,
-                            None => cur_len > prev_len,
-                        };
-                        if has_new && (cur_len > prev_len || last_change.is_none()) {
-                            prev_len = cur_len;
-                            last_change = Some(Instant::now());
-                        }
-                        if let Some(changed_at) = last_change {
-                            if changed_at.elapsed() >= INPUT_SETTLE_QUIET {
+                        if use_prompt_detection {
+                            let has_new = match opts.since_line {
+                                Some(since) => cur_total > since || cur_len > baseline_scanned_len,
+                                None => cur_len > baseline_scanned_len,
+                            };
+                            if has_new && prompt_ready {
                                 break;
+                            }
+                        } else {
+                            let has_new = match opts.since_line {
+                                Some(since) => cur_total > since || cur_len > prev_len,
+                                None => cur_len > prev_len,
+                            };
+                            if has_new && (cur_len > prev_len || last_change.is_none()) {
+                                prev_len = cur_len;
+                                last_change = Some(Instant::now());
+                            }
+                            if let Some(changed_at) = last_change {
+                                if changed_at.elapsed() >= INPUT_SETTLE_QUIET {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2193,7 +2261,12 @@ impl JobRegistry {
                         }
                         break;
                     }
-                    self.wait_for_change(&rec.id, snap, deadline, last_change);
+                    let settle_change = if use_prompt_detection {
+                        None
+                    } else {
+                        last_change
+                    };
+                    self.wait_for_change(&rec.id, snap, deadline, settle_change);
                 }
             }
         }
@@ -2215,6 +2288,7 @@ impl JobRegistry {
     /// Writes `input` bytes (and optionally closes stdin when `eof` is true) to an interactive
     /// background job, waits up to `wait` for `wait_for`, job exit, or output settling, and
     /// returns incremental output produced since before the write.
+    #[allow(clippy::too_many_arguments)]
     pub fn input(
         &self,
         id: &str,
@@ -2222,6 +2296,7 @@ impl JobRegistry {
         eof: bool,
         wait_for: Option<&str>,
         wait: Duration,
+        wait_for_prompt: Option<bool>,
         caller: CallerInterface,
     ) -> Result<String, String> {
         let matcher = wait_for
@@ -2229,6 +2304,8 @@ impl JobRegistry {
             .transpose()?;
         let initial_snap = self.waiters.snapshot(id.trim());
         let rec = self.record(id)?;
+        let use_prompt_detection =
+            resolve_wait_for_prompt(wait_for_prompt, matcher.is_some(), rec.interactive);
         if !rec.interactive {
             let hint = match caller {
                 CallerInterface::Mcp => {
@@ -2320,14 +2397,22 @@ impl JobRegistry {
                 break;
             }
             if matcher.is_none() && !eof {
-                let cur_len = self.advance_scanned_len_with_gen(&rec.id, Some(snap.log_gen));
-                if cur_len > prev_len {
-                    prev_len = cur_len;
-                    last_change = Some(Instant::now());
-                }
-                if let Some(changed_at) = last_change {
-                    if changed_at.elapsed() >= INPUT_SETTLE_QUIET {
+                if use_prompt_detection {
+                    let (cur_len, prompt_ready) =
+                        self.advance_len_and_prompt_with_gen(&rec.id, Some(snap.log_gen));
+                    if cur_len > baseline_scanned_len && prompt_ready {
                         break;
+                    }
+                } else {
+                    let cur_len = self.advance_scanned_len_with_gen(&rec.id, Some(snap.log_gen));
+                    if cur_len > prev_len {
+                        prev_len = cur_len;
+                        last_change = Some(Instant::now());
+                    }
+                    if let Some(changed_at) = last_change {
+                        if changed_at.elapsed() >= INPUT_SETTLE_QUIET {
+                            break;
+                        }
                     }
                 }
             }
@@ -2340,7 +2425,12 @@ impl JobRegistry {
                 }
                 break;
             }
-            self.wait_for_change(&rec.id, snap, deadline, last_change);
+            let settle_change = if use_prompt_detection {
+                None
+            } else {
+                last_change
+            };
+            self.wait_for_change(&rec.id, snap, deadline, settle_change);
         }
 
         let mut text = self.render(&rec.id, Some(baseline_line), MAX_OUTPUT_LINES, caller)?;
@@ -2417,6 +2507,18 @@ impl JobRegistry {
         drop(idx);
         self.record_advance_stats(stats);
         len
+    }
+
+    fn advance_len_and_prompt_with_gen(&self, id: &str, log_gen: Option<u64>) -> (u64, bool) {
+        let log_path = file(&self.dir, id, "log");
+        let entry = self.log_index_for(id);
+        let mut idx = entry.lock().unwrap();
+        let stats = idx.advance_count_only_with_gen(&log_path, log_gen);
+        let len = idx.scanned_len;
+        let prompt_ready = prompt::analyze_trailing_line(idx.trailing_line()).waiting_for_input;
+        drop(idx);
+        self.record_advance_stats(stats);
+        (len, prompt_ready)
     }
 
     #[cfg(test)]
@@ -2553,8 +2655,8 @@ impl JobRegistry {
                 }
                 (resolved, status)
             };
-            let lines = self.line_count_for_record(&rec, status);
-            out.push_str(&self.header_with_status(&rec, status, lines));
+            let (lines, detected_prompt) = self.line_count_and_prompt_for_record(&rec, status);
+            out.push_str(&self.header_with_status(&rec, status, lines, detected_prompt.as_deref()));
             out.push_str(&format!(" cwd={}\n", rec.cwd));
         }
 
@@ -2574,8 +2676,14 @@ impl JobRegistry {
         out
     }
 
-    fn header_with_status(&self, rec: &JobRecord, status: JobStatus, line_count: usize) -> String {
-        let state = format_job_status(rec, status);
+    fn header_with_status(
+        &self,
+        rec: &JobRecord,
+        status: JobStatus,
+        line_count: usize,
+        detected_prompt: Option<&str>,
+    ) -> String {
+        let state = format_job_status_with_prompt(rec, status, detected_prompt);
         let end = if status.is_live() {
             now_ms()
         } else {
@@ -2610,7 +2718,7 @@ impl JobRegistry {
             (resolved, status)
         };
         let log_path = file(&self.dir, id, "log");
-        let (total, start, end, span, index_stats) = {
+        let (total, start, end, span, detected_prompt, index_stats) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
             let stats = idx.advance_with_offsets(&log_path);
@@ -2623,7 +2731,12 @@ impl JobRegistry {
                 None => (total.saturating_sub(tail.min(MAX_OUTPUT_LINES)), total),
             };
             let span = idx.byte_span(start, end);
-            (total, start, end, span, stats)
+            let detected_prompt = if status.is_live() && rec.interactive {
+                prompt::find_prompt(idx.trailing_line())
+            } else {
+                None
+            };
+            (total, start, end, span, detected_prompt, stats)
         };
         self.record_advance_stats(index_stats);
         let raw = match span {
@@ -2635,7 +2748,7 @@ impl JobRegistry {
             None => Vec::new(),
         };
         let cleaned = clean_output(&raw);
-        let mut out = self.header_with_status(&rec, status, total);
+        let mut out = self.header_with_status(&rec, status, total, detected_prompt.as_deref());
         out.push('\n');
         if start > 0 && since_line.is_none() {
             out.push_str(&format!("[AXI: showing lines {}..{total}]\n", start + 1));
@@ -2674,13 +2787,13 @@ impl JobRegistry {
         };
         let log_path = file(&self.dir, id, "log");
 
-        let (total, collector) = if since_line.is_none() && tail.is_none() {
+        let (total, collector, detected_prompt) = if since_line.is_none() && tail.is_none() {
             self.scan_filtered_single_pass(id, &log_path, &rec, status, matcher)
         } else {
-            self.scan_filtered_indexed(id, &log_path, since_line, tail, matcher)
+            self.scan_filtered_indexed(id, &log_path, &rec, status, since_line, tail, matcher)
         };
 
-        let mut out = self.header_with_status(&rec, status, total);
+        let mut out = self.header_with_status(&rec, status, total, detected_prompt.as_deref());
         out.push('\n');
         if collector.hits == 0 {
             out.push_str("(no matches)\n");
@@ -2726,18 +2839,18 @@ impl JobRegistry {
         rec: &JobRecord,
         status: JobStatus,
         matcher: &LineMatcher,
-    ) -> (usize, MatchCollector) {
+    ) -> (usize, MatchCollector, Option<String>) {
         let mut collector = MatchCollector::new(0, DEFAULT_LOG_READ_MAX_BYTES);
         let f = match File::open(log_path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let entry = self.log_index_for(id);
                 entry.lock().unwrap().reset();
-                return (0, collector);
+                return (0, collector, None);
             }
             Err(_) => {
                 let total = persisted_line_count(log_path, rec, status).unwrap_or(0);
-                return (total, collector);
+                return (total, collector, None);
             }
         };
 
@@ -2748,6 +2861,7 @@ impl JobRegistry {
         let mut committed_offset = 0u64;
         let mut scanned_len = 0u64;
         let mut trailing_non_empty = false;
+        let mut trailing_line = String::new();
         let mut bytes_read = 0u64;
         let mut byte_capped = false;
 
@@ -2764,11 +2878,18 @@ impl JobRegistry {
                         completed_lines += 1;
                         committed_offset = scanned_len;
                         trailing_non_empty = false;
+                        trailing_line.clear();
                     } else if cleaned.is_empty() {
                         trailing_non_empty = false;
+                        trailing_line.clear();
                         break;
                     } else {
                         trailing_non_empty = true;
+                        trailing_line = if cleaned.len() <= MAX_PROMPT_LINE_BYTES {
+                            cleaned.clone()
+                        } else {
+                            String::new()
+                        };
                     }
                     if matcher.is_match(&cleaned) && collector.record_match(line_no, &cleaned) {
                         byte_capped = true;
@@ -2781,18 +2902,24 @@ impl JobRegistry {
             }
         }
 
-        let total = if byte_capped {
+        let (total, detected_prompt) = if byte_capped {
             if let Some(persisted) = persisted_line_count(log_path, rec, status) {
-                persisted
+                (persisted, None)
             } else {
                 let file_len = reader.get_ref().metadata().ok().map(|m| m.len());
-                let cached_total = {
+                let cached_info = {
                     let entry = self.log_index_for(id);
                     let idx = entry.lock().unwrap();
-                    (file_len.is_some() && file_len == Some(idx.scanned_len))
-                        .then(|| idx.total_lines())
+                    (file_len.is_some() && file_len == Some(idx.scanned_len)).then(|| {
+                        let prompt = if status.is_live() && rec.interactive {
+                            prompt::find_prompt(idx.trailing_line())
+                        } else {
+                            None
+                        };
+                        (idx.total_lines(), prompt)
+                    })
                 };
-                if let Some(cached) = cached_total {
+                if let Some(cached) = cached_info {
                     cached
                 } else {
                     // Finish counting raw '\n' bytes in the same open handle without running
@@ -2830,45 +2957,69 @@ impl JobRegistry {
                     }
                     scanned_len = pos;
                     if tail_bytes_read > 0 {
-                        trailing_non_empty =
-                            !tail_buf.is_empty() && !clean_output(&tail_buf).is_empty();
+                        let cleaned_tail = if tail_buf.is_empty() {
+                            String::new()
+                        } else {
+                            clean_output(&tail_buf)
+                        };
+                        trailing_non_empty = !cleaned_tail.is_empty();
+                        trailing_line = if cleaned_tail.len() <= MAX_PROMPT_LINE_BYTES {
+                            cleaned_tail
+                        } else {
+                            String::new()
+                        };
                     }
+                    let detected = if status.is_live() && rec.interactive {
+                        prompt::find_prompt(&trailing_line)
+                    } else {
+                        None
+                    };
                     let entry = self.log_index_for(id);
                     entry.lock().unwrap().record_count_only_scan(
                         completed_lines,
                         committed_offset,
                         scanned_len,
                         trailing_non_empty,
+                        trailing_line,
                     );
-                    completed_lines + usize::from(trailing_non_empty)
+                    (completed_lines + usize::from(trailing_non_empty), detected)
                 }
             }
         } else {
+            let detected = if status.is_live() && rec.interactive {
+                prompt::find_prompt(&trailing_line)
+            } else {
+                None
+            };
             let entry = self.log_index_for(id);
             entry.lock().unwrap().record_count_only_scan(
                 completed_lines,
                 committed_offset,
                 scanned_len,
                 trailing_non_empty,
+                trailing_line,
             );
-            completed_lines + usize::from(trailing_non_empty)
+            (completed_lines + usize::from(trailing_non_empty), detected)
         };
 
         self.record_bytes_read(bytes_read);
-        (total, collector)
+        (total, collector, detected_prompt)
     }
 
     /// Uses `LogIndex` byte offsets to seek directly to the requested `since_line` or `tail`
     /// range and filters matching lines under `DEFAULT_LOG_READ_MAX_BYTES`.
+    #[allow(clippy::too_many_arguments)]
     fn scan_filtered_indexed(
         &self,
         id: &str,
         log_path: &Path,
+        rec: &JobRecord,
+        status: JobStatus,
         since_line: Option<usize>,
         tail: Option<usize>,
         matcher: &LineMatcher,
-    ) -> (usize, MatchCollector) {
-        let (total, start, span, index_stats) = {
+    ) -> (usize, MatchCollector, Option<String>) {
+        let (total, start, span, detected_prompt, index_stats) = {
             let entry = self.log_index_for(id);
             let mut idx = entry.lock().unwrap();
             let stats = idx.advance_with_offsets(log_path);
@@ -2879,7 +3030,12 @@ impl JobRegistry {
                 (None, None) => 0,
             };
             let span = idx.byte_span(start, total);
-            (total, start, span, stats)
+            let detected_prompt = if status.is_live() && rec.interactive {
+                prompt::find_prompt(idx.trailing_line())
+            } else {
+                None
+            };
+            (total, start, span, detected_prompt, stats)
         };
         self.record_advance_stats(index_stats);
 
@@ -2916,7 +3072,7 @@ impl JobRegistry {
                 }
             }
         }
-        (total, collector)
+        (total, collector, detected_prompt)
     }
 }
 
@@ -2981,9 +3137,26 @@ pub struct JobOutputOptions<'a> {
     pub tail: Option<usize>,
     pub wait_for: Option<&'a str>,
     pub wait_ms: Option<u64>,
+    pub wait_for_prompt: Option<bool>,
     pub pattern: Option<&'a str>,
     pub ignore_case: bool,
     pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Resolves whether built-in prompt detection is active for a wait loop.
+///
+/// Explicit `wait_for` always takes precedence and disables built-in prompt heuristics.
+/// Otherwise `wait_for_prompt` defaults to `true` for interactive/tty jobs and `false`
+/// for non-interactive background jobs.
+fn resolve_wait_for_prompt(
+    explicit: Option<bool>,
+    has_wait_for: bool,
+    is_interactive: bool,
+) -> bool {
+    if has_wait_for {
+        return false;
+    }
+    explicit.unwrap_or(is_interactive)
 }
 
 /// Output returned by `JobRegistry::output_with_options`.
@@ -3010,6 +3183,19 @@ fn format_job_status(rec: &JobRecord, status: JobStatus) -> String {
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default(),
     }
+}
+
+fn format_job_status_with_prompt(
+    rec: &JobRecord,
+    status: JobStatus,
+    detected_prompt: Option<&str>,
+) -> String {
+    if status.is_live() && rec.interactive {
+        if let Some(prompt) = detected_prompt {
+            return format!("waiting_for_input (prompt: {})", truncate(prompt, 40));
+        }
+    }
+    format_job_status(rec, status)
 }
 
 fn format_job_start_hint(id: &str, caller: CallerInterface, interactive: bool) -> String {
@@ -3469,6 +3655,7 @@ mod tests {
             None,
             Duration::from_millis(200),
             None,
+            None,
             false,
             false,
             None,
@@ -3868,6 +4055,7 @@ mod tests {
                 false,
                 None,
                 Duration::from_millis(100),
+                None,
                 CallerInterface::Mcp,
             )
             .unwrap_err();
@@ -3888,6 +4076,7 @@ mod tests {
                 false,
                 None,
                 Duration::from_millis(100),
+                None,
                 CallerInterface::Cli,
             )
             .unwrap_err();
@@ -3902,6 +4091,7 @@ mod tests {
                 false,
                 None,
                 Duration::from_millis(100),
+                None,
                 CallerInterface::Cli,
             )
             .unwrap_err();
@@ -5805,6 +5995,222 @@ mod tests {
         }
 
         hub.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_wait_for_prompt_respects_defaults_override_and_wait_for_precedence() {
+        // Explicit wait_for always disables built-in prompt detection.
+        assert!(!resolve_wait_for_prompt(None, true, true));
+        assert!(!resolve_wait_for_prompt(Some(true), true, true));
+
+        // Omitted wait_for_prompt defaults to interactive/tty flag.
+        assert!(resolve_wait_for_prompt(None, false, true));
+        assert!(!resolve_wait_for_prompt(None, false, false));
+
+        // Explicit wait_for_prompt overrides defaults when wait_for is absent.
+        assert!(!resolve_wait_for_prompt(Some(false), false, true));
+        assert!(resolve_wait_for_prompt(Some(true), false, false));
+    }
+
+    #[test]
+    fn log_index_tracks_ansi_cleaned_trailing_line_for_prompt_detection() {
+        let dir = temp_job_dir("logidx_prompt");
+        let log_path = file(&dir, "j1", "log");
+        fs::write(&log_path, b"Python 3.13.0\r\n\x1b[32m>>> \x1b[0m").unwrap();
+
+        let mut idx = LogIndex::new();
+        idx.advance_count_only(&log_path);
+        assert_eq!(idx.completed_lines(), 1);
+        assert_eq!(idx.total_lines(), 2);
+        assert_eq!(idx.trailing_line(), ">>> ");
+        let analysis = prompt::analyze_trailing_line(idx.trailing_line());
+        assert!(analysis.waiting_for_input);
+        assert_eq!(analysis.detected_prompt.as_deref(), Some(">>>"));
+
+        // Completing the line with a newline clears the trailing prompt until the next prompt appears.
+        let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+        f.write_all(b"print(1)\r\n1\r\n").unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        idx.advance_count_only(&log_path);
+        assert_eq!(idx.trailing_line(), "");
+        assert!(!prompt::analyze_trailing_line(idx.trailing_line()).waiting_for_input);
+
+        // Next prompt without newline is detected again.
+        let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+        f.write_all(b"PS C:\\work> ").unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        idx.advance_count_only(&log_path);
+        assert_eq!(
+            prompt::find_prompt(idx.trailing_line()).as_deref(),
+            Some("PS C:\\work>")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_interactive_job_reports_waiting_for_input_while_non_interactive_stays_running() {
+        let dir = temp_job_dir("prompt_status");
+        let reg = JobRegistry::with_dir(dir.clone());
+
+        // 1. Live interactive job parked at a Python prompt reports waiting_for_input + prompt.
+        seed_job(&dir, "j1", b"Python 3.13\n\x1b[32m>>> \x1b[0m");
+        let mut rec1 = read_record(&dir, "j1").unwrap();
+        rec1.status = JobStatus::Running;
+        rec1.interactive = true;
+        rec1.exit_code = None;
+        rec1.ended_ms = None;
+        write_record(&dir, &rec1).unwrap();
+        let _lock1 = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j1", "lock"))
+            .unwrap();
+
+        // 2. Live non-interactive job with the exact same trailing bytes stays `running`.
+        seed_job(&dir, "j2", b"boot\n>>> ");
+        let mut rec2 = read_record(&dir, "j2").unwrap();
+        rec2.status = JobStatus::Running;
+        rec2.interactive = false;
+        rec2.exit_code = None;
+        rec2.ended_ms = None;
+        write_record(&dir, &rec2).unwrap();
+        let _lock2 = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j2", "lock"))
+            .unwrap();
+
+        let out1 = reg.output("j1", None, None, CallerInterface::Mcp).unwrap();
+        assert!(
+            out1.contains("waiting_for_input (prompt: >>>)"),
+            "expected waiting_for_input header for interactive job: {out1}"
+        );
+
+        let out2 = reg.output("j2", None, None, CallerInterface::Mcp).unwrap();
+        assert!(
+            out2.contains("· running ·") && !out2.contains("waiting_for_input"),
+            "non-interactive job must remain running: {out2}"
+        );
+
+        let listed = reg.list();
+        assert!(
+            listed.contains("job j1 · waiting_for_input (prompt: >>>)"),
+            "list should report waiting_for_input for j1: {listed}"
+        );
+        assert!(
+            listed.contains("job j2 · running ·"),
+            "list should keep running for non-interactive j2: {listed}"
+        );
+
+        drop(_lock1);
+        drop(_lock2);
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_wait_for_prompt_waits_past_150ms_and_returns_early_on_prompt_and_supports_opt_out() {
+        let dir = temp_job_dir("prompt_wait");
+        let reg = Arc::new(JobRegistry::with_dir(dir.clone()));
+
+        seed_job(&dir, "j1", b"Python 3.13\n>>> ");
+        let mut rec = read_record(&dir, "j1").unwrap();
+        rec.status = JobStatus::Running;
+        rec.interactive = true;
+        rec.exit_code = None;
+        rec.ended_ms = None;
+        write_record(&dir, &rec).unwrap();
+        let _lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(file(&dir, "j1", "lock"))
+            .unwrap();
+
+        // Writer simulates a slow REPL command: prints intermediate output immediately,
+        // pauses 350ms (> 150ms quiet window), then prints result + prompt.
+        let log_path = file(&dir, "j1", "log");
+        let writer_path = log_path.clone();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            let mut f = OpenOptions::new().append(true).open(&writer_path).unwrap();
+            f.write_all(b"working...\n").unwrap();
+            f.flush().unwrap();
+            thread::sleep(Duration::from_millis(350));
+            f.write_all(b"42\n>>> ").unwrap();
+            f.flush().unwrap();
+        });
+
+        let t0 = Instant::now();
+        let res = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    wait_ms: Some(3_000),
+                    wait_for_prompt: None, // defaults to true for interactive job
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        writer.join().unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            res.text.contains("working...") && res.text.contains("42"),
+            "wait_for_prompt must not cut off at 150ms: {}",
+            res.text
+        );
+        assert!(
+            res.text.contains("waiting_for_input (prompt: >>>)"),
+            "expected waiting_for_input status: {}",
+            res.text
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "expected early return once prompt appeared, took {elapsed:?}"
+        );
+
+        // Passing wait_for_prompt=false restores 150ms quiet-settle behavior even without a prompt.
+        let writer_path2 = log_path.clone();
+        let writer2 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            let mut f = OpenOptions::new().append(true).open(&writer_path2).unwrap();
+            f.write_all(b"custom-cli-ready\n").unwrap();
+            f.flush().unwrap();
+        });
+        let t1 = Instant::now();
+        let res2 = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    wait_ms: Some(3_000),
+                    wait_for_prompt: Some(false),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        writer2.join().unwrap();
+        let elapsed2 = t1.elapsed();
+        assert!(res2.text.contains("custom-cli-ready"), "{}", res2.text);
+        assert!(
+            elapsed2 < Duration::from_millis(1_500),
+            "wait_for_prompt=false should settle on 150ms quiet window, took {elapsed2:?}"
+        );
+
+        drop(_lock);
+        drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }
 }

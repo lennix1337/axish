@@ -125,6 +125,11 @@ fn header_pid(text: &str) -> u32 {
         .unwrap_or_else(|| panic!("no pid in: {text}"))
 }
 
+fn is_live_job_header(text: &str, id: &str) -> bool {
+    text.contains(&format!("[AXI: job {id} · running"))
+        || text.contains(&format!("[AXI: job {id} · waiting_for_input"))
+}
+
 fn process_alive(pid: u32) -> bool {
     let out = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
@@ -459,7 +464,7 @@ fn interactive_python_repl_accepts_multiple_inputs_and_exits_cleanly_on_eof() {
         }),
     );
     assert!(!is_err, "{started}");
-    assert!(started.contains("[AXI: job j1 · running"), "{started}");
+    assert!(is_live_job_header(&started, "j1"), "{started}");
     assert!(
         started.contains("job(action=\"input\", id=\"j1\""),
         "{started}"
@@ -545,7 +550,7 @@ fn interactive_job_survives_daemon_restart_and_supports_cli_piped_input() {
         }),
     );
     assert!(!is_err, "{started}");
-    assert!(started.contains("· running ·"), "{started}");
+    assert!(is_live_job_header(&started, "j1"), "{started}");
     let pid = header_pid(&started);
 
     // Restarting axishd must not break subsequent job input or kill calls.
@@ -631,7 +636,7 @@ fn interactive_job_rejects_non_interactive_and_cleans_up_on_session_end() {
             }),
         );
         assert!(!is_err, "{inter}");
-        assert!(inter.contains("j2 · running"), "{inter}");
+        assert!(is_live_job_header(&inter, "j2"), "{inter}");
         header_pid(&inter)
     };
     assert!(
@@ -776,7 +781,10 @@ fn exec_on_timeout_detach_with_interactive_allows_job_input_after_handoff() {
         }),
     );
     assert!(!is_err, "{handed}");
-    assert!(handed.contains("[AXI: job j1 · running"), "{handed}");
+    assert!(
+        handed.contains("[AXI: job j1 · waiting_for_input (prompt: Confirm [y/n]:)"),
+        "{handed}"
+    );
     assert!(handed.contains("Confirm [y/n]:"), "{handed}");
     assert!(
         handed.contains("job(action=\"input\", id=\"j1\""),
@@ -825,7 +833,7 @@ fn tty_conpty_python_repl_supports_prompt_input_resize_ctrl_c_and_kill() {
         }),
     );
     assert!(!is_err, "{started}");
-    assert!(started.contains("[AXI: job j1 · running"), "{started}");
+    assert!(is_live_job_header(&started, "j1"), "{started}");
     assert!(
         started.contains(">>>"),
         "expected immediate prompt: {started}"
@@ -955,7 +963,7 @@ fn tty_conpty_rejects_resize_on_non_tty_and_cleans_up_on_session_end() {
             }),
         );
         assert!(!is_err, "{tty_started}");
-        assert!(tty_started.contains("j2 · running"), "{tty_started}");
+        assert!(is_live_job_header(&tty_started, "j2"), "{tty_started}");
         header_pid(&tty_started)
     };
     assert!(
@@ -1012,7 +1020,7 @@ fn foreground_tty_conpty_yield_promotion_supports_input_resize_ctrl_c_and_kill()
         }),
     );
     assert!(!is_err, "{promoted}");
-    assert!(promoted.contains("[AXI: job j1 · running"), "{promoted}");
+    assert!(is_live_job_header(&promoted, "j1"), "{promoted}");
     assert!(promoted.contains("yielded after "), "{promoted}");
     assert!(
         promoted.contains("job(action=\"input\", id=\"j1\""),

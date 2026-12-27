@@ -221,6 +221,10 @@ pub enum DaemonRequest {
         #[serde(default)]
         wait_for: Option<String>,
         wait_ms: u64,
+        /// Return early when a shell or REPL prompt is detected (defaults to `true` for
+        /// `interactive` or `tty` jobs when `wait_for` is omitted, else `false`).
+        #[serde(default)]
+        wait_for_prompt: Option<bool>,
         /// The job ends when this process exits (an `axish --mcp` session); `None` keeps it.
         #[serde(default)]
         owner_pid: Option<u32>,
@@ -251,6 +255,8 @@ pub enum DaemonRequest {
         #[serde(default)]
         wait_ms: Option<u64>,
         #[serde(default)]
+        wait_for_prompt: Option<bool>,
+        #[serde(default)]
         pattern: Option<String>,
         #[serde(default)]
         ignore_case: bool,
@@ -268,6 +274,8 @@ pub enum DaemonRequest {
         wait_for: Option<String>,
         #[serde(default)]
         wait_ms: Option<u64>,
+        #[serde(default)]
+        wait_for_prompt: Option<bool>,
     },
     /// Resizes the ConPTY pseudoconsole of a running `tty=true` background job.
     JobResize {
@@ -441,7 +449,14 @@ mod tests {
             r#"{"kind":"job_start","command":"echo hi","cwd":".","env":{},"wait_ms":1000}"#;
         let req: DaemonRequest = serde_json::from_str(legacy).unwrap();
         match req {
-            DaemonRequest::JobStart { interactive, .. } => assert!(!interactive),
+            DaemonRequest::JobStart {
+                interactive,
+                wait_for_prompt,
+                ..
+            } => {
+                assert!(!interactive);
+                assert_eq!(wait_for_prompt, None);
+            }
             other => panic!("unexpected: {other:?}"),
         }
 
@@ -451,6 +466,7 @@ mod tests {
             eof: true,
             wait_for: Some("2".into()),
             wait_ms: Some(1500),
+            wait_for_prompt: Some(false),
         };
         let json = serde_json::to_string(&input_req).unwrap();
         let decoded: DaemonRequest = serde_json::from_str(&json).unwrap();
@@ -461,12 +477,14 @@ mod tests {
                 eof,
                 wait_for,
                 wait_ms,
+                wait_for_prompt,
             } => {
                 assert_eq!(id, "j1");
                 assert_eq!(input.as_deref(), Some("1 + 1\n"));
                 assert!(eof);
                 assert_eq!(wait_for.as_deref(), Some("2"));
                 assert_eq!(wait_ms, Some(1500));
+                assert_eq!(wait_for_prompt, Some(false));
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -600,6 +618,7 @@ mod tests {
             env_overrides: BTreeMap::from([("FOO".to_string(), "bar".to_string())]),
             wait_for: None,
             wait_ms: 1000,
+            wait_for_prompt: Some(true),
             owner_pid: None,
             interactive: true,
             tty: true,
@@ -612,6 +631,7 @@ mod tests {
         match decoded_tty {
             DaemonRequest::JobStart {
                 env_overrides,
+                wait_for_prompt,
                 interactive,
                 tty,
                 cols,
@@ -619,6 +639,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(env_overrides.get("FOO").map(String::as_str), Some("bar"));
+                assert_eq!(wait_for_prompt, Some(true));
                 assert!(interactive);
                 assert!(tty);
                 assert_eq!(cols, Some(100));
@@ -705,6 +726,7 @@ mod tests {
                 tail,
                 wait_for,
                 wait_ms,
+                wait_for_prompt,
                 pattern,
                 ignore_case,
                 request_key,
@@ -714,6 +736,7 @@ mod tests {
                 assert_eq!(tail, None);
                 assert_eq!(wait_for, None);
                 assert_eq!(wait_ms, None);
+                assert_eq!(wait_for_prompt, None);
                 assert_eq!(pattern, None);
                 assert!(!ignore_case);
                 assert_eq!(request_key, None);
@@ -727,6 +750,7 @@ mod tests {
             tail: None,
             wait_for: Some("listening on".into()),
             wait_ms: Some(5000),
+            wait_for_prompt: Some(false),
             pattern: Some("ERROR|FAIL".into()),
             ignore_case: true,
             request_key: Some("mcp-1-2".into()),
@@ -740,6 +764,7 @@ mod tests {
                 tail,
                 wait_for,
                 wait_ms,
+                wait_for_prompt,
                 pattern,
                 ignore_case,
                 request_key,
@@ -749,6 +774,7 @@ mod tests {
                 assert_eq!(tail, None);
                 assert_eq!(wait_for.as_deref(), Some("listening on"));
                 assert_eq!(wait_ms, Some(5000));
+                assert_eq!(wait_for_prompt, Some(false));
                 assert_eq!(pattern.as_deref(), Some("ERROR|FAIL"));
                 assert!(ignore_case);
                 assert_eq!(request_key.as_deref(), Some("mcp-1-2"));

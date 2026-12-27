@@ -1,6 +1,7 @@
 mod gitbash;
 mod heredoc;
 pub mod jobs;
+pub mod prompt;
 pub mod shell;
 
 use std::collections::{BTreeMap, HashMap};
@@ -470,6 +471,7 @@ impl DaemonCore {
                         shell.as_deref(),
                         None,
                         DEFAULT_JOB_WAIT_MS,
+                        None,
                         owner_pid,
                         interactive,
                         tty,
@@ -625,6 +627,7 @@ impl DaemonCore {
                 env_overrides,
                 wait_for,
                 wait_ms,
+                wait_for_prompt,
                 owner_pid,
                 interactive,
                 tty,
@@ -639,6 +642,7 @@ impl DaemonCore {
                 shell.as_deref(),
                 wait_for.as_deref(),
                 wait_ms,
+                wait_for_prompt,
                 owner_pid,
                 interactive,
                 tty,
@@ -652,6 +656,7 @@ impl DaemonCore {
                 tail,
                 wait_for,
                 wait_ms,
+                wait_for_prompt,
                 pattern,
                 ignore_case,
                 request_key,
@@ -677,6 +682,7 @@ impl DaemonCore {
                         tail,
                         wait_for: wait_for.as_deref(),
                         wait_ms,
+                        wait_for_prompt,
                         pattern: pattern.as_deref(),
                         ignore_case,
                         cancel: cancel.as_deref(),
@@ -703,12 +709,14 @@ impl DaemonCore {
                 eof,
                 wait_for,
                 wait_ms,
+                wait_for_prompt,
             } => job_response(self.jobs.input(
                 &id,
                 input.as_deref(),
                 eof,
                 wait_for.as_deref(),
                 Duration::from_millis(wait_ms.unwrap_or(DEFAULT_JOB_INPUT_WAIT_MS)),
+                wait_for_prompt,
                 caller,
             )),
             DaemonRequest::JobResize { id, cols, rows } => {
@@ -883,6 +891,7 @@ impl DaemonCore {
         shell: Option<&str>,
         wait_for: Option<&str>,
         wait_ms: u64,
+        wait_for_prompt: Option<bool>,
         owner_pid: Option<u32>,
         interactive: bool,
         tty: bool,
@@ -935,6 +944,7 @@ impl DaemonCore {
             &plan,
             wait_for,
             Duration::from_millis(wait_ms),
+            wait_for_prompt,
             owner_pid,
             interactive,
             tty,
@@ -1698,6 +1708,7 @@ mod tests {
                 env_overrides: BTreeMap::new(),
                 wait_for: None,
                 wait_ms: 100,
+                wait_for_prompt: None,
                 owner_pid: None,
                 interactive: false,
                 tty: false,
