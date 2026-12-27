@@ -402,23 +402,6 @@ fn dollar_is_active(before: &str) -> bool {
     }
 }
 
-fn find_ansi_c_quote_end(chars: &[char], start: usize) -> Option<usize> {
-    debug_assert!(start + 1 < chars.len() && chars[start] == '$' && chars[start + 1] == '\'');
-    let mut i = start + 2;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => {
-                i += 2;
-            }
-            '\'' => return Some(i + 1),
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    None
-}
-
 fn consume_double_quoted(text: &str) -> usize {
     let mut chars = text.char_indices().skip(1);
     while let Some((at, c)) = chars.next() {
@@ -486,6 +469,22 @@ fn consume_arithmetic(text: &str, start: usize) -> usize {
     text.len()
 }
 
+/// If `rest` starts with `$(` or `` ` ``, consumes the command substitution, appends any non-empty
+/// body to `out`, and returns the number of bytes consumed.
+fn try_extract_substitution(rest: &str, out: &mut Vec<String>) -> Option<usize> {
+    let (inner, consumed) = if rest.starts_with("$(") {
+        consume_command_subst(rest)
+    } else if rest.starts_with('`') {
+        consume_backtick_subst(rest)
+    } else {
+        return None;
+    };
+    if !inner.trim().is_empty() {
+        out.push(inner);
+    }
+    Some(consumed)
+}
+
 /// Extracts active `$(...)` and `` `...` `` command substitutions from an unquoted POSIX heredoc
 /// body. Per POSIX, `'` and `"` are not quote delimiters at top level of an unquoted heredoc, while
 /// `\` escapes `$`, `` ` ``, `\`, and newline.
@@ -493,32 +492,17 @@ fn extract_heredoc_substitutions(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = body;
     while let Some(c) = rest.chars().next() {
-        match c {
-            '\\' => {
-                let skip = if rest.starts_with("\\\r\n") {
-                    3
-                } else {
-                    1 + rest[1..].chars().next().map_or(0, char::len_utf8)
-                };
-                rest = &rest[skip..];
-            }
-            '$' if rest.starts_with("$(") => {
-                let (inner, consumed) = consume_command_subst(rest);
-                if !inner.trim().is_empty() {
-                    out.push(inner);
-                }
-                rest = &rest[consumed..];
-            }
-            '`' => {
-                let (inner, consumed) = consume_backtick_subst(rest);
-                if !inner.trim().is_empty() {
-                    out.push(inner);
-                }
-                rest = &rest[consumed..];
-            }
-            _ => {
-                rest = &rest[c.len_utf8()..];
-            }
+        if c == '\\' {
+            let skip = if rest.starts_with("\\\r\n") {
+                3
+            } else {
+                1 + rest[1..].chars().next().map_or(0, char::len_utf8)
+            };
+            rest = &rest[skip..];
+        } else if let Some(consumed) = try_extract_substitution(rest, &mut out) {
+            rest = &rest[consumed..];
+        } else {
+            rest = &rest[c.len_utf8()..];
         }
     }
     out
@@ -1314,6 +1298,113 @@ enum QuoteMode {
     Cmd,
 }
 
+struct QuoteState {
+    mode: QuoteMode,
+    preserve_cmd_caret: bool,
+    track_comments: bool,
+    in_single: bool,
+    in_double: bool,
+    // Comment text is still scanned, but its quotes must not reach the next line.
+    in_comment: bool,
+}
+
+impl QuoteState {
+    fn new(mode: QuoteMode, preserve_cmd_caret: bool, track_comments: bool) -> Self {
+        Self {
+            mode,
+            preserve_cmd_caret,
+            track_comments,
+            in_single: false,
+            in_double: false,
+            in_comment: false,
+        }
+    }
+
+    /// Consumes one quoting, escaping, or comment-tracking step from `rest` into `cur`.
+    /// Returns the number of bytes consumed when handled, or `None` if `rest` starts with an
+    /// unquoted character that the caller should classify.
+    fn step(&mut self, rest: &str, cur: &mut String) -> Option<usize> {
+        let c = rest.chars().next()?;
+        if self.in_single {
+            cur.push(c);
+            if c == '\'' {
+                self.in_single = false;
+            }
+            return Some(c.len_utf8());
+        }
+        if self.in_double {
+            cur.push(c);
+            if self.mode != QuoteMode::Cmd && c == '\\' {
+                if let Some(next) = rest[1..].chars().next() {
+                    cur.push(next);
+                    return Some(1 + next.len_utf8());
+                }
+            } else if c == '"' {
+                self.in_double = false;
+            }
+            return Some(c.len_utf8());
+        }
+
+        if self.track_comments {
+            if matches!(c, '\n' | '\r') {
+                self.in_comment = false;
+            } else if self.in_comment && matches!(c, '\'' | '"') {
+                cur.push(c);
+                return Some(1);
+            }
+        }
+
+        match c {
+            '\\' if self.mode == QuoteMode::Posix
+                && matches!(rest[1..].chars().next(), Some('\'' | '"' | '\\')) =>
+            {
+                cur.push_str(&rest[..2]);
+                Some(2)
+            }
+            '$' if self.mode == QuoteMode::Posix
+                && rest.starts_with("$'")
+                && !self.in_comment
+                && dollar_is_active(cur) =>
+            {
+                // Unterminated $'...': fail closed by stepping past `$'` and scanning the rest.
+                let taken = consume_ansi_c_quoted(rest).unwrap_or(2);
+                cur.push_str(&rest[..taken]);
+                Some(taken)
+            }
+            '\'' if self.mode != QuoteMode::Cmd => {
+                self.in_single = true;
+                cur.push(c);
+                Some(1)
+            }
+            '"' => {
+                self.in_double = true;
+                cur.push(c);
+                Some(1)
+            }
+            '^' if self.mode == QuoteMode::Cmd => {
+                let next = rest[1..].chars().next()?;
+                if matches!(next, '\n' | '\r') {
+                    return None;
+                }
+                if self.preserve_cmd_caret {
+                    cur.push('^');
+                }
+                cur.push(next);
+                Some(1 + next.len_utf8())
+            }
+            '#' if self.track_comments
+                && self.mode == QuoteMode::Posix
+                && (cur.is_empty() || cur.ends_with(char::is_whitespace)) =>
+            {
+                self.in_comment = true;
+                cur.push(c);
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Splits a shell/PowerShell/cmd.exe line into command segments on unquoted separators:
 /// `;`, `|`, `&&`, `||`, `\n`, `\r`, `(`, `)`, `{`, `}`.
 /// Note: a standalone `&` at the start of a segment (PowerShell call operator `& "cmd"`) is kept
@@ -1321,98 +1412,23 @@ enum QuoteMode {
 fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
     let mut segments = Vec::new();
     let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    // Comment text is still scanned, but its quotes must not reach the next line.
-    let mut in_comment = false;
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
+    let mut quotes = QuoteState::new(mode, true, true);
+    let mut rest = input;
 
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            cur.push(c);
-            if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            cur.push(c);
-            if mode != QuoteMode::Cmd && c == '\\' && i + 1 < chars.len() {
-                i += 1;
-                cur.push(chars[i]);
-            } else if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if matches!(c, '\n' | '\r') {
-            in_comment = false;
-        } else if in_comment && matches!(c, '\'' | '"') {
-            cur.push(c);
-            i += 1;
+    while let Some(c) = rest.chars().next() {
+        if let Some(consumed) = quotes.step(rest, &mut cur) {
+            rest = &rest[consumed..];
             continue;
         }
 
         match c {
-            '\\' if mode == QuoteMode::Posix
-                && matches!(chars.get(i + 1), Some('\'' | '"' | '\\')) =>
-            {
-                cur.extend(&chars[i..i + 2]);
-                i += 2;
-            }
-            '$' if mode == QuoteMode::Posix
-                && i + 1 < chars.len()
-                && chars[i + 1] == '\''
-                && !in_comment
-                && dollar_is_active(&cur) =>
-            {
-                if let Some(end) = find_ansi_c_quote_end(&chars, i) {
-                    cur.extend(&chars[i..end]);
-                    i = end;
-                } else {
-                    // Unterminated $'...': fail closed by not swallowing remaining segments.
-                    cur.push('$');
-                    cur.push('\'');
-                    i += 2;
-                }
-            }
-            '\'' if mode != QuoteMode::Cmd => {
-                in_single = true;
-                cur.push(c);
-                i += 1;
-            }
-            '"' => {
-                in_double = true;
-                cur.push(c);
-                i += 1;
-            }
-            '^' if mode == QuoteMode::Cmd
-                && i + 1 < chars.len()
-                && !matches!(chars[i + 1], '\n' | '\r') =>
-            {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-            }
-            '#' if mode == QuoteMode::Posix
-                && (cur.is_empty() || cur.ends_with(char::is_whitespace)) =>
-            {
-                in_comment = true;
-                cur.push(c);
-                i += 1;
-            }
             ';' | '\n' | '\r' | '(' | ')' | '{' | '}' => {
                 if !cur.trim().is_empty() {
                     segments.push(std::mem::take(&mut cur));
                 } else {
                     cur.clear();
                 }
-                i += 1;
+                rest = &rest[1..];
             }
             '|' => {
                 if !cur.trim().is_empty() {
@@ -1420,33 +1436,29 @@ fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
                 } else {
                     cur.clear();
                 }
-                if i + 1 < chars.len() && chars[i + 1] == '|' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+                rest = &rest[if rest.starts_with("||") { 2 } else { 1 }..];
             }
             '&' => {
-                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                if rest.starts_with("&&") {
                     if !cur.trim().is_empty() {
                         segments.push(std::mem::take(&mut cur));
                     } else {
                         cur.clear();
                     }
-                    i += 2;
+                    rest = &rest[2..];
                 } else if cur.trim().is_empty() {
                     // PowerShell call operator at start of segment: `& diskpart`
                     cur.push(c);
-                    i += 1;
+                    rest = &rest[1..];
                 } else {
                     // Background separator `cmd1 & cmd2`
                     segments.push(std::mem::take(&mut cur));
-                    i += 1;
+                    rest = &rest[1..];
                 }
             }
             _ => {
                 cur.push(c);
-                i += 1;
+                rest = &rest[c.len_utf8()..];
             }
         }
     }
@@ -1461,83 +1473,23 @@ fn split_command_segments(input: &str, mode: QuoteMode) -> Vec<String> {
 fn tokenize_segment(seg: &str, mode: QuoteMode) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let chars: Vec<char> = seg.chars().collect();
-    let mut i = 0;
+    let mut quotes = QuoteState::new(mode, false, false);
+    let mut rest = seg;
 
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            cur.push(c);
-            if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            cur.push(c);
-            if mode != QuoteMode::Cmd && c == '\\' && i + 1 < chars.len() {
-                i += 1;
-                cur.push(chars[i]);
-            } else if c == '"' {
-                in_double = false;
-            }
-            i += 1;
+    while let Some(c) = rest.chars().next() {
+        if let Some(consumed) = quotes.step(rest, &mut cur) {
+            rest = &rest[consumed..];
             continue;
         }
 
-        match c {
-            '\\' if mode == QuoteMode::Posix
-                && matches!(chars.get(i + 1), Some('\'' | '"' | '\\')) =>
-            {
-                cur.extend(&chars[i..i + 2]);
-                i += 2;
+        if c.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
             }
-            '$' if mode == QuoteMode::Posix
-                && i + 1 < chars.len()
-                && chars[i + 1] == '\''
-                && dollar_is_active(&cur) =>
-            {
-                if let Some(end) = find_ansi_c_quote_end(&chars, i) {
-                    cur.extend(&chars[i..end]);
-                    i = end;
-                } else {
-                    // Unterminated $'...': fail closed so subsequent tokens are still scanned.
-                    cur.push('$');
-                    cur.push('\'');
-                    i += 2;
-                }
-            }
-            '\'' if mode != QuoteMode::Cmd => {
-                in_single = true;
-                cur.push(c);
-                i += 1;
-            }
-            '"' => {
-                in_double = true;
-                cur.push(c);
-                i += 1;
-            }
-            '^' if mode == QuoteMode::Cmd
-                && i + 1 < chars.len()
-                && !matches!(chars[i + 1], '\n' | '\r') =>
-            {
-                cur.push(chars[i + 1]);
-                i += 2;
-            }
-            c if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
-                i += 1;
-            }
-            _ => {
-                cur.push(c);
-                i += 1;
-            }
+        } else {
+            cur.push(c);
         }
+        rest = &rest[c.len_utf8()..];
     }
     if !cur.is_empty() {
         tokens.push(cur);
@@ -1554,6 +1506,10 @@ fn extract_substitutions(tok: &str, mode: QuoteMode) -> Vec<String> {
 
     while let Some(c) = rest.chars().next() {
         if in_double {
+            if let Some(consumed) = try_extract_substitution(rest, &mut out) {
+                rest = &rest[consumed..];
+                continue;
+            }
             match c {
                 '\\' if mode == QuoteMode::Posix => {
                     let skip = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
@@ -1563,24 +1519,15 @@ fn extract_substitutions(tok: &str, mode: QuoteMode) -> Vec<String> {
                     in_double = false;
                     rest = &rest[1..];
                 }
-                '$' if rest.starts_with("$(") => {
-                    let (inner, consumed) = consume_command_subst(rest);
-                    if !inner.trim().is_empty() {
-                        out.push(inner);
-                    }
-                    rest = &rest[consumed..];
-                }
-                '`' => {
-                    let (inner, consumed) = consume_backtick_subst(rest);
-                    if !inner.trim().is_empty() {
-                        out.push(inner);
-                    }
-                    rest = &rest[consumed..];
-                }
                 _ => {
                     rest = &rest[c.len_utf8()..];
                 }
             }
+            continue;
+        }
+
+        if let Some(consumed) = try_extract_substitution(rest, &mut out) {
+            rest = &rest[consumed..];
             continue;
         }
 
@@ -1605,20 +1552,6 @@ fn extract_substitutions(tok: &str, mode: QuoteMode) -> Vec<String> {
             '"' => {
                 in_double = true;
                 rest = &rest[1..];
-            }
-            '$' if rest.starts_with("$(") => {
-                let (inner, consumed) = consume_command_subst(rest);
-                if !inner.trim().is_empty() {
-                    out.push(inner);
-                }
-                rest = &rest[consumed..];
-            }
-            '`' => {
-                let (inner, consumed) = consume_backtick_subst(rest);
-                if !inner.trim().is_empty() {
-                    out.push(inner);
-                }
-                rest = &rest[consumed..];
             }
             _ => {
                 rest = &rest[c.len_utf8()..];
