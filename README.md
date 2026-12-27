@@ -93,7 +93,7 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
 - `crates/axish-win32` — Win32 Job Objects, Named Pipe client/server with `ERROR_PIPE_BUSY` retry, non-blocking pipe drain runner, shim anti-loop resolver, and `RmGetList` lock diagnostics.
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), in-memory coreutils (`cat`, `head`, `tail`, `wc`, `ls`, `fd`, `pwd`, `which`, `stat`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `echo`, `true`, `false`, `env`), `grep` / `sed -n` / `cut -c` with the exact output of Git for Windows (`text.rs`), and simple PowerShell cmdlet translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool. `worker.py` waits with the interpreter started and the common modules loaded, then gives its whole process to the program.
-- `crates/axish-daemon` — Concurrent Named Pipe server (one pipe per build), `deno_task_shell` command evaluator (`shell.rs`), Git Bash routing (`gitbash.rs`), and background jobs (`jobs.rs`).
+- `crates/axish-daemon` — Concurrent Named Pipe server (one pipe per build), `deno_task_shell` command evaluator (`shell.rs`), Git Bash routing (`gitbash.rs`) with waiting one-shot bash processes (`bashpool.rs`), and background jobs (`jobs.rs`).
 - `crates/axish-cli` — Single-binary entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`, `hook uninstall`).
 
 ---

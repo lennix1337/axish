@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::bashpool;
 use crate::gitbash;
 use crate::heredoc;
 use axish_builtins::{
@@ -19,9 +20,10 @@ use axish_win32::conpty::{DEFAULT_CONPTY_COLS, DEFAULT_CONPTY_ROWS};
 use axish_win32::lock::describe_file_locks;
 use axish_win32::os_pipe;
 use axish_win32::runner::{
-    build_verbatim_cmd_command_line, resolve_program, run_cmd_verbatim_or_yield,
-    run_command_or_yield, spawn_with_stdio_in_job, wait_or_kill, wait_or_yield, ChildStdio,
-    OutputCapture, ProcessOutcome, WaitOutcome, YieldedProcess, CANCELLED_EXIT_CODE,
+    build_verbatim_cmd_command_line, finish_process_or_yield, resolve_program,
+    run_cmd_verbatim_or_yield, run_command_or_yield, spawn_with_stdio_in_job, wait_or_kill,
+    wait_or_yield, ChildStdio, OutputCapture, ProcessOutcome, WaitOutcome, YieldedProcess,
+    CANCELLED_EXIT_CODE,
 };
 use axish_win32::SpillBuffer;
 use deno_task_shell::parser::{
@@ -762,18 +764,35 @@ fn run_git_bash(
             route: "spawn-error".to_string(),
         });
     }
-    let run = run_command_or_yield(
-        &call.program,
-        &call.args,
-        Some(cwd),
-        Some(&call.env),
-        call.stdin.as_deref(),
-        timeout,
-        cancel,
-        !options.detach_on_timeout,
-        options.detach_on_timeout && (options.interactive || options.tty),
-        options.tty_size(),
-    );
+    let keeps_stdin = options.detach_on_timeout && (options.interactive || options.tty);
+    let deadline = Instant::now() + timeout;
+    // A waiting worker has no terminal, and its stdin ends before the script starts.
+    let warm = (!options.tty && !keeps_stdin)
+        .then(|| bashpool::start(&call, cwd, deadline, cancel))
+        .flatten();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let run = match warm {
+        Some(worker) => Ok(finish_process_or_yield(
+            worker,
+            None,
+            remaining,
+            cancel,
+            !options.detach_on_timeout,
+            false,
+        )),
+        None => run_command_or_yield(
+            &call.program,
+            &call.args,
+            Some(cwd),
+            Some(&call.env),
+            call.stdin.as_deref(),
+            remaining,
+            cancel,
+            !options.detach_on_timeout,
+            keeps_stdin,
+            options.tty_size(),
+        ),
+    };
     match run {
         Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: res.exit_code,

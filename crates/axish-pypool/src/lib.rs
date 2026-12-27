@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_core::env_policy::ShellEnvironmentPolicy;
 use axish_win32::runner::{
-    finish_process_or_yield_with_stdin, resolve_program, spawn_piped_in_job, ExecResult,
-    ProcessOutcome, SpawnedProcess,
+    finish_process_or_yield_with_stdin, resolve_program, send_and_wait_start, spawn_piped_in_job,
+    ExecResult, ProcessOutcome, SpawnedProcess,
 };
 use serde::Serialize;
 
@@ -418,7 +418,7 @@ impl PythonPool {
         };
         header[..4].copy_from_slice(&payload_len.to_le_bytes());
 
-        if !send_header_and_wait_start(&mut worker.process, &header, deadline, cancel) {
+        if !send_and_wait_start(&mut worker.process, &header, deadline, cancel, || {}) {
             return Err(stdin);
         }
 
@@ -474,45 +474,6 @@ impl PythonPool {
         *self.inner.last_used.lock().unwrap() = Instant::now();
         Ok(outcome)
     }
-}
-
-/// Writes the framed JSON header to the warm worker's stdin pipe and waits for the `'S'` ready
-/// byte on its stdout pipe. Returning `false` guarantees the program did not start. A worker that
-/// has not answered at `deadline`, or when `cancel` is set, is killed to end the blocking pipe I/O.
-fn send_header_and_wait_start(
-    process: &mut SpawnedProcess,
-    header: &[u8],
-    deadline: Instant,
-    cancel: Option<&AtomicBool>,
-) -> bool {
-    let job = Arc::clone(&process.job);
-    let (answered, waiting) = mpsc::channel::<()>();
-    std::thread::scope(|s| {
-        s.spawn(move || {
-            while waiting.recv_timeout(Duration::from_millis(10))
-                == Err(mpsc::RecvTimeoutError::Timeout)
-            {
-                if Instant::now() >= deadline || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    let _ = job.terminate_tree(1);
-                    break;
-                }
-            }
-        });
-        let started = write_header_and_read_start(process, header);
-        drop(answered);
-        started
-    })
-}
-
-fn write_header_and_read_start(process: &mut SpawnedProcess, header: &[u8]) -> bool {
-    let Some(in_file) = process.stdin.as_mut() else {
-        return false;
-    };
-    if in_file.write_all(header).is_err() || in_file.flush().is_err() {
-        return false;
-    }
-    let mut started = [0u8; 1];
-    process.stdout.read_exact(&mut started).is_ok() && started == *b"S"
 }
 
 fn is_startup_variable(name: &str) -> bool {
@@ -589,6 +550,7 @@ fn spawn_warm_worker(key: &EnvKey, policy: &ShellEnvironmentPolicy) -> std::io::
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
 
     fn words(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
@@ -1257,11 +1219,12 @@ mod tests {
         let mut process = spawn_piped_in_job("cmd.exe", &args, None, None, true, true).unwrap();
         let started = Instant::now();
         let deadline = started + Duration::from_millis(300);
-        assert!(!send_header_and_wait_start(
+        assert!(!send_and_wait_start(
             &mut process,
             b"header",
             deadline,
-            None
+            None,
+            || {}
         ));
         assert!(
             started.elapsed() < Duration::from_secs(10),

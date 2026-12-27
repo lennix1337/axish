@@ -8,7 +8,7 @@
 - `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain and native ConPTY process runners, shim resolver, and Restart Manager (`RmGetList`).
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
-- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
+- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`) and its pool of waiting one-shot bash processes (`bashpool.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
 - `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`). `hook claude` is a retired no-op.
 
 ## How a Command Line Is Routed
@@ -44,6 +44,12 @@
    - Pool keys must isolate by interpreter, `VIRTUAL_ENV`, `PYTHONPATH` and flags. The interpreter is the one that the command names on its own PATH.
    - A worker writes one byte (`S`) right before the program starts. Only a worker that ended without it may be replaced by a normal `python.exe`: a started program never runs twice.
    - After that byte, stdout, stderr, stdin and the exit code belong to the program. `worker.py` writes nothing else, and a traceback must not show its frames.
+
+**Waiting bash processes are one-shot and never change a result** (`bashpool.rs`)
+- A worker starts with exactly the environment of one caller and serves only the same one. It waits in the folder of `bash.exe`, never in a caller's folder, which it would keep locked.
+- Its main thread is suspended while it waits, so that Cygwin does not poll the pipe for up to 16 ms. Never suspend the whole process: `ps` of another bash then waits about 1 s for each worker.
+- It writes `S` right before the script. Only a script without it may start again in a new bash.
+- A new environment variable that changes how bash starts goes in `needs_own_start`.
 
 5. **Guaranteed process-tree cleanup and deadlock-free pipes**
    - External commands must run inside a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.

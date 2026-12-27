@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 windows-sys = { version = "0.101", features = [
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
