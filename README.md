@@ -127,7 +127,7 @@ Expand-Archive axish.zip -DestinationPath .\axish-dist -Force
 
 - Windows 10/11 (x64)
 - Git for Windows (optional, recommended): runs the bash syntax and GNU tools that axish does not run itself
-- Rust toolchain (stable MSVC)
+- Rust toolchain (MSVC; pinned in `rust-toolchain.toml`, activated automatically by `rustup`)
 
 ```powershell
 git clone https://github.com/lennix1337/axish.git

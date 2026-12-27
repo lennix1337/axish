@@ -2,6 +2,7 @@
 name = "axish-win32"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 windows-sys = { version = "0.61", features = [
