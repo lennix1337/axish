@@ -1103,24 +1103,6 @@ where
     Ok(())
 }
 
-/// Streams lines in the 1-based inclusive range `[start.max(1), end]` from `{run_id}.log`,
-/// reusing a single line buffer and stopping as soon as `end` is reached.
-pub fn visit_log_range<F>(
-    log_dir: &Path,
-    run_id: &str,
-    start: usize,
-    end: usize,
-    mut on_line: F,
-) -> io::Result<()>
-where
-    F: FnMut(usize, &str),
-{
-    visit_log_range_while(log_dir, run_id, start, end, |line_no, line| {
-        on_line(line_no, line);
-        std::ops::ControlFlow::Continue(())
-    })
-}
-
 /// Reads lines in `[start.max(1), end]` from `{run_id}.log`, stopping once `max_bytes` is reached.
 /// Clips a single oversized line on a UTF-8 boundary and appends a continuation hint when capped.
 pub fn read_log_range_capped(
@@ -1192,22 +1174,6 @@ pub fn read_log_range_capped(
     Ok(out)
 }
 
-pub fn read_log_range(
-    log_dir: &Path,
-    run_id: &str,
-    start: usize,
-    end: usize,
-) -> io::Result<String> {
-    read_log_range_capped(
-        log_dir,
-        run_id,
-        start,
-        end,
-        DEFAULT_LOG_READ_MAX_BYTES,
-        CallerInterface::Cli,
-    )
-}
-
 fn next_run_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1261,7 +1227,15 @@ mod tests {
         assert!(res.text.contains("line 1\nline 2\nline 3"));
         assert!(res.text.contains("line 18\nline 19\nline 20"));
 
-        let slice = read_log_range(&dir, &run_id, 4, 6).unwrap();
+        let slice = read_log_range_capped(
+            &dir,
+            &run_id,
+            4,
+            6,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap();
         assert_eq!(slice, "4: line 4\n5: line 5\n6: line 6\n");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1302,9 +1276,19 @@ mod tests {
     #[test]
     fn read_log_range_rejects_path_traversal() {
         let dir = std::env::temp_dir();
-        let err = read_log_range(&dir, "../secret", 1, 10).unwrap_err();
+        let err = read_log_range_capped(
+            &dir,
+            "../secret",
+            1,
+            10,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        let err = visit_log_range(&dir, "", 1, 10, |_, _| {}).unwrap_err();
+        let err =
+            visit_log_range_while(&dir, "", 1, 10, |_, _| std::ops::ControlFlow::Continue(()))
+                .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -1315,11 +1299,35 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // Missing file returns NotFound even when end < start or end == 0
-        let err = read_log_range(&dir, "missing", 1, 10).unwrap_err();
+        let err = read_log_range_capped(
+            &dir,
+            "missing",
+            1,
+            10,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        let err = read_log_range(&dir, "missing", 5, 2).unwrap_err();
+        let err = read_log_range_capped(
+            &dir,
+            "missing",
+            5,
+            2,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        let err = read_log_range(&dir, "missing", 0, 0).unwrap_err();
+        let err = read_log_range_capped(
+            &dir,
+            "missing",
+            0,
+            0,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
         // Mixed \r\n, \n, empty line, and final line without trailing newline
@@ -1327,25 +1335,75 @@ mod tests {
 
         // start == 0 is treated as line 1
         assert_eq!(
-            read_log_range(&dir, "crlf", 0, 2).unwrap(),
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                0,
+                2,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
             "1: first\n2: second\n"
         );
         // Full read including empty CRLF line and final line without trailing newline
         assert_eq!(
-            read_log_range(&dir, "crlf", 1, usize::MAX).unwrap(),
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                1,
+                usize::MAX,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
             "1: first\n2: second\n3: \n4: fourth\n"
         );
         // end < start and start == 0, end == 0 return empty string on existing file
-        assert_eq!(read_log_range(&dir, "crlf", 4, 2).unwrap(), "");
-        assert_eq!(read_log_range(&dir, "crlf", 0, 0).unwrap(), "");
+        assert_eq!(
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                4,
+                2,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                0,
+                0,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
+            ""
+        );
         // start past EOF returns empty string
-        assert_eq!(read_log_range(&dir, "crlf", 10, 20).unwrap(), "");
+        assert_eq!(
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                10,
+                20,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
+            ""
+        );
 
-        // visit_log_range stops at end (invalid UTF-8 after end is never read)
+        // visit_log_range_while stops at end (invalid UTF-8 after end is never read)
         fs::write(dir.join("early.log"), b"line1\nline2\n\xff\xfe\n").unwrap();
         let mut seen = Vec::new();
-        visit_log_range(&dir, "early", 1, 2, |no, line| {
+        visit_log_range_while(&dir, "early", 1, 2, |no, line| {
             seen.push((no, line.to_string()));
+            std::ops::ControlFlow::Continue(())
         })
         .unwrap();
         assert_eq!(
@@ -1388,7 +1446,15 @@ mod tests {
         assert!(res.text.contains("src\\mod_1.rs (8 matches):"));
         assert!(res.text.contains("1:let x_1 = target();"));
 
-        let full = read_log_range(&dir, &run_id, 1, 24).unwrap();
+        let full = read_log_range_capped(
+            &dir,
+            &run_id,
+            1,
+            24,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap();
         assert_eq!(full.lines().count(), 24);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2076,8 +2142,16 @@ mod tests {
         }
         fs::write(dir.join("big.log"), &multi_mb).unwrap();
 
-        // Default read_log_range stops at DEFAULT_LOG_READ_MAX_BYTES and emits a continuation hint.
-        let capped = read_log_range(&dir, "big", 1, 10).unwrap();
+        // Default read_log_range_capped stops at DEFAULT_LOG_READ_MAX_BYTES and emits a continuation hint.
+        let capped = read_log_range_capped(
+            &dir,
+            "big",
+            1,
+            10,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap();
         assert!(
             capped.len() <= DEFAULT_LOG_READ_MAX_BYTES + 512,
             "capped len {} exceeded default cap + banner",

@@ -440,16 +440,6 @@ impl SpillBuffer {
         let bytes = self.to_vec();
         String::from_utf8_lossy(&bytes).into_owned()
     }
-
-    /// Converts up to `max_bytes` retained bytes to a lossy UTF-8 `String`.
-    pub fn to_string_lossy_capped(&mut self, max_bytes: usize) -> String {
-        if let Some(slice) = self.as_slice() {
-            let take = slice.len().min(max_bytes);
-            return String::from_utf8_lossy(&slice[..take]).into_owned();
-        }
-        let bytes = self.to_vec_capped(max_bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
 }
 
 impl Default for SpillBuffer {
