@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use axish_builtins::command_name;
@@ -220,6 +221,16 @@ pub fn windows_switch(tool: &str, word: &str) -> Option<String> {
 
 /// Folder of Git for Windows, found through `git` on PATH or in the default install locations.
 pub fn git_root() -> Option<PathBuf> {
+    // The search walks PATH, which the daemon does not change. A missing Git is looked for again.
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(root) = FOUND.get() {
+        return Some(root.clone());
+    }
+    let root = find_git_root()?;
+    Some(FOUND.get_or_init(|| root).clone())
+}
+
+fn find_git_root() -> Option<PathBuf> {
     let git = resolve_real_binary("git");
     let near_git = git.iter().flat_map(|p| p.ancestors()).map(PathBuf::from);
     let defaults = [("ProgramFiles", "Git"), ("LOCALAPPDATA", r"Programs\Git")]

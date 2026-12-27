@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::bashpool;
+use crate::fastline;
 use crate::gitbash;
 use crate::heredoc;
 use axish_builtins::{
@@ -451,6 +452,14 @@ pub fn eval_posix_command_with_options(
         }
         Err(_) => !gitbash::looks_like_powershell(command),
     };
+    // Read-only lines that need no process. jq is a program of its own, so it goes here too.
+    let inproc = !restricted && heredocs.is_empty() && (bash || command.starts_with("jq "));
+    if let Some(answer) = inproc
+        .then(|| run_inproc(command, cwd, &vars, timeout, cancel.as_deref(), config))
+        .flatten()
+    {
+        return ShellExecOutcome::Finished(answer);
+    }
     if let Some(root) = bash.then(gitbash::git_root).flatten() {
         return run_git_bash(
             &root,
@@ -538,6 +547,34 @@ pub fn eval_posix_command_with_options(
         timed_out: ctx.timed_out,
         cancelled: ctx.cancelled,
         route,
+    })
+}
+
+/// Longest time of an in-process attempt; a slower line runs in its normal route.
+const INPROC_LIMIT: Duration = Duration::from_secs(1);
+
+fn run_inproc(
+    command: &str,
+    cwd: &Path,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    config: &RuntimeConfig,
+) -> Option<ShellExecOutput> {
+    // Without Git Bash these lines have other results.
+    gitbash::git_root()?;
+    let end = Instant::now() + timeout.min(INPROC_LIMIT);
+    let stop = move || Instant::now() >= end || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+    let answer = fastline::run(command, cwd, vars, config, &stop)?;
+    let mut stdout = SpillBuffer::new();
+    stdout.write_bytes(&answer.stdout);
+    Some(ShellExecOutput {
+        exit_code: answer.exit_code,
+        stdout,
+        stderr: SpillBuffer::new(),
+        timed_out: false,
+        cancelled: false,
+        route: "inproc".to_string(),
     })
 }
 

@@ -17,9 +17,10 @@
 
 1. Blocklist and `allowed_directories` checks.
 2. Explicit shell dispatch when per-call `shell` or `config.default_shell` is `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `cmd.exe /D /S /C`), failing fast with `[AXI: shell_not_found]` if the requested binary is absent.
-3. In `auto` mode: Git Bash, when the line parses but `gitbash::needs_bash` finds something that the evaluator runs differently, or when it does not parse and `gitbash::looks_like_powershell` is false.
-4. `pwsh`, for PowerShell only.
-5. The in-process evaluator. A builtin that declines (`BuiltinOutcome::Fallback`) runs the real tool: from Git Bash for GNU tools, else from PATH.
+3. In `auto` mode, `fastline.rs` answers lines that need Git Bash (or start with `jq`) when every command is in its read-only tables. It writes nothing, so any doubt declines and the next steps run the whole line.
+4. Then Git Bash, when the line parses but `gitbash::needs_bash` finds something that the evaluator runs differently, or when it does not parse and `gitbash::looks_like_powershell` is false.
+5. `pwsh`, for PowerShell only.
+6. The in-process evaluator. A builtin that declines (`BuiltinOutcome::Fallback`) runs the real tool: from Git Bash for GNU tools, else from PATH.
 
 ## Non-Negotiable Invariants
 

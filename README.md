@@ -343,6 +343,7 @@ axish reads each command line and picks the fastest engine that gives the same r
 
 | Command line | Engine |
 | :--- | :--- |
+| Read-only lines of `echo`, `test`, `[`, `basename`, `dirname`, `find`, `sort -rn`, `uniq -c`, `head`, `wc -l`, `xargs wc -l`, `rg … \| sort`, `for x in a b`, `$((1+2))`, `awk '/text/{n++} END{print n}' file` and `jq -r .a.b file` | In-process, with the exact output of Git Bash; any other form, error or message takes the route below |
 | Lists, pipelines, redirects, `cd`, `export`, `$VAR`, `$?`, globs, `$(..)` in quotes | In-process |
 | `rg`, `cat`, `head`, `tail`, `ls`, `wc`, `fd`, `mkdir`, `rm`, `cp`, `mv` and other coreutils | In-process |
 | `grep` (`-n -i -v -c -l -o -w -r -E -F -A -B -C -m --include --exclude-dir` ...), `sed -n '10,20p'`, `cut -c1-120` | In-process, with the exact output of Git for Windows |

@@ -1,4 +1,5 @@
 mod bashpool;
+mod fastline;
 mod gitbash;
 mod heredoc;
 pub mod jobs;

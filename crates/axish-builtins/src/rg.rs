@@ -31,6 +31,7 @@ struct RgOpts {
     count: bool,
     files_only: bool,
     quiet: bool,
+    only_matching: bool,
     hidden: bool,
     no_ignore: bool,
     before_context: usize,
@@ -78,6 +79,7 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
                     "--count" => opts.count = true,
                     "--files" => opts.files_only = true,
                     "--quiet" => opts.quiet = true,
+                    "--only-matching" => opts.only_matching = true,
                     "--hidden" => opts.hidden = true,
                     "--no-ignore" => opts.no_ignore = true,
                     "--no-heading" => {}
@@ -174,6 +176,8 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
                     b'l' => opts.files_with_matches = true,
                     b'c' => opts.count = true,
                     b'q' => opts.quiet = true,
+                    b'o' => opts.only_matching = true,
+                    b'I' => opts.with_filename = Some(false),
                     b'.' => opts.hidden = true,
                     b'u' => opts.no_ignore = true,
                     b'C' | b'A' | b'B' | b'm' | b'g' | b't' | b'T' | b'e' => {
@@ -249,6 +253,11 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
         }
     }
 
+    // rg counts matches with `-o -c` and trims context lines; only rg.exe does that here.
+    if opts.only_matching && (opts.count || opts.before_context > 0 || opts.after_context > 0) {
+        return None;
+    }
+
     opts.explicit_dot = opts.paths.len() == 1 && opts.paths[0] == Path::new(".");
 
     // Standard ripgrep default: `-n` is not forced when piped unless requested; we preserve explicit choice,
@@ -276,6 +285,7 @@ fn search_one(
         let _ = searcher.search_path(matcher, path, sink);
     } else {
         let mut printer = StandardBuilder::new()
+            .only_matching(opts.only_matching)
             .path(label.is_some())
             .build_no_color(&mut out);
         match label {
@@ -532,6 +542,11 @@ fn run_rg_stream_inner(
         .case_smart(opts.smart_case)
         .fixed_strings(opts.fixed_strings)
         .word(opts.word_regexp);
+    // `-o` finds the matches again inside a block of lines, so `^`, `$` and `\s` need the line rules
+    // of rg.
+    if opts.only_matching {
+        regex_builder.multi_line(true).line_terminator(Some(b'\n'));
+    }
 
     let matcher = match regex_builder.build_many(&opts.patterns) {
         Ok(m) => m,
