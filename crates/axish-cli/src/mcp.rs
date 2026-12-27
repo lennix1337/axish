@@ -260,17 +260,17 @@ fn tool_definitions() -> Value {
                         "description": "Optional per-call environment variable overrides (string keys to string values) merged on top of the policy-filtered host environment."
                     },
                     "shell": { "type": "string", "enum": ["auto", "bash", "pwsh", "powershell", "cmd"], "description": "Shell to run the command in. Default: active config.default_shell (\"auto\")." },
-                    "timeout_ms": { "type": "integer", "description": "Total time budget for the whole command line (or hard runtime ceiling when combined with yield_ms). Default: AXISH_TIMEOUT_MS or 120000." },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "description": "Total time budget for the whole command line (or hard runtime ceiling when combined with yield_ms). Default: AXISH_TIMEOUT_MS or 120000." },
                     "yield_ms": { "type": "integer", "minimum": 1, "description": "Initial foreground wait window in ms. If still running at yield_ms, promote to a tracked background job and return partial output with job_id (defaults on_timeout to \"detach\")." },
                     "on_timeout": { "type": "string", "enum": ["kill", "detach"], "description": "Action when the foreground wait window expires: \"kill\" terminates the process tree (default when yield_ms is omitted); \"detach\" promotes the live process tree to a background job (default when yield_ms is provided)." },
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
                     "interactive": { "type": "boolean", "description": "With background, yield_ms, or on_timeout=\"detach\": attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
                     "tty": { "type": "boolean", "description": "Allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so colorized CLIs, REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Works in foreground (including with yield_ms or on_timeout=\"detach\") and with background=true. Default: false." },
-                    "cols": { "type": "integer", "description": "With tty=true: initial terminal width in columns (1..=32767). Default: 120." },
-                    "rows": { "type": "integer", "description": "With tty=true: initial terminal height in rows (1..=32767). Default: 30." },
+                    "cols": { "type": "integer", "minimum": 1, "description": "With tty=true: initial terminal width in columns (1..=32767). Default: 120." },
+                    "rows": { "type": "integer", "minimum": 1, "description": "With tty=true: initial terminal height in rows (1..=32767). Default: 30." },
                     "wait_for": { "type": "string", "description": "With background: regex that marks the job as ready (e.g. \"Local:|listening on\"). Returns as soon as a line matches." },
-                    "wait_ms": { "type": "integer", "description": "With background: how long to wait for wait_for or early exit. Default: 30000 with wait_for, else 2000." },
+                    "wait_ms": { "type": "integer", "minimum": 0, "description": "With background: how long to wait for wait_for or early exit. Default: 30000 with wait_for, else 2000." },
                     "persist": { "type": "boolean", "description": "With background or detached jobs: keep the job running after this agent session ends. Default: the job stops with the session." }
                 },
                 "required": ["command"]
@@ -290,8 +290,8 @@ fn tool_definitions() -> Value {
                     "type": { "type": "string", "description": "ripgrep file type, e.g. rust, ts, py." },
                     "fixed_strings": { "type": "boolean", "description": "Treat pattern as literal text." },
                     "ignore_case": { "type": "boolean" },
-                    "context": { "type": "integer", "description": "Lines of context around each match." },
-                    "max_count": { "type": "integer", "description": "Max matches per file." },
+                    "context": { "type": "integer", "minimum": 0, "description": "Lines of context around each match." },
+                    "max_count": { "type": "integer", "minimum": 0, "description": "Max matches per file." },
                     "files_only": { "type": "boolean", "description": "Print only matching file paths." }
                 },
                 "required": ["pattern"]
@@ -306,8 +306,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "run_id": { "type": "string" },
-                    "start_line": { "type": "integer", "description": "First line (1-based). Default 1." },
-                    "end_line": { "type": "integer", "description": "Last line. Default start_line + 199." },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "First line (1-based). Default 1." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "Last line. Default start_line + 199." },
                     "pattern": { "type": "string", "description": "Regex: return only matching lines (max 200)." },
                     "ignore_case": { "type": "boolean" }
                 },
@@ -324,16 +324,16 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "output", "input", "resize", "kill"] },
                     "id": { "type": "string", "description": "Job id, e.g. j1." },
-                    "since_line": { "type": "integer", "description": "For output: return lines after this line number." },
-                    "tail": { "type": "integer", "description": "For output: number of last lines. Default 40." },
+                    "since_line": { "type": "integer", "minimum": 0, "description": "For output: return lines after this line number." },
+                    "tail": { "type": "integer", "minimum": 0, "description": "For output: number of last lines. Default 40." },
                     "pattern": { "type": "string", "description": "For output: regex to filter matching lines (max 200, with 1-based line numbers)." },
                     "ignore_case": { "type": "boolean", "description": "For output: match pattern and wait_for case-insensitively." },
                     "input": { "type": "string", "description": "For input: text or control bytes to write to the interactive job's stdin (include \\n for Enter; \\u0003 for Ctrl+C on tty=true jobs)." },
                     "eof": { "type": "boolean", "description": "For input: close the job's stdin pipe (send EOF) after writing any input." },
-                    "cols": { "type": "integer", "description": "For resize: new terminal width in columns (1..=32767)." },
-                    "rows": { "type": "integer", "description": "For resize: new terminal height in rows (1..=32767)." },
+                    "cols": { "type": "integer", "minimum": 1, "description": "For resize: new terminal width in columns (1..=32767)." },
+                    "rows": { "type": "integer", "minimum": 1, "description": "For resize: new terminal height in rows (1..=32767)." },
                     "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning. For output, only lines that arrive after the call match; pass since_line=0 to also match existing lines." },
-                    "wait_ms": { "type": "integer", "description": "For output or input: max milliseconds to wait for new output, wait_for, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." }
+                    "wait_ms": { "type": "integer", "minimum": 0, "description": "For output or input: max milliseconds to wait for new output, wait_for, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." }
                 },
                 "required": ["action"]
             }
@@ -388,8 +388,8 @@ fn tool_definitions() -> Value {
 }
 
 /// Jobs end with this MCP session (this process) unless the caller asks to `persist`.
-fn session_owner(args: &Value) -> Option<u32> {
-    (!bool_arg(args, "persist")).then(std::process::id)
+fn session_owner(persist: bool) -> Option<u32> {
+    (!persist).then(std::process::id)
 }
 
 fn env_timeout_ms_or_daemon_default() -> u64 {
@@ -403,16 +403,8 @@ fn has_arg(args: &Value, key: &str) -> bool {
     !matches!(args.get(key), None | Some(Value::Null))
 }
 
-fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str)
-}
-
-fn bool_arg(args: &Value, key: &str) -> bool {
-    args.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn u64_arg(args: &Value, key: &str) -> Option<u64> {
-    args.get(key).and_then(Value::as_u64)
+fn required_str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    optional_str_arg(args, key)?.ok_or_else(|| format!("missing required argument: {key}"))
 }
 
 fn optional_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -445,6 +437,16 @@ fn optional_u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
     }
 }
 
+fn optional_positive_u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(format!("'{key}' must be a positive integer")),
+        },
+    }
+}
+
 fn optional_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, String> {
     let Some(n) = optional_u64_arg(args, key)? else {
         return Ok(None);
@@ -452,6 +454,20 @@ fn optional_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, String> 
     usize::try_from(n)
         .map(Some)
         .map_err(|_| format!("'{key}' is out of range"))
+}
+
+fn optional_positive_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(n) = v.as_u64().filter(|&n| n >= 1) else {
+                return Err(format!("'{key}' must be a positive integer (>= 1)"));
+            };
+            usize::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("'{key}' is out of range"))
+        }
+    }
 }
 
 fn optional_tty_dim_arg(args: &Value, key: &str) -> Result<Option<u16>, String> {
@@ -516,12 +532,15 @@ fn dispatch_tool(
 }
 
 fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
-    let Some(command) = str_arg(args, "command") else {
-        return tool_error("missing required argument: command");
+    let command = match required_str_arg(args, "command") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
     };
-    let cwd = str_arg(args, "cwd")
-        .map(str::to_string)
-        .unwrap_or_else(current_cwd_string);
+    let cwd = match optional_str_arg(args, "cwd") {
+        Ok(Some(v)) => v.to_string(),
+        Ok(None) => current_cwd_string(),
+        Err(msg) => return tool_error(&msg),
+    };
     let env_overrides = match optional_env_overrides_arg(args) {
         Ok(map) => map,
         Err(msg) => return tool_error(&msg),
@@ -540,9 +559,26 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         }
     };
 
-    let background = bool_arg(args, "background");
-    let tty = bool_arg(args, "tty");
-    let raw_output = bool_arg(args, "raw");
+    let background = match optional_bool_arg(args, "background") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return tool_error(&msg),
+    };
+    let tty = match optional_bool_arg(args, "tty") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return tool_error(&msg),
+    };
+    let raw_output = match optional_bool_arg(args, "raw") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return tool_error(&msg),
+    };
+    let persist = match optional_bool_arg(args, "persist") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return tool_error(&msg),
+    };
+    let interactive = match optional_bool_arg(args, "interactive") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return tool_error(&msg),
+    };
 
     if !tty {
         let mut tty_conflicts = Vec::new();
@@ -589,11 +625,18 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             ));
         }
 
-        let wait_for = str_arg(args, "wait_for").map(str::to_string);
+        let wait_for = match optional_str_arg(args, "wait_for") {
+            Ok(v) => v.map(str::to_string),
+            Err(msg) => return tool_error(&msg),
+        };
         let default_wait = if wait_for.is_some() {
             DEFAULT_READY_WAIT_MS
         } else {
             DEFAULT_JOB_WAIT_MS
+        };
+        let wait_ms = match optional_u64_arg(args, "wait_ms") {
+            Ok(v) => v.unwrap_or(default_wait),
+            Err(msg) => return tool_error(&msg),
         };
         let req = DaemonRequest::JobStart {
             command: command.to_string(),
@@ -601,9 +644,9 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             env: current_env_map(),
             env_overrides,
             wait_for,
-            wait_ms: u64_arg(args, "wait_ms").unwrap_or(default_wait),
-            owner_pid: session_owner(args),
-            interactive: bool_arg(args, "interactive"),
+            wait_ms,
+            owner_pid: session_owner(persist),
+            interactive,
             tty,
             cols,
             rows,
@@ -666,12 +709,14 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         ));
     }
 
+    let parsed_timeout_ms = match optional_positive_u64_arg(args, "timeout_ms") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
     let timeout_ms = if yield_ms.is_some() {
-        u64_arg(args, "timeout_ms").map(|n| n.max(1)).unwrap_or(0)
+        parsed_timeout_ms.unwrap_or(0)
     } else {
-        u64_arg(args, "timeout_ms")
-            .map(|n| n.max(1))
-            .unwrap_or_else(env_timeout_ms_or_daemon_default)
+        parsed_timeout_ms.unwrap_or_else(env_timeout_ms_or_daemon_default)
     };
     let effective_policy = on_timeout.unwrap_or(if yield_ms.is_some() {
         TimeoutPolicy::Detach
@@ -694,11 +739,11 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         timeout_ms,
         raw_output,
         request_key: Some(request_key.to_string()),
-        owner_pid: session_owner(args),
+        owner_pid: session_owner(persist),
         shell,
         yield_ms,
         on_timeout,
-        interactive: bool_arg(args, "interactive"),
+        interactive,
         tty,
         cols,
         rows,
@@ -746,8 +791,9 @@ fn render_exec_text(resp: &DaemonResponse) -> String {
 }
 
 fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
-    let Some(pattern) = str_arg(args, "pattern") else {
-        return tool_error("missing required argument: pattern");
+    let pattern = match required_str_arg(args, "pattern") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
     };
     let mut rg_args = vec!["-n".to_string()];
     for (key, flag) in [
@@ -755,35 +801,52 @@ fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
         ("files_only", "-l"),
         ("fixed_strings", "-F"),
     ] {
-        if bool_arg(args, key) {
-            rg_args.push(flag.to_string());
+        match optional_bool_arg(args, key) {
+            Ok(Some(true)) => rg_args.push(flag.to_string()),
+            Ok(Some(false) | None) => {}
+            Err(msg) => return tool_error(&msg),
         }
     }
     for (key, flag) in [("context", "-C"), ("max_count", "-m")] {
-        if let Some(n) = u64_arg(args, key) {
-            rg_args.push(flag.to_string());
-            rg_args.push(n.to_string());
+        match optional_u64_arg(args, key) {
+            Ok(Some(n)) => {
+                rg_args.push(flag.to_string());
+                rg_args.push(n.to_string());
+            }
+            Ok(None) => {}
+            Err(msg) => return tool_error(&msg),
         }
     }
     for (key, flag) in [("glob", "-g"), ("type", "-t")] {
-        if let Some(v) = str_arg(args, key) {
-            rg_args.push(flag.to_string());
-            rg_args.push(v.to_string());
+        match optional_str_arg(args, key) {
+            Ok(Some(v)) => {
+                rg_args.push(flag.to_string());
+                rg_args.push(v.to_string());
+            }
+            Ok(None) => {}
+            Err(msg) => return tool_error(&msg),
         }
     }
     // `-e` keeps patterns that start with '-' from being read as flags.
     rg_args.push("-e".to_string());
     rg_args.push(pattern.to_string());
-    if let Some(path) = str_arg(args, "path") {
-        rg_args.push("--".to_string());
-        rg_args.push(path.to_string());
+    match optional_str_arg(args, "path") {
+        Ok(Some(path)) => {
+            rg_args.push("--".to_string());
+            rg_args.push(path.to_string());
+        }
+        Ok(None) => {}
+        Err(msg) => return tool_error(&msg),
     }
+    let cwd = match optional_str_arg(args, "cwd") {
+        Ok(Some(v)) => v.to_string(),
+        Ok(None) => current_cwd_string(),
+        Err(msg) => return tool_error(&msg),
+    };
 
     let resp = match client.send(&DaemonRequest::ExecRg {
         args: rg_args,
-        cwd: str_arg(args, "cwd")
-            .map(str::to_string)
-            .unwrap_or_else(current_cwd_string),
+        cwd,
         raw_output: false,
     }) {
         Ok(r) => r,
@@ -803,13 +866,33 @@ fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
 }
 
 fn read_log_tool(policy: &AxiPolicy, args: &Value) -> Value {
-    let Some(run_id) = str_arg(args, "run_id") else {
-        return tool_error("missing required argument: run_id");
+    let run_id = match required_str_arg(args, "run_id") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
     };
-    let start = u64_arg(args, "start_line").unwrap_or(1) as usize;
-    let end = u64_arg(args, "end_line").map(|e| e as usize);
-    let pattern = str_arg(args, "pattern");
-    let ignore_case = bool_arg(args, "ignore_case");
+    let start = match optional_positive_usize_arg(args, "start_line") {
+        Ok(v) => v.unwrap_or(1),
+        Err(msg) => return tool_error(&msg),
+    };
+    let end = match optional_positive_usize_arg(args, "end_line") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
+    if let Some(end_line) = end {
+        if end_line < start {
+            return tool_error(&format!(
+                "invalid line range: 'end_line' ({end_line}) must be >= 'start_line' ({start}) (expected 1 <= start_line <= end_line)"
+            ));
+        }
+    }
+    let pattern = match optional_str_arg(args, "pattern") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
+    let ignore_case = match optional_bool_arg(args, "ignore_case") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return tool_error(&msg),
+    };
 
     match crate::log::read_log_filtered(
         &policy.log_dir,
@@ -837,12 +920,21 @@ fn job_tool(client: &PipeRpcClient, args: &Value) -> Value {
 }
 
 fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&str>) -> Value {
-    let id = || str_arg(args, "id").map(str::to_string);
-    let req = match str_arg(args, "action") {
-        Some("list") => DaemonRequest::JobList,
-        Some("output") => {
-            let Some(id) = id() else {
-                return tool_error("job output needs an id");
+    let action = match required_str_arg(args, "action") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
+    let require_id = |action_name: &str| -> Result<String, String> {
+        optional_str_arg(args, "id")?
+            .map(str::to_string)
+            .ok_or_else(|| format!("job {action_name} needs an id"))
+    };
+    let req = match action {
+        "list" => DaemonRequest::JobList,
+        "output" => {
+            let id = match require_id("output") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
             };
             let since_line = match optional_usize_arg(args, "since_line") {
                 Ok(v) => v,
@@ -882,9 +974,10 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 request_key: request_key.map(str::to_string),
             }
         }
-        Some("input") => {
-            let Some(id) = id() else {
-                return tool_error("job input needs an id");
+        "input" => {
+            let id = match require_id("input") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
             };
             let input = match optional_str_arg(args, "input") {
                 Ok(v) => v.map(str::to_string),
@@ -913,9 +1006,10 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 wait_ms,
             }
         }
-        Some("resize") => {
-            let Some(id) = id() else {
-                return tool_error("job resize needs an id");
+        "resize" => {
+            let id = match require_id("resize") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
             };
             let cols = match optional_tty_dim_arg(args, "cols") {
                 Ok(Some(v)) => v,
@@ -929,9 +1023,10 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
             };
             DaemonRequest::JobResize { id, cols, rows }
         }
-        Some("kill") => {
-            let Some(id) = id() else {
-                return tool_error("job kill needs an id");
+        "kill" => {
+            let id = match require_id("kill") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
             };
             DaemonRequest::JobKill { id }
         }
@@ -945,8 +1040,9 @@ fn get_config_tool(client: &PipeRpcClient) -> Value {
 }
 
 fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
-    let Some(key) = str_arg(args, "key") else {
-        return tool_error("missing required argument: key");
+    let key = match required_str_arg(args, "key") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
     };
     let Some(value) = args.get("value") else {
         return tool_error("missing required argument: value");
@@ -1883,5 +1979,314 @@ mod tests {
                 "expected [AXI: invalid_config] for {bad:?}, got {err}"
             );
         }
+    }
+
+    #[test]
+    fn tool_definitions_include_minimum_constraints_for_integer_fields() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let prop = |tool_name: &str, field: &str| -> &Value {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+            &tool["inputSchema"]["properties"][field]
+        };
+
+        assert_eq!(prop("exec", "timeout_ms")["minimum"], 1);
+        assert_eq!(prop("exec", "yield_ms")["minimum"], 1);
+        assert_eq!(prop("exec", "cols")["minimum"], 1);
+        assert_eq!(prop("exec", "rows")["minimum"], 1);
+        assert_eq!(prop("exec", "wait_ms")["minimum"], 0);
+
+        assert_eq!(prop("search", "context")["minimum"], 0);
+        assert_eq!(prop("search", "max_count")["minimum"], 0);
+
+        assert_eq!(prop("read_log", "start_line")["minimum"], 1);
+        assert_eq!(prop("read_log", "end_line")["minimum"], 1);
+
+        assert_eq!(prop("job", "since_line")["minimum"], 0);
+        assert_eq!(prop("job", "tail")["minimum"], 0);
+        assert_eq!(prop("job", "cols")["minimum"], 1);
+        assert_eq!(prop("job", "rows")["minimum"], 1);
+        assert_eq!(prop("job", "wait_ms")["minimum"], 0);
+    }
+
+    #[test]
+    fn exec_tool_rejects_mistyped_arguments_and_zero_timeout_before_ipc() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+
+        // Missing vs wrong-type required `command`.
+        let missing = exec_tool(&client, &json!({}), "req-missing-cmd");
+        assert_eq!(missing["isError"], true);
+        let missing_msg = missing["content"][0]["text"].as_str().unwrap();
+        assert!(
+            missing_msg.contains("missing required argument") && missing_msg.contains("command"),
+            "{missing_msg}"
+        );
+
+        let bad_cmd = exec_tool(&client, &json!({"command": ["echo", "hi"]}), "req-bad-cmd");
+        assert_eq!(bad_cmd["isError"], true);
+        let bad_cmd_msg = bad_cmd["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_cmd_msg.contains("command") && bad_cmd_msg.contains("string"),
+            "{bad_cmd_msg}"
+        );
+
+        // Mistyped optional arguments.
+        let cases = [
+            (json!({"command": "echo hi", "cwd": 123}), "cwd"),
+            (
+                json!({"command": "echo hi", "background": "true"}),
+                "background",
+            ),
+            (json!({"command": "echo hi", "tty": "true"}), "tty"),
+            (json!({"command": "echo hi", "raw": 1}), "raw"),
+            (json!({"command": "echo hi", "persist": "yes"}), "persist"),
+            (
+                json!({"command": "echo hi", "interactive": "false"}),
+                "interactive",
+            ),
+            (
+                json!({"command": "echo hi", "background": true, "wait_for": 123}),
+                "wait_for",
+            ),
+            (
+                json!({"command": "echo hi", "background": true, "wait_ms": "1000"}),
+                "wait_ms",
+            ),
+            (
+                json!({"command": "echo hi", "background": true, "wait_ms": -1}),
+                "wait_ms",
+            ),
+            (
+                json!({"command": "echo hi", "timeout_ms": "5000"}),
+                "timeout_ms",
+            ),
+            (
+                json!({"command": "echo hi", "timeout_ms": -5}),
+                "timeout_ms",
+            ),
+            (
+                json!({"command": "echo hi", "timeout_ms": 1.5}),
+                "timeout_ms",
+            ),
+        ];
+        for (args, field) in cases {
+            let res = exec_tool(&client, &args, "req-mistyped");
+            assert_eq!(res["isError"], true, "{args:?}");
+            let msg = res["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(field), "{args:?}: {msg}");
+        }
+
+        // timeout_ms: 0 must be rejected as requiring a positive integer.
+        let zero_timeout = exec_tool(
+            &client,
+            &json!({"command": "echo hi", "timeout_ms": 0}),
+            "req-zero",
+        );
+        assert_eq!(zero_timeout["isError"], true);
+        let zero_msg = zero_timeout["content"][0]["text"].as_str().unwrap();
+        assert!(
+            zero_msg.contains("timeout_ms") && zero_msg.contains("positive integer"),
+            "{zero_msg}"
+        );
+
+        // session_owner respects validated persist bool.
+        assert_eq!(session_owner(false), Some(std::process::id()));
+        assert_eq!(session_owner(true), None);
+    }
+
+    #[test]
+    fn search_tool_rejects_missing_and_mistyped_arguments_before_ipc() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+
+        let missing = search_tool(&client, &json!({}));
+        assert_eq!(missing["isError"], true);
+        let missing_msg = missing["content"][0]["text"].as_str().unwrap();
+        assert!(
+            missing_msg.contains("missing required argument") && missing_msg.contains("pattern"),
+            "{missing_msg}"
+        );
+
+        let bad_pattern = search_tool(&client, &json!({"pattern": 42}));
+        assert_eq!(bad_pattern["isError"], true);
+        let bad_pattern_msg = bad_pattern["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_pattern_msg.contains("pattern") && bad_pattern_msg.contains("string"),
+            "{bad_pattern_msg}"
+        );
+
+        let cases = [
+            (json!({"pattern": "fn", "path": ["src"]}), "path"),
+            (json!({"pattern": "fn", "cwd": 123}), "cwd"),
+            (json!({"pattern": "fn", "glob": ["*.rs"]}), "glob"),
+            (json!({"pattern": "fn", "type": 1}), "type"),
+            (
+                json!({"pattern": "fn", "fixed_strings": "true"}),
+                "fixed_strings",
+            ),
+            (
+                json!({"pattern": "fn", "ignore_case": "yes"}),
+                "ignore_case",
+            ),
+            (json!({"pattern": "fn", "context": "2"}), "context"),
+            (json!({"pattern": "fn", "context": -1}), "context"),
+            (json!({"pattern": "fn", "max_count": "10"}), "max_count"),
+            (json!({"pattern": "fn", "max_count": -5}), "max_count"),
+            (json!({"pattern": "fn", "files_only": 1}), "files_only"),
+        ];
+        for (args, field) in cases {
+            let res = search_tool(&client, &args);
+            assert_eq!(res["isError"], true, "{args:?}");
+            let msg = res["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(field), "{args:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn read_log_tool_rejects_mistyped_zero_and_inverted_line_ranges() {
+        let policy = AxiPolicy::default();
+
+        // Missing vs wrong-type required `run_id`.
+        let missing = read_log_tool(&policy, &json!({}));
+        assert_eq!(missing["isError"], true);
+        let missing_msg = missing["content"][0]["text"].as_str().unwrap();
+        assert!(
+            missing_msg.contains("missing required argument") && missing_msg.contains("run_id"),
+            "{missing_msg}"
+        );
+
+        let bad_run_id = read_log_tool(&policy, &json!({"run_id": 123}));
+        assert_eq!(bad_run_id["isError"], true);
+        let bad_run_id_msg = bad_run_id["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_run_id_msg.contains("run_id") && bad_run_id_msg.contains("string"),
+            "{bad_run_id_msg}"
+        );
+
+        let cases = [
+            (json!({"run_id": "abc", "start_line": "1"}), "start_line"),
+            (json!({"run_id": "abc", "start_line": -1}), "start_line"),
+            (json!({"run_id": "abc", "start_line": 0}), "start_line"),
+            (json!({"run_id": "abc", "end_line": "10"}), "end_line"),
+            (json!({"run_id": "abc", "end_line": -5}), "end_line"),
+            (json!({"run_id": "abc", "end_line": 0}), "end_line"),
+            (json!({"run_id": "abc", "pattern": 123}), "pattern"),
+            (
+                json!({"run_id": "abc", "ignore_case": "true"}),
+                "ignore_case",
+            ),
+        ];
+        for (args, field) in cases {
+            let res = read_log_tool(&policy, &args);
+            assert_eq!(res["isError"], true, "{args:?}");
+            let msg = res["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(field), "{args:?}: {msg}");
+        }
+
+        // Inverted range returns isError: true and explains valid range.
+        let inverted = read_log_tool(
+            &policy,
+            &json!({"run_id": "abc", "start_line": 200, "end_line": 100}),
+        );
+        assert_eq!(inverted["isError"], true);
+        let inv_msg = inverted["content"][0]["text"].as_str().unwrap();
+        assert!(
+            inv_msg.contains("start_line") && inv_msg.contains("end_line"),
+            "{inv_msg}"
+        );
+    }
+
+    #[test]
+    fn job_and_set_config_distinguish_missing_from_mistyped_required_args() {
+        let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
+
+        // job: missing action vs wrong-type action vs unknown action.
+        let missing_action = job_tool(&client, &json!({}));
+        assert_eq!(missing_action["isError"], true);
+        let missing_action_msg = missing_action["content"][0]["text"].as_str().unwrap();
+        assert!(
+            missing_action_msg.contains("missing required argument")
+                && missing_action_msg.contains("action"),
+            "{missing_action_msg}"
+        );
+
+        let bad_action = job_tool(&client, &json!({"action": 123}));
+        assert_eq!(bad_action["isError"], true);
+        let bad_action_msg = bad_action["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_action_msg.contains("action") && bad_action_msg.contains("string"),
+            "{bad_action_msg}"
+        );
+
+        let unknown_action = job_tool(&client, &json!({"action": "pause"}));
+        assert_eq!(unknown_action["isError"], true);
+        assert!(unknown_action["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("must be one of"));
+
+        // job: wrong-type id is distinguished from missing id across actions.
+        for action in ["output", "input", "resize", "kill"] {
+            let bad_id = job_tool(&client, &json!({"action": action, "id": 99}));
+            assert_eq!(bad_id["isError"], true, "action={action}");
+            let msg = bad_id["content"][0]["text"].as_str().unwrap();
+            assert!(
+                msg.contains("id") && msg.contains("string"),
+                "action={action}: {msg}"
+            );
+        }
+
+        // set_config: missing key vs wrong-type key vs missing value.
+        let missing_key = set_config_tool(&client, &json!({"value": 100}));
+        assert_eq!(missing_key["isError"], true);
+        let missing_key_msg = missing_key["content"][0]["text"].as_str().unwrap();
+        assert!(
+            missing_key_msg.contains("missing required argument")
+                && missing_key_msg.contains("key"),
+            "{missing_key_msg}"
+        );
+
+        let bad_key = set_config_tool(&client, &json!({"key": 123, "value": 100}));
+        assert_eq!(bad_key["isError"], true);
+        let bad_key_msg = bad_key["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_key_msg.contains("key") && bad_key_msg.contains("string"),
+            "{bad_key_msg}"
+        );
+
+        let missing_val = set_config_tool(&client, &json!({"key": "max_lines"}));
+        assert_eq!(missing_val["isError"], true);
+        let missing_val_msg = missing_val["content"][0]["text"].as_str().unwrap();
+        assert!(
+            missing_val_msg.contains("missing required argument")
+                && missing_val_msg.contains("value"),
+            "{missing_val_msg}"
+        );
+    }
+
+    #[test]
+    fn null_optional_arguments_are_treated_as_omitted() {
+        let args = json!({
+            "str_field": null,
+            "bool_field": null,
+            "u64_field": null,
+            "pos_u64_field": null,
+            "usize_field": null,
+            "pos_usize_field": null
+        });
+        assert_eq!(optional_str_arg(&args, "str_field").unwrap(), None);
+        assert_eq!(optional_bool_arg(&args, "bool_field").unwrap(), None);
+        assert_eq!(optional_u64_arg(&args, "u64_field").unwrap(), None);
+        assert_eq!(
+            optional_positive_u64_arg(&args, "pos_u64_field").unwrap(),
+            None
+        );
+        assert_eq!(optional_usize_arg(&args, "usize_field").unwrap(), None);
+        assert_eq!(
+            optional_positive_usize_arg(&args, "pos_usize_field").unwrap(),
+            None
+        );
     }
 }
