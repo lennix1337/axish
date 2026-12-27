@@ -55,3 +55,11 @@ jobs:
 
       - name: Run Git Bash parity suite
         run: python bench/git_bash_parity.py target/release/axish.exe
+
+      # Advisory audit of the locked dependency graph (RustSec); the install is checksum-pinned.
+      - name: Install cargo-audit
+        uses: ./.github/actions/install-cargo-audit
+
+      - name: Audit dependencies
+        shell: pwsh
+        run: cargo audit --file Cargo.lock

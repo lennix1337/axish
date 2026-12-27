@@ -75,6 +75,7 @@ Run before finishing any change:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo audit --file Cargo.lock
 cargo build --release
 .\target\release\axish.exe bench
 python bench\git_bash_parity.py target\release\axish.exe   # after a change to the evaluator, a builtin or gitbash.rs (also run in CI on every PR)
