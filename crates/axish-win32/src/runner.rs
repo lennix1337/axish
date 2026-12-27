@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
+use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::conpty::PseudoConsole;
 use crate::job::JobGuard;
@@ -639,6 +640,162 @@ impl Default for OutputCapture {
     }
 }
 
+/// Fixed chunk size (64 KiB) used when streaming file-backed stdin to a child process,
+/// matching [`DEFAULT_SPILL_RAM_THRESHOLD`] to keep daemon memory bounded at O(1).
+pub const STDIN_STREAM_CHUNK_SIZE: usize = DEFAULT_SPILL_RAM_THRESHOLD;
+
+/// Structured stdin payload for [`finish_process_with_stdin`] and
+/// [`finish_process_or_yield_with_stdin`].
+pub enum ProcessStdin<'a> {
+    /// No stdin payload; closes the child's stdin pipe immediately (unless kept open for ConPTY).
+    None,
+    /// Borrowed in-memory bytes written directly to the child's stdin pipe without extra copies
+    /// on synchronous runs.
+    Bytes(&'a [u8]),
+    /// Owned OS file or pipe handle streamed to the child's stdin pipe in fixed 64 KiB chunks.
+    File(File),
+}
+
+impl<'a> ProcessStdin<'a> {
+    pub fn from_slice(data: Option<&'a [u8]>) -> Self {
+        match data {
+            Some(bytes) => Self::Bytes(bytes),
+            None => Self::None,
+        }
+    }
+}
+
+/// Cancellation handle for an active stdin feeder thread.
+///
+/// Signals the feeder loop to stop and cancels any blocked Win32 `ReadFile` on an upstream
+/// `File` / anonymous pipe via `CancelIoEx`, preventing deadlocks when a child exits early,
+/// times out, or is cancelled while an upstream pipe is stalled.
+pub struct StdinFeederCancel {
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    /// Shared reference to the upstream handle while the feeder thread is alive.
+    /// Holding the lock briefly around `CancelIoEx` guarantees the raw `HANDLE` is never
+    /// closed or reused while being cancelled.
+    shared_source: Arc<Mutex<Option<Arc<File>>>>,
+}
+
+impl StdinFeederCancel {
+    fn new(
+        stop: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        shared_source: Arc<Mutex<Option<Arc<File>>>>,
+    ) -> Self {
+        Self {
+            stop,
+            done,
+            shared_source,
+        }
+    }
+
+    /// Signals the feeder thread to stop and unblocks any pending `ReadFile` on the upstream
+    /// file/pipe handle until the feeder exits. Safe to call multiple times.
+    pub fn cancel(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while !self.done.load(Ordering::Acquire) {
+            {
+                let guard = self.shared_source.lock().unwrap();
+                if let Some(ref file) = *guard {
+                    unsafe {
+                        let _ = CancelIoEx(file.as_raw_handle() as HANDLE, ptr::null());
+                    }
+                }
+            }
+            if spins < 4 {
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+            spins = spins.saturating_add(1);
+        }
+        *self.shared_source.lock().unwrap() = None;
+    }
+}
+
+impl Drop for StdinFeederCancel {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+struct FeederDoneGuard {
+    done: Arc<AtomicBool>,
+    shared_source: Arc<Mutex<Option<Arc<File>>>>,
+}
+
+impl Drop for FeederDoneGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        *self.shared_source.lock().unwrap() = None;
+    }
+}
+
+fn stream_file_to_stdin(
+    src: Arc<File>,
+    mut dst: File,
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    shared_source: Arc<Mutex<Option<Arc<File>>>>,
+) {
+    let _guard = FeederDoneGuard {
+        done,
+        shared_source,
+    };
+    let mut buf = vec![0u8; STDIN_STREAM_CHUNK_SIZE];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let n = match (&*src).read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if dst.write_all(&buf[..n]).is_err() {
+            // Stop immediately on BrokenPipe / ERROR_NO_DATA or any write error without draining
+            // the rest of the upstream source.
+            break;
+        }
+    }
+    let _ = dst.flush();
+    // Explicitly drop both handles before `_guard` marks `done = true` and clears `shared_source`
+    // so the child sees EOF and any upstream writer sees BrokenPipe immediately.
+    drop(dst);
+    drop(src);
+}
+
+fn write_bytes_to_stdin(
+    data: &[u8],
+    mut dst: File,
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    shared_source: Arc<Mutex<Option<Arc<File>>>>,
+) {
+    let _guard = FeederDoneGuard {
+        done,
+        shared_source,
+    };
+    for chunk in data.chunks(STDIN_STREAM_CHUNK_SIZE) {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if dst.write_all(chunk).is_err() {
+            break;
+        }
+    }
+    let _ = dst.flush();
+    drop(dst);
+}
+
 /// Live process tree returned when a foreground wait expires with `on_timeout = "detach"`.
 pub struct YieldedProcess {
     pub process: ProcessHandle,
@@ -649,8 +806,20 @@ pub struct YieldedProcess {
     pub pty: Option<Arc<PseudoConsole>>,
     /// Shared sink currently receiving bytes from the live stdout/stderr reader threads.
     pub capture: OutputCapture,
+    /// Optional cancellation handle for a streaming stdin feeder thread (e.g. warm Python `< file`).
+    pub stdin_cancel: Option<StdinFeederCancel>,
     /// Live background pipe reader/writer threads to join once the promoted job terminates.
     pub io_threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl YieldedProcess {
+    /// Signals any active streaming stdin feeder thread to stop and cancels pending upstream
+    /// reads so joining `io_threads` never deadlocks.
+    pub fn stop_stdin_feeder(&mut self) {
+        if let Some(mut cancel) = self.stdin_cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 /// Result of running a process that may either finish in the foreground or yield for promotion.
@@ -1707,28 +1876,81 @@ pub fn run_cmd_verbatim_or_yield(
 /// [`ProcessOutcome::Yielded`] with the live process tree, optional writable stdin handle,
 /// optional ConPTY handle, and live pipe reader threads ready for promotion to a background job.
 pub fn finish_process_or_yield(
-    mut spawned: SpawnedProcess,
+    spawned: SpawnedProcess,
     stdin_data: Option<&[u8]>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     kill_on_timeout: bool,
     keep_stdin: bool,
 ) -> ProcessOutcome {
+    finish_process_or_yield_with_stdin(
+        spawned,
+        ProcessStdin::from_slice(stdin_data),
+        timeout,
+        cancel,
+        kill_on_timeout,
+        keep_stdin,
+    )
+}
+
+/// Like [`finish_process_or_yield`], but accepts a structured [`ProcessStdin`] so file-backed
+/// stdin streams in fixed 64 KiB chunks without pre-buffering or copying into RAM.
+pub fn finish_process_or_yield_with_stdin(
+    mut spawned: SpawnedProcess,
+    stdin: ProcessStdin<'_>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    kill_on_timeout: bool,
+    keep_stdin: bool,
+) -> ProcessOutcome {
     if kill_on_timeout {
-        return ProcessOutcome::Finished(finish_process(spawned, stdin_data, timeout, cancel));
+        return ProcessOutcome::Finished(finish_process_with_stdin(
+            spawned, stdin, timeout, cancel,
+        ));
     }
 
     let mut io_threads = Vec::new();
-    let keep_stdin = keep_stdin || (spawned.pty.is_some() && stdin_data.is_none());
+    let keep_stdin = keep_stdin || (spawned.pty.is_some() && matches!(stdin, ProcessStdin::None));
+    let mut stdin_cancel: Option<StdinFeederCancel> = None;
     let stdin_for_yield = if keep_stdin {
         spawned.stdin.take()
     } else {
-        if let Some(mut in_file) = spawned.stdin.take() {
-            let owned = stdin_data.unwrap_or(&[]).to_vec();
-            io_threads.push(thread::spawn(move || {
-                let _ = in_file.write_all(&owned);
-                let _ = in_file.flush();
-            }));
+        if let Some(in_file) = spawned.stdin.take() {
+            match stdin {
+                ProcessStdin::None | ProcessStdin::Bytes([]) => {
+                    drop(in_file);
+                }
+                ProcessStdin::Bytes(slice) => {
+                    let owned = slice.to_vec();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let done = Arc::new(AtomicBool::new(false));
+                    let shared_source = Arc::new(Mutex::new(None));
+                    let cancel_handle = StdinFeederCancel::new(
+                        Arc::clone(&stop),
+                        Arc::clone(&done),
+                        Arc::clone(&shared_source),
+                    );
+                    io_threads.push(thread::spawn(move || {
+                        write_bytes_to_stdin(&owned, in_file, stop, done, shared_source);
+                    }));
+                    stdin_cancel = Some(cancel_handle);
+                }
+                ProcessStdin::File(src_file) => {
+                    let src_arc = Arc::new(src_file);
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let done = Arc::new(AtomicBool::new(false));
+                    let shared_source = Arc::new(Mutex::new(Some(Arc::clone(&src_arc))));
+                    let cancel_handle = StdinFeederCancel::new(
+                        Arc::clone(&stop),
+                        Arc::clone(&done),
+                        Arc::clone(&shared_source),
+                    );
+                    io_threads.push(thread::spawn(move || {
+                        stream_file_to_stdin(src_arc, in_file, stop, done, shared_source);
+                    }));
+                    stdin_cancel = Some(cancel_handle);
+                }
+            }
         }
         None
     };
@@ -1746,6 +1968,7 @@ pub fn finish_process_or_yield(
             stdin: stdin_for_yield,
             pty: spawned.pty.take(),
             capture,
+            stdin_cancel,
             io_threads,
         }),
         outcome => {
@@ -1762,6 +1985,9 @@ pub fn finish_process_or_yield(
             // so ClosePseudoConsole flushes remaining bytes without deadlocking and signals EOF.
             if let Some(pty) = spawned.pty.take() {
                 pty.close();
+            }
+            if let Some(mut feeder_cancel) = stdin_cancel {
+                feeder_cancel.cancel();
             }
             for h in io_threads {
                 let _ = h.join();
@@ -1781,27 +2007,73 @@ pub fn finish_process_or_yield(
 /// Feeds stdin to a running process, collects its output and waits for its exit. Kills the whole
 /// process tree on timeout, on cancel and after the exit of the main process.
 pub fn finish_process(
-    mut spawned: SpawnedProcess,
+    spawned: SpawnedProcess,
     stdin_data: Option<&[u8]>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> ExecResult {
-    let stdin_slice = stdin_data.unwrap_or(&[]);
+    finish_process_with_stdin(
+        spawned,
+        ProcessStdin::from_slice(stdin_data),
+        timeout,
+        cancel,
+    )
+}
+
+/// Like [`finish_process`], but accepts a structured [`ProcessStdin`] so file-backed stdin
+/// streams in fixed 64 KiB chunks and borrowed bytes write directly without copying.
+pub fn finish_process_with_stdin(
+    mut spawned: SpawnedProcess,
+    stdin: ProcessStdin<'_>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> ExecResult {
     let is_conpty = spawned.pty.is_some();
     let (exit_code, timed_out, cancelled, stdout, stderr) = thread::scope(|s| {
         // For ConPTY with no initial stdin payload, keep the input pipe open until the child
         // exits or is killed so interactive programs do not observe an unexpected early EOF.
-        let (pty_stdin, in_handle) = if is_conpty && stdin_data.is_none() {
-            (spawned.stdin.take(), None)
-        } else {
-            let handle = spawned.stdin.take().map(|mut in_file| {
-                s.spawn(move || {
-                    let _ = in_file.write_all(stdin_slice);
-                    let _ = in_file.flush();
-                })
-            });
-            (None, handle)
-        };
+        let (pty_stdin, in_handle, stdin_cancel) =
+            if is_conpty && matches!(stdin, ProcessStdin::None) {
+                (spawned.stdin.take(), None, None)
+            } else if let Some(in_file) = spawned.stdin.take() {
+                match stdin {
+                    ProcessStdin::None | ProcessStdin::Bytes([]) => {
+                        drop(in_file);
+                        (None, None, None)
+                    }
+                    ProcessStdin::Bytes(slice) => {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let done = Arc::new(AtomicBool::new(false));
+                        let shared_source = Arc::new(Mutex::new(None));
+                        let cancel_handle = StdinFeederCancel::new(
+                            Arc::clone(&stop),
+                            Arc::clone(&done),
+                            Arc::clone(&shared_source),
+                        );
+                        let handle = s.spawn(move || {
+                            write_bytes_to_stdin(slice, in_file, stop, done, shared_source);
+                        });
+                        (None, Some(handle), Some(cancel_handle))
+                    }
+                    ProcessStdin::File(src_file) => {
+                        let src_arc = Arc::new(src_file);
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let done = Arc::new(AtomicBool::new(false));
+                        let shared_source = Arc::new(Mutex::new(Some(Arc::clone(&src_arc))));
+                        let cancel_handle = StdinFeederCancel::new(
+                            Arc::clone(&stop),
+                            Arc::clone(&done),
+                            Arc::clone(&shared_source),
+                        );
+                        let handle = s.spawn(move || {
+                            stream_file_to_stdin(src_arc, in_file, stop, done, shared_source);
+                        });
+                        (None, Some(handle), Some(cancel_handle))
+                    }
+                }
+            } else {
+                (None, None, None)
+            };
 
         let mut out_file = spawned.stdout;
         let out_handle = s.spawn(move || {
@@ -1833,6 +2105,9 @@ pub fn finish_process(
         // ClosePseudoConsole flushes remaining bytes without deadlocking and signals EOF.
         if let Some(pty) = spawned.pty.take() {
             pty.close();
+        }
+        if let Some(mut feeder_cancel) = stdin_cancel {
+            feeder_cancel.cancel();
         }
 
         if let Some(h) = in_handle {
@@ -2976,6 +3251,78 @@ mod tests {
             }
             ProcessOutcome::Finished(res) => {
                 panic!("expected yielded ConPTY process, got finished: {res:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_process_with_stdin_file_cancels_stalled_pipe_on_timeout_and_yield() {
+        // 1. Synchronous timeout on a stalled upstream pipe must not deadlock the feeder thread.
+        let (pipe_r, _pipe_w) = os_pipe::pipe().expect("pipe");
+        let spawned = spawn_piped_in_job(
+            "cmd",
+            &["/D".into(), "/C".into(), "findstr .*".into()],
+            None,
+            None,
+            true,
+            true,
+        )
+        .expect("spawn cmd");
+        let started = Instant::now();
+        let res = finish_process_with_stdin(
+            spawned,
+            ProcessStdin::File(pipe_r.into_file()),
+            Duration::from_millis(200),
+            None,
+        );
+        assert!(res.timed_out);
+        assert_eq!(res.exit_code, 124);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stalled pipe feeder deadlocked on timeout: {:?}",
+            started.elapsed()
+        );
+
+        // 2. Yielded process with a stalled upstream pipe must stop cleanly via stop_stdin_feeder.
+        let (pipe_r, _pipe_w) = os_pipe::pipe().expect("pipe");
+        let spawned = spawn_piped_in_job(
+            "cmd",
+            &["/D".into(), "/C".into(), "findstr .*".into()],
+            None,
+            None,
+            true,
+            true,
+        )
+        .expect("spawn cmd for yield");
+        let outcome = finish_process_or_yield_with_stdin(
+            spawned,
+            ProcessStdin::File(pipe_r.into_file()),
+            Duration::from_millis(150),
+            None,
+            false,
+            false,
+        );
+        match outcome {
+            ProcessOutcome::Yielded(mut yielded) => {
+                let stop_started = Instant::now();
+                let _ = yielded.job.terminate_tree(1);
+                let _ = yielded.process.wait_ms(2000);
+                drop(yielded.process);
+                drop(yielded.job);
+                if let Some(mut cancel) = yielded.stdin_cancel.take() {
+                    cancel.cancel();
+                }
+                for h in yielded.io_threads {
+                    let _ = h.join();
+                }
+                assert!(
+                    stop_started.elapsed() < Duration::from_secs(3),
+                    "yielded stalled pipe feeder deadlocked on stop: {:?}",
+                    stop_started.elapsed()
+                );
+            }
+            ProcessOutcome::Finished(res) => {
+                panic!("expected yielded process on stalled pipe, got finished: {res:?}");
             }
         }
     }

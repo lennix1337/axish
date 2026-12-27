@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -8,10 +8,13 @@ use std::time::{Duration, Instant};
 
 use axish_core::env_policy::ShellEnvironmentPolicy;
 use axish_win32::runner::{
-    finish_process, finish_process_or_yield, resolve_program, spawn_piped_in_job, ExecResult,
-    ProcessOutcome, SpawnedProcess,
+    finish_process_or_yield_with_stdin, finish_process_with_stdin, resolve_program,
+    spawn_piped_in_job, ExecResult, ProcessOutcome, SpawnedProcess,
 };
 use serde::Serialize;
+
+/// Structured stdin payload for warm Python worker execution (`None`, `Bytes`, or `File`).
+pub use axish_win32::runner::ProcessStdin as PythonStdin;
 
 const WORKER_PY: &str = include_str!("../worker.py");
 const DEFAULT_POOL_SIZE: usize = 5;
@@ -341,28 +344,34 @@ impl PythonPool {
         }
     }
 
-    /// Runs the job in a warm worker. `None` means that it did not start, so the caller may run
-    /// the real `python.exe`.
-    pub fn try_execute(
+    /// Pops a warm worker, sends ONLY the 4-byte LE length prefix and JSON request header, and
+    /// waits for the worker's `'S'` start byte before returning the live process alongside the
+    /// untouched `stdin` payload.
+    ///
+    /// Returns `Err(stdin)` with the untouched `stdin` (including any `PythonStdin::File` handle)
+    /// on any pool miss, unsupported program target, startup-variable mismatch, or pre-`'S'`
+    /// worker exit so the caller can fall back to spawning `python.exe` directly with zero data
+    /// loss.
+    fn prepare_and_start_worker<'a>(
         &self,
         job: &PythonJob,
         cwd: &Path,
         env: &BTreeMap<String, String>,
-        stdin_data: Option<&[u8]>,
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-    ) -> Option<ExecResult> {
+        stdin: PythonStdin<'a>,
+    ) -> Result<(SpawnedProcess, PythonStdin<'a>), PythonStdin<'a>> {
         let (mode, target) = match &job.program {
             PythonProgram::Code(code) => ("code", code.as_str()),
             // Python reports a missing script itself, and it also runs folders and zip files.
             PythonProgram::File(path) if cwd.join(path).is_file() && !path.ends_with(".pyz") => {
                 ("file", path.as_str())
             }
-            PythonProgram::File(_) => return None,
+            PythonProgram::File(_) => return Err(stdin),
             PythonProgram::Stdin => ("stdin", ""),
         };
         *self.inner.last_used.lock().unwrap() = Instant::now();
-        let key = EnvKey::resolve(&job.python, cwd, env, &job.flags)?;
+        let Some(key) = EnvKey::resolve(&job.python, cwd, env, &job.flags) else {
+            return Err(stdin);
+        };
         let worker = {
             let mut buckets = self.inner.buckets.lock().unwrap();
             buckets.get_mut(&key).and_then(VecDeque::pop_front)
@@ -377,114 +386,107 @@ impl PythonPool {
         };
         // Start the replacement before the program runs.
         self.replenish_count(key, target_count);
-        let worker = worker?;
+        let Some(mut worker) = worker else {
+            return Err(stdin);
+        };
 
         let (env_set, env_unset) = compute_env_delta(&worker.base_env, env);
         // The interpreter reads these at start-up, so a waiting worker has missed them.
         if env_set.keys().any(|k| is_startup_variable(k)) {
-            return None;
+            return Err(stdin);
         }
-        let request = serde_json::to_vec(&WorkerRequest {
-            mode,
-            target,
-            argv: &job.argv,
-            cwd: &cwd.to_string_lossy(),
-            env_set,
-            env_unset,
-        })
-        .ok()?;
-        let mut input = u32::try_from(request.len()).ok()?.to_le_bytes().to_vec();
-        input.extend_from_slice(&request);
-        input.extend_from_slice(stdin_data.unwrap_or(&[]));
 
-        let mut result = finish_process(worker.process, Some(&input), timeout, cancel);
-        *self.inner.last_used.lock().unwrap() = Instant::now();
-        // The first byte of stdout tells that the program started. A worker that died before that
-        // did nothing; any other outcome is the outcome of the program.
-        if !result.stdout.strip_leading_byte(b'S') && !result.timed_out && !result.cancelled {
-            return None;
+        // Frame ONLY the 4-byte LE length + JSON request header without concatenating the stdin
+        // body. The worker reads this header via `os.read(0, ...)` and writes `'S'` before reading
+        // any program stdin.
+        let mut header = vec![0u8; 4];
+        if serde_json::to_writer(
+            &mut header,
+            &WorkerRequest {
+                mode,
+                target,
+                argv: &job.argv,
+                cwd: &cwd.to_string_lossy(),
+                env_set,
+                env_unset,
+            },
+        )
+        .is_err()
+        {
+            return Err(stdin);
         }
-        Some(result)
+        let Ok(payload_len) = u32::try_from(header.len() - 4) else {
+            return Err(stdin);
+        };
+        header[..4].copy_from_slice(&payload_len.to_le_bytes());
+
+        if !send_header_and_wait_start(&mut worker.process, &header) {
+            return Err(stdin);
+        }
+
+        Ok((worker.process, stdin))
     }
 
-    /// Like [`try_execute`], but when `kill_on_timeout` is false and the script is still running
-    /// when `timeout` elapses, returns [`ProcessOutcome::Yielded`] with the live Python worker
-    /// process instead of killing it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_execute_or_yield(
+    /// Runs the job in a warm worker. `Err(stdin)` means the program did not start and returns
+    /// the untouched `stdin` payload so the caller may run the real `python.exe`.
+    pub fn try_execute<'a>(
         &self,
         job: &PythonJob,
         cwd: &Path,
         env: &BTreeMap<String, String>,
-        stdin_data: Option<&[u8]>,
+        stdin: PythonStdin<'a>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ExecResult, PythonStdin<'a>> {
+        let deadline = Instant::now() + timeout;
+        let (process, stdin) = self.prepare_and_start_worker(job, cwd, env, stdin)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let result = finish_process_with_stdin(process, stdin, remaining, cancel);
+        *self.inner.last_used.lock().unwrap() = Instant::now();
+        Ok(result)
+    }
+
+    /// Like [`try_execute`], but when `kill_on_timeout` is false and the script is still running
+    /// when `timeout` elapses, returns `Ok(ProcessOutcome::Yielded)` with the live Python worker
+    /// process instead of killing it. Returns `Err(stdin)` with the untouched `stdin` payload if
+    /// the worker did not start.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_execute_or_yield<'a>(
+        &self,
+        job: &PythonJob,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        stdin: PythonStdin<'a>,
         timeout: Duration,
         cancel: Option<&AtomicBool>,
         kill_on_timeout: bool,
-    ) -> Option<ProcessOutcome> {
+    ) -> Result<ProcessOutcome, PythonStdin<'a>> {
         if kill_on_timeout {
             return self
-                .try_execute(job, cwd, env, stdin_data, timeout, cancel)
+                .try_execute(job, cwd, env, stdin, timeout, cancel)
                 .map(ProcessOutcome::Finished);
         }
-        let (mode, target) = match &job.program {
-            PythonProgram::Code(code) => ("code", code.as_str()),
-            PythonProgram::File(path) if cwd.join(path).is_file() && !path.ends_with(".pyz") => {
-                ("file", path.as_str())
-            }
-            PythonProgram::File(_) => return None,
-            PythonProgram::Stdin => ("stdin", ""),
-        };
-        *self.inner.last_used.lock().unwrap() = Instant::now();
-        let key = EnvKey::resolve(&job.python, cwd, env, &job.flags)?;
-        let worker = {
-            let mut buckets = self.inner.buckets.lock().unwrap();
-            buckets.get_mut(&key).and_then(VecDeque::pop_front)
-        };
-        let target_count = {
-            let mut targets = self.inner.targets.lock().unwrap();
-            let count = targets.entry(key.clone()).or_insert(0);
-            if worker.is_none() {
-                *count = (*count + 1).min(self.inner.pool_size);
-            }
-            *count
-        };
-        self.replenish_count(key, target_count);
-        let worker = worker?;
-
-        let (env_set, env_unset) = compute_env_delta(&worker.base_env, env);
-        if env_set.keys().any(|k| is_startup_variable(k)) {
-            return None;
-        }
-        let request = serde_json::to_vec(&WorkerRequest {
-            mode,
-            target,
-            argv: &job.argv,
-            cwd: &cwd.to_string_lossy(),
-            env_set,
-            env_unset,
-        })
-        .ok()?;
-        let mut input = u32::try_from(request.len()).ok()?.to_le_bytes().to_vec();
-        input.extend_from_slice(&request);
-        input.extend_from_slice(stdin_data.unwrap_or(&[]));
-
+        let deadline = Instant::now() + timeout;
+        let (process, stdin) = self.prepare_and_start_worker(job, cwd, env, stdin)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let outcome =
-            finish_process_or_yield(worker.process, Some(&input), timeout, cancel, false, false);
+            finish_process_or_yield_with_stdin(process, stdin, remaining, cancel, false, false);
         *self.inner.last_used.lock().unwrap() = Instant::now();
-        match outcome {
-            ProcessOutcome::Finished(mut result) => {
-                if !result.stdout.strip_leading_byte(b'S') && !result.timed_out && !result.cancelled
-                {
-                    return None;
-                }
-                Some(ProcessOutcome::Finished(result))
-            }
-            ProcessOutcome::Yielded(yielded) => {
-                let _ = yielded.capture.strip_leading_stdout_byte(b'S');
-                Some(ProcessOutcome::Yielded(yielded))
-            }
-        }
+        Ok(outcome)
     }
+}
+
+/// Writes the framed JSON header to the warm worker's stdin pipe and waits for the `'S'` ready
+/// byte on its stdout pipe. Returning `false` guarantees the program did not start.
+fn send_header_and_wait_start(process: &mut SpawnedProcess, header: &[u8]) -> bool {
+    let Some(in_file) = process.stdin.as_mut() else {
+        return false;
+    };
+    if in_file.write_all(header).is_err() || in_file.flush().is_err() {
+        return false;
+    }
+    let mut started = [0u8; 1];
+    process.stdout.read_exact(&mut started).is_ok() && started == *b"S"
 }
 
 fn is_startup_variable(name: &str) -> bool {
@@ -650,8 +652,9 @@ mod tests {
             let mut buckets = pool.inner.buckets.lock().unwrap();
             buckets.entry(key).or_default().push_back(worker);
         }
-        let stdin = stdin.map(str::as_bytes);
+        let stdin = PythonStdin::from_slice(stdin.map(str::as_bytes));
         pool.try_execute(&job, dir, &env, stdin, timeout, None)
+            .ok()
             .expect("ran in the warm worker")
     }
 
@@ -735,11 +738,11 @@ mod tests {
                 &job,
                 Path::new("."),
                 &env,
-                None,
+                PythonStdin::None,
                 Duration::from_secs(5),
                 None,
             );
-            (run.is_none(), pool.inner.targets.lock().unwrap()[&key])
+            (run.is_err(), pool.inner.targets.lock().unwrap()[&key])
         };
         assert_eq!(miss(), (true, 1));
         assert_eq!(miss(), (true, 2));
@@ -794,7 +797,7 @@ mod tests {
             &job,
             Path::new("."),
             &env,
-            None,
+            PythonStdin::None,
             Duration::from_secs(5),
             None,
         );
@@ -812,5 +815,310 @@ mod tests {
             0,
             "idle warm workers must be recycled after policy update"
         );
+    }
+
+    fn ensure_warm_worker(pool: &PythonPool, dir: &Path, env: &BTreeMap<String, String>) -> EnvKey {
+        let key = EnvKey::resolve("python", dir, env, &[]).expect("python");
+        if pool.warm_count(&key) == 0 {
+            let policy = pool.inner.env_policy.read().unwrap().clone();
+            let worker = spawn_warm_worker(&key, &policy).expect("worker starts");
+            let mut buckets = pool.inner.buckets.lock().unwrap();
+            buckets.entry(key.clone()).or_default().push_back(worker);
+        }
+        key
+    }
+
+    #[test]
+    fn warm_worker_streams_file_pipe_before_eof() {
+        let dir = std::env::temp_dir().join(format!("axish-py-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("got_first.txt");
+
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool");
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        ensure_warm_worker(&pool, &dir, &env);
+
+        let (pipe_r, mut pipe_w) = axish_win32::os_pipe::pipe().expect("pipe");
+        let marker_for_producer = marker.clone();
+        let producer = thread::spawn(move || {
+            pipe_w.write_all(b"first-line\n").unwrap();
+            pipe_w.flush().unwrap();
+            // Do NOT send EOF until the warm worker proves it already received "first-line".
+            // Full-stdin buffering would deadlock here until the deadline expires.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker_for_producer.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                marker_for_producer.exists(),
+                "warm worker did not receive first chunk before upstream EOF"
+            );
+            pipe_w.write_all(b"second-line\n").unwrap();
+            pipe_w.flush().unwrap();
+        });
+
+        let script = "import sys, pathlib\n\
+            a = sys.stdin.readline().strip()\n\
+            pathlib.Path('got_first.txt').write_text(a)\n\
+            b = sys.stdin.readline().strip()\n\
+            print(a, b, flush=True)\n";
+        let job = parse_python_fastpath("python", &words(&["-c", script]), true).unwrap();
+        let mut res = pool
+            .try_execute(
+                &job,
+                &dir,
+                &env,
+                PythonStdin::File(pipe_r.into_file()),
+                Duration::from_secs(10),
+                None,
+            )
+            .ok()
+            .expect("warm worker executed");
+        producer.join().unwrap();
+
+        assert_eq!(res.exit_code, 0, "{}", res.stderr.to_string_lossy());
+        assert_eq!(
+            res.stdout.to_string_lossy().trim(),
+            "first-line second-line"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_worker_times_out_on_stalled_pipe_without_deadlock() {
+        let dir = std::env::temp_dir();
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool");
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        ensure_warm_worker(&pool, &dir, &env);
+
+        // Keep `pipe_w` alive and silent for the entire call to simulate a stalled upstream pipe.
+        let (pipe_r, _pipe_w) = axish_win32::os_pipe::pipe().expect("pipe");
+        let job = parse_python_fastpath(
+            "python",
+            &words(&["-c", "import sys; print(sys.stdin.read())"]),
+            true,
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let res = pool
+            .try_execute(
+                &job,
+                &dir,
+                &env,
+                PythonStdin::File(pipe_r.into_file()),
+                Duration::from_millis(250),
+                None,
+            )
+            .ok()
+            .expect("warm worker started");
+        let elapsed = started.elapsed();
+
+        assert!(res.timed_out, "expected timeout on stalled stdin pipe");
+        assert_eq!(res.exit_code, 124);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stalled pipe timeout took too long (feeder deadlock?): {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn warm_worker_early_exit_stops_feeder_without_draining_pipe() {
+        let dir = std::env::temp_dir();
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool");
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        ensure_warm_worker(&pool, &dir, &env);
+
+        let (pipe_r, mut pipe_w) = axish_win32::os_pipe::pipe().expect("pipe");
+        let producer = thread::spawn(move || {
+            let mut total_written = 0usize;
+            pipe_w.write_all(b"header-line\n").unwrap();
+            total_written += 12;
+            let chunk = vec![b'A'; 64 * 1024];
+            let cap = 64 * 1024 * 1024;
+            while total_written < cap {
+                match pipe_w.write(&chunk) {
+                    Ok(0) => break,
+                    Ok(n) => total_written += n,
+                    Err(e) if axish_win32::os_pipe::is_broken_pipe(&e) => {
+                        return (true, total_written);
+                    }
+                    Err(_) => break,
+                }
+            }
+            (false, total_written)
+        });
+
+        let job = parse_python_fastpath("python", &words(&["-c", "print(input())"]), true).unwrap();
+        let mut res = pool
+            .try_execute(
+                &job,
+                &dir,
+                &env,
+                PythonStdin::File(pipe_r.into_file()),
+                Duration::from_secs(10),
+                None,
+            )
+            .ok()
+            .expect("warm worker executed");
+        let (saw_broken_pipe, written) = producer.join().unwrap();
+
+        assert_eq!(res.exit_code, 0, "{}", res.stderr.to_string_lossy());
+        assert_eq!(res.stdout.to_string_lossy().trim(), "header-line");
+        assert!(
+            saw_broken_pipe,
+            "expected upstream writer to stop on BrokenPipe instead of draining {written} bytes"
+        );
+        assert!(
+            written < 8 * 1024 * 1024,
+            "feeder drained too much data ({written} bytes) after child exited"
+        );
+    }
+
+    #[test]
+    fn pool_miss_startup_var_and_pre_s_exit_return_untouched_file() {
+        let dir = std::env::temp_dir().join(format!("axish-py-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let data_path = dir.join("input.txt");
+        let payload = b"untouched-file-payload-0123456789\n";
+        fs::write(&data_path, payload).unwrap();
+
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let job = parse_python_fastpath(
+            "python",
+            &words(&["-c", "import sys; print(sys.stdin.read())"]),
+            true,
+        )
+        .unwrap();
+
+        // 1. Empty pool miss returns untouched File at offset 0.
+        let empty_pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool");
+        let f = fs::File::open(&data_path).unwrap();
+        let err_stdin = empty_pool
+            .try_execute(
+                &job,
+                &dir,
+                &env,
+                PythonStdin::File(f),
+                Duration::from_secs(5),
+                None,
+            )
+            .expect_err("expected pool miss");
+        let PythonStdin::File(mut returned) = err_stdin else {
+            panic!("expected PythonStdin::File back on pool miss");
+        };
+        let mut buf = Vec::new();
+        returned.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, payload);
+
+        // 2. Startup-variable mismatch returns untouched File at offset 0.
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool");
+        ensure_warm_worker(&pool, &dir, &env);
+        let mut env_with_startup = env.clone();
+        env_with_startup.insert("PYTHONOPTIMIZE".to_string(), "1".to_string());
+        let f = fs::File::open(&data_path).unwrap();
+        let err_stdin = pool
+            .try_execute(
+                &job,
+                &dir,
+                &env_with_startup,
+                PythonStdin::File(f),
+                Duration::from_secs(5),
+                None,
+            )
+            .expect_err("expected startup-variable miss");
+        let PythonStdin::File(mut returned) = err_stdin else {
+            panic!("expected PythonStdin::File back on startup-var mismatch");
+        };
+        buf.clear();
+        returned.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, payload);
+
+        // 3. Pre-'S' worker exit returns untouched File at offset 0.
+        let key = EnvKey::resolve("python", &dir, &env, &[]).expect("python");
+        let dead_worker_proc = spawn_piped_in_job(
+            &key.python_exe.to_string_lossy(),
+            &words(&["-c", "import sys; sys.exit(0)"]),
+            None,
+            Some(&env),
+            true,
+            true,
+        )
+        .expect("spawn exiting worker");
+        let _ = dead_worker_proc.process.wait_ms(5_000);
+        {
+            let mut buckets = pool.inner.buckets.lock().unwrap();
+            buckets.entry(key).or_default().push_front(WarmWorker {
+                process: dead_worker_proc,
+                base_env: BTreeMap::new(),
+            });
+        }
+        let f = fs::File::open(&data_path).unwrap();
+        let err_stdin = pool
+            .try_execute(
+                &job,
+                &dir,
+                &env,
+                PythonStdin::File(f),
+                Duration::from_secs(5),
+                None,
+            )
+            .expect_err("expected pre-S exit miss");
+        let PythonStdin::File(mut returned) = err_stdin else {
+            panic!("expected PythonStdin::File back on pre-S exit");
+        };
+        buf.clear();
+        returned.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_worker_streams_multimegabyte_file_stdin() {
+        let dir = std::env::temp_dir().join(format!("axish-py-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big_path = dir.join("big.bin");
+        let chunk = b"0123456789abcdef\n".repeat(4096); // 69,632 bytes (> 64 KiB)
+        let repeats = 32usize; // ~2.2 MiB
+        {
+            let mut f = fs::File::create(&big_path).unwrap();
+            for _ in 0..repeats {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        let expected_len = chunk.len() * repeats;
+
+        let pool = PythonPool::with_config(1, false, Duration::from_secs(60)).expect("pool");
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        ensure_warm_worker(&pool, &dir, &env);
+
+        let f = fs::File::open(&big_path).unwrap();
+        let job = parse_python_fastpath(
+            "python",
+            &words(&["-c", "import sys; print(len(sys.stdin.buffer.read()))"]),
+            true,
+        )
+        .unwrap();
+        let mut res = pool
+            .try_execute(
+                &job,
+                &dir,
+                &env,
+                PythonStdin::File(f),
+                Duration::from_secs(15),
+                None,
+            )
+            .ok()
+            .expect("warm worker executed");
+        assert_eq!(res.exit_code, 0, "{}", res.stderr.to_string_lossy());
+        assert_eq!(
+            res.stdout.to_string_lossy().trim(),
+            expected_len.to_string()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

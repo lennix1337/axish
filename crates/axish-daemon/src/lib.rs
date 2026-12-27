@@ -817,11 +817,11 @@ impl DaemonCore {
                     if let Some(job_spec) =
                         parse_python_fastpath("python", &args, stdin_data.is_some())
                     {
-                        if let Some(mut res) = pool.try_execute(
+                        if let Ok(mut res) = pool.try_execute(
                             &job_spec,
                             &cwd_path,
                             &effective_env,
-                            stdin_data.as_deref(),
+                            axish_pypool::PythonStdin::from_slice(stdin_data.as_deref()),
                             timeout,
                             None,
                         ) {
