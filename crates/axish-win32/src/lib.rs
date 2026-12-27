@@ -9,6 +9,7 @@ pub mod os_pipe;
 pub mod pipe;
 pub mod runner;
 pub mod spill;
+pub mod thread;
 pub mod time;
 
 pub use spill::{SpillBuffer, SpillReader, DEFAULT_SPILL_MAX_BYTES, DEFAULT_SPILL_RAM_THRESHOLD};

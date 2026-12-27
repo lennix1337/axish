@@ -8,9 +8,11 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use axish_builtins::command_name;
+use axish_builtins::find;
 use axish_builtins::text;
 use axish_win32::runner::resolve_real_binary;
 use deno_task_shell::parser::{
@@ -19,7 +21,7 @@ use deno_task_shell::parser::{
 
 /// Environment variable that carries the script. It avoids the argument quoting and glob expansion
 /// that MSYS programs apply to a Windows command line.
-const SCRIPT_VAR: &str = "AXISH_SCRIPT";
+pub(crate) const SCRIPT_VAR: &str = "AXISH_SCRIPT";
 /// Longest script that fits in one environment variable (the Windows limit is 32,767 characters).
 const MAX_SCRIPT_VAR: usize = 30_000;
 
@@ -219,6 +221,16 @@ pub fn windows_switch(tool: &str, word: &str) -> Option<String> {
 
 /// Folder of Git for Windows, found through `git` on PATH or in the default install locations.
 pub fn git_root() -> Option<PathBuf> {
+    // The search walks PATH, which the daemon does not change. A missing Git is looked for again.
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(root) = FOUND.get() {
+        return Some(root.clone());
+    }
+    let root = find_git_root()?;
+    Some(FOUND.get_or_init(|| root).clone())
+}
+
+fn find_git_root() -> Option<PathBuf> {
     let git = resolve_real_binary("git");
     let near_git = git.iter().flat_map(|p| p.ancestors()).map(PathBuf::from);
     let defaults = [("ProgramFiles", "Git"), ("LOCALAPPDATA", r"Programs\Git")]
@@ -386,7 +398,11 @@ fn is_bash_command(simple: &SimpleCommand, line: &str) -> bool {
         literal_args(simple).is_some_and(|args| match name.as_str() {
             "sleep" => sleep_time(&args).is_some(),
             "timeout" => timeout_call(&args).is_some(),
-            _ => !has_bare_backslash(line) && text::supports(name, &args),
+            _ => {
+                !has_bare_backslash(line)
+                    && (text::supports(name, &args)
+                        || (command_name(name) == "find" && find::supports(&args)))
+            }
         })
     };
     // `cd -P`, `export -n`: the evaluator knows only the plain forms.
@@ -712,12 +728,12 @@ mod tests {
             "echo \"$(echo x) \\( y\"",
             "cat < /dev/stdin",
             "sed 's/a/b/' c",
-            "find . -name '*.rs'",
+            "find . -newer a",
             "wc -l $(git ls-files)",
             "x=$(sort a); echo $x",
             "(cd sub && sort a)",
             "npm start & sleep 1; curl localhost",
-            "/usr/bin/find . -type f",
+            "/usr/bin/find . -empty",
         ] {
             assert!(needs(cmd), "{cmd}");
         }
@@ -728,6 +744,7 @@ mod tests {
             "cat a.txt > b.txt; echo \"st=$?\"",
             "echo \"$(git rev-parse HEAD)\"",
             "timeout /t 5",
+            "find . -name '*.rs'",
             "echo 'costs $5' \\$1",
             "$TOOL find x | sort",
             "cd src && grep -rn \"a\\|b\" --include=*.rs . | cut -c1-120 | head -5",

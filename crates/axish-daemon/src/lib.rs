@@ -1,3 +1,5 @@
+mod bashpool;
+mod fastline;
 mod gitbash;
 mod heredoc;
 pub mod jobs;
@@ -1087,6 +1089,8 @@ pub fn run_daemon_server_with_build_id(
         let _ = tx.send(());
     }
     let core = Arc::new(DaemonCore::with_build_id(build_id));
+    axish_builtins::walk_cache::enable();
+    bashpool::enable();
 
     {
         let core = core.clone();
@@ -1165,6 +1169,7 @@ pub fn run_daemon_server_with_build_id(
     }
 
     core.save_stats();
+    bashpool::clear();
     Ok(())
 }
 

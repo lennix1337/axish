@@ -13,6 +13,7 @@ use ignore::types::TypesBuilder;
 use ignore::WalkBuilder;
 
 use crate::ordered_pool::{self, PoolConfig, PoolOutcome};
+use crate::walk_cache::{self, Depends, Items, Lookup};
 use crate::{is_broken_pipe, write_all_checked, StreamBuiltinOutcome};
 
 #[derive(Debug, Default)]
@@ -30,6 +31,7 @@ struct RgOpts {
     count: bool,
     files_only: bool,
     quiet: bool,
+    only_matching: bool,
     hidden: bool,
     no_ignore: bool,
     before_context: usize,
@@ -77,6 +79,7 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
                     "--count" => opts.count = true,
                     "--files" => opts.files_only = true,
                     "--quiet" => opts.quiet = true,
+                    "--only-matching" => opts.only_matching = true,
                     "--hidden" => opts.hidden = true,
                     "--no-ignore" => opts.no_ignore = true,
                     "--no-heading" => {}
@@ -173,6 +176,8 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
                     b'l' => opts.files_with_matches = true,
                     b'c' => opts.count = true,
                     b'q' => opts.quiet = true,
+                    b'o' => opts.only_matching = true,
+                    b'I' => opts.with_filename = Some(false),
                     b'.' => opts.hidden = true,
                     b'u' => opts.no_ignore = true,
                     b'C' | b'A' | b'B' | b'm' | b'g' | b't' | b'T' | b'e' => {
@@ -248,6 +253,11 @@ fn parse_rg_args(args: &[String]) -> Option<Result<RgOpts, String>> {
         }
     }
 
+    // rg counts matches with `-o -c` and trims context lines; only rg.exe does that here.
+    if opts.only_matching && (opts.count || opts.before_context > 0 || opts.after_context > 0) {
+        return None;
+    }
+
     opts.explicit_dot = opts.paths.len() == 1 && opts.paths[0] == Path::new(".");
 
     // Standard ripgrep default: `-n` is not forced when piped unless requested; we preserve explicit choice,
@@ -275,6 +285,7 @@ fn search_one(
         let _ = searcher.search_path(matcher, path, sink);
     } else {
         let mut printer = StandardBuilder::new()
+            .only_matching(opts.only_matching)
             .path(label.is_some())
             .build_no_color(&mut out);
         match label {
@@ -418,6 +429,8 @@ fn run_rg_stream_inner(
             .git_ignore(false)
             .git_global(false)
             .git_exclude(false);
+    } else {
+        walk_builder.add_custom_ignore_filename(".rgignore");
     }
 
     if !opts.globs.is_empty() {
@@ -468,9 +481,51 @@ fn run_rg_stream_inner(
         }
     }
 
+    // The list of one folder is the same until a name, an ignore rule or these options change.
+    let cached_root = match resolved_paths.as_slice() {
+        [root] if !use_stdin && root.is_dir() => Some(root.clone()),
+        _ => None,
+    };
+    let walk_key = format!(
+        "rg|{}|{}|{:?}|{:?}|{:?}|{}",
+        opts.hidden,
+        opts.no_ignore,
+        opts.globs,
+        opts.types,
+        opts.types_not,
+        cwd.display()
+    );
+    let depends_hidden = opts.hidden || !opts.globs.is_empty();
+    let outside_wanted = !opts.no_ignore;
+    let files = move || {
+        let lookup = match &cached_root {
+            Some(root) => walk_cache::lookup(
+                root,
+                walk_key,
+                Depends {
+                    hidden: depends_hidden,
+                    outside: if outside_wanted {
+                        walk_cache::outside_rules(root, ".rgignore")
+                    } else {
+                        Vec::new()
+                    },
+                },
+            ),
+            None => Lookup::Miss(None),
+        };
+        let stored = matches!(lookup, Lookup::Miss(Some(_)));
+        Items::new(lookup, || {
+            walk_cache::ignore_walk(walk_builder.build(), stored, |dent| {
+                dent.file_type()
+                    .is_some_and(|ft| ft.is_file())
+                    .then(|| dent.path().to_path_buf())
+            })
+        })
+    };
+
     if opts.files_only {
         return run_files_only_stream(
-            walk_builder,
+            files(),
             cwd,
             opts.explicit_dot,
             errors,
@@ -487,6 +542,11 @@ fn run_rg_stream_inner(
         .case_smart(opts.smart_case)
         .fixed_strings(opts.fixed_strings)
         .word(opts.word_regexp);
+    // `-o` finds the matches again inside a block of lines, so `^`, `$` and `\s` need the line rules
+    // of rg.
+    if opts.only_matching {
+        regex_builder.multi_line(true).line_terminator(Some(b'\n'));
+    }
 
     let matcher = match regex_builder.build_many(&opts.patterns) {
         Ok(m) => m,
@@ -586,20 +646,16 @@ fn run_rg_stream_inner(
     if workers == 1 || single_file {
         let mut searcher = searcher_builder.build();
         let mut seen = BTreeSet::new();
-        for entry in walk_builder.build() {
+        // A single named file is not walked.
+        let mut walked = files();
+        for path in walked.by_ref().flatten() {
             if stop() {
                 break;
-            }
-            let Ok(dent) = entry else {
-                continue;
-            };
-            if !dent.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
             }
             if let Some(c) = visited {
                 c.fetch_add(1, Ordering::Relaxed);
             }
-            let path = dent.path();
+            let path = path.as_path();
             let label = show_path.then(|| display_path(path, cwd, opts.explicit_dot));
             if let Some((buf, count)) =
                 search_one(&mut searcher, &matcher, &opts, path, label.as_deref())
@@ -620,14 +676,7 @@ fn run_rg_stream_inner(
         let outcome = ordered_pool::run_ordered_pool(
             PoolConfig::new(workers),
             stop,
-            || {
-                walk_builder.build().map(|entry| {
-                    entry
-                        .ok()
-                        .filter(|dent| dent.file_type().is_some_and(|ft| ft.is_file()))
-                        .map(|dent| dent.into_path())
-                })
-            },
+            files,
             |_| {
                 if let Some(c) = visited {
                     c.fetch_add(1, Ordering::Relaxed);
@@ -734,7 +783,7 @@ fn emit_rg_match(
 
 #[allow(clippy::too_many_arguments)]
 fn run_files_only_stream(
-    walk_builder: WalkBuilder,
+    files: impl Iterator<Item = Option<PathBuf>>,
     cwd: &Path,
     explicit_dot: bool,
     errors: String,
@@ -744,21 +793,15 @@ fn run_files_only_stream(
     visited: Option<&AtomicUsize>,
 ) -> StreamBuiltinOutcome {
     let mut found_any = false;
-    for entry in walk_builder.build() {
+    for path in files.flatten() {
         if stop() {
             break;
-        }
-        let Ok(dent) = entry else {
-            continue;
-        };
-        if !dent.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
         }
         if let Some(c) = visited {
             c.fetch_add(1, Ordering::Relaxed);
         }
         found_any = true;
-        let rel = display_path(dent.path(), cwd, explicit_dot);
+        let rel = display_path(&path, cwd, explicit_dot);
         let mut line = rel.to_string_lossy().into_owned();
         line.push('\n');
         if !write_all_checked(stdout, line.as_bytes()) {

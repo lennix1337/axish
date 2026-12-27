@@ -1,8 +1,10 @@
+pub mod find;
 pub mod fs;
 mod ordered_pool;
 pub mod pwsh;
 pub mod rg;
 pub mod text;
+pub mod walk_cache;
 
 use std::collections::BTreeMap;
 use std::io::{self, Cursor, Read, Write};
@@ -56,6 +58,13 @@ pub fn try_run_builtin_stream(
 ) -> StreamBuiltinOutcome {
     let name = command_name(cmd);
     match name.as_str() {
+        // A configuration file changes the flags of rg, so only rg.exe reads it.
+        "rg" if env
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("RIPGREP_CONFIG_PATH")) =>
+        {
+            StreamBuiltinOutcome::Fallback
+        }
         "rg" => rg::run_rg_stream(args, cwd, stdin, stdout, stderr, stop),
         "cat" | "head" | "tail" | "wc" | "ls" | "dir" | "fd" | "pwd" | "which" | "where"
         | "stat" | "mkdir" | "rm" | "cp" | "mv" | "touch" | "echo" | "true" | "false" | "env" => {

@@ -8,10 +8,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::bashpool;
+use crate::fastline;
 use crate::gitbash;
 use crate::heredoc;
 use axish_builtins::{
-    command_name, msys_to_windows, text, try_run_builtin_stream, StreamBuiltinOutcome,
+    command_name, find, msys_to_windows, text, try_run_builtin_stream, StreamBuiltinOutcome,
 };
 use axish_core::config::{format_blocked_command_error, RuntimeConfig, ShellKind};
 use axish_pypool::{parse_python_fastpath, PythonPool, PythonStdin};
@@ -19,9 +21,10 @@ use axish_win32::conpty::{DEFAULT_CONPTY_COLS, DEFAULT_CONPTY_ROWS};
 use axish_win32::lock::describe_file_locks;
 use axish_win32::os_pipe;
 use axish_win32::runner::{
-    build_verbatim_cmd_command_line, resolve_program, run_cmd_verbatim_or_yield,
-    run_command_or_yield, spawn_with_stdio_in_job, wait_or_kill, wait_or_yield, ChildStdio,
-    OutputCapture, ProcessOutcome, WaitOutcome, YieldedProcess, CANCELLED_EXIT_CODE,
+    build_verbatim_cmd_command_line, finish_process_or_yield, resolve_program,
+    run_cmd_verbatim_or_yield, run_command_or_yield, spawn_with_stdio_in_job, wait_or_kill,
+    wait_or_yield, ChildStdio, OutputCapture, ProcessOutcome, WaitOutcome, YieldedProcess,
+    CANCELLED_EXIT_CODE,
 };
 use axish_win32::SpillBuffer;
 use deno_task_shell::parser::{
@@ -449,6 +452,14 @@ pub fn eval_posix_command_with_options(
         }
         Err(_) => !gitbash::looks_like_powershell(command),
     };
+    // Read-only lines that need no process. jq is a program of its own, so it goes here too.
+    let inproc = !restricted && heredocs.is_empty() && (bash || command.starts_with("jq "));
+    if let Some(answer) = inproc
+        .then(|| run_inproc(command, cwd, &vars, timeout, cancel.as_deref(), config))
+        .flatten()
+    {
+        return ShellExecOutcome::Finished(answer);
+    }
     if let Some(root) = bash.then(gitbash::git_root).flatten() {
         return run_git_bash(
             &root,
@@ -536,6 +547,34 @@ pub fn eval_posix_command_with_options(
         timed_out: ctx.timed_out,
         cancelled: ctx.cancelled,
         route,
+    })
+}
+
+/// Longest time of an in-process attempt; a slower line runs in its normal route.
+const INPROC_LIMIT: Duration = Duration::from_secs(1);
+
+fn run_inproc(
+    command: &str,
+    cwd: &Path,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    config: &RuntimeConfig,
+) -> Option<ShellExecOutput> {
+    // Without Git Bash these lines have other results.
+    gitbash::git_root()?;
+    let end = Instant::now() + timeout.min(INPROC_LIMIT);
+    let stop = move || Instant::now() >= end || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+    let answer = fastline::run(command, cwd, vars, config, &stop)?;
+    let mut stdout = SpillBuffer::new();
+    stdout.write_bytes(&answer.stdout);
+    Some(ShellExecOutput {
+        exit_code: answer.exit_code,
+        stdout,
+        stderr: SpillBuffer::new(),
+        timed_out: false,
+        cancelled: false,
+        route: "inproc".to_string(),
     })
 }
 
@@ -762,18 +801,35 @@ fn run_git_bash(
             route: "spawn-error".to_string(),
         });
     }
-    let run = run_command_or_yield(
-        &call.program,
-        &call.args,
-        Some(cwd),
-        Some(&call.env),
-        call.stdin.as_deref(),
-        timeout,
-        cancel,
-        !options.detach_on_timeout,
-        options.detach_on_timeout && (options.interactive || options.tty),
-        options.tty_size(),
-    );
+    let keeps_stdin = options.detach_on_timeout && (options.interactive || options.tty);
+    let deadline = Instant::now() + timeout;
+    // A waiting worker has no terminal, and its stdin ends before the script starts.
+    let warm = (!options.tty && !keeps_stdin)
+        .then(|| bashpool::start(&call, cwd, deadline, cancel))
+        .flatten();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let run = match warm {
+        Some(worker) => Ok(finish_process_or_yield(
+            worker,
+            None,
+            remaining,
+            cancel,
+            !options.detach_on_timeout,
+            false,
+        )),
+        None => run_command_or_yield(
+            &call.program,
+            &call.args,
+            Some(cwd),
+            Some(&call.env),
+            call.stdin.as_deref(),
+            remaining,
+            cancel,
+            !options.detach_on_timeout,
+            keeps_stdin,
+            options.tty_size(),
+        ),
+    };
     match run {
         Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: res.exit_code,
@@ -1941,6 +1997,21 @@ fn run_words_io(
             ctx.fallback_used = true;
             run_external_with_job_io(python, args, env, stdin, stdout, stderr, ctx)
         }
+        "find" => {
+            let stop = ctx.stop_fn();
+            match find::run_find_stream(args, &ctx.cwd, stdout.as_writer(), &stop) {
+                StreamBuiltinOutcome::Handled { exit_code, route } => {
+                    ctx.routes.push(route.to_string());
+                    if ctx.budget().is_none() {
+                        return ctx.stop_code();
+                    }
+                    exit_code
+                }
+                StreamBuiltinOutcome::Fallback => {
+                    run_external_with_job_io(cmd, args, env, stdin, stdout, stderr, ctx)
+                }
+            }
+        }
         _ if is_text_tool(cmd) => {
             // GNU grep decides binary handling from buffered input, including bytes after a
             // matching line. Delegate before reading so the real tool receives every byte.
@@ -2269,7 +2340,7 @@ fn takes_paths_as_typed(cmd: &str) -> bool {
 }
 
 fn is_text_tool(cmd: &str) -> bool {
-    matches!(cmd, "grep" | "egrep" | "fgrep" | "sed" | "cut")
+    matches!(cmd, "grep" | "egrep" | "fgrep" | "sed" | "cut" | "find")
 }
 
 const GLOB_CHARS: [char; 3] = ['*', '?', '['];

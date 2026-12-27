@@ -10,9 +10,13 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandle,
+    GetVolumeInformationW, ReadDirectoryChangesW, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
@@ -91,6 +95,23 @@ struct DirHandle {
 unsafe impl Send for DirHandle {}
 
 impl DirHandle {
+    fn open(dir: &Path, access: u32, flags: u32) -> Option<Self> {
+        let wide = crate::to_wide_null(dir);
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | flags,
+                ptr::null_mut(),
+            )
+        };
+        (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(Self { handle })
+    }
+
     fn open_for_watch(dir: &Path) -> io::Result<Self> {
         let wide = crate::to_wide_null(dir);
         // SAFETY: `wide` is NUL-terminated UTF-16. `FILE_SHARE_DELETE` ensures callers/tests can
@@ -247,6 +268,174 @@ impl DirWatcher {
             let _ = GetOverlappedResult(self.dir.handle, overlapped, &mut transferred, 1);
         }
     }
+}
+
+/// `GetDriveTypeW`: a disk that cannot be removed or shared.
+const DRIVE_FIXED: u32 = 3;
+
+/// Which changes a [`TreeWatch`] reports.
+#[derive(Debug, Clone, Copy)]
+pub enum TreeChanges {
+    /// Files and folders created, removed or renamed, and attribute or permission changes.
+    Names,
+    /// Content writes.
+    Writes,
+}
+
+/// Recursive watch that is read on demand. The kernel keeps the changes of the folder tree in a
+/// buffer of the handle, so no thread waits for them: [`TreeWatch::drain`] returns every change
+/// made before the call.
+///
+/// NTFS does not report a write through a handle that stays open until that handle is closed or
+/// the file is queried. Do not use this watch to trust file contents.
+pub struct TreeWatch {
+    dir: DirHandle,
+    io_event: EventHandle,
+    filter: u32,
+    buf: Vec<u32>,
+}
+
+/// Changes were lost, or the folder cannot be watched any more: nothing read before is reliable.
+#[derive(Debug)]
+pub struct WatchLost;
+
+impl TreeWatch {
+    pub fn new(dir: &Path, changes: TreeChanges) -> io::Result<Self> {
+        let filter = match changes {
+            TreeChanges::Names => {
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                    | FILE_NOTIFY_CHANGE_SECURITY
+            }
+            TreeChanges::Writes => {
+                FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_CREATION
+            }
+        };
+        let mut watch = Self {
+            dir: DirHandle::open_for_watch(dir)?,
+            io_event: EventHandle::new_manual_reset()?,
+            filter,
+            // 64 KiB: the largest buffer that every file system accepts.
+            buf: vec![0u32; 16 * 1024],
+        };
+        // The kernel starts to keep changes at the first request.
+        watch
+            .drain(&mut |_| {})
+            .map_err(|_| io::Error::other("folder cannot be watched"))?;
+        Ok(watch)
+    }
+
+    /// Calls `changed` with the path, relative to the watched folder, of every pending change.
+    pub fn drain(&mut self, changed: &mut dyn FnMut(&str)) -> Result<(), WatchLost> {
+        // A folder under constant change would never run dry.
+        for _ in 0..64 {
+            self.io_event.reset().map_err(|_| WatchLost)?;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = self.io_event.handle;
+            let buf_bytes = (self.buf.len() * size_of::<u32>()) as u32;
+            // SAFETY: the handle is overlapped, and `buf` and `overlapped` outlive the request:
+            // `GetOverlappedResult` below waits for its end on every path.
+            let ok = unsafe {
+                ReadDirectoryChangesW(
+                    self.dir.handle,
+                    self.buf.as_mut_ptr().cast(),
+                    buf_bytes,
+                    1,
+                    self.filter,
+                    ptr::null_mut(),
+                    &mut overlapped,
+                    None,
+                )
+            };
+            if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+                return Err(WatchLost);
+            }
+            // A request with kept changes is complete already; an empty one is cancelled.
+            let mut transferred = 0u32;
+            let done = unsafe {
+                let _ = CancelIoEx(self.dir.handle, &overlapped);
+                GetOverlappedResult(self.dir.handle, &overlapped, &mut transferred, 1)
+            };
+            if done == 0 {
+                return match unsafe { GetLastError() } {
+                    ERROR_OPERATION_ABORTED => Ok(()),
+                    _ => Err(WatchLost),
+                };
+            }
+            if transferred == 0 {
+                return Err(WatchLost);
+            }
+            let len = (transferred as usize).min(self.buf.len() * size_of::<u32>());
+            // SAFETY: `buf` is initialized `u32` storage of at least `len` bytes.
+            let raw = unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), len) };
+            for name in parse_notify_buffer(raw) {
+                changed(&name);
+            }
+        }
+        Err(WatchLost)
+    }
+}
+
+/// True when `path` exists and is a link. It opens no handle, so thousands of calls stay cheap.
+pub fn is_link(path: &Path) -> bool {
+    let wide = crate::to_wide_null(path);
+    // SAFETY: `wide` is NUL-terminated UTF-16.
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Volume and file number of a folder: another folder at the same path has other numbers.
+pub fn folder_identity(dir: &Path) -> Option<(u32, u64)> {
+    let handle = DirHandle::open(dir, 0, 0)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open and `info` is writable.
+    let ok = unsafe { GetFileInformationByHandle(handle.handle, &mut info) };
+    (ok != 0).then(|| {
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        (info.dwVolumeSerialNumber, index)
+    })
+}
+
+/// True when change notifications of `dir` can be trusted: a local NTFS or ReFS drive, and no
+/// junction or symbolic link on the way to it.
+pub fn can_watch_reliably(dir: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = dir.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{}:\\\0", letter as char).encode_utf16().collect();
+    let mut file_system = [0u16; 16];
+    // SAFETY: `root` is NUL-terminated and the buffer length is passed with the buffer.
+    let fixed = unsafe {
+        GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED
+            && GetVolumeInformationW(
+                root.as_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                file_system.as_mut_ptr(),
+                file_system.len() as u32,
+            ) != 0
+    };
+    let name = String::from_utf16_lossy(&file_system);
+    fixed
+        && matches!(name.trim_end_matches('\0'), "NTFS" | "ReFS")
+        && dir
+            .ancestors()
+            .filter(|folder| folder.parent().is_some())
+            .all(|folder| {
+                std::fs::symlink_metadata(folder)
+                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            })
 }
 
 /// Parses a raw `FILE_NOTIFY_INFORMATION` byte buffer returned by `ReadDirectoryChangesW` into
