@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::config::ConfigError;
 
@@ -87,6 +87,16 @@ impl ShellEnvironmentPolicy {
     ) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
 
+        // Lower-case names already in `out`: only a repeated one needs the search through it.
+        let mut names = HashSet::with_capacity(host_env.len());
+        let mut inherit = |out: &mut BTreeMap<String, String>, k: &String, v: &String| {
+            if names.insert(k.to_ascii_lowercase()) {
+                out.insert(k.clone(), v.clone());
+            } else {
+                insert_env_case_insensitive(out, k.clone(), v.clone());
+            }
+        };
+
         match self.inherit {
             EnvInherit::All => {
                 for (k, v) in host_env {
@@ -100,7 +110,7 @@ impl ShellEnvironmentPolicy {
                     if matches_any_pattern(&self.exclude, k) {
                         continue;
                     }
-                    insert_env_case_insensitive(&mut out, k.clone(), v.clone());
+                    inherit(&mut out, k, v);
                 }
             }
             EnvInherit::Core => {
@@ -117,7 +127,7 @@ impl ShellEnvironmentPolicy {
                     if matches_any_pattern(&self.exclude, k) {
                         continue;
                     }
-                    insert_env_case_insensitive(&mut out, k.clone(), v.clone());
+                    inherit(&mut out, k, v);
                 }
             }
             EnvInherit::None => {}
