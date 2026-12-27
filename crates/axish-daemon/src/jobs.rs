@@ -1654,6 +1654,9 @@ impl JobRegistry {
             if let Some(pty) = yielded.pty.take() {
                 pty.close();
             }
+            if let Some(mut cancel) = yielded.stdin_cancel.take() {
+                cancel.cancel();
+            }
             for h in yielded.io_threads {
                 let _ = h.join();
             }
@@ -1897,6 +1900,9 @@ impl JobRegistry {
             }
             drop(yielded.process);
             drop(yielded.job);
+            if let Some(mut cancel) = yielded.stdin_cancel.take() {
+                cancel.cancel();
+            }
             for h in yielded.io_threads {
                 let _ = h.join();
             }

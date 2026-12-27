@@ -14,7 +14,7 @@ use axish_builtins::{
     command_name, msys_to_windows, text, try_run_builtin_stream, StreamBuiltinOutcome,
 };
 use axish_core::config::{format_blocked_command_error, RuntimeConfig, ShellKind};
-use axish_pypool::{parse_python_fastpath, PythonPool};
+use axish_pypool::{parse_python_fastpath, PythonPool, PythonStdin};
 use axish_win32::conpty::{DEFAULT_CONPTY_COLS, DEFAULT_CONPTY_ROWS};
 use axish_win32::lock::describe_file_locks;
 use axish_win32::os_pipe;
@@ -1893,60 +1893,47 @@ fn run_words_io(
             if !ctx.interactive {
                 if let Some(pool) = ctx.pypool.clone() {
                     if let Some(job_spec) = parse_python_fastpath(python, args, stdin.is_some()) {
-                        let mut buffered = Vec::new();
-                        let was_file = matches!(&stdin, CommandInput::File(_));
-                        if let CommandInput::File(file) = &mut stdin {
-                            if let Err(err) = file.read_to_end(&mut buffered) {
-                                stderr.write_all_ignore_broken_pipe(
-                                    format!("axish: python stdin: {err}\n").as_bytes(),
-                                );
-                                return 1;
-                            }
-                        }
                         let Some(budget) = ctx.budget() else {
                             return ctx.stop_code();
                         };
-                        let stdin_slice = match &stdin {
-                            CommandInput::Bytes(b) => Some(*b),
-                            CommandInput::File(_) => Some(buffered.as_slice()),
-                            CommandInput::None => None,
+                        let py_stdin = match stdin {
+                            CommandInput::None => PythonStdin::None,
+                            CommandInput::Bytes(b) => PythonStdin::Bytes(b),
+                            CommandInput::File(f) => PythonStdin::File(f),
                         };
                         let kill_on_timeout = !(ctx.detach_on_timeout && !ctx.captured);
-                        if let Some(outcome) = pool.try_execute_or_yield(
+                        match pool.try_execute_or_yield(
                             &job_spec,
                             &ctx.cwd,
                             env,
-                            stdin_slice,
+                            py_stdin,
                             budget,
                             ctx.cancel_flag(),
                             kill_on_timeout,
                         ) {
-                            ctx.routes.push("python-warm".to_string());
-                            match outcome {
-                                ProcessOutcome::Finished(res) => {
-                                    ctx.timed_out |= res.timed_out;
-                                    ctx.cancelled |= res.cancelled;
-                                    stdout.consume_spill_ignore_broken_pipe(res.stdout);
-                                    stderr.consume_spill_ignore_broken_pipe(res.stderr);
-                                    return res.exit_code;
-                                }
-                                ProcessOutcome::Yielded(yielded) => {
-                                    ctx.yielded = Some(yielded);
-                                    return 0;
+                            Ok(outcome) => {
+                                ctx.routes.push("python-warm".to_string());
+                                match outcome {
+                                    ProcessOutcome::Finished(res) => {
+                                        ctx.timed_out |= res.timed_out;
+                                        ctx.cancelled |= res.cancelled;
+                                        stdout.consume_spill_ignore_broken_pipe(res.stdout);
+                                        stderr.consume_spill_ignore_broken_pipe(res.stderr);
+                                        return res.exit_code;
+                                    }
+                                    ProcessOutcome::Yielded(yielded) => {
+                                        ctx.yielded = Some(yielded);
+                                        return 0;
+                                    }
                                 }
                             }
-                        }
-                        if was_file {
-                            ctx.fallback_used = true;
-                            return run_external_with_job_io(
-                                python,
-                                args,
-                                env,
-                                CommandInput::Bytes(&buffered),
-                                stdout,
-                                stderr,
-                                ctx,
-                            );
+                            Err(returned_stdin) => {
+                                stdin = match returned_stdin {
+                                    PythonStdin::None => CommandInput::None,
+                                    PythonStdin::Bytes(b) => CommandInput::Bytes(b),
+                                    PythonStdin::File(f) => CommandInput::File(f),
+                                };
+                            }
                         }
                     }
                 }
@@ -2168,6 +2155,7 @@ fn run_external_with_job_io(
                     stdin: stdin_for_yield,
                     pty: None,
                     capture,
+                    stdin_cancel: None,
                     io_threads,
                 });
                 0
@@ -3672,6 +3660,95 @@ mod tests {
         assert_eq!(full_out.stdout.in_memory_bytes(), 0);
         assert_eq!(full_out.stdout.len(), payload.len() as u64);
         assert_eq!(full_out.stdout.to_vec(), payload.as_bytes());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_python_pipeline_streams_before_eof_and_times_out_on_stalled_pipe() {
+        let dir = std::env::temp_dir().join(format!("axish-py-pipe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vars: BTreeMap<String, String> = std::env::vars().collect();
+        let cfg = RuntimeConfig::default();
+
+        let pool = PythonPool::with_config(2, false, Duration::from_secs(60)).unwrap();
+        // Warm up one worker first.
+        let _ = eval_posix_command(
+            "python -c 'pass'",
+            &dir,
+            vars.clone(),
+            Duration::from_secs(5),
+            Some(&pool),
+            None,
+            &cfg,
+            ShellKind::Auto,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.total_warm_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pool.total_warm_count() > 0, "worker did not warm");
+
+        // Stalled upstream pipe must time out within the configured budget and return 124.
+        let started = Instant::now();
+        let out = eval_posix_command(
+            "sleep 5 | python -c 'import sys; sys.stdin.read()'",
+            &dir,
+            vars.clone(),
+            Duration::from_millis(350),
+            Some(&pool),
+            None,
+            &cfg,
+            ShellKind::Auto,
+        );
+        assert_eq!(out.exit_code, 124);
+        assert!(out.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stalled warm Python pipeline took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Wait for replacement worker before running large file redirection parity check.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.total_warm_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let big_path = dir.join("big.bin");
+        let block = b"0123456789abcdef\n".repeat(4096);
+        {
+            let mut f = File::create(&big_path).unwrap();
+            for _ in 0..32 {
+                f.write_all(&block).unwrap();
+            }
+        }
+        let cmd = "python -c 'import sys, hashlib; d=sys.stdin.buffer.read(); print(len(d), hashlib.sha256(d).hexdigest())' < big.bin";
+        let mut cold = eval_posix_command(
+            cmd,
+            &dir,
+            vars.clone(),
+            Duration::from_secs(15),
+            None,
+            None,
+            &cfg,
+            ShellKind::Auto,
+        );
+        let mut warm = eval_posix_command(
+            cmd,
+            &dir,
+            vars,
+            Duration::from_secs(15),
+            Some(&pool),
+            None,
+            &cfg,
+            ShellKind::Auto,
+        );
+        assert_eq!(cold.exit_code, 0, "{}", cold.stderr.to_string_lossy());
+        assert_eq!(warm.exit_code, 0, "{}", warm.stderr.to_string_lossy());
+        assert_eq!(warm.route, "python-warm");
+        assert_eq!(warm.stdout.to_string_lossy(), cold.stdout.to_string_lossy());
 
         let _ = fs::remove_dir_all(&dir);
     }
