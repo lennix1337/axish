@@ -248,10 +248,6 @@ impl PythonPool {
         Ok(pool)
     }
 
-    pub fn with_default_size() -> std::io::Result<Self> {
-        Self::with_default_size_and_policy(ShellEnvironmentPolicy::default())
-    }
-
     pub fn with_default_size_and_policy(
         env_policy: ShellEnvironmentPolicy,
     ) -> std::io::Result<Self> {
