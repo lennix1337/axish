@@ -81,6 +81,29 @@ struct List {
     outside: Vec<u8>,
     len: usize,
     items: Stored,
+    rules: Rules,
+}
+
+/// The ignore files inside the folder, each with the content that the walk read. The watch does not
+/// report every write to a file that stays open, so only the oplock of a content proves it:
+/// `None` until one walk ran while that oplock was held, and the list is not used before that.
+type Rules = Vec<(PathBuf, Option<Arc<Cached>>)>;
+
+/// The guarded contents of the ignore files of the last list, taken before something relies on them.
+fn pin(contents: Option<Contents>, rules: &Rules) -> Rules {
+    rules
+        .iter()
+        .map(|(path, _)| {
+            (
+                path.clone(),
+                contents.and_then(|contents| contents.get(path)),
+            )
+        })
+        .collect()
+}
+
+fn same(a: &Option<Arc<Cached>>, b: &Option<Arc<Cached>>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
 }
 
 struct Root {
@@ -244,6 +267,11 @@ pub(crate) struct Ticket {
     hidden: bool,
     generation: u64,
     outside: Vec<u8>,
+    root: PathBuf,
+    /// Pinned before the walk.
+    before: Rules,
+    /// The ignore files that the walk found.
+    rules: Vec<PathBuf>,
 }
 
 pub(crate) enum Lookup<T> {
@@ -278,6 +306,18 @@ pub(crate) fn lookup<T: Send + Sync + 'static>(
             .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
     });
     let hidden = depends.hidden || in_git_folder;
+    let known: Vec<PathBuf> = roots()
+        .get(repository)
+        .and_then(|state| state.lists.get(&key))
+        .map(|list| list.rules.iter().map(|(path, _)| path.clone()).collect())
+        .unwrap_or_default();
+    // Not below the lock of the roots: `contents` takes it too.
+    let before = if known.is_empty() {
+        Vec::new()
+    } else {
+        let known = known.into_iter().map(|path| (path, None)).collect();
+        pin(contents(root), &known)
+    };
     let mut roots = roots();
     let Some(state) = watched(&mut roots, repository, identity) else {
         return Lookup::Miss(None);
@@ -287,6 +327,14 @@ pub(crate) fn lookup<T: Send + Sync + 'static>(
         .lists
         .get(&key)
         .filter(|list| list.generation == generation && list.outside == depends.outside)
+        .filter(|list| {
+            list.rules.len() == before.len()
+                && list
+                    .rules
+                    .iter()
+                    .zip(&before)
+                    .all(|((path, read), (now_path, now))| path == now_path && same(read, now))
+        })
         .and_then(|list| Arc::clone(&list.items).downcast::<Vec<T>>().ok());
     match hit {
         Some(items) => Lookup::Hit(items),
@@ -297,6 +345,9 @@ pub(crate) fn lookup<T: Send + Sync + 'static>(
             hidden,
             generation,
             outside: depends.outside,
+            root: root.to_path_buf(),
+            before,
+            rules: Vec::new(),
         })),
     }
 }
@@ -305,6 +356,21 @@ impl Ticket {
     /// Stores a complete list, unless the folder changed while it was read.
     pub(crate) fn store<T: Send + Sync + 'static>(self, items: Vec<T>) -> Arc<Vec<T>> {
         let items = Arc::new(items);
+        // Asking for a content that is not kept also makes the next walk able to pin it.
+        let now = if self.rules.is_empty() {
+            Vec::new()
+        } else {
+            let found = self.rules.into_iter().map(|path| (path, None)).collect();
+            pin(contents(&self.root), &found)
+        };
+        let rules = now
+            .into_iter()
+            .map(|(path, now)| {
+                let pinned = self.before.iter().find(|(before, _)| *before == path);
+                let proven = pinned.is_some_and(|(_, before)| same(before, &now));
+                (path, now.filter(|_| proven))
+            })
+            .collect();
         let mut roots = roots();
         let kept: usize = roots
             .values()
@@ -327,6 +393,7 @@ impl Ticket {
                 outside: self.outside,
                 len: items.len(),
                 items: Arc::clone(&items) as Stored,
+                rules,
             };
             state.lists.insert(self.key, list);
         }
@@ -338,6 +405,8 @@ impl Ticket {
 pub(crate) enum Step<T> {
     Keep(T),
     Skip,
+    /// The ignore files inside the folder, after the last entry.
+    Rules(Vec<PathBuf>),
     /// The walk is incomplete, so its list is never stored.
     Fail(Option<T>),
 }
@@ -365,7 +434,10 @@ pub(crate) fn ignore_walk<T>(
         Some(Err(_)) => Some(Step::Fail(None)),
         None => {
             walk = None;
-            (stored && !ignore_files_are_local(&folders)).then_some(Step::Fail(None))
+            stored.then(|| match local_ignore_files(&folders) {
+                Some(rules) => Step::Rules(rules),
+                None => Step::Fail(None),
+            })
         }
     })
 }
@@ -402,6 +474,12 @@ where
                 Some(Some(item))
             }
             Source::Disk(walk, record) => match walk.next() {
+                Some(Step::Rules(rules)) => {
+                    if let Some((ticket, _)) = record {
+                        ticket.rules = rules;
+                    }
+                    Some(None)
+                }
                 Some(Step::Keep(item)) => {
                     if let Some((_, seen)) = record {
                         seen.push(item.clone());
@@ -464,22 +542,40 @@ pub(crate) fn outside_rules(root: &Path, own: &str) -> Vec<u8> {
     rules
 }
 
-/// False when an ignore file in one of these folders is a link: a write to its target is a change
-/// that the watch of the tree does not see.
-fn ignore_files_are_local(folders: &[PathBuf]) -> bool {
+/// The ignore files that a walk of these folders reads. `None` when one of them is a link: a write
+/// to its target is a change that nothing here sees.
+fn local_ignore_files(folders: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let local = |folders: &[PathBuf]| {
-        folders.iter().all(|folder| {
-            [".gitignore", ".ignore"]
-                .iter()
-                .all(|name| !is_link(&folder.join(name)))
-        })
+        let mut found = Vec::new();
+        for folder in folders {
+            for name in [
+                ".gitignore",
+                ".ignore",
+                ".rgignore",
+                ".fdignore",
+                ".git/info/exclude",
+            ] {
+                let path = folder.join(name);
+                if is_link(&path) {
+                    return None;
+                }
+                if path.symlink_metadata().is_ok() {
+                    found.push(path);
+                }
+            }
+        }
+        Some(found)
     };
     thread::scope(|scope| {
         let parts: Vec<_> = folders
             .chunks(folders.len() / 8 + 1)
             .map(|chunk| scope.spawn(move || local(chunk)))
             .collect();
-        parts.into_iter().all(|part| part.join().unwrap_or(false))
+        let mut all = Vec::new();
+        for part in parts {
+            all.extend(part.join().ok()??);
+        }
+        Some(all)
     })
 }
 
@@ -487,6 +583,53 @@ fn ignore_files_are_local(folders: &[PathBuf]) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// NTFS reports no change for a write of the same length to a file that stays open.
+    #[test]
+    fn an_ignore_file_written_through_an_open_handle_drops_the_list() {
+        use std::io::{Seek, Write};
+
+        enable();
+        let root = std::env::temp_dir().join(format!("axish-walk-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        fs::write(root.join(".gitignore"), "z.txt\n").unwrap();
+        let mut rules = fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(".gitignore"))
+            .unwrap();
+
+        // The names of the files, and whether they came from the stored list.
+        let list = || {
+            let lookup = lookup::<String>(&root, "rules".into(), Depends::default());
+            let hit = matches!(lookup, Lookup::Hit(_));
+            let walk = ignore::WalkBuilder::new(&root).build();
+            let items = Items::new(lookup, || {
+                ignore_walk(walk, true, |entry| {
+                    entry
+                        .file_type()
+                        .is_some_and(|t| t.is_file())
+                        .then(|| entry.file_name().to_string_lossy().into_owned())
+                })
+            });
+            (items.flatten().collect::<Vec<_>>(), hit)
+        };
+        let until_kept = || {
+            (0..200).any(|_| {
+                thread::sleep(Duration::from_millis(5));
+                list().1
+            })
+        };
+        assert!(until_kept(), "never stored");
+        assert_eq!(list().0, ["a.txt"]);
+
+        rules.rewind().unwrap();
+        rules.write_all(b"a.txt\n").unwrap();
+        assert_eq!(list().0, Vec::<String>::new());
+        drop(rules);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// A list that outlives a change is a search that answers with old names.
     #[test]
