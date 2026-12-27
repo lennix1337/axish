@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 
 use axish_core::axi::AxiPolicy;
@@ -11,10 +11,11 @@ use axish_core::env_policy::{
     insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
 };
 use axish_core::ipc::{
-    pipe_name, CallerInterface, DaemonRequest, DaemonResponse, TimeoutPolicy, BUILD_ID, MAX_TTY_DIM,
+    pipe_name, CallerInterface, DaemonRequest, DaemonResponse, IpcEnvelope, TimeoutPolicy,
+    BUILD_ID, MAX_TTY_DIM,
 };
 use axish_daemon::{
-    current_cwd_string, current_env_map, send_or_autostart_as, send_rpc_on_conn_as, RpcError,
+    current_cwd_string, current_env_map, send_envelope, send_or_autostart_as, RpcError,
     DEFAULT_JOB_WAIT_MS,
 };
 use axish_win32::pipe::connect_pipe_client;
@@ -47,7 +48,48 @@ pub fn run_mcp_server() -> io::Result<()> {
 pub struct PipeRpcClient {
     pipe: String,
     allow_autostart: bool,
-    idle: Mutex<Vec<File>>,
+    idle: Mutex<Vec<Conn>>,
+}
+
+/// A pipe connection and the environment that its daemon side holds.
+struct Conn {
+    file: File,
+    env: BTreeMap<String, String>,
+}
+
+impl Conn {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// Like `send_rpc_on_conn_as`, but an environment that the daemon already has stays here.
+    fn send(&mut self, req: &mut DaemonRequest) -> Result<DaemonResponse, RpcError> {
+        let mut envelope = IpcEnvelope {
+            build_id: BUILD_ID.to_string(),
+            caller: CallerInterface::Mcp,
+            same_env: false,
+            request: std::mem::replace(req, DaemonRequest::Ping),
+        };
+        if let DaemonRequest::ExecShell { env, .. } = &mut envelope.request {
+            envelope.same_env = *env == self.env;
+            if envelope.same_env {
+                env.clear();
+            } else {
+                self.env.clone_from(env);
+            }
+        }
+        let resp = send_envelope(&mut self.file, &envelope);
+        *req = envelope.request;
+        if envelope.same_env {
+            if let DaemonRequest::ExecShell { env, .. } = req {
+                env.clone_from(&self.env);
+            }
+        }
+        resp
+    }
 }
 
 impl PipeRpcClient {
@@ -59,12 +101,12 @@ impl PipeRpcClient {
         }
     }
 
-    pub fn send(&self, req: &DaemonRequest) -> Result<DaemonResponse, RpcError> {
+    pub fn send(&self, mut req: DaemonRequest) -> Result<DaemonResponse, RpcError> {
         loop {
             let Some(mut conn) = self.idle.lock().unwrap().pop() else {
                 break;
             };
-            match send_rpc_on_conn_as(&mut conn, BUILD_ID, CallerInterface::Mcp, req) {
+            match conn.send(&mut req) {
                 Ok(resp) => {
                     self.idle.lock().unwrap().push(conn);
                     return Ok(resp);
@@ -76,15 +118,16 @@ impl PipeRpcClient {
         }
 
         if self.allow_autostart {
-            let resp = send_or_autostart_as(CallerInterface::Mcp, req)?;
+            let resp = send_or_autostart_as(CallerInterface::Mcp, &req)?;
             if let Ok(conn) = connect_pipe_client(&self.pipe, 200) {
-                self.idle.lock().unwrap().push(conn);
+                self.idle.lock().unwrap().push(Conn::new(conn));
             }
             return Ok(resp);
         }
 
-        let mut conn = connect_pipe_client(&self.pipe, 1000).map_err(RpcError::NotStarted)?;
-        let resp = send_rpc_on_conn_as(&mut conn, BUILD_ID, CallerInterface::Mcp, req)?;
+        let file = connect_pipe_client(&self.pipe, 1000).map_err(RpcError::NotStarted)?;
+        let mut conn = Conn::new(file);
+        let resp = conn.send(&mut req)?;
         self.idle.lock().unwrap().push(conn);
         Ok(resp)
     }
@@ -94,6 +137,14 @@ impl PipeRpcClient {
 struct Inflight {
     request_key: String,
     cancelled: bool,
+}
+
+/// A `tools/call` for a worker thread.
+struct ToolCall {
+    req_id: Value,
+    params: Value,
+    id_key: String,
+    request_key: String,
 }
 
 /// Reads JSON-RPC lines and answers them. `tools/call` requests run on their own threads, so
@@ -109,7 +160,39 @@ pub fn run_mcp_loop<R: BufRead, W: Write + Send>(
     let inflight: Mutex<HashMap<String, Inflight>> = Mutex::new(HashMap::new());
     let seq = AtomicU64::new(1);
 
+    let idle = AtomicUsize::new(0);
+    let (queue, calls) = mpsc::channel::<ToolCall>();
+    let calls = Mutex::new(calls);
+    let run = |call: ToolCall| {
+        let ToolCall {
+            req_id,
+            params,
+            id_key,
+            request_key,
+        } = call;
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let result = dispatch_tool(client, &policy, name, &args, &request_key);
+        let cancelled = inflight
+            .lock()
+            .unwrap()
+            .remove(&id_key)
+            .is_some_and(|c| c.cancelled);
+        // A cancelled request gets no response (MCP cancellation rules).
+        if !cancelled {
+            let _ = write_message(
+                &out,
+                &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+            );
+        }
+    };
+
     thread::scope(|scope| -> io::Result<()> {
+        // Dropped when the loop ends, which lets the idle workers return.
+        let queue = queue;
         for line in reader.lines() {
             let line = line?;
             let trimmed = line.trim();
@@ -162,27 +245,29 @@ pub fn run_mcp_loop<R: BufRead, W: Write + Send>(
                         cancelled: false,
                     },
                 );
-                let (out, inflight, policy) = (&out, &inflight, &policy);
-                scope.spawn(move || {
-                    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                    let args = params
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    let result = dispatch_tool(client, policy, name, &args, &request_key);
-                    let cancelled = inflight
-                        .lock()
-                        .unwrap()
-                        .remove(&id_key)
-                        .is_some_and(|c| c.cancelled);
-                    // A cancelled request gets no response (MCP cancellation rules).
-                    if !cancelled {
-                        let _ = write_message(
-                            out,
-                            &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
-                        );
-                    }
-                });
+                let call = ToolCall {
+                    req_id,
+                    params,
+                    id_key,
+                    request_key,
+                };
+                // Starting a thread costs more than a whole small command: reuse an idle one.
+                let claimed = idle
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+                if claimed {
+                    let _ = queue.send(call);
+                } else {
+                    let (idle, calls, run) = (&idle, &calls, &run);
+                    scope.spawn(move || {
+                        let mut next = Some(call);
+                        while let Some(call) = next {
+                            run(call);
+                            idle.fetch_add(1, Ordering::SeqCst);
+                            next = calls.lock().unwrap().recv().ok();
+                        }
+                    });
+                }
                 continue;
             }
 
@@ -240,7 +325,7 @@ fn cancel_call(client: &PipeRpcClient, inflight: &Mutex<HashMap<String, Inflight
         call.cancelled = true;
         call.request_key.clone()
     };
-    let _ = client.send(&DaemonRequest::Cancel { request_key: key });
+    let _ = client.send(DaemonRequest::Cancel { request_key: key });
 }
 
 fn tool_definitions() -> Value {
@@ -533,6 +618,12 @@ fn dispatch_tool(
     }
 }
 
+/// The environment of this server, read once: nothing here changes it.
+fn process_env() -> BTreeMap<String, String> {
+    static ENV: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    ENV.get_or_init(current_env_map).clone()
+}
+
 fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
     let command = match required_str_arg(args, "command") {
         Ok(v) => v,
@@ -659,7 +750,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
             rows,
             shell,
         };
-        return daemon_text_result(client.send(&req));
+        return daemon_text_result(client.send(req));
     }
 
     let mut fg_conflicts = Vec::new();
@@ -741,10 +832,10 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         }
     }
 
-    let resp = match client.send(&DaemonRequest::ExecShell {
+    let resp = match client.send(DaemonRequest::ExecShell {
         command: command.to_string(),
         cwd,
-        env: current_env_map(),
+        env: process_env(),
         env_overrides,
         timeout_ms,
         raw_output,
@@ -854,7 +945,7 @@ fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
         Err(msg) => return tool_error(&msg),
     };
 
-    let resp = match client.send(&DaemonRequest::ExecRg {
+    let resp = match client.send(DaemonRequest::ExecRg {
         args: rg_args,
         cwd,
         raw_output: false,
@@ -1052,11 +1143,11 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
         }
         _ => return tool_error("action must be one of: list, output, input, resize, kill"),
     };
-    daemon_text_result(client.send(&req))
+    daemon_text_result(client.send(req))
 }
 
 fn get_config_tool(client: &PipeRpcClient) -> Value {
-    daemon_text_result(client.send(&DaemonRequest::GetConfig))
+    daemon_text_result(client.send(DaemonRequest::GetConfig))
 }
 
 fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
@@ -1067,7 +1158,7 @@ fn set_config_tool(client: &PipeRpcClient, args: &Value) -> Value {
     let Some(value) = args.get("value") else {
         return tool_error("missing required argument: value");
     };
-    daemon_text_result(client.send(&DaemonRequest::SetConfig {
+    daemon_text_result(client.send(DaemonRequest::SetConfig {
         key: key.to_string(),
         value: value.clone(),
     }))
@@ -1115,7 +1206,7 @@ mod tests {
     }
 
     fn stop_test_daemon(client: &PipeRpcClient, srv: JoinHandle<()>) {
-        let _ = client.send(&DaemonRequest::Shutdown { force: false });
+        let _ = client.send(DaemonRequest::Shutdown { force: false });
         let _ = srv.join();
     }
 

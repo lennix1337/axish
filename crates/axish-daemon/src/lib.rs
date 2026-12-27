@@ -1149,7 +1149,15 @@ pub fn run_daemon_server_with_build_id(
             if verify_pipe_client_identity(&reader).is_err() {
                 return;
             }
-            while let Ok(env) = read_frame::<_, IpcEnvelope>(&mut reader) {
+            let mut last_env = BTreeMap::new();
+            while let Ok(mut env) = read_frame::<_, IpcEnvelope>(&mut reader) {
+                if let DaemonRequest::ExecShell { env: vars, .. } = &mut env.request {
+                    if env.same_env {
+                        vars.clone_from(&last_env);
+                    } else {
+                        last_env.clone_from(vars);
+                    }
+                }
                 // Hanging up without `REQUEST_STARTED` tells the client to go to another daemon.
                 if !core_ref.begin_request() {
                     break;
@@ -1212,9 +1220,15 @@ pub fn send_rpc_on_conn_as(
     let env = IpcEnvelope {
         build_id: build_id.to_string(),
         caller,
+        same_env: false,
         request: req.clone(),
     };
-    write_frame(conn, &env)
+    send_envelope(conn, &env)
+}
+
+/// Sends an envelope that the caller built, and reads its response.
+pub fn send_envelope(conn: &mut File, env: &IpcEnvelope) -> Result<DaemonResponse, RpcError> {
+    write_frame(conn, env)
         .and_then(|()| conn.read_exact(&mut [0u8; 1]))
         .map_err(RpcError::NotStarted)?;
     let resp: DaemonResponse = read_frame(conn).map_err(RpcError::MaybeStarted)?;
