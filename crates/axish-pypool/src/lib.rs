@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -354,6 +354,8 @@ impl PythonPool {
         cwd: &Path,
         env: &BTreeMap<String, String>,
         stdin: PythonStdin<'a>,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(SpawnedProcess, PythonStdin<'a>), PythonStdin<'a>> {
         let (mode, target) = match &job.program {
             PythonProgram::Code(code) => ("code", code.as_str()),
@@ -416,7 +418,7 @@ impl PythonPool {
         };
         header[..4].copy_from_slice(&payload_len.to_le_bytes());
 
-        if !send_header_and_wait_start(&mut worker.process, &header) {
+        if !send_header_and_wait_start(&mut worker.process, &header, deadline, cancel) {
             return Err(stdin);
         }
 
@@ -458,7 +460,8 @@ impl PythonPool {
         kill_on_timeout: bool,
     ) -> Result<ProcessOutcome, PythonStdin<'a>> {
         let deadline = Instant::now() + timeout;
-        let (process, stdin) = self.prepare_and_start_worker(job, cwd, env, stdin)?;
+        let (process, stdin) =
+            self.prepare_and_start_worker(job, cwd, env, stdin, deadline, cancel)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let outcome = finish_process_or_yield_with_stdin(
             process,
@@ -474,8 +477,34 @@ impl PythonPool {
 }
 
 /// Writes the framed JSON header to the warm worker's stdin pipe and waits for the `'S'` ready
-/// byte on its stdout pipe. Returning `false` guarantees the program did not start.
-fn send_header_and_wait_start(process: &mut SpawnedProcess, header: &[u8]) -> bool {
+/// byte on its stdout pipe. Returning `false` guarantees the program did not start. A worker that
+/// has not answered at `deadline`, or when `cancel` is set, is killed to end the blocking pipe I/O.
+fn send_header_and_wait_start(
+    process: &mut SpawnedProcess,
+    header: &[u8],
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let job = Arc::clone(&process.job);
+    let (answered, waiting) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            while waiting.recv_timeout(Duration::from_millis(10))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                if Instant::now() >= deadline || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    let _ = job.terminate_tree(1);
+                    break;
+                }
+            }
+        });
+        let started = write_header_and_read_start(process, header);
+        drop(answered);
+        started
+    })
+}
+
+fn write_header_and_read_start(process: &mut SpawnedProcess, header: &[u8]) -> bool {
     let Some(in_file) = process.stdin.as_mut() else {
         return false;
     };
@@ -1216,5 +1245,28 @@ mod tests {
             expected_len.to_string()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_that_never_answers_does_not_outlive_the_deadline() {
+        let args = [
+            "/D".to_string(),
+            "/C".to_string(),
+            "ping -n 30 127.0.0.1 >nul".to_string(),
+        ];
+        let mut process = spawn_piped_in_job("cmd.exe", &args, None, None, true, true).unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(300);
+        assert!(!send_header_and_wait_start(
+            &mut process,
+            b"header",
+            deadline,
+            None
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
