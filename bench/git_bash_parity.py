@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 BASH = os.path.join(os.environ["ProgramFiles"], "Git", "bin", "bash.exe")
 exe = os.path.abspath(sys.argv[1])
+FASTSH = "fastsh" in os.path.basename(exe).lower()  # the same cases against github.com/QwinkleTee/fastsh
 d = tempfile.mkdtemp(prefix="axish-parity-")
 for folder in ("src/deep", "node_modules/x", ".git"):
     os.makedirs(os.path.join(d, folder))
@@ -58,14 +59,15 @@ def run(args, command):
 
 
 def compare(command):
-    return (command, run([exe, "--raw", "-c", command], command),
+    return (command, run([exe, *(["run", "-q"] if FASTSH else ["--raw", "-c"]), command], command),
             run([BASH, "-c", 'eval "$PARITY_CASE"'], command))
 
 
 different = 0
 with ThreadPoolExecutor(4) as pool:
     for command, axish, bash in pool.map(compare, C):
-        if axish != bash:
+        # fastsh keeps the CR of CRLF files, Git grep drops it: not counted.
+        if (axish[0], axish[1].replace("\r", "") if FASTSH else axish[1]) != (bash[0], bash[1].replace("\r", "") if FASTSH else bash[1]):
             different += 1
             print(f"{command!r}\n    bash  {bash[0]} {bash[1][:200]!r}\n    axish {axish[0]} {axish[1][:200]!r}")
 subprocess.run([exe, "daemon", "stop"], capture_output=True)

@@ -11,6 +11,34 @@ A native, agent-oriented Windows shell and MCP server written in Rust, built aro
 
 ---
 
+## axish or fastsh?
+
+Both are resident Windows shells for agents. Measured through MCP on a `django/django` checkout, warm median of 50 runs, against fastsh 2.0.3 (Windows 11, 16 threads, December 2026):
+
+| Command | axish | fastsh |
+| :--- | ---: | ---: |
+| `python -c` / Python heredoc | **6 ms** | 21–30 ms |
+| `where git` (a `cmd` tool) | **0.4 ms** | 49 ms |
+| `grep -n` in one file | **0.8 ms** | 4.8 ms |
+| `find . -name '*.py'` | **1.9 ms** | 9.3 ms |
+| `find \| xargs wc -l \| sort \| head` | **3.8 ms** | 12 ms |
+| `awk`, `jq`, `test`/`basename`/`dirname` | **0.4–0.5 ms** | 0.6–1.1 ms |
+| `sed -n`, `head`, `wc` | **0.4–0.5 ms** | 0.6–1.0 ms |
+| `git`, `node`, `cargo` | 23–36 ms | 24–37 ms |
+| `pwsh` cmdlets | 227 ms | 238 ms |
+| `echo`, `pwd`, `ls`, `$((..))`, short loops | 0.4–0.5 ms | 0.3–0.4 ms |
+| `fd` | 2.2 ms | 2.0 ms |
+| `cat` of a large file | 3.1 ms | **1.7 ms** |
+| repeated `rg` / `grep -r` over 7,000 files | 5–12 ms | **0.6–2.3 ms** |
+
+**Pick axish when the answer has to match Git Bash.** Of the 501 `grep`, `sed`, `cut` and pipeline cases in our own parity suite, axish differs from Git Bash in **0** and fastsh in **59** (not counting line-ending differences). For example, `grep -n 'end$ ^top' a.txt` finds nothing in fastsh, with exit code 1, and `grep '\d' a.txt` returns another line. An agent cannot tell that such a result is wrong.
+
+fastsh is the better choice if repeated search over a large repository dominates your work (it caches more than axish, which reads file contents from disk on every search), or if you want its built-in web fetch and dashboard.
+
+Reproduce: `python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django checkout>` and `python bench/git_bash_parity.py <axish.exe or fastsh.exe>`.
+
+---
+
 ## Why `axish`
 
 | Problem on Windows | How `axish` solves it |
@@ -18,7 +46,7 @@ A native, agent-oriented Windows shell and MCP server written in Rust, built aro
 | Slow shell cold starts (`pwsh` ~300 ms) | Single static ~3 MB Rust binary + resident daemon (`axishd`) over Win32 Named Pipes |
 | Repeated `CreateProcess` for `rg`, `grep`, `sed` & coreutils | In-process Ripgrep engine, `grep`, `sed -n` line ranges, `cut -c` and coreutils (`cat`, `head`, `tail`, `ls`, `fd`, `wc`, etc.) |
 | Each search walks the whole tree again | Inside a Git repository the daemon keeps the file lists of `rg`, `fd`, `grep -r` and `find` until a name or an ignore rule changes (`ReadDirectoryChangesW`, read right before each use). File contents are always read from disk |
-| Agents write bash, and PowerShell answers with an error or a wrong result | Lists, pipelines, variables and heredocs run in-process with the rules of bash. Loops, `$((..))`, `awk`, `find`, `sort` and the rest run in Git Bash, chosen per command line. PowerShell runs only PowerShell |
+| Agents write bash, and PowerShell answers with an error or a wrong result | Lists, pipelines, variables and heredocs run in-process with the rules of bash. Simple loops, `$((..))` and common `awk`, `jq`, `find` and `sort` forms also run without a process; the rest runs in Git Bash (kept warm), chosen per command line. PowerShell runs only PowerShell |
 | Slow `python -c`, scripts and heredocs | One warm Python process (~10 MB) waits for the next call. It runs one program and exits like `python.exe`, with the same output, traceback and exit code |
 | A broken connection or an upgrade repeats a `git push` or a deploy | A command that may have started is never run twice: the daemon confirms each start, and the caller gets an error instead of a second run |
 | Upgrades cut running commands | Each build has its own daemon. The old one finishes its commands, and new commands go to the new one |
