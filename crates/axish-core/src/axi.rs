@@ -535,6 +535,65 @@ pub fn format_log_pattern_hint(run_id: &str, caller: CallerInterface) -> String 
     }
 }
 
+fn escape_hint_string(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(escaped, "\\u{:04x}", c as u32);
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+pub fn format_log_filtered_hint(
+    run_id: &str,
+    start_line: usize,
+    end_line: Option<usize>,
+    pattern: &str,
+    ignore_case: bool,
+    caller: CallerInterface,
+) -> String {
+    let escaped = escape_hint_string(pattern);
+    match caller {
+        CallerInterface::Cli => {
+            let mut out = match end_line {
+                Some(end) => {
+                    format!(
+                        "axish log {run_id} --lines {start_line}..{end} --pattern \"{escaped}\""
+                    )
+                }
+                None => {
+                    format!("axish log {run_id} --lines {start_line}.. --pattern \"{escaped}\"")
+                }
+            };
+            if ignore_case {
+                out.push_str(" -i");
+            }
+            out
+        }
+        CallerInterface::Mcp => {
+            let mut out = format!("read_log(run_id=\"{run_id}\", start_line={start_line}");
+            if let Some(end) = end_line {
+                let _ = write!(out, ", end_line={end}");
+            }
+            let _ = write!(out, ", pattern=\"{escaped}\"");
+            if ignore_case {
+                out.push_str(", ignore_case=true");
+            }
+            out.push(')');
+            out
+        }
+    }
+}
+
 /// Most error-like lines lifted from the omitted middle of a truncated output.
 const MAX_SALIENT_LINES: usize = 20;
 const MAX_SALIENT_CHARS: usize = 200;
@@ -1103,24 +1162,6 @@ where
     Ok(())
 }
 
-/// Streams lines in the 1-based inclusive range `[start.max(1), end]` from `{run_id}.log`,
-/// reusing a single line buffer and stopping as soon as `end` is reached.
-pub fn visit_log_range<F>(
-    log_dir: &Path,
-    run_id: &str,
-    start: usize,
-    end: usize,
-    mut on_line: F,
-) -> io::Result<()>
-where
-    F: FnMut(usize, &str),
-{
-    visit_log_range_while(log_dir, run_id, start, end, |line_no, line| {
-        on_line(line_no, line);
-        std::ops::ControlFlow::Continue(())
-    })
-}
-
 /// Reads lines in `[start.max(1), end]` from `{run_id}.log`, stopping once `max_bytes` is reached.
 /// Clips a single oversized line on a UTF-8 boundary and appends a continuation hint when capped.
 pub fn read_log_range_capped(
@@ -1174,38 +1215,25 @@ pub fn read_log_range_capped(
 
     if let Some(next_line) = capped_next_line {
         let pattern_hint = format_log_pattern_hint(run_id, caller);
+        let clip_note = clipped_line_no
+            .map(|n| format!(" (line {n} clipped)"))
+            .unwrap_or_default();
         if next_line <= end {
             let next_end = bounded_page_end(next_line, end);
             let next_hint = format_log_range_hint(run_id, next_line, next_end, caller);
             let _ = writeln!(
                 out,
-                "[AXI: log read capped at {max_bytes} bytes -> continue: {next_hint} or {pattern_hint}]"
+                "[AXI: log read capped at {max_bytes} bytes{clip_note} -> continue: {next_hint} or {pattern_hint}]"
             );
-        } else if let Some(clipped_no) = clipped_line_no {
+        } else if !clip_note.is_empty() {
             let _ = writeln!(
                 out,
-                "[AXI: log read capped at {max_bytes} bytes (line {clipped_no} clipped) -> narrow with {pattern_hint}]"
+                "[AXI: log read capped at {max_bytes} bytes{clip_note} -> narrow with {pattern_hint}]"
             );
         }
     }
 
     Ok(out)
-}
-
-pub fn read_log_range(
-    log_dir: &Path,
-    run_id: &str,
-    start: usize,
-    end: usize,
-) -> io::Result<String> {
-    read_log_range_capped(
-        log_dir,
-        run_id,
-        start,
-        end,
-        DEFAULT_LOG_READ_MAX_BYTES,
-        CallerInterface::Cli,
-    )
 }
 
 fn next_run_id() -> String {
@@ -1261,7 +1289,15 @@ mod tests {
         assert!(res.text.contains("line 1\nline 2\nline 3"));
         assert!(res.text.contains("line 18\nline 19\nline 20"));
 
-        let slice = read_log_range(&dir, &run_id, 4, 6).unwrap();
+        let slice = read_log_range_capped(
+            &dir,
+            &run_id,
+            4,
+            6,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap();
         assert_eq!(slice, "4: line 4\n5: line 5\n6: line 6\n");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1302,9 +1338,19 @@ mod tests {
     #[test]
     fn read_log_range_rejects_path_traversal() {
         let dir = std::env::temp_dir();
-        let err = read_log_range(&dir, "../secret", 1, 10).unwrap_err();
+        let err = read_log_range_capped(
+            &dir,
+            "../secret",
+            1,
+            10,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        let err = visit_log_range(&dir, "", 1, 10, |_, _| {}).unwrap_err();
+        let err =
+            visit_log_range_while(&dir, "", 1, 10, |_, _| std::ops::ControlFlow::Continue(()))
+                .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -1315,11 +1361,35 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // Missing file returns NotFound even when end < start or end == 0
-        let err = read_log_range(&dir, "missing", 1, 10).unwrap_err();
+        let err = read_log_range_capped(
+            &dir,
+            "missing",
+            1,
+            10,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        let err = read_log_range(&dir, "missing", 5, 2).unwrap_err();
+        let err = read_log_range_capped(
+            &dir,
+            "missing",
+            5,
+            2,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        let err = read_log_range(&dir, "missing", 0, 0).unwrap_err();
+        let err = read_log_range_capped(
+            &dir,
+            "missing",
+            0,
+            0,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
         // Mixed \r\n, \n, empty line, and final line without trailing newline
@@ -1327,25 +1397,75 @@ mod tests {
 
         // start == 0 is treated as line 1
         assert_eq!(
-            read_log_range(&dir, "crlf", 0, 2).unwrap(),
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                0,
+                2,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
             "1: first\n2: second\n"
         );
         // Full read including empty CRLF line and final line without trailing newline
         assert_eq!(
-            read_log_range(&dir, "crlf", 1, usize::MAX).unwrap(),
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                1,
+                usize::MAX,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
             "1: first\n2: second\n3: \n4: fourth\n"
         );
         // end < start and start == 0, end == 0 return empty string on existing file
-        assert_eq!(read_log_range(&dir, "crlf", 4, 2).unwrap(), "");
-        assert_eq!(read_log_range(&dir, "crlf", 0, 0).unwrap(), "");
+        assert_eq!(
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                4,
+                2,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                0,
+                0,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
+            ""
+        );
         // start past EOF returns empty string
-        assert_eq!(read_log_range(&dir, "crlf", 10, 20).unwrap(), "");
+        assert_eq!(
+            read_log_range_capped(
+                &dir,
+                "crlf",
+                10,
+                20,
+                DEFAULT_LOG_READ_MAX_BYTES,
+                CallerInterface::Cli,
+            )
+            .unwrap(),
+            ""
+        );
 
-        // visit_log_range stops at end (invalid UTF-8 after end is never read)
+        // visit_log_range_while stops at end (invalid UTF-8 after end is never read)
         fs::write(dir.join("early.log"), b"line1\nline2\n\xff\xfe\n").unwrap();
         let mut seen = Vec::new();
-        visit_log_range(&dir, "early", 1, 2, |no, line| {
+        visit_log_range_while(&dir, "early", 1, 2, |no, line| {
             seen.push((no, line.to_string()));
+            std::ops::ControlFlow::Continue(())
         })
         .unwrap();
         assert_eq!(
@@ -1388,7 +1508,15 @@ mod tests {
         assert!(res.text.contains("src\\mod_1.rs (8 matches):"));
         assert!(res.text.contains("1:let x_1 = target();"));
 
-        let full = read_log_range(&dir, &run_id, 1, 24).unwrap();
+        let full = read_log_range_capped(
+            &dir,
+            &run_id,
+            1,
+            24,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap();
         assert_eq!(full.lines().count(), 24);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2076,8 +2204,16 @@ mod tests {
         }
         fs::write(dir.join("big.log"), &multi_mb).unwrap();
 
-        // Default read_log_range stops at DEFAULT_LOG_READ_MAX_BYTES and emits a continuation hint.
-        let capped = read_log_range(&dir, "big", 1, 10).unwrap();
+        // Default read_log_range_capped stops at DEFAULT_LOG_READ_MAX_BYTES and emits a continuation hint.
+        let capped = read_log_range_capped(
+            &dir,
+            "big",
+            1,
+            10,
+            DEFAULT_LOG_READ_MAX_BYTES,
+            CallerInterface::Cli,
+        )
+        .unwrap();
         assert!(
             capped.len() <= DEFAULT_LOG_READ_MAX_BYTES + 512,
             "capped len {} exceeded default cap + banner",
@@ -2085,12 +2221,27 @@ mod tests {
         );
         assert!(capped.contains(LINE_CLIP_MARKER), "{capped}");
         assert!(
+            capped.contains("(line 1 clipped)"),
+            "missing clip notice when later lines remain: {capped}"
+        );
+        assert!(
             capped.contains("axish log big --lines 2..10"),
             "missing next-line continuation hint: {capped}"
         );
         assert!(
             capped.contains("axish log big --pattern <regex>"),
             "missing pattern hint: {capped}"
+        );
+
+        // Single-line range (end == 1) also emits clip notice with narrow-only hint.
+        let single_capped = read_log_range(&dir, "big", 1, 1).unwrap();
+        assert!(
+            single_capped.contains("(line 1 clipped)"),
+            "{single_capped}"
+        );
+        assert!(
+            single_capped.contains("narrow with axish log big --pattern <regex>"),
+            "{single_capped}"
         );
 
         // Multi-line range capped before line 3 emits continuation starting at line 3.
@@ -2104,6 +2255,7 @@ mod tests {
         assert!(mcp_capped.contains("1: line-1-"), "{mcp_capped}");
         assert!(mcp_capped.contains("2: line-2-"), "{mcp_capped}");
         assert!(!mcp_capped.contains("3: line-3-"), "{mcp_capped}");
+        assert!(!mcp_capped.contains("clipped"), "{mcp_capped}");
         assert!(
             mcp_capped.contains("read_log(run_id=\"med\", start_line=3, end_line=10)"),
             "{mcp_capped}"
@@ -2114,6 +2266,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_log_filtered_hint_preserves_range_case_and_escapes_pattern() {
+        assert_eq!(
+            format_log_filtered_hint("r1", 413, None, "^err", false, CallerInterface::Cli),
+            "axish log r1 --lines 413.. --pattern \"^err\""
+        );
+        assert_eq!(
+            format_log_filtered_hint("r1", 413, Some(900), "^err", true, CallerInterface::Cli),
+            "axish log r1 --lines 413..900 --pattern \"^err\" -i"
+        );
+        assert_eq!(
+            format_log_filtered_hint("r1", 413, None, "^err", false, CallerInterface::Mcp),
+            "read_log(run_id=\"r1\", start_line=413, pattern=\"^err\")"
+        );
+        assert_eq!(
+            format_log_filtered_hint("r1", 413, Some(900), "^err", true, CallerInterface::Mcp),
+            "read_log(run_id=\"r1\", start_line=413, end_line=900, pattern=\"^err\", ignore_case=true)"
+        );
+
+        // Quotes, backslashes, and control characters are safely escaped.
+        let tricky = "a\"b\\c\nd\re\tf\x1bg\x00";
+        let cli_escaped =
+            format_log_filtered_hint("r1", 10, None, tricky, false, CallerInterface::Cli);
+        assert_eq!(
+            cli_escaped,
+            "axish log r1 --lines 10.. --pattern \"a\\\"b\\\\c\\nd\\re\\tf\\u001bg\\u0000\""
+        );
+        assert!(!cli_escaped.contains('\n'));
+        assert!(!cli_escaped.contains('\r'));
+        assert!(!cli_escaped.contains('\x1b'));
+        assert!(!cli_escaped.contains('\0'));
+
+        let mcp_escaped =
+            format_log_filtered_hint("r1", 10, Some(20), tricky, true, CallerInterface::Mcp);
+        assert_eq!(
+            mcp_escaped,
+            "read_log(run_id=\"r1\", start_line=10, end_line=20, pattern=\"a\\\"b\\\\c\\nd\\re\\tf\\u001bg\\u0000\", ignore_case=true)"
+        );
     }
 
     #[cfg(target_os = "linux")]

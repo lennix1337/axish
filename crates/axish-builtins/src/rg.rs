@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,7 +13,7 @@ use ignore::types::TypesBuilder;
 use ignore::WalkBuilder;
 
 use crate::ordered_pool::{self, PoolConfig, PoolOutcome};
-use crate::{is_broken_pipe, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
+use crate::{is_broken_pipe, write_all_checked, StreamBuiltinOutcome};
 
 #[derive(Debug, Default)]
 struct RgOpts {
@@ -329,31 +329,6 @@ impl Write for StreamingRgWriter<'_> {
             }
             Err(e) => Err(e),
         }
-    }
-}
-
-/// `stdin` is what a pipe or a file gives to the command. Like rg, it is what a search without
-/// paths reads.
-pub fn run_rg(args: &[String], cwd: &Path, stdin: Option<&[u8]>) -> BuiltinOutcome {
-    let mut cursor = stdin.map(Cursor::new);
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let never_stop = || false;
-    match run_rg_stream(
-        args,
-        cwd,
-        cursor.as_mut().map(|c| c as &mut dyn Read),
-        &mut out,
-        &mut err,
-        &never_stop,
-    ) {
-        StreamBuiltinOutcome::Handled { exit_code, route } => BuiltinOutcome::Handled {
-            exit_code,
-            stdout: out,
-            stderr: err,
-            route,
-        },
-        StreamBuiltinOutcome::Fallback => BuiltinOutcome::Fallback,
     }
 }
 
@@ -843,11 +818,12 @@ mod tests {
 
         let args: Vec<String> = vec!["-n".into(), "ação|coração".into(), ".".into()];
 
-        let BuiltinOutcome::Handled {
+        let mut our_out = Vec::new();
+        let mut our_err = Vec::new();
+        let StreamBuiltinOutcome::Handled {
             exit_code: our_code,
-            stdout: our_out,
             ..
-        } = run_rg(&args, &dir, None)
+        } = run_rg_stream(&args, &dir, None, &mut our_out, &mut our_err, &|| false)
         else {
             panic!("expected in-process rg to handle args");
         };
@@ -884,11 +860,19 @@ mod tests {
 
         // Verify no-match exit code 1 parity
         let nomatch_args: Vec<String> = vec!["-n".into(), "inexistente_xyz_123".into(), ".".into()];
-        let BuiltinOutcome::Handled {
+        let mut our_nm_out = Vec::new();
+        let mut our_nm_err = Vec::new();
+        let StreamBuiltinOutcome::Handled {
             exit_code: our_nm_code,
-            stdout: our_nm_out,
             ..
-        } = run_rg(&nomatch_args, &dir, None)
+        } = run_rg_stream(
+            &nomatch_args,
+            &dir,
+            None,
+            &mut our_nm_out,
+            &mut our_nm_err,
+            &|| false,
+        )
         else {
             panic!("expected in-process rg");
         };
@@ -914,13 +898,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "hit\nmiss\nhit\n").unwrap();
 
-        let run =
-            |flag: &str| match run_rg(&[flag.into(), "hit".into(), "a.txt".into()], &dir, None) {
-                BuiltinOutcome::Handled {
-                    exit_code, stdout, ..
-                } => (exit_code, String::from_utf8(stdout).unwrap()),
-                BuiltinOutcome::Fallback => panic!("expected in-process rg for {flag}"),
-            };
+        let run = |flag: &str| {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            match run_rg_stream(
+                &[flag.into(), "hit".into(), "a.txt".into()],
+                &dir,
+                None,
+                &mut stdout,
+                &mut stderr,
+                &|| false,
+            ) {
+                StreamBuiltinOutcome::Handled { exit_code, .. } => {
+                    (exit_code, String::from_utf8(stdout).unwrap())
+                }
+                StreamBuiltinOutcome::Fallback => panic!("expected in-process rg for {flag}"),
+            }
+        };
         let results = [run("-c"), run("-l"), run("-q")];
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(

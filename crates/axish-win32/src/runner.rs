@@ -1622,20 +1622,6 @@ pub fn run_command_with_cancel(
     Ok(finish_process(spawned, stdin_data, timeout, cancel))
 }
 
-/// Runs `command` directly through `cmd_exe /D /S /C "<command>"` with verbatim command text.
-pub fn run_cmd_verbatim_with_cancel(
-    cmd_exe: &Path,
-    command: &str,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-    timeout: Duration,
-    cancel: Option<&AtomicBool>,
-) -> io::Result<ExecResult> {
-    let cmdline = build_verbatim_cmd_command_line(cmd_exe, command)?;
-    let spawned = spawn_verbatim_in_job(cmd_exe, &cmdline, cwd, env, false, true)?;
-    Ok(finish_process(spawned, None, timeout, cancel))
-}
-
 /// Runs a command with optional non-destructive yield on timeout, optional interactive stdin,
 /// and optional native Windows ConPTY allocation (`tty_size = Some((cols, rows))`).
 #[allow(clippy::too_many_arguments)]
