@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1988,6 +1988,51 @@ pub fn finish_process_or_yield_with_stdin(
             })
         }
     }
+}
+
+/// Writes a request to a waiting one-shot worker's stdin pipe, calls `written` and waits for the `'S'` start
+/// byte on its stdout pipe. Returning `false` guarantees the program did not start. A worker that
+/// has not answered at `deadline`, or when `cancel` is set, is killed to end the blocking pipe I/O.
+pub fn send_and_wait_start(
+    process: &mut SpawnedProcess,
+    request: &[u8],
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+    written: impl FnOnce() + Send,
+) -> bool {
+    let job = Arc::clone(&process.job);
+    let (answered, waiting) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            while waiting.recv_timeout(Duration::from_millis(10))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                if Instant::now() >= deadline || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    let _ = job.terminate_tree(1);
+                    break;
+                }
+            }
+        });
+        let started = write_request_and_read_start(process, request, written);
+        drop(answered);
+        started
+    })
+}
+
+fn write_request_and_read_start(
+    process: &mut SpawnedProcess,
+    request: &[u8],
+    written: impl FnOnce(),
+) -> bool {
+    let Some(in_file) = process.stdin.as_mut() else {
+        return false;
+    };
+    if in_file.write_all(request).is_err() || in_file.flush().is_err() {
+        return false;
+    }
+    written();
+    let mut started = [0u8; 1];
+    process.stdout.read_exact(&mut started).is_ok() && started == *b"S"
 }
 
 /// Feeds stdin to a running process, collects its output and waits for its exit. Kills the whole

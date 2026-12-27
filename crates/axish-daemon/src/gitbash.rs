@@ -20,7 +20,7 @@ use deno_task_shell::parser::{
 
 /// Environment variable that carries the script. It avoids the argument quoting and glob expansion
 /// that MSYS programs apply to a Windows command line.
-const SCRIPT_VAR: &str = "AXISH_SCRIPT";
+pub(crate) const SCRIPT_VAR: &str = "AXISH_SCRIPT";
 /// Longest script that fits in one environment variable (the Windows limit is 32,767 characters).
 const MAX_SCRIPT_VAR: usize = 30_000;
 
