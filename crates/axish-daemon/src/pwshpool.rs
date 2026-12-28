@@ -293,8 +293,9 @@ mod tests {
             let parses = script != "Get-Item (" && !script.starts_with("using");
             let started = Instant::now();
             let worker = loop {
-                Call::new(&pwsh, &args, &vars).unwrap().replenish();
+                // Asked again each time: a test that clears the pool drops a starting process.
                 while idle().is_none() {
+                    Call::new(&pwsh, &args, &vars).unwrap().replenish();
                     assert!(started.elapsed() < limit, "no worker became ready");
                     thread::sleep(Duration::from_millis(20));
                 }
