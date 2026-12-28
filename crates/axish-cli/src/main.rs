@@ -240,6 +240,10 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
     }
 
     let filtered_env = cfg.to_env_policy().apply(&current_env_map(), None);
+    let Some((program, _)) = shell::resolve_powershell_program(Some(&filtered_env)) else {
+        eprintln!("[AXI: pwsh_spawn_error] neither pwsh nor powershell found on PATH");
+        return ExitCode::from(1);
+    };
     let timeout_ms = cfg.default_timeout_ms;
     let args = vec![
         "-NoProfile".to_string(),
@@ -248,7 +252,7 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
         shell::pwsh_script(cmd_line),
     ];
     match run_command(
-        "pwsh",
+        program,
         &args,
         Some(Path::new(&cwd)),
         Some(&filtered_env),

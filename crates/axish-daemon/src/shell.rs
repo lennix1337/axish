@@ -900,6 +900,16 @@ pub fn pwsh_script(command: &str) -> String {
     format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}")
 }
 
+/// Resolves a PowerShell executable on `PATH`, preferring PowerShell 7 (`pwsh`) and falling back
+/// to Windows PowerShell (`powershell`).
+pub fn resolve_powershell_program(
+    vars: Option<&BTreeMap<String, String>>,
+) -> Option<(&'static str, PathBuf)> {
+    ["pwsh", "powershell"]
+        .into_iter()
+        .find_map(|name| resolve_program(name, None, vars).map(|path| (name, path)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pwsh_fallback(
     command: &str,
@@ -930,10 +940,7 @@ fn run_pwsh_fallback(
             route: "parse-error".to_string(),
         })
     };
-    let Some(program) = ["pwsh", "powershell"]
-        .into_iter()
-        .find(|p| resolve_program(p, None, Some(vars)).is_some())
-    else {
+    let Some((program, exe)) = resolve_powershell_program(Some(vars)) else {
         return not_run(parse_error.unwrap_or_else(|| "[AXI: pwsh not found]\n".into()));
     };
 
@@ -945,10 +952,7 @@ fn run_pwsh_fallback(
     }
     args.push("-Command".into());
     args.push(script);
-    let run = match resolve_program(program, None, Some(vars)) {
-        Some(exe) => run_powershell(&exe, &args, cwd, vars, timeout, cancel, options),
-        None => Err(std::io::ErrorKind::NotFound.into()),
-    };
+    let run = run_powershell(&exe, &args, cwd, vars, timeout, cancel, options);
     match run {
         Ok(ProcessOutcome::Finished(res)) => {
             let mut stderr = res.stderr;
@@ -2655,9 +2659,8 @@ fn plan_command(
             });
         }
     }
-    let program = ["pwsh", "powershell"]
-        .into_iter()
-        .find(|p| resolve_program(p, None, Some(&vars)).is_some())
+    let program = resolve_powershell_program(Some(&vars))
+        .map(|(name, _)| name)
         .unwrap_or("pwsh");
     Ok(BackgroundPlan {
         program: program.to_string(),
@@ -3854,5 +3857,53 @@ mod tests {
         assert_eq!(warm.stdout.to_string_lossy(), cold.stdout.to_string_lossy());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_powershell_program_prefers_pwsh_then_falls_back_to_powershell() {
+        let base = std::env::temp_dir().join(format!("axish-resolve-pwsh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let both_dir = base.join("both");
+        let ps_only_dir = base.join("ps-only");
+        let empty_dir = base.join("empty");
+        fs::create_dir_all(&both_dir).unwrap();
+        fs::create_dir_all(&ps_only_dir).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        fs::write(both_dir.join("pwsh.exe"), b"stub pwsh").unwrap();
+        fs::write(both_dir.join("powershell.exe"), b"stub powershell").unwrap();
+        fs::write(ps_only_dir.join("powershell.exe"), b"stub powershell").unwrap();
+
+        let vars_with_path = |dir: &Path| {
+            let mut vars = BTreeMap::new();
+            vars.insert("PATH".to_string(), dir.to_string_lossy().into_owned());
+            vars
+        };
+
+        let both_vars = vars_with_path(&both_dir);
+        let (name, path) = resolve_powershell_program(Some(&both_vars))
+            .expect("should resolve pwsh when both exist");
+        assert_eq!(name, "pwsh");
+        assert!(path.starts_with(&both_dir), "unexpected path: {path:?}");
+        assert!(path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("pwsh.exe")));
+
+        let ps_only_vars = vars_with_path(&ps_only_dir);
+        let (name, path) = resolve_powershell_program(Some(&ps_only_vars))
+            .expect("should fall back to powershell when pwsh is absent");
+        assert_eq!(name, "powershell");
+        assert!(path.starts_with(&ps_only_dir), "unexpected path: {path:?}");
+        assert!(path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("powershell.exe")));
+
+        let empty_vars = vars_with_path(&empty_dir);
+        assert_eq!(resolve_powershell_program(Some(&empty_vars)), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
