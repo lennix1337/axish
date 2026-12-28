@@ -15,6 +15,7 @@
 //! A rename or a delete waits until the holder closes its handle, so one thread does nothing but
 //! serve the breaks and never does I/O that can block.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -430,6 +431,24 @@ impl Guardian {
     }
 }
 
+/// The same file reached by `rg x`, `rg x .` and `rg x dir` is kept once: the walks spell its path
+/// with `/` or `\` and with or without `.` folders.
+fn one_spelling(path: &Path) -> Cow<'_, Path> {
+    let Some(text) = path.to_str() else {
+        return Cow::Borrowed(path);
+    };
+    if text.starts_with(r"\\?\") || !(text.contains('/') || text.contains(r"\.")) {
+        return Cow::Borrowed(path);
+    }
+    let parts: Vec<&str> = text
+        .split(['\\', '/'])
+        .enumerate()
+        .filter(|&(at, part)| at == 0 || part != ".")
+        .map(|(_, part)| part)
+        .collect();
+    Cow::Owned(PathBuf::from(parts.join("\\")))
+}
+
 fn is_ignore_file(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         [".gitignore", ".ignore", ".rgignore", ".fdignore", "exclude"]
@@ -628,6 +647,7 @@ impl FileCache {
     /// `names` is a number that changes with every change of names around `path`, or zero when
     /// nothing reports them.
     pub fn get(&self, path: &Path, drive: (u32, u64), names: u64) -> Option<Arc<Cached>> {
+        let path = &*one_spelling(path);
         {
             // The guardian closes a handle only after it removed the entry, which this lock stops.
             let entries = self.shared.entries.read().ok()?;
