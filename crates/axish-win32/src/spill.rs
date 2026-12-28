@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default in-memory threshold before spilling to a temporary file (64 KiB).
-pub const DEFAULT_SPILL_RAM_THRESHOLD: usize = 1024 * 1024;
+pub const DEFAULT_SPILL_RAM_THRESHOLD: usize = 64 * 1024;
 
 /// Bounded write buffer size for spilled temporary files (64 KiB).
 pub(crate) const SPILL_WRITE_BUF_CAPACITY: usize = 64 * 1024;

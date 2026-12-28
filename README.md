@@ -136,6 +136,8 @@ The daemon watches a repository only while it is searched: after 60 idle seconds
 
 After a recursive `rg` or `grep -r`, the daemon reads the searched files in the background and keeps them (up to 256 MB, 32 MB per file). Each entry holds a read and handle oplock: the kernel breaks it before a write, a truncation, a writable mapping, a rename or a delete, and the entry is dropped. A rename with POSIX semantics over a file (`mv` of Git Bash) does not always break it, so the name of the held file is compared after every change of names. A file with a writable mapping is never kept. Renaming or deleting waits for the daemon to close its handle; after 8 such breaks in 200 ms it closes all of them at once. Renaming a folder of 3,700 kept files takes about 40 ms. Unused contents are released after 10 minutes. Only local NTFS and ReFS drives are cached.
 
+Over the kept contents the daemon builds a trigram index, so a search reads only the files that can hold the literals of the pattern. It answers a search or a listing again without reading anything while the file list is the same and no content was dropped.
+
 ---
 
 ## Installation

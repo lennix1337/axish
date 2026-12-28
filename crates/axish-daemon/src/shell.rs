@@ -26,7 +26,7 @@ use axish_win32::runner::{
     wait_or_yield, ChildStdio, OutputCapture, ProcessOutcome, WaitOutcome, YieldedProcess,
     CANCELLED_EXIT_CODE,
 };
-use axish_win32::SpillBuffer;
+use axish_win32::{SpillBuffer, DEFAULT_SPILL_MAX_BYTES};
 use deno_task_shell::parser::{
     self, BooleanListOperator, Command, CommandInner, EnvVar, IoFile, PipeSequenceOperator,
     Pipeline, PipelineInner, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, Sequence,
@@ -566,7 +566,8 @@ fn run_inproc(
     let end = Instant::now() + timeout.min(INPROC_LIMIT);
     let stop = move || Instant::now() >= end || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
     let answer = fastline::run(command, cwd, vars, config, &stop)?;
-    let mut stdout = SpillBuffer::new();
+    // The answer is in memory already: a temporary file would only cost time.
+    let mut stdout = SpillBuffer::with_limits(answer.stdout.len(), DEFAULT_SPILL_MAX_BYTES);
     stdout.write_bytes(&answer.stdout);
     Some(ShellExecOutput {
         exit_code: answer.exit_code,

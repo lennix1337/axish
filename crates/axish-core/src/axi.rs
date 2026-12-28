@@ -70,7 +70,7 @@ struct Formatted {
 }
 
 const MAX_FORMATTED: usize = 8;
-const MAX_FORMATTED_INPUT: usize = 1 << 20;
+pub const MAX_FORMATTED_INPUT: usize = 1 << 20;
 /// The oldest logs go first when the folder is trimmed, so an old one is not handed out again.
 const FORMATTED_TTL: Duration = Duration::from_secs(600);
 

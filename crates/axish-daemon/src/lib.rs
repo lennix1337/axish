@@ -21,6 +21,7 @@ use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
     default_data_dir, format_axi_output_again, format_axi_output_reader,
     format_rg_axi_output_reader, format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
+    MAX_FORMATTED_INPUT,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -975,15 +976,18 @@ impl DaemonCore {
             (s, len, len, false)
         } else {
             let rg = route == "rg-inproc";
-            let fmt_res = match raw_out.as_slice() {
-                Some(bytes) => format_axi_output_again(bytes, rg, &policy, caller),
-                None => raw_out.reader().and_then(|mut reader| {
+            // An output that is small enough to compare may have been formatted before.
+            let fmt_res = if raw_out.len() <= MAX_FORMATTED_INPUT as u64 {
+                let bytes = raw_out.to_vec_capped(MAX_FORMATTED_INPUT);
+                format_axi_output_again(&bytes, rg, &policy, caller)
+            } else {
+                raw_out.reader().and_then(|mut reader| {
                     if rg {
                         format_rg_axi_output_reader(&mut reader, &policy, caller)
                     } else {
                         format_axi_output_reader(&mut reader, &policy, caller)
                     }
-                }),
+                })
             };
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),

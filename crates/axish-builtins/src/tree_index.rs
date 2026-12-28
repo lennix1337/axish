@@ -9,6 +9,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
@@ -105,6 +106,8 @@ fn signature(bytes: &[u8]) -> Signature {
 }
 
 struct Index {
+    /// Tells the builder of one index from a later index of the same list.
+    id: u64,
     list: List,
     drive: (u32, u64),
     /// The version of the contents that `files` were taken at.
@@ -123,7 +126,9 @@ impl Index {
         let words = len.div_ceil(64);
         let mut open = vec![0u64; words];
         (0..len).for_each(|i| open[i / 64] |= 1 << (i % 64));
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             list,
             drive,
             version: (u64::MAX, u64::MAX),
@@ -262,10 +267,10 @@ pub(crate) fn plan<'a>(
         index.version = version;
         if changed.len() > INLINE {
             index.building = true;
-            let list = Arc::clone(&index.list);
+            let (list, id) = (Arc::clone(&index.list), index.id);
             let spawned = thread::Builder::new()
                 .name("search-index".into())
-                .spawn(move || build(&list, changed));
+                .spawn(move || build(&list, id, changed));
             index.building = spawned.is_ok();
             if !index.building {
                 index.version = (u64::MAX, u64::MAX);
@@ -290,7 +295,7 @@ fn apply(index: &mut Index, column: usize, content: Option<Arc<Cached>>) {
     index.set(column, content, signature);
 }
 
-fn build(list: &List, changed: Vec<(usize, Option<Arc<Cached>>)>) {
+fn build(list: &List, id: u64, changed: Vec<(usize, Option<Arc<Cached>>)>) {
     let signatures: Vec<_> = changed
         .into_iter()
         .map(|(column, content)| {
@@ -300,7 +305,12 @@ fn build(list: &List, changed: Vec<(usize, Option<Arc<Cached>>)>) {
             (column, content, signature)
         })
         .collect();
-    if let Some(index) = indexes().get_mut(&address(list)) {
+    // An index that replaced this one asked for contents of its own, which may be newer.
+    let mut indexes = indexes();
+    if let Some(index) = indexes
+        .get_mut(&address(list))
+        .filter(|index| index.id == id)
+    {
         for (column, content, signature) in signatures {
             index.set(column, content, signature);
         }
