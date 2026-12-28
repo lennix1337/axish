@@ -28,7 +28,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axish_builtins::LineMatcher;
 use axish_core::axi::{
-    clean_output, clip_line_to_bytes, default_data_dir, DEFAULT_LOG_READ_MAX_BYTES,
+    clean_output, clip_line_to_bytes, default_data_dir, TrailingLineTracker,
+    DEFAULT_LOG_READ_MAX_BYTES,
 };
 use axish_core::ipc::{
     job_input_pipe_name, read_frame, write_frame, CallerInterface, JobInputAck, JobInputFrame,
@@ -265,6 +266,8 @@ struct LogIndex {
     committed_offset: u64,
     /// Total file length covered by the most recent scan.
     scanned_len: u64,
+    /// Bounded incremental state for the current incomplete line (`committed_offset..scanned_len`).
+    tail_tracker: TrailingLineTracker,
     /// Whether the bytes in `committed_offset..scanned_len` produce a non-empty cleaned line.
     trailing_non_empty: bool,
     /// ANSI-cleaned trailing line (`committed_offset..scanned_len`), bounded to
@@ -289,6 +292,7 @@ impl LogIndex {
             completed_lines: 0,
             committed_offset: 0,
             scanned_len: 0,
+            tail_tracker: TrailingLineTracker::new(MAX_PROMPT_LINE_BYTES),
             trailing_non_empty: false,
             trailing_line: String::new(),
             last_meta_gen: None,
@@ -301,6 +305,7 @@ impl LogIndex {
         self.completed_lines = 0;
         self.committed_offset = 0;
         self.scanned_len = 0;
+        self.tail_tracker.reset();
         self.trailing_non_empty = false;
         self.trailing_line.clear();
         self.last_meta_gen = None;
@@ -358,13 +363,14 @@ impl LogIndex {
         completed_lines: usize,
         committed_offset: u64,
         scanned_len: u64,
-        trailing_non_empty: bool,
-        trailing_line: String,
+        tail_tracker: TrailingLineTracker,
     ) {
         if self.line_offsets.is_none() {
+            let (trailing_non_empty, trailing_line) = tail_tracker.resolve_trailing();
             self.completed_lines = completed_lines;
             self.committed_offset = committed_offset;
             self.scanned_len = scanned_len;
+            self.tail_tracker = tail_tracker;
             self.trailing_non_empty = trailing_non_empty;
             self.trailing_line = trailing_line;
         }
@@ -464,7 +470,7 @@ impl LogIndex {
                 metadata_checked: true,
             };
         };
-        if f.seek(SeekFrom::Start(self.committed_offset)).is_err() {
+        if f.seek(SeekFrom::Start(self.scanned_len)).is_err() {
             return AdvanceStats {
                 bytes_read: 0,
                 metadata_checked: true,
@@ -472,9 +478,8 @@ impl LogIndex {
         }
 
         let mut buf = [0u8; INDEX_CHUNK_SIZE];
-        let mut pos = self.committed_offset;
+        let mut pos = self.scanned_len;
         let mut bytes_read: u64 = 0;
-        let mut tail_buf: Vec<u8> = Vec::new();
 
         loop {
             match f.read(&mut buf) {
@@ -495,10 +500,10 @@ impl LogIndex {
                         }
                     }
                     if let Some(after_nl) = last_nl_end {
-                        tail_buf.clear();
-                        tail_buf.extend_from_slice(&chunk[after_nl..]);
+                        self.tail_tracker.reset();
+                        self.tail_tracker.feed_without_newlines(&chunk[after_nl..]);
                     } else {
-                        tail_buf.extend_from_slice(chunk);
+                        self.tail_tracker.feed_without_newlines(chunk);
                     }
                     pos += n as u64;
                 }
@@ -508,17 +513,11 @@ impl LogIndex {
         }
 
         self.scanned_len = pos;
-        let cleaned_tail = if tail_buf.is_empty() {
-            String::new()
-        } else {
-            clean_output(&tail_buf)
-        };
-        self.trailing_non_empty = !cleaned_tail.is_empty();
-        self.trailing_line = if cleaned_tail.len() <= MAX_PROMPT_LINE_BYTES {
-            cleaned_tail
-        } else {
-            String::new()
-        };
+        if bytes_read > 0 {
+            let (trailing_non_empty, trailing_line) = self.tail_tracker.resolve_trailing();
+            self.trailing_non_empty = trailing_non_empty;
+            self.trailing_line = trailing_line;
+        }
         AdvanceStats {
             bytes_read,
             metadata_checked: true,
@@ -2866,8 +2865,7 @@ impl JobRegistry {
         let mut completed_lines = 0usize;
         let mut committed_offset = 0u64;
         let mut scanned_len = 0u64;
-        let mut trailing_non_empty = false;
-        let mut trailing_line = String::new();
+        let mut tail_tracker = TrailingLineTracker::new(MAX_PROMPT_LINE_BYTES);
         let mut bytes_read = 0u64;
         let mut byte_capped = false;
 
@@ -2883,19 +2881,12 @@ impl JobRegistry {
                     if ends_with_nl {
                         completed_lines += 1;
                         committed_offset = scanned_len;
-                        trailing_non_empty = false;
-                        trailing_line.clear();
-                    } else if cleaned.is_empty() {
-                        trailing_non_empty = false;
-                        trailing_line.clear();
-                        break;
+                        tail_tracker.reset();
                     } else {
-                        trailing_non_empty = true;
-                        trailing_line = if cleaned.len() <= MAX_PROMPT_LINE_BYTES {
-                            cleaned.clone()
-                        } else {
-                            String::new()
-                        };
+                        tail_tracker.feed_without_newlines(&line_buf);
+                        if cleaned.is_empty() {
+                            break;
+                        }
                     }
                     if matcher.is_match(&cleaned) && collector.record_match(line_no, &cleaned) {
                         byte_capped = true;
@@ -2932,14 +2923,11 @@ impl JobRegistry {
                     // `clean_single_line` or `LineMatcher` on skipped tail bytes.
                     let mut chunk = [0u8; INDEX_CHUNK_SIZE];
                     let mut pos = scanned_len;
-                    let mut tail_bytes_read = 0u64;
-                    let mut tail_buf = Vec::new();
                     loop {
                         match reader.read(&mut chunk) {
                             Ok(0) => break,
                             Ok(n) => {
                                 bytes_read += n as u64;
-                                tail_bytes_read += n as u64;
                                 let slice = &chunk[..n];
                                 let mut last_nl_end = None;
                                 for (i, &b) in slice.iter().enumerate() {
@@ -2950,10 +2938,10 @@ impl JobRegistry {
                                     }
                                 }
                                 if let Some(after_nl) = last_nl_end {
-                                    tail_buf.clear();
-                                    tail_buf.extend_from_slice(&slice[after_nl..]);
+                                    tail_tracker.reset();
+                                    tail_tracker.feed_without_newlines(&slice[after_nl..]);
                                 } else {
-                                    tail_buf.extend_from_slice(slice);
+                                    tail_tracker.feed_without_newlines(slice);
                                 }
                                 pos += n as u64;
                             }
@@ -2962,19 +2950,7 @@ impl JobRegistry {
                         }
                     }
                     scanned_len = pos;
-                    if tail_bytes_read > 0 {
-                        let cleaned_tail = if tail_buf.is_empty() {
-                            String::new()
-                        } else {
-                            clean_output(&tail_buf)
-                        };
-                        trailing_non_empty = !cleaned_tail.is_empty();
-                        trailing_line = if cleaned_tail.len() <= MAX_PROMPT_LINE_BYTES {
-                            cleaned_tail
-                        } else {
-                            String::new()
-                        };
-                    }
+                    let (trailing_non_empty, trailing_line) = tail_tracker.resolve_trailing();
                     let detected = if status.is_live() && rec.interactive {
                         prompt::find_prompt(&trailing_line)
                     } else {
@@ -2985,13 +2961,13 @@ impl JobRegistry {
                         completed_lines,
                         committed_offset,
                         scanned_len,
-                        trailing_non_empty,
-                        trailing_line,
+                        tail_tracker,
                     );
                     (completed_lines + usize::from(trailing_non_empty), detected)
                 }
             }
         } else {
+            let (trailing_non_empty, trailing_line) = tail_tracker.resolve_trailing();
             let detected = if status.is_live() && rec.interactive {
                 prompt::find_prompt(&trailing_line)
             } else {
@@ -3002,8 +2978,7 @@ impl JobRegistry {
                 completed_lines,
                 committed_offset,
                 scanned_len,
-                trailing_non_empty,
-                trailing_line,
+                tail_tracker,
             );
             (completed_lines + usize::from(trailing_non_empty), detected)
         };
@@ -6055,6 +6030,128 @@ mod tests {
             prompt::find_prompt(idx.trailing_line()).as_deref(),
             Some("PS C:\\work>")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_index_incremental_cr_progress_reads_linear_bytes_and_bounds_memory() {
+        let dir = temp_job_dir("logidx_cr_linear");
+        let log_path = file(&dir, "j1", "log");
+        fs::write(&log_path, b"").unwrap();
+
+        let mut idx = LogIndex::new();
+        let mut total_written = 0u64;
+        let mut total_bytes_read = 0u64;
+
+        // Write 500 carriage-return progress frames (~200 bytes each) incrementally without newlines.
+        let frames = 500usize;
+        for i in 0..frames {
+            let pad = "=".repeat(160);
+            let frame = format!("\x1b[32m[{i:03}/{frames}] {pad}\x1b[0m\r");
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(frame.as_bytes()).unwrap();
+            f.flush().unwrap();
+            drop(f);
+
+            total_written += frame.len() as u64;
+            let stats = idx.advance_count_only(&log_path);
+            total_bytes_read += stats.bytes_read;
+            assert_eq!(
+                stats.bytes_read,
+                frame.len() as u64,
+                "frame {i} should read only newly appended bytes"
+            );
+            assert_eq!(idx.completed_lines(), 0);
+            assert_eq!(idx.total_lines(), 1);
+            assert!(
+                idx.tail_tracker.buffered_bytes() <= 16 * 1024,
+                "tail_tracker memory {} exceeded O(1) bound",
+                idx.tail_tracker.buffered_bytes()
+            );
+        }
+
+        assert_eq!(
+            total_bytes_read, total_written,
+            "cumulative bytes_read must equal total written bytes (linear, not quadratic)"
+        );
+
+        // Final prompt after `\r` is detected immediately.
+        let prompt_bytes = b">>> ";
+        let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+        f.write_all(prompt_bytes).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let stats = idx.advance_count_only(&log_path);
+        assert_eq!(stats.bytes_read, prompt_bytes.len() as u64);
+        assert_eq!(idx.trailing_line(), ">>> ");
+        assert_eq!(
+            prompt::find_prompt(idx.trailing_line()).as_deref(),
+            Some(">>>")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_index_incremental_trailing_parity_oversized_ansi_and_split_writes() {
+        let dir = temp_job_dir("logidx_tail_parity");
+        let log_path = file(&dir, "j1", "log");
+        fs::write(&log_path, b"").unwrap();
+
+        let mut idx = LogIndex::new();
+        let append_and_advance = |idx: &mut LogIndex, bytes: &[u8]| -> AdvanceStats {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(bytes).unwrap();
+            f.flush().unwrap();
+            drop(f);
+            idx.advance_count_only(&log_path)
+        };
+
+        // 1. Oversized segment (> 4 KiB) sets trailing_non_empty=true, trailing_line="",
+        // then `\r` + prompt recovers prompt detection cleanly.
+        let oversized = vec![b'x'; 16 * 1024];
+        let stats = append_and_advance(&mut idx, &oversized);
+        assert_eq!(stats.bytes_read, oversized.len() as u64);
+        assert!(idx.trailing_non_empty);
+        assert_eq!(idx.trailing_line(), "");
+        assert_eq!(idx.total_lines(), 1);
+
+        append_and_advance(&mut idx, b"\rPS C:\\work> ");
+        assert!(idx.trailing_non_empty);
+        assert_eq!(idx.trailing_line(), "PS C:\\work> ");
+        assert_eq!(
+            prompt::find_prompt(idx.trailing_line()).as_deref(),
+            Some("PS C:\\work>")
+        );
+
+        // 2. Trailing `\r` and ANSI-only bytes after a valid prompt preserve the prompt.
+        append_and_advance(&mut idx, b"\r\x1b[32m\x1b[0m\r");
+        assert!(idx.trailing_non_empty);
+        assert_eq!(idx.trailing_line(), "PS C:\\work> ");
+        assert_eq!(
+            prompt::find_prompt(idx.trailing_line()).as_deref(),
+            Some("PS C:\\work>")
+        );
+
+        // 3. Split ANSI escape sequence across two writes.
+        append_and_advance(&mut idx, b"\x1b");
+        assert_eq!(idx.trailing_line(), "PS C:\\work> ");
+        append_and_advance(&mut idx, b"[32m>>> \x1b[0m");
+        assert_eq!(idx.trailing_line(), ">>> ");
+        assert_eq!(
+            prompt::find_prompt(idx.trailing_line()).as_deref(),
+            Some(">>>")
+        );
+
+        // 4. Newline clears trailing state, then split multi-byte UTF-8 across two writes.
+        append_and_advance(&mut idx, b"\ncaf\xc3");
+        assert_eq!(idx.completed_lines(), 1);
+        append_and_advance(&mut idx, b"\xa9> ");
+        assert!(idx.trailing_non_empty);
+        assert_eq!(idx.trailing_line(), "café> ");
+        assert_eq!(idx.total_lines(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
