@@ -378,7 +378,9 @@ fn tool_definitions() -> Value {
                     "ignore_case": { "type": "boolean" },
                     "context": { "type": "integer", "minimum": 0, "description": "Lines of context around each match." },
                     "max_count": { "type": "integer", "minimum": 0, "description": "Max matches per file." },
-                    "files_only": { "type": "boolean", "description": "Print only matching file paths." }
+                    "files_only": { "type": "boolean", "description": "Print only matching file paths." },
+                    "hidden": { "type": "boolean", "description": "Search hidden files and directories." },
+                    "no_ignore": { "type": "boolean", "description": "Do not respect .gitignore and .rgignore rules." }
                 },
                 "required": ["pattern"]
             },
@@ -901,6 +903,8 @@ fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
         ("ignore_case", "-i"),
         ("files_only", "-l"),
         ("fixed_strings", "-F"),
+        ("hidden", "--hidden"),
+        ("no_ignore", "--no-ignore"),
     ] {
         match optional_bool_arg(args, key) {
             Ok(Some(true)) => rg_args.push(flag.to_string()),
@@ -1698,6 +1702,99 @@ mod tests {
     }
 
     #[test]
+    fn search_supports_hidden_and_no_ignore_flags() {
+        let dir =
+            std::env::temp_dir().join(format!("axish-mcp-search-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored.txt\n.hidden_ignored.txt\n").unwrap();
+        std::fs::write(dir.join("visible.txt"), "NEEDLE visible\n").unwrap();
+        std::fs::write(dir.join(".hidden.txt"), "NEEDLE hidden\n").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "NEEDLE ignored\n").unwrap();
+        std::fs::write(dir.join(".hidden_ignored.txt"), "NEEDLE both\n").unwrap();
+
+        let (pipe, srv) = start_test_daemon("search-hidden");
+        let client = PipeRpcClient::new(pipe, false);
+        let cwd = dir.to_string_lossy().to_string();
+        let input = call(1, "search", json!({"pattern": "NEEDLE", "cwd": cwd}))
+            + &call(
+                2,
+                "search",
+                json!({"pattern": "NEEDLE", "cwd": cwd, "hidden": true}),
+            )
+            + &call(
+                3,
+                "search",
+                json!({"pattern": "NEEDLE", "cwd": cwd, "no_ignore": true}),
+            )
+            + &call(
+                4,
+                "search",
+                json!({"pattern": "NEEDLE", "cwd": cwd, "hidden": true, "no_ignore": true}),
+            )
+            + &call(
+                5,
+                "search",
+                json!({"pattern": "NEEDLE", "cwd": cwd, "hidden": false, "no_ignore": false}),
+            );
+        let res = run_lines(&input, &client);
+        stop_test_daemon(&client, srv);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for id in 1..=5 {
+            assert_eq!(res[&id]["result"]["isError"], false, "call {id} errored");
+        }
+
+        let default_out = text(&res[&1]);
+        assert!(default_out.contains("visible.txt:"), "{default_out}");
+        assert!(!default_out.contains(".hidden.txt:"), "{default_out}");
+        assert!(!default_out.contains("ignored.txt:"), "{default_out}");
+        assert!(
+            !default_out.contains(".hidden_ignored.txt:"),
+            "{default_out}"
+        );
+
+        let hidden_out = text(&res[&2]);
+        assert!(hidden_out.contains("visible.txt:"), "{hidden_out}");
+        assert!(hidden_out.contains(".hidden.txt:"), "{hidden_out}");
+        assert!(!hidden_out.contains("ignored.txt:"), "{hidden_out}");
+        assert!(!hidden_out.contains(".hidden_ignored.txt:"), "{hidden_out}");
+
+        let no_ignore_out = text(&res[&3]);
+        assert!(no_ignore_out.contains("visible.txt:"), "{no_ignore_out}");
+        assert!(!no_ignore_out.contains(".hidden.txt:"), "{no_ignore_out}");
+        assert!(no_ignore_out.contains("ignored.txt:"), "{no_ignore_out}");
+        assert!(
+            !no_ignore_out.contains(".hidden_ignored.txt:"),
+            "{no_ignore_out}"
+        );
+
+        let both_out = text(&res[&4]);
+        assert!(both_out.contains("visible.txt:"), "{both_out}");
+        assert!(both_out.contains(".hidden.txt:"), "{both_out}");
+        assert!(both_out.contains("ignored.txt:"), "{both_out}");
+        assert!(both_out.contains(".hidden_ignored.txt:"), "{both_out}");
+
+        let explicit_false_out = text(&res[&5]);
+        assert!(
+            explicit_false_out.contains("visible.txt:"),
+            "{explicit_false_out}"
+        );
+        assert!(
+            !explicit_false_out.contains(".hidden.txt:"),
+            "{explicit_false_out}"
+        );
+        assert!(
+            !explicit_false_out.contains("ignored.txt:"),
+            "{explicit_false_out}"
+        );
+        assert!(
+            !explicit_false_out.contains(".hidden_ignored.txt:"),
+            "{explicit_false_out}"
+        );
+    }
+
+    #[test]
     fn read_log_pattern_greps_full_spill_log() {
         let (pipe, srv) = start_test_daemon("grep");
         let client = PipeRpcClient::new(pipe, false);
@@ -2210,6 +2307,16 @@ mod tests {
 
     #[test]
     fn search_tool_rejects_missing_and_mistyped_arguments_before_ipc() {
+        let defs = tool_definitions();
+        let search_props = &defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "search")
+            .unwrap()["inputSchema"]["properties"];
+        assert_eq!(search_props["hidden"]["type"], "boolean");
+        assert_eq!(search_props["no_ignore"]["type"], "boolean");
+
         let client = PipeRpcClient::new(r"\\.\pipe\axishd-nonexistent-test".into(), false);
 
         let missing = search_tool(&client, &json!({}));
@@ -2246,6 +2353,10 @@ mod tests {
             (json!({"pattern": "fn", "max_count": "10"}), "max_count"),
             (json!({"pattern": "fn", "max_count": -5}), "max_count"),
             (json!({"pattern": "fn", "files_only": 1}), "files_only"),
+            (json!({"pattern": "fn", "hidden": "true"}), "hidden"),
+            (json!({"pattern": "fn", "hidden": 1}), "hidden"),
+            (json!({"pattern": "fn", "no_ignore": "true"}), "no_ignore"),
+            (json!({"pattern": "fn", "no_ignore": 1}), "no_ignore"),
         ];
         for (args, field) in cases {
             let res = search_tool(&client, &args);
