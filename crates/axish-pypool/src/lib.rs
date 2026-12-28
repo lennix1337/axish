@@ -278,6 +278,13 @@ impl PythonPool {
         self.inner.targets.lock().unwrap().clear();
     }
 
+    /// Ends the warm workers. The next call starts its own, as the first one did.
+    pub fn release(&self) {
+        let mut buckets = self.inner.buckets.lock().unwrap();
+        *buckets = HashMap::new();
+        self.inner.targets.lock().unwrap().clear();
+    }
+
     pub fn warm_count(&self, key: &EnvKey) -> usize {
         self.inner
             .buckets

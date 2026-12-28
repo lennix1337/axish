@@ -148,6 +148,9 @@ pub struct IpcEnvelope {
     pub build_id: String,
     #[serde(default)]
     pub caller: CallerInterface,
+    /// `ExecShell::env` is empty here: it is the one of the last request on this connection.
+    #[serde(default)]
+    pub same_env: bool,
     pub request: DaemonRequest,
 }
 
@@ -360,8 +363,11 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Resul
         serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
-    writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&payload)?;
+    // One write: on a pipe each write wakes the reader.
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    writer.write_all(&frame)?;
     writer.flush()
 }
 
@@ -529,6 +535,7 @@ mod tests {
     fn envelope_round_trips_caller_interface() {
         for caller in [CallerInterface::Cli, CallerInterface::Mcp] {
             let env = IpcEnvelope {
+                same_env: false,
                 build_id: "b1".to_string(),
                 caller,
                 request: DaemonRequest::Ping,
@@ -552,6 +559,7 @@ mod tests {
         ];
         for req in reqs {
             let env = IpcEnvelope {
+                same_env: false,
                 build_id: "b1".to_string(),
                 caller: CallerInterface::Mcp,
                 request: req,

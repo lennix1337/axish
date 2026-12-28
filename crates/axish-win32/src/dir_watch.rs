@@ -399,10 +399,16 @@ pub fn folder_identity(dir: &Path) -> Option<(u32, u64)> {
     })
 }
 
+/// True when `path` is there, without opening it.
+pub fn exists(path: &Path) -> bool {
+    let wide = crate::to_wide_null(path);
+    // SAFETY: `wide` is NUL-terminated UTF-16.
+    unsafe { GetFileAttributesW(wide.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+}
+
 /// True when change notifications of `dir` can be trusted: a local NTFS or ReFS drive, and no
 /// junction or symbolic link on the way to it.
 pub fn can_watch_reliably(dir: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
     use std::path::{Component, Prefix};
     let Some(Component::Prefix(prefix)) = dir.components().next() else {
         return false;
@@ -432,9 +438,13 @@ pub fn can_watch_reliably(dir: &Path) -> bool {
         && dir
             .ancestors()
             .filter(|folder| folder.parent().is_some())
+            // Attributes alone, as `symlink_metadata` would give them without opening the folder.
             .all(|folder| {
-                std::fs::symlink_metadata(folder)
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                let wide = crate::to_wide_null(folder);
+                // SAFETY: `wide` is NUL-terminated UTF-16.
+                let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+                attributes != INVALID_FILE_ATTRIBUTES
+                    && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
             })
 }
 

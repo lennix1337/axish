@@ -6,9 +6,9 @@
 
 - `crates/axish-core` — AXI sanitization, deterministic truncation, spill logs (`%LOCALAPPDATA%\axish\logs`), shell environment policy (`env_policy.rs`), IPC framing, and `stats`.
 - `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain and native ConPTY process runners, shim resolver, and Restart Manager (`RmGetList`).
-- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), `find` (`find.rs`), the file list cache of the daemon (`walk_cache.rs`; contents are in `axish-win32/src/file_cache.rs`), and simple PowerShell translation.
+- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), `find` (`find.rs`), the file list cache of the daemon (`walk_cache.rs`; contents are in `axish-win32/src/file_cache.rs`), the trigram index and remembered results over both (`tree_index.rs`), folder reads on several threads (`folders.rs`), and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
-- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`) and its pool of waiting one-shot bash processes (`bashpool.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
+- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`) and its pool of waiting one-shot bash processes (`bashpool.rs`), the waiting `pwsh` (`pwshpool.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
 - `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`). `hook claude` is a retired no-op.
 
 ## How a Command Line Is Routed
@@ -52,6 +52,8 @@
 - It writes `S` right before the script. Only a script without it may start again in a new bash.
 - A new environment variable that changes how bash starts goes in `needs_own_start`.
 
+   - The waiting `pwsh` (`pwshpool.rs`) follows the same rules: at most one, nothing before the first PowerShell line, one script, stdin NUL, idle in the root of the system drive, `S` right before the script. It dot-sources the script, so a script that can see that goes in `can_tell`. Compare it with a normal start in `a_waiting_pwsh_answers_like_one_that_starts`. Node has no waiting process: a warm `node -e` prints other stack frames and another `typeof module`.
+
 5. **Guaranteed process-tree cleanup and deadlock-free pipes**
    - External commands must run inside a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
    - Always drain `stdout` and `stderr` concurrently to avoid 4 KB Windows pipe buffer deadlocks.
@@ -66,6 +68,9 @@
    - Builtins (`rg`, coreutils, `pwsh`, `python`) are optimistic fast-paths. Any unsupported flag or edge case must delegate transparently to the real binary rather than failing or silently altering semantics.
 
    - `walk_cache.rs` keeps names only: NTFS does not report a write through an open handle, so directory notifications and file times must never guard contents. A list is used only after the pending changes are read, and a folder is watched at the root of its Git repository, so that folders inside it can still be renamed.
+   - `tree_index.rs` answers from memory only for the very same kept list and, for results that read contents, while `FileCache::version` counts no removed content and every file of the list was kept. An ignore file in the folder is proven by the oplock of its content, not by the watch.
+   - Nothing that only serves later commands delays a reply: file lists are kept by jobs that `run_deferred` starts after the daemon answered, and the content loader waits while a command is answered.
+   - Idle memory is a requirement: after `CACHES_IDLE` the daemon keeps no file contents (ignore files excepted), index or result, and after `WORKERS_IDLE` no warm worker.
    - `file_cache.rs` keeps contents only under a granted read+handle oplock, and compares the name of the held file after a change of names (a POSIX rename over it breaks no oplock). Its guardian thread must never do I/O that can block: renames and deletes of other processes wait for it.
 
 7. **Safe Windows binary upgrades**

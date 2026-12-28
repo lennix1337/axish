@@ -15,7 +15,8 @@
 //! A rename or a delete waits until the holder closes its handle, so one thread does nothing but
 //! serve the breaks and never does I/O that can block.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -56,6 +57,28 @@ const AFTER_BURST: Duration = Duration::from_secs(1);
 /// Completion key of a message; every other key is the id of an oplock.
 const MESSAGE: usize = 0;
 
+/// Commands that are being answered. The loader reads nothing for later while one is, since the
+/// same disk and processors serve both.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
+/// A long command does not stop the loader for longer than this.
+const YIELD_LIMIT: Duration = Duration::from_millis(500);
+
+/// Held while a command is answered.
+pub struct Answering(());
+
+impl Answering {
+    pub fn start() -> Self {
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        ANSWERING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The bytes of one file.
 pub struct Cached {
     pub bytes: Vec<u8>,
@@ -92,7 +115,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             files: 50_000,
-            bytes: 256 * 1024 * 1024,
+            bytes: 128 * 1024 * 1024,
             file_bytes: 32 * 1024 * 1024,
         }
     }
@@ -159,6 +182,11 @@ struct Shared {
     wanted: Mutex<HashSet<PathBuf>>,
     /// The loader reads nothing before this time.
     paused: Mutex<Option<Instant>>,
+    /// Counts the entries that were removed or replaced: while it stands still, every content
+    /// that was handed out is still what the disk holds.
+    removed: AtomicU64,
+    /// Counts the contents that arrived.
+    filled: AtomicU64,
 }
 
 enum Message {
@@ -169,6 +197,8 @@ enum Message {
     Discard(PathBuf, usize),
     /// Answered after every break that happened before the message was sent.
     Sync(SyncSender<()>),
+    /// Drop every content and close every handle.
+    Release,
 }
 
 struct Port(HANDLE);
@@ -257,6 +287,7 @@ impl Guardian {
                     self.used = Instant::now();
                     let _ = answer.send(());
                 }
+                Ok(Message::Release) => self.drop_contents(),
                 Err(_) => {}
             }
         } else {
@@ -357,6 +388,9 @@ impl Guardian {
         if let Some(replaced) = old.as_ref().and_then(|old| self.oplocks.get_mut(&old.id)) {
             replaced.handle = None;
         }
+        if old.is_some() {
+            self.shared.removed.fetch_add(1, Ordering::SeqCst);
+        }
         self.release(old);
         Some(id)
     }
@@ -370,6 +404,7 @@ impl Guardian {
             let cost = data.cost();
             if entry.data.set(data).is_ok() {
                 self.shared.bytes.fetch_add(cost, Ordering::Relaxed);
+                self.shared.filled.fetch_add(1, Ordering::SeqCst);
             }
         }
     }
@@ -390,7 +425,32 @@ impl Guardian {
         {
             let old = entries.remove(path.as_os_str());
             drop(entries);
+            self.shared.removed.fetch_add(1, Ordering::SeqCst);
             self.release(old);
+        }
+    }
+
+    /// Drops the contents of all but the ignore files, which are small and which the kept file
+    /// lists stand on.
+    fn drop_contents(&mut self) {
+        // Dropped after the lock: each one closes a handle and frees a content.
+        let mut dropped = Vec::new();
+        if let Ok(mut entries) = self.shared.entries.write() {
+            // A new map: an emptied one keeps its memory.
+            for (path, entry) in std::mem::take(&mut *entries) {
+                if is_ignore_file(Path::new(&path)) {
+                    entries.insert(path, entry);
+                } else {
+                    dropped.push(entry);
+                }
+            }
+        }
+        self.shared.removed.fetch_add(1, Ordering::SeqCst);
+        for entry in dropped {
+            if let Some(oplock) = self.oplocks.get_mut(&entry.id) {
+                oplock.handle = None;
+            }
+            self.release(Some(entry));
         }
     }
 
@@ -402,11 +462,38 @@ impl Guardian {
         } else {
             HashMap::new()
         };
+        self.shared.removed.fetch_add(1, Ordering::SeqCst);
         drop(dropped);
         for oplock in self.oplocks.values_mut() {
             oplock.handle = None;
         }
     }
+}
+
+/// The same file reached by `rg x`, `rg x .` and `rg x dir` is kept once: the walks spell its path
+/// with `/` or `\` and with or without `.` folders.
+fn one_spelling(path: &Path) -> Cow<'_, Path> {
+    let Some(text) = path.to_str() else {
+        return Cow::Borrowed(path);
+    };
+    if text.starts_with(r"\\?\") || !(text.contains('/') || text.contains(r"\.")) {
+        return Cow::Borrowed(path);
+    }
+    let parts: Vec<&str> = text
+        .split(['\\', '/'])
+        .enumerate()
+        .filter(|&(at, part)| at == 0 || part != ".")
+        .map(|(_, part)| part)
+        .collect();
+    Cow::Owned(PathBuf::from(parts.join("\\")))
+}
+
+fn is_ignore_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        [".gitignore", ".ignore", ".rgignore", ".fdignore", "exclude"]
+            .iter()
+            .any(|ignore| name.eq_ignore_ascii_case(ignore))
+    })
 }
 
 /// Reads the files that searches asked for, away from the searches and from the breaks.
@@ -418,7 +505,34 @@ struct Loader {
 
 impl Loader {
     fn run(self, paths: Receiver<(PathBuf, (u32, u64))>) {
-        for (path, drive) in paths {
+        let mut busy_since = None;
+        let mut queue = VecDeque::new();
+        loop {
+            if queue.is_empty() {
+                let Ok(next) = paths.recv() else {
+                    return;
+                };
+                queue.push_back(next);
+            }
+            // Ignore files go first: a file list waits for their contents before it can be kept.
+            for next in paths.try_iter() {
+                if is_ignore_file(&next.0) {
+                    queue.push_front(next);
+                } else {
+                    queue.push_back(next);
+                }
+            }
+            let Some((path, drive)) = queue.pop_front() else {
+                continue;
+            };
+            while ANSWERING.load(Ordering::SeqCst) > 0
+                && busy_since.get_or_insert_with(Instant::now).elapsed() < YIELD_LIMIT
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if ANSWERING.load(Ordering::SeqCst) == 0 {
+                busy_since = None;
+            }
             if let Err(_refused) = self.load(&path, drive) {
                 // Gone, locked or not a plain file: the next search reads the disk again.
             }
@@ -572,6 +686,7 @@ impl FileCache {
     /// `names` is a number that changes with every change of names around `path`, or zero when
     /// nothing reports them.
     pub fn get(&self, path: &Path, drive: (u32, u64), names: u64) -> Option<Arc<Cached>> {
+        let path = &*one_spelling(path);
         let entry = {
             let entries = self.shared.entries.read().ok()?;
             entries.get(path.as_os_str()).map(Arc::clone)
@@ -594,6 +709,22 @@ impl FileCache {
             self.loads.send((path.to_path_buf(), drive)).ok()?;
         }
         None
+    }
+
+    /// Drops the contents, so that an idle process keeps neither their memory nor their handles.
+    pub fn release(&self) {
+        if let Ok(mut wanted) = self.shared.wanted.lock() {
+            wanted.shrink_to_fit();
+        }
+        self.mailbox.send(Message::Release);
+    }
+
+    /// How many contents were dropped and how many arrived, up to the last [`sync`](Self::sync).
+    pub fn version(&self) -> (u64, u64) {
+        (
+            self.shared.removed.load(Ordering::SeqCst),
+            self.shared.filled.load(Ordering::SeqCst),
+        )
     }
 
     /// True when no file is waiting to be read.

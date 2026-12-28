@@ -2,11 +2,13 @@
 //! `-maxdepth`, `-mindepth`, `!` and `-o`. The output is that of GNU find in Git Bash, order
 //! included; everything else goes to GNU find.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use crate::folders;
 use crate::walk_cache::{self, Depends, Lookup};
 use crate::{write_all_checked, StreamBuiltinOutcome};
 
@@ -187,23 +189,14 @@ fn wildcard(pattern: &[char], name: &str, ignore_case: bool) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// Adds the entries of `folder` in the order of the file system, each folder right before its own
-/// entries. `None` when Git Bash could show the tree in another way: links, system files, names
-/// that Windows changes, folders that cannot be read.
-fn walk(
-    folder: &Path,
-    shown: &str,
-    depth: usize,
-    out: &mut Vec<Found>,
-    stop: &(dyn Fn() -> bool + Sync),
-) -> Option<()> {
-    if stop() {
-        return None;
-    }
+/// The entries of one folder in the order of the file system, or `None` when Git Bash could show the
+/// tree in another way: links, system files, names that Windows changes, folders that cannot be
+/// read.
+fn frame(folder: &Path) -> Option<Vec<(String, bool)>> {
+    let mut entries = Vec::new();
     for entry in fs::read_dir(folder).ok()? {
         let entry = entry.ok()?;
-        let name = entry.file_name();
-        let name = name.to_str()?;
+        let name = entry.file_name().into_string().ok()?;
         let meta = entry.metadata().ok()?;
         let attributes = meta.file_attributes();
         let is_folder = meta.is_dir();
@@ -217,8 +210,24 @@ fn walk(
         {
             return None;
         }
+        entries.push((name, is_folder));
+    }
+    Some(entries)
+}
+
+type Frames = HashMap<PathBuf, Option<Vec<(String, bool)>>>;
+
+/// Adds the entries of `folder`, each folder right before its own entries.
+fn walk(
+    frames: &mut Frames,
+    folder: &Path,
+    shown: &str,
+    depth: usize,
+    out: &mut Vec<Found>,
+) -> Option<()> {
+    for (name, is_folder) in frames.remove(folder)?? {
         let path = if shown.is_empty() {
-            name.to_string()
+            name.clone()
         } else {
             format!("{shown}/{name}")
         };
@@ -227,7 +236,7 @@ fn walk(
             folder: is_folder,
         });
         if is_folder && depth > 1 {
-            walk(&entry.path(), &path, depth - 1, out, stop)?;
+            walk(frames, &folder.join(name), &path, depth - 1, out)?;
         }
     }
     Some(())
@@ -248,7 +257,21 @@ fn entries(
     };
     let mut out = Vec::new();
     if max_depth > 0 {
-        walk(root, "", max_depth, &mut out, stop)?;
+        let mut frames = folders::read_tree(root, stop, |folder, depth| {
+            let entries = frame(folder);
+            let below = entries
+                .iter()
+                .flatten()
+                .filter(|(_, is_folder)| *is_folder && depth + 1 < max_depth)
+                .map(|(name, _)| folder.join(name))
+                .collect();
+            (entries, below)
+        });
+        // A stopped read left folders out.
+        if stop() {
+            return None;
+        }
+        walk(&mut frames, root, "", max_depth, &mut out)?;
     }
     Some(match ticket {
         Some(ticket) => ticket.store(out),

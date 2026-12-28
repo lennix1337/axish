@@ -4,8 +4,9 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ipc::CallerInterface;
 
@@ -54,6 +55,93 @@ pub struct AxiFormatted {
     pub run_id: Option<String>,
     pub raw_bytes: usize,
     pub emitted_bytes: usize,
+}
+
+/// A truncated result and the input that gave it.
+struct Formatted {
+    raw: Vec<u8>,
+    rg: bool,
+    caller: CallerInterface,
+    /// `max_lines`, `head_lines`, `tail_lines` and `max_bytes`.
+    limits: [usize; 4],
+    log: PathBuf,
+    made: Instant,
+    result: AxiFormatted,
+}
+
+const MAX_FORMATTED: usize = 8;
+pub const MAX_FORMATTED_INPUT: usize = 1 << 20;
+/// The oldest logs go first when the folder is trimmed, so an old one is not handed out again.
+const FORMATTED_TTL: Duration = Duration::from_secs(600);
+
+static FORMATTED: Mutex<VecDeque<Formatted>> = Mutex::new(VecDeque::new());
+
+/// Forgets the formatted outputs.
+pub fn release_formatted() {
+    *FORMATTED.lock().unwrap_or_else(PoisonError::into_inner) = VecDeque::new();
+}
+
+/// [`format_axi_output_reader`], or the one for `rg`, of `raw`. The same bytes under the same
+/// policy give the same result, so a truncated one is answered again with the log that it wrote,
+/// which costs far less than writing that log a second time.
+pub fn format_axi_output_again(
+    raw: &[u8],
+    rg: bool,
+    policy: &AxiPolicy,
+    caller: CallerInterface,
+) -> io::Result<AxiFormatted> {
+    let limits = [
+        policy.max_lines,
+        policy.head_lines,
+        policy.tail_lines,
+        policy.max_bytes,
+    ];
+    let kept = FORMATTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|k| {
+            k.rg == rg
+                && k.caller == caller
+                && k.limits == limits
+                && k.log.parent() == Some(&policy.log_dir)
+                && k.made.elapsed() < FORMATTED_TTL
+                && k.raw == raw
+        })
+        .map(|k| (k.log.clone(), k.result.clone()));
+    if let Some((log, result)) = kept {
+        if log.exists() {
+            return Ok(result);
+        }
+    }
+    let mut reader = raw;
+    let result = if rg {
+        format_rg_axi_output_reader(&mut reader, policy, caller)?
+    } else {
+        format_axi_output_reader(&mut reader, policy, caller)?
+    };
+    if let Some(run_id) = result
+        .run_id
+        .as_ref()
+        .filter(|_| raw.len() <= MAX_FORMATTED_INPUT)
+    {
+        let mut kept = FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
+        // A log that was gone, or an old entry, gives way.
+        kept.retain(|k| !(k.rg == rg && k.caller == caller && k.raw == raw));
+        if kept.len() >= MAX_FORMATTED {
+            kept.pop_front();
+        }
+        kept.push_back(Formatted {
+            raw: raw.to_vec(),
+            rg,
+            caller,
+            limits,
+            log: policy.log_dir.join(format!("{run_id}.log")),
+            made: Instant::now(),
+            result: result.clone(),
+        });
+    }
+    Ok(result)
 }
 
 /// Remove códigos ANSI e colapsa sobrescritas de progresso feitas com '\r'.

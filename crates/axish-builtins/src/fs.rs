@@ -9,7 +9,8 @@ use axish_win32::runner::resolve_program;
 use axish_win32::time::modified;
 use ignore::WalkBuilder;
 
-use crate::walk_cache::{self, Depends, Items, Lookup};
+use crate::tree_index::{self, Keep};
+use crate::walk_cache::{self, Depends, Lookup};
 
 use crate::{msys_to_windows, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
 
@@ -907,9 +908,16 @@ fn cmd_fd_stream(
     stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> StreamBuiltinOutcome {
-    cmd_fd_stream_inner(args, cwd, env, stdout, stderr, stop, None)
+    let code = |outcome: &StreamBuiltinOutcome| match outcome {
+        StreamBuiltinOutcome::Handled { exit_code, .. } => Some(*exit_code),
+        StreamBuiltinOutcome::Fallback => None,
+    };
+    tree_index::recorded(stdout, stderr, stop, code, |stdout, stderr, keep| {
+        cmd_fd_stream_inner(args, cwd, env, stdout, stderr, stop, None, keep)
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_fd_stream_inner(
     args: &[String],
     cwd: &Path,
@@ -918,6 +926,7 @@ fn cmd_fd_stream_inner(
     _stderr: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
     visited: Option<&AtomicUsize>,
+    keep: &mut Keep,
 ) -> StreamBuiltinOutcome {
     // fd prints `/` when the caller is an MSYS shell.
     let separator = if env.contains_key("MSYSTEM") {
@@ -997,15 +1006,22 @@ fn cmd_fd_stream_inner(
             },
         },
     );
-    let stored = matches!(lookup, Lookup::Miss(Some(_)));
-    let entries = Items::new(lookup, || {
-        walk_cache::ignore_walk(wb.build(), stored, |dent| {
-            let kind = dent.file_type()?;
-            (dent.depth() > 0).then(|| (dent.path().to_path_buf(), kind.is_dir(), kind.is_file()))
-        })
-    });
+    if let Lookup::Hit(list) = &lookup {
+        let kept: tree_index::List = list.clone();
+        let key = format!("fd\0{args:?}\0{}\0{separator}", cwd.display());
+        if let Some((output, code)) = tree_index::recall(&key, &kept, 0) {
+            write_all_checked(stdout, &output);
+            return stream_handled(code);
+        }
+        *keep = Some((key, kept, 0));
+    }
+    fn pick(entry: &ignore::DirEntry) -> Option<(PathBuf, bool, bool)> {
+        let kind = entry.file_type()?;
+        (entry.depth() > 0).then(|| (entry.path().to_path_buf(), kind.is_dir(), kind.is_file()))
+    }
+    let entries = walk_cache::listed(lookup, &wb, pick, |entry| &entry.0, stop);
 
-    for (path, is_dir, is_file) in entries.flatten() {
+    for (path, is_dir, is_file) in entries.iter().cloned() {
         if stop() {
             break;
         }
@@ -1985,6 +2001,7 @@ mod tests {
             &mut err,
             &|| false,
             Some(&visited),
+            &mut None,
         );
         drop(writer);
         let _ = fs::remove_dir_all(&dir);

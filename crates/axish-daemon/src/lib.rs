@@ -4,6 +4,7 @@ mod gitbash;
 mod heredoc;
 pub mod jobs;
 pub mod prompt;
+mod pwshpool;
 pub mod shell;
 
 use std::collections::{BTreeMap, HashMap};
@@ -19,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
-    default_data_dir, format_axi_output_reader, format_rg_axi_output_reader,
-    format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
+    default_data_dir, format_axi_output_again, format_axi_output_reader,
+    format_rg_axi_output_reader, format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
+    MAX_FORMATTED_INPUT,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -136,6 +138,10 @@ fn resolve_exec_timing(
     }
 }
 
+/// How long the daemon keeps searched contents, and warm workers, without a request.
+const CACHES_IDLE: Duration = Duration::from_secs(5);
+const WORKERS_IDLE: Duration = Duration::from_secs(45);
+
 /// How long a `Cancel` for a not-yet-started command stays armed.
 const PRE_CANCEL_TTL: Duration = Duration::from_secs(60);
 
@@ -244,6 +250,43 @@ impl DaemonCore {
             Duration::from_secs(self.config.read().unwrap().idle_secs)
         } else {
             initial
+        }
+    }
+
+    /// Gives back what is only kept to answer the next request sooner: contents, indexes and
+    /// results after [`CACHES_IDLE`], and warm workers, which cost more to start again, after
+    /// [`WORKERS_IDLE`].
+    fn release_when_idle(&self) {
+        let (mut caches, mut workers) = (None, None);
+        while !self.is_closed() {
+            thread::sleep(CACHES_IDLE / 5);
+            let last = *self.last_activity.lock().unwrap();
+            let idle = *self.active_requests.lock().unwrap() == Some(0)
+                && self.jobs.in_daemon_live_count() == 0;
+            if !idle {
+                continue;
+            }
+            let mut released = false;
+            if caches != Some(last) && last.elapsed() >= CACHES_IDLE {
+                caches = Some(last);
+                released = true;
+                axish_builtins::walk_cache::release();
+                axish_core::axi::release_formatted();
+            }
+            if workers != Some(last) && last.elapsed() >= WORKERS_IDLE {
+                workers = Some(last);
+                released = true;
+                if let Some(pool) = &self.pypool {
+                    pool.release();
+                }
+                bashpool::clear();
+                pwshpool::clear();
+            }
+            if released {
+                // The contents are dropped on the thread of the oplocks.
+                thread::sleep(Duration::from_millis(200));
+                axish_win32::memory::release_unused();
+            }
         }
     }
 
@@ -974,13 +1017,20 @@ impl DaemonCore {
             let len = s.len();
             (s, len, len, false)
         } else {
-            let fmt_res = raw_out.reader().and_then(|mut reader| {
-                if route == "rg-inproc" {
-                    format_rg_axi_output_reader(&mut reader, &policy, caller)
-                } else {
-                    format_axi_output_reader(&mut reader, &policy, caller)
-                }
-            });
+            let rg = route == "rg-inproc";
+            // An output that is small enough to compare may have been formatted before.
+            let fmt_res = if raw_out.len() <= MAX_FORMATTED_INPUT as u64 {
+                let bytes = raw_out.to_vec_capped(MAX_FORMATTED_INPUT);
+                format_axi_output_again(&bytes, rg, &policy, caller)
+            } else {
+                raw_out.reader().and_then(|mut reader| {
+                    if rg {
+                        format_rg_axi_output_reader(&mut reader, &policy, caller)
+                    } else {
+                        format_axi_output_reader(&mut reader, &policy, caller)
+                    }
+                })
+            };
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
                 Err(err) => {
@@ -1091,6 +1141,12 @@ pub fn run_daemon_server_with_build_id(
     let core = Arc::new(DaemonCore::with_build_id(build_id));
     axish_builtins::walk_cache::enable();
     bashpool::enable();
+    pwshpool::enable();
+
+    {
+        let core = core.clone();
+        thread::spawn(move || core.release_when_idle());
+    }
 
     {
         let core = core.clone();
@@ -1149,13 +1205,26 @@ pub fn run_daemon_server_with_build_id(
             if verify_pipe_client_identity(&reader).is_err() {
                 return;
             }
-            while let Ok(env) = read_frame::<_, IpcEnvelope>(&mut reader) {
+            let mut last_env = BTreeMap::new();
+            while let Ok(mut env) = read_frame::<_, IpcEnvelope>(&mut reader) {
+                if let DaemonRequest::ExecShell { env: vars, .. } = &mut env.request {
+                    if env.same_env {
+                        vars.clone_from(&last_env);
+                    } else {
+                        last_env.clone_from(vars);
+                    }
+                }
                 // Hanging up without `REQUEST_STARTED` tells the client to go to another daemon.
                 if !core_ref.begin_request() {
                     break;
                 }
-                let answered = reader.write_all(&[REQUEST_STARTED]).is_ok()
-                    && write_frame(&mut reader, &core_ref.handle_envelope(env)).is_ok();
+                let answered = {
+                    let _answering = axish_win32::file_cache::Answering::start();
+                    reader.write_all(&[REQUEST_STARTED]).is_ok()
+                        && write_frame(&mut reader, &core_ref.handle_envelope(env)).is_ok()
+                };
+                // What only serves later commands waits for the reply to be on its way.
+                axish_builtins::walk_cache::run_deferred();
                 if core_ref.end_request() {
                     // Wake the accept loop so that it sees the closed daemon and exits.
                     let _ = connect_pipe_client(&pipe_wake, 50);
@@ -1170,6 +1239,7 @@ pub fn run_daemon_server_with_build_id(
 
     core.save_stats();
     bashpool::clear();
+    pwshpool::clear();
     Ok(())
 }
 
@@ -1212,9 +1282,15 @@ pub fn send_rpc_on_conn_as(
     let env = IpcEnvelope {
         build_id: build_id.to_string(),
         caller,
+        same_env: false,
         request: req.clone(),
     };
-    write_frame(conn, &env)
+    send_envelope(conn, &env)
+}
+
+/// Sends an envelope that the caller built, and reads its response.
+pub fn send_envelope(conn: &mut File, env: &IpcEnvelope) -> Result<DaemonResponse, RpcError> {
+    write_frame(conn, env)
         .and_then(|()| conn.read_exact(&mut [0u8; 1]))
         .map_err(RpcError::NotStarted)?;
     let resp: DaemonResponse = read_frame(conn).map_err(RpcError::MaybeStarted)?;
