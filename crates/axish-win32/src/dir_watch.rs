@@ -399,14 +399,15 @@ pub fn folder_identity(dir: &Path) -> Option<(u32, u64)> {
     })
 }
 
-/// True when change notifications of `dir` can be trusted: a local NTFS or ReFS drive, and no
-/// junction or symbolic link on the way to it.
+/// True when `path` is there, without opening it.
 pub fn exists(path: &Path) -> bool {
     let wide = crate::to_wide_null(path);
     // SAFETY: `wide` is NUL-terminated UTF-16.
     unsafe { GetFileAttributesW(wide.as_ptr()) != INVALID_FILE_ATTRIBUTES }
 }
 
+/// True when change notifications of `dir` can be trusted: a local NTFS or ReFS drive, and no
+/// junction or symbolic link on the way to it.
 pub fn can_watch_reliably(dir: &Path) -> bool {
     use std::path::{Component, Prefix};
     let Some(Component::Prefix(prefix)) = dir.components().next() else {

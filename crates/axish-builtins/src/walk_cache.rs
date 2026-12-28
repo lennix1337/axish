@@ -301,6 +301,17 @@ pub(crate) fn lookup<T: Send + Sync + 'static>(
     key: String,
     depends: Depends,
 ) -> Lookup<T> {
+    lookup_with(root, key, depends, None)
+}
+
+/// [`lookup`] for a caller that has the [`contents`] of `root` already, which cost several system
+/// calls and a turn of the thread that serves the oplocks.
+pub(crate) fn lookup_with<T: Send + Sync + 'static>(
+    root: &Path,
+    key: String,
+    depends: Depends,
+    have: Option<Contents>,
+) -> Lookup<T> {
     if !ENABLED.load(Ordering::Relaxed) || !can_watch_reliably(root) {
         return Lookup::Miss(None);
     }
@@ -328,7 +339,7 @@ pub(crate) fn lookup<T: Send + Sync + 'static>(
         Vec::new()
     } else {
         let known = known.into_iter().map(|path| (path, None)).collect();
-        pin(contents(root), &known)
+        pin(have.or_else(|| contents(root)), &known)
     };
     let mut roots = roots();
     let Some(state) = watched(&mut roots, repository, identity) else {

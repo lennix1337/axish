@@ -1067,7 +1067,7 @@ fn search_operands(
                 hidden: true,
                 ..Depends::default()
             };
-            walk_cache::lookup(root, key, depends)
+            walk_cache::lookup_with(root, key, depends, contents)
         }
         None => Lookup::Miss(None),
     };

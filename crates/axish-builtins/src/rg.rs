@@ -536,8 +536,12 @@ fn search(
     );
     let depends_hidden = opts.hidden || !opts.globs.is_empty();
     let outside_wanted = !opts.no_ignore;
+    let contents = (!opts.files_only && !use_stdin)
+        .then_some(searched_root.as_deref())
+        .flatten()
+        .and_then(walk_cache::contents);
     let mut lookup = match &cached_root {
-        Some(root) => walk_cache::lookup(
+        Some(root) => walk_cache::lookup_with(
             root,
             walk_key,
             Depends {
@@ -548,13 +552,10 @@ fn search(
                     Vec::new()
                 },
             },
+            contents,
         ),
         None => Lookup::Miss(None),
     };
-    let contents = (!opts.files_only && !use_stdin)
-        .then_some(searched_root.as_deref())
-        .flatten()
-        .and_then(walk_cache::contents);
 
     // Threads cost more to start than a few files cost to search.
     let mut few = false;
