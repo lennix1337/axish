@@ -344,3 +344,85 @@ fn invalid_mcp_config_causes_nonzero_exit_and_leaves_file_untouched() {
     assert!(stderr.contains(".claude.json"), "stderr: {stderr}");
     assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), broken);
 }
+
+#[test]
+fn command_falls_back_to_windows_powershell_when_pwsh_is_absent() {
+    let sb = Sandbox::new("psfallback");
+
+    let ps_dir = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .find(|dir| dir.join("powershell.exe").is_file() && !dir.join("pwsh.exe").exists())
+        })
+        .unwrap_or_else(|| {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0")
+        });
+    assert!(
+        ps_dir.join("powershell.exe").is_file(),
+        "powershell.exe not found in {}",
+        ps_dir.display()
+    );
+    assert!(
+        !ps_dir.join("pwsh.exe").exists(),
+        "unexpected pwsh.exe alongside powershell.exe in {}",
+        ps_dir.display()
+    );
+
+    let out = Command::new(AXISH)
+        .args(["-Command", "$x = 'ps_fallback_ok'; Write-Output $x"])
+        .env("USERNAME", &sb.user)
+        .env("LOCALAPPDATA", &sb.data)
+        .env("USERPROFILE", &sb.home)
+        .env("PATH", &ps_dir)
+        .output()
+        .expect("axish binary executed");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "ps_fallback_ok"
+    );
+
+    // When neither pwsh nor powershell is on PATH, -Command and bench report structured errors.
+    let empty_dir = sb.data.join("empty-path");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    let missing_cmd = Command::new(AXISH)
+        .args(["-Command", "$x = 'missing'; Write-Output $x"])
+        .env("USERNAME", &sb.user)
+        .env("LOCALAPPDATA", &sb.data)
+        .env("USERPROFILE", &sb.home)
+        .env("PATH", &empty_dir)
+        .output()
+        .expect("axish binary executed");
+    assert_eq!(missing_cmd.status.code(), Some(1));
+    let missing_cmd_stderr = String::from_utf8_lossy(&missing_cmd.stderr);
+    assert!(
+        missing_cmd_stderr.contains("[AXI: pwsh_spawn_error]"),
+        "stderr={missing_cmd_stderr}"
+    );
+
+    let missing_bench = Command::new(AXISH)
+        .args(["bench", "1"])
+        .env("USERNAME", &sb.user)
+        .env("LOCALAPPDATA", &sb.data)
+        .env("USERPROFILE", &sb.home)
+        .env("PATH", &empty_dir)
+        .output()
+        .expect("axish binary executed");
+    assert_eq!(missing_bench.status.code(), Some(1));
+    let missing_bench_stderr = String::from_utf8_lossy(&missing_bench.stderr);
+    assert!(
+        missing_bench_stderr.contains("[AXI: bench_error]"),
+        "stderr={missing_bench_stderr}"
+    );
+
+    // Verify bench returned before starting a daemon.
+    let status = sb.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(1));
+}
