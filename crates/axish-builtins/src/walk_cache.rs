@@ -38,12 +38,23 @@ pub(crate) struct Contents {
     drive: (u32, u64),
     /// From [`names_state`]; zero outside a Git repository.
     names: u64,
+    /// The version of the contents, taken after every earlier change was counted.
+    version: (u64, u64),
 }
 
 impl Contents {
     /// `path` must come from the walk of the folder, which follows no links.
     pub(crate) fn get(&self, path: &Path) -> Option<Arc<Cached>> {
         self.cache.get(path, self.drive, self.names)
+    }
+
+    pub(crate) fn drive(&self) -> (u32, u64) {
+        self.drive
+    }
+
+    /// Removals and arrivals of contents, as counted when [`contents`] was called.
+    pub(crate) fn version(&self) -> (u64, u64) {
+        self.version
     }
 }
 
@@ -58,10 +69,11 @@ pub(crate) fn contents(root: &Path) -> Option<Contents> {
         .as_ref()?;
     let drive = folder_identity(root.ancestors().last()?)?;
     let names = names_state(root).unwrap_or(0);
-    cache.sync().then_some(Contents {
+    cache.sync().then(|| Contents {
         cache,
         drive,
         names,
+        version: cache.version(),
     })
 }
 

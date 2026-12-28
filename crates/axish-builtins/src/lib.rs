@@ -4,6 +4,7 @@ mod ordered_pool;
 pub mod pwsh;
 pub mod rg;
 pub mod text;
+mod tree_index;
 pub mod walk_cache;
 
 use std::collections::BTreeMap;

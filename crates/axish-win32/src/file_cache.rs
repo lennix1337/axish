@@ -141,6 +141,11 @@ struct Shared {
     wanted: Mutex<HashSet<PathBuf>>,
     /// The loader reads nothing before this time.
     paused: Mutex<Option<Instant>>,
+    /// Counts the entries that were removed or replaced: while it stands still, every content
+    /// that was handed out is still what the disk holds.
+    removed: AtomicU64,
+    /// Counts the contents that arrived.
+    filled: AtomicU64,
 }
 
 enum Message {
@@ -325,6 +330,9 @@ impl Guardian {
         if let Some(replaced) = old.as_ref().and_then(|old| self.oplocks.get_mut(&old.id)) {
             replaced.handle = None;
         }
+        if old.is_some() {
+            self.shared.removed.fetch_add(1, Ordering::SeqCst);
+        }
         self.release(old);
         Some(id)
     }
@@ -340,6 +348,7 @@ impl Guardian {
         {
             self.shared.bytes.fetch_add(data.cost(), Ordering::Relaxed);
             entry.data = Some(data);
+            self.shared.filled.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -359,6 +368,7 @@ impl Guardian {
         {
             let old = entries.remove(path.as_os_str());
             drop(entries);
+            self.shared.removed.fetch_add(1, Ordering::SeqCst);
             self.release(old);
         }
     }
@@ -369,6 +379,7 @@ impl Guardian {
             entries.clear();
             self.shared.bytes.store(0, Ordering::Relaxed);
         }
+        self.shared.removed.fetch_add(1, Ordering::SeqCst);
         for oplock in self.oplocks.values_mut() {
             oplock.handle = None;
         }
@@ -560,6 +571,14 @@ impl FileCache {
             self.loads.send((path.to_path_buf(), drive)).ok()?;
         }
         None
+    }
+
+    /// How many contents were dropped and how many arrived, up to the last [`sync`](Self::sync).
+    pub fn version(&self) -> (u64, u64) {
+        (
+            self.shared.removed.load(Ordering::SeqCst),
+            self.shared.filled.load(Ordering::SeqCst),
+        )
     }
 
     /// True when no file is waiting to be read.

@@ -11,6 +11,7 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use crate::tree_index::{self, Keep, Needles};
 use crate::walk_cache::{self, Contents, Depends, Items, Lookup, Step};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -388,6 +389,10 @@ struct GrepOpts {
     include: Vec<GlobMatcher>,
     exclude: Vec<GlobMatcher>,
     exclude_dir: Vec<GlobMatcher>,
+    /// The command and its arguments, which name a remembered result.
+    command: String,
+    /// What a file must hold to show in the output; `None` when every file can.
+    needles: Option<Needles>,
 }
 
 impl GrepOpts {
@@ -491,6 +496,17 @@ impl GrepOpts {
             return None;
         }
 
+        // `-v` and `-c` also print files without the pattern.
+        let needles = (!ignore_case && !invert && output != Output::Count)
+            .then(|| {
+                let lines: Vec<String> = patterns
+                    .iter()
+                    .flat_map(|p| p.split('\n'))
+                    .map(str::to_string)
+                    .collect();
+                Needles::new(&lines, matches!(syntax, Syntax::Fixed))
+            })
+            .flatten();
         let mut translated = Vec::new();
         for line in patterns.iter().flat_map(|p| p.split('\n')) {
             translated.push(match syntax {
@@ -527,6 +543,8 @@ impl GrepOpts {
             include,
             exclude,
             exclude_dir,
+            command: format!("{cmd} {args:?}"),
+            needles,
         })
     }
 }
@@ -935,6 +953,23 @@ fn run_grep_stream_inner(
     stop: &(dyn Fn() -> bool + Sync),
     visited: Option<&AtomicUsize>,
 ) -> Option<i32> {
+    let code = |result: &Option<i32>| *result;
+    tree_index::recorded(stdout, stderr, stop, code, |stdout, stderr, keep| {
+        search_operands(opts, cwd, stdin, stdout, stderr, stop, visited, keep)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_operands(
+    opts: &GrepOpts,
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+    visited: Option<&AtomicUsize>,
+    keep: &mut Keep,
+) -> Option<i32> {
     if opts.files.is_empty() && !opts.recursive {
         return Some(run_grep_stdin_stream(opts, stdin, stdout, stop));
     }
@@ -1016,27 +1051,51 @@ fn run_grep_stream_inner(
         selected: false,
     };
 
+    let mut lookup = match &cached_root {
+        Some((root, shown)) => {
+            let globs = |globs: &[GlobMatcher]| {
+                let globs: Vec<&str> = globs.iter().map(|g| g.glob().glob()).collect();
+                format!("{globs:?}")
+            };
+            let key = format!(
+                "grep|{shown}|{}|{}|{}",
+                globs(&opts.include),
+                globs(&opts.exclude),
+                globs(&opts.exclude_dir)
+            );
+            let depends = Depends {
+                hidden: true,
+                ..Depends::default()
+            };
+            walk_cache::lookup(root, key, depends)
+        }
+        None => Lookup::Miss(None),
+    };
+    // A kept list can be answered from an earlier run, or searched only where a match can be.
+    if let (Lookup::Hit(list), Some(contents)) = (&lookup, contents) {
+        let kept: tree_index::List = list.clone();
+        let removed = contents.version().0;
+        let key = format!("{}\0{}", opts.command, cwd.display());
+        if let Some((output, code)) = tree_index::recall(&key, &kept, removed) {
+            // A reader that is gone needs no more lines.
+            let _ = stdout.write_all(&output);
+            return Some(code);
+        }
+        let paths = list
+            .iter()
+            .map(|item: &Result<GrepFile, Arc<WalkError>>| match item {
+                Ok(file) => file.path.as_path(),
+                Err(_) => Path::new(""),
+            });
+        let plan = tree_index::plan(&kept, list.len(), paths, contents, opts.needles.as_ref());
+        *keep = plan.complete.then_some((key, kept, removed));
+        if let Some(only) = plan.only {
+            lookup = Lookup::Hit(Arc::new(
+                only.into_iter().map(|i| list[i].clone()).collect(),
+            ));
+        }
+    }
     let files = move || {
-        let lookup = match &cached_root {
-            Some((root, shown)) => {
-                let globs = |globs: &[GlobMatcher]| {
-                    let globs: Vec<&str> = globs.iter().map(|g| g.glob().glob()).collect();
-                    format!("{globs:?}")
-                };
-                let key = format!(
-                    "grep|{shown}|{}|{}|{}",
-                    globs(&opts.include),
-                    globs(&opts.exclude),
-                    globs(&opts.exclude_dir)
-                );
-                let depends = Depends {
-                    hidden: true,
-                    ..Depends::default()
-                };
-                walk_cache::lookup(root, key, depends)
-            }
-            None => Lookup::Miss(None),
-        };
         Items::new(lookup, || {
             LazyGrepWalk::new(opts, initial_items).map(|item| match item {
                 Ok(file) => Step::Keep(Ok(file)),

@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use grep_printer::StandardBuilder;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -13,6 +14,7 @@ use ignore::types::TypesBuilder;
 use ignore::WalkBuilder;
 
 use crate::ordered_pool::{self, PoolConfig, PoolOutcome};
+use crate::tree_index::{self, Keep, Needles};
 use crate::walk_cache::{self, Contents, Depends, Items, Lookup};
 use crate::{is_broken_pipe, write_all_checked, StreamBuiltinOutcome};
 
@@ -380,6 +382,26 @@ fn run_rg_stream_inner(
     stop: &(dyn Fn() -> bool + Sync),
     visited: Option<&AtomicUsize>,
 ) -> StreamBuiltinOutcome {
+    let code = |outcome: &StreamBuiltinOutcome| match outcome {
+        StreamBuiltinOutcome::Handled { exit_code, .. } => Some(*exit_code),
+        StreamBuiltinOutcome::Fallback => None,
+    };
+    tree_index::recorded(stdout, stderr, stop, code, |stdout, stderr, keep| {
+        search(args, cwd, stdin, stdout, stderr, stop, visited, keep)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+    visited: Option<&AtomicUsize>,
+    keep: &mut Keep,
+) -> StreamBuiltinOutcome {
     let mut opts = match parse_rg_args(args) {
         None => return StreamBuiltinOutcome::Fallback,
         Some(Err(msg)) => {
@@ -514,22 +536,70 @@ fn run_rg_stream_inner(
     );
     let depends_hidden = opts.hidden || !opts.globs.is_empty();
     let outside_wanted = !opts.no_ignore;
-    let files = move || {
-        let lookup = match &cached_root {
-            Some(root) => walk_cache::lookup(
-                root,
-                walk_key,
-                Depends {
-                    hidden: depends_hidden,
-                    outside: if outside_wanted {
-                        walk_cache::outside_rules(root, ".rgignore")
-                    } else {
-                        Vec::new()
-                    },
+    let mut lookup = match &cached_root {
+        Some(root) => walk_cache::lookup(
+            root,
+            walk_key,
+            Depends {
+                hidden: depends_hidden,
+                outside: if outside_wanted {
+                    walk_cache::outside_rules(root, ".rgignore")
+                } else {
+                    Vec::new()
                 },
-            ),
-            None => Lookup::Miss(None),
+            },
+        ),
+        None => Lookup::Miss(None),
+    };
+    let contents = (!opts.files_only && !use_stdin)
+        .then_some(searched_root.as_deref())
+        .flatten()
+        .and_then(walk_cache::contents);
+
+    // A kept list can be answered from an earlier run, or searched only where a match can be.
+    if let Lookup::Hit(list) = &lookup {
+        let kept: tree_index::List = list.clone();
+        let removed = match (opts.files_only, contents) {
+            (true, _) => Some(0),
+            (false, Some(contents)) => Some(contents.version().0),
+            (false, None) => None,
         };
+        let key = format!("rg\0{args:?}\0{}", cwd.display());
+        if let Some(removed) = removed {
+            if let Some((output, exit_code)) = tree_index::recall(&key, &kept, removed) {
+                write_all_checked(stdout, &output);
+                return StreamBuiltinOutcome::Handled {
+                    exit_code,
+                    route: "rg-inproc",
+                };
+            }
+        }
+        let mut complete = opts.files_only;
+        let mut only = None;
+        if let Some(contents) = contents {
+            let sensitive = !opts.ignore_case
+                && (!opts.smart_case
+                    || opts
+                        .patterns
+                        .iter()
+                        .any(|p| p.chars().any(char::is_uppercase)));
+            let needles = sensitive
+                .then(|| Needles::new(&opts.patterns, opts.fixed_strings))
+                .flatten();
+            let paths = list.iter().map(PathBuf::as_path);
+            let plan = tree_index::plan(&kept, list.len(), paths, contents, needles.as_ref());
+            complete = plan.complete;
+            only = plan.only;
+        }
+        *keep = removed
+            .filter(|_| complete)
+            .map(|removed| (key, kept, removed));
+        if let Some(only) = only {
+            let files: Vec<PathBuf> = only.into_iter().map(|i| list[i].clone()).collect();
+            lookup = Lookup::Hit(Arc::new(files));
+        }
+    }
+    let files = move || {
         let stored = matches!(lookup, Lookup::Miss(Some(_)));
         Items::new(lookup, || {
             walk_cache::ignore_walk(walk_builder.build(), stored, |dent| {
@@ -656,7 +726,6 @@ fn run_rg_stream_inner(
         };
     }
 
-    let contents = searched_root.as_deref().and_then(walk_cache::contents);
     let workers = ordered_pool::default_worker_count();
     let single_file = resolved_paths.len() == 1 && resolved_paths[0].is_file();
     let mut matched_any = false;
