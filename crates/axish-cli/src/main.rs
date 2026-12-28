@@ -196,6 +196,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             tty: false,
             cols: None,
             rows: None,
+            output_budget: None,
         };
         if let Some(code) = run_in_daemon(&req) {
             return code;
@@ -463,6 +464,7 @@ fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
             pattern,
             ignore_case,
             request_key: None,
+            output_budget: None,
         },
         JobCmd::Input {
             id,
@@ -504,6 +506,7 @@ fn handle_job_cmd(cmd: JobCmd) -> ExitCode {
                 wait_for,
                 wait_ms,
                 wait_for_prompt: None,
+                output_budget: None,
             }
         }
         JobCmd::Resize { id, cols, rows } => DaemonRequest::JobResize { id, cols, rows },

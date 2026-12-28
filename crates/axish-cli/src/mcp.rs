@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 
-use axish_core::axi::AxiPolicy;
+use axish_core::axi::{AxiPolicy, OutputBudget};
 use axish_core::config::{ShellKind, VALID_SHELLS};
 use axish_core::env_policy::{
     insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
@@ -349,6 +349,8 @@ fn tool_definitions() -> Value {
                     "yield_ms": { "type": "integer", "minimum": 1, "description": "Initial foreground wait window in ms. If still running at yield_ms, promote to a tracked background job and return partial output with job_id (defaults on_timeout to \"detach\")." },
                     "on_timeout": { "type": "string", "enum": ["kill", "detach"], "description": "Action when the foreground wait window expires: \"kill\" terminates the process tree (default when yield_ms is omitted); \"detach\" promotes the live process tree to a background job (default when yield_ms is provided)." },
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
+                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output lines before AXI truncation (keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output bytes before AXI truncation (keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
                     "interactive": { "type": "boolean", "description": "With background, yield_ms, or on_timeout=\"detach\": attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
                     "tty": { "type": "boolean", "description": "Allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so colorized CLIs, REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Works in foreground (including with yield_ms or on_timeout=\"detach\") and with background=true. Default: false." },
@@ -378,7 +380,9 @@ fn tool_definitions() -> Value {
                     "ignore_case": { "type": "boolean" },
                     "context": { "type": "integer", "minimum": 0, "description": "Lines of context around each match." },
                     "max_count": { "type": "integer", "minimum": 0, "description": "Max matches per file." },
-                    "files_only": { "type": "boolean", "description": "Print only matching file paths." }
+                    "files_only": { "type": "boolean", "description": "Print only matching file paths." },
+                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output lines before AXI grouping/truncation." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output bytes before AXI grouping/truncation." }
                 },
                 "required": ["pattern"]
             },
@@ -420,7 +424,9 @@ fn tool_definitions() -> Value {
                     "rows": { "type": "integer", "minimum": 1, "description": "For resize: new terminal height in rows (1..=32767)." },
                     "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning. For output, only lines that arrive after the call match; pass since_line=0 to also match existing lines." },
                     "wait_ms": { "type": "integer", "minimum": 0, "description": "For output or input: max milliseconds to wait for new output, wait_for, prompt detection, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." },
-                    "wait_for_prompt": { "type": "boolean", "description": "For output or input: return early as soon as a shell or REPL prompt is detected instead of settling on the 150ms quiet window (ignored when wait_for is set). Default: true for interactive/tty jobs, else false." }
+                    "wait_for_prompt": { "type": "boolean", "description": "For output or input: return early as soon as a shell or REPL prompt is detected instead of settling on the 150ms quiet window (ignored when wait_for is set). Default: true for interactive/tty jobs, else false." },
+                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "For output or input: optional per-call maximum number of lines returned." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "For output or input: optional per-call maximum number of bytes returned." }
                 },
                 "required": ["action"]
             }
@@ -554,6 +560,22 @@ fn optional_positive_usize_arg(args: &Value, key: &str) -> Result<Option<usize>,
                 .map(Some)
                 .map_err(|_| format!("'{key}' is out of range"))
         }
+    }
+}
+
+fn optional_output_budget_arg(args: &Value) -> Result<Option<OutputBudget>, String> {
+    let max_lines = optional_positive_usize_arg(args, "max_output_lines")
+        .map_err(|msg| format!("[AXI: invalid_config] {msg}"))?;
+    let max_bytes = optional_positive_usize_arg(args, "max_output_bytes")
+        .map_err(|msg| format!("[AXI: invalid_config] {msg}"))?;
+    let budget = OutputBudget {
+        max_lines,
+        max_bytes,
+    };
+    if budget.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(budget))
     }
 }
 
@@ -711,6 +733,12 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         if has_arg(args, "timeout_ms") {
             conflicts.push("timeout_ms");
         }
+        if has_arg(args, "max_output_lines") {
+            conflicts.push("max_output_lines");
+        }
+        if has_arg(args, "max_output_bytes") {
+            conflicts.push("max_output_bytes");
+        }
         if !conflicts.is_empty() {
             return tool_error(&format!(
                 "[AXI: invalid_config] {} cannot be used with background=true",
@@ -794,8 +822,28 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         }
     };
 
+    if raw_output {
+        let mut raw_conflicts = Vec::new();
+        if has_arg(args, "max_output_lines") {
+            raw_conflicts.push("max_output_lines");
+        }
+        if has_arg(args, "max_output_bytes") {
+            raw_conflicts.push("max_output_bytes");
+        }
+        if !raw_conflicts.is_empty() {
+            return tool_error(&format!(
+                "[AXI: invalid_config] {} cannot be used with raw=true",
+                raw_conflicts.join(", ")
+            ));
+        }
+    }
+    let output_budget = match optional_output_budget_arg(args) {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
+
     if axish_daemon::shell::strip_single_async(command).is_some()
-        && (yield_ms.is_some() || on_timeout.is_some())
+        && (yield_ms.is_some() || on_timeout.is_some() || output_budget.is_some())
     {
         let mut conflicts = Vec::new();
         if yield_ms.is_some() {
@@ -803,6 +851,14 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         }
         if on_timeout.is_some() {
             conflicts.push("on_timeout");
+        }
+        if let Some(budget) = output_budget {
+            if budget.max_lines.is_some() {
+                conflicts.push("max_output_lines");
+            }
+            if budget.max_bytes.is_some() {
+                conflicts.push("max_output_bytes");
+            }
         }
         return tool_error(&format!(
             "[AXI: invalid_config] {} cannot be used with a trailing '&' background command",
@@ -848,6 +904,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         tty,
         cols,
         rows,
+        output_budget,
     }) {
         Ok(r) => r,
         Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
@@ -944,11 +1001,16 @@ fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
         Ok(None) => current_cwd_string(),
         Err(msg) => return tool_error(&msg),
     };
+    let output_budget = match optional_output_budget_arg(args) {
+        Ok(v) => v,
+        Err(msg) => return tool_error(&msg),
+    };
 
     let resp = match client.send(DaemonRequest::ExecRg {
         args: rg_args,
         cwd,
         raw_output: false,
+        output_budget,
     }) {
         Ok(r) => r,
         Err(e) => return tool_error(&format!("axishd IPC error: {e}")),
@@ -1030,6 +1092,21 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
             .map(str::to_string)
             .ok_or_else(|| format!("job {action_name} needs an id"))
     };
+    if !matches!(action, "output" | "input") {
+        let mut budget_conflicts = Vec::new();
+        if has_arg(args, "max_output_lines") {
+            budget_conflicts.push("max_output_lines");
+        }
+        if has_arg(args, "max_output_bytes") {
+            budget_conflicts.push("max_output_bytes");
+        }
+        if !budget_conflicts.is_empty() {
+            return tool_error(&format!(
+                "[AXI: invalid_config] {} are only supported for job actions \"output\" and \"input\"",
+                budget_conflicts.join(", ")
+            ));
+        }
+    }
     let req = match action {
         "list" => DaemonRequest::JobList,
         "output" => {
@@ -1068,6 +1145,10 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 Ok(v) => v.unwrap_or(false),
                 Err(msg) => return tool_error(&msg),
             };
+            let output_budget = match optional_output_budget_arg(args) {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
             DaemonRequest::JobOutput {
                 id,
                 since_line,
@@ -1078,6 +1159,7 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 pattern,
                 ignore_case,
                 request_key: request_key.map(str::to_string),
+                output_budget,
             }
         }
         "input" => {
@@ -1105,6 +1187,10 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 Ok(v) => v,
                 Err(msg) => return tool_error(&msg),
             };
+            let output_budget = match optional_output_budget_arg(args) {
+                Ok(v) => v,
+                Err(msg) => return tool_error(&msg),
+            };
             if input.as_deref().unwrap_or("").is_empty() && !eof {
                 return tool_error("job input needs `input` text or `eof=true`");
             }
@@ -1115,6 +1201,7 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
                 wait_for,
                 wait_ms,
                 wait_for_prompt,
+                output_budget,
             }
         }
         "resize" => {
@@ -2439,5 +2526,94 @@ mod tests {
             bad_msg.contains("wait_for_prompt") && bad_msg.contains("boolean"),
             "{bad_msg}"
         );
+    }
+
+    #[test]
+    fn tool_definitions_expose_output_budget_and_reject_invalid_or_conflicting_args() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        for tool_name in ["exec", "search", "job"] {
+            let def = tools.iter().find(|t| t["name"] == tool_name).unwrap();
+            let props = &def["inputSchema"]["properties"];
+            assert_eq!(props["max_output_lines"]["type"], "integer", "{tool_name}");
+            assert_eq!(props["max_output_lines"]["minimum"], 1, "{tool_name}");
+            assert_eq!(props["max_output_bytes"]["type"], "integer", "{tool_name}");
+            assert_eq!(props["max_output_bytes"]["minimum"], 1, "{tool_name}");
+        }
+
+        let client =
+            PipeRpcClient::new(r"\\.\pipe\axish-nonexistent-budget-test".to_string(), false);
+
+        // Zero and negative values return [AXI: invalid_config] on exec, search, and job.
+        for bad in [json!(0), json!(-5), json!("10")] {
+            let exec_err = exec_tool(
+                &client,
+                &json!({"command": "echo hi", "max_output_lines": bad}),
+                "req-budget-1",
+            );
+            assert_eq!(exec_err["isError"], true);
+            let msg = exec_err["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
+
+            let search_err =
+                search_tool(&client, &json!({"pattern": "foo", "max_output_bytes": bad}));
+            assert_eq!(search_err["isError"], true);
+            let msg = search_err["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
+
+            let job_err = job_tool(
+                &client,
+                &json!({"action": "output", "id": "j1", "max_output_lines": bad}),
+            );
+            assert_eq!(job_err["isError"], true);
+            let msg = job_err["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
+        }
+
+        // exec rejects output budget with raw=true, background=true, and trailing '&'.
+        for (args, expected) in [
+            (
+                json!({"command": "echo hi", "raw": true, "max_output_lines": 50}),
+                "raw=true",
+            ),
+            (
+                json!({"command": "echo hi", "raw": true, "max_output_bytes": 1024}),
+                "raw=true",
+            ),
+            (
+                json!({"command": "echo hi", "background": true, "max_output_lines": 50}),
+                "background=true",
+            ),
+            (
+                json!({"command": "echo hi", "background": true, "max_output_bytes": 1024}),
+                "background=true",
+            ),
+            (
+                json!({"command": "echo hi &", "max_output_lines": 50}),
+                "trailing '&'",
+            ),
+        ] {
+            let err = exec_tool(&client, &args, "req-budget-conflict");
+            assert_eq!(err["isError"], true, "{args}");
+            let msg = err["content"][0]["text"].as_str().unwrap();
+            assert!(
+                msg.contains("[AXI: invalid_config]") && msg.contains(expected),
+                "{msg}"
+            );
+        }
+
+        // job rejects output budget on actions other than output and input.
+        for action in ["list", "resize", "kill"] {
+            let err = job_tool(
+                &client,
+                &json!({"action": action, "id": "j1", "cols": 80, "rows": 24, "max_output_lines": 20}),
+            );
+            assert_eq!(err["isError"], true, "{action}");
+            let msg = err["content"][0]["text"].as_str().unwrap();
+            assert!(
+                msg.contains("[AXI: invalid_config]") && msg.contains("max_output_lines"),
+                "{msg}"
+            );
+        }
     }
 }

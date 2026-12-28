@@ -22,7 +22,7 @@ use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
     default_data_dir, format_axi_output_again, format_axi_output_reader,
     format_rg_axi_output_reader, format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
-    MAX_FORMATTED_INPUT,
+    OutputBudget, MAX_FORMATTED_INPUT,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -483,7 +483,20 @@ impl DaemonCore {
                 tty,
                 cols,
                 rows,
+                output_budget,
             } => {
+                if let Some(budget) = output_budget {
+                    if let Err(msg) = budget.validate() {
+                        return DaemonResponse::error_msg("config", format!("{msg}\n"));
+                    }
+                    if raw_output && !budget.is_empty() {
+                        return DaemonResponse::error_msg(
+                            "config",
+                            "[AXI: invalid_config] max_output_lines and max_output_bytes cannot be used with raw=true\n"
+                                .to_string(),
+                        );
+                    }
+                }
                 if !tty && (cols.is_some() || rows.is_some()) {
                     return DaemonResponse::error_msg(
                         "config",
@@ -492,13 +505,24 @@ impl DaemonCore {
                 }
                 // `cmd &` asks for a background process: start a job instead of blocking.
                 if let Some(bg) = shell::strip_single_async(&command) {
-                    if yield_ms.is_some() || on_timeout.is_some() {
+                    if yield_ms.is_some()
+                        || on_timeout.is_some()
+                        || output_budget.is_some_and(|b| !b.is_empty())
+                    {
                         let mut conflicts = Vec::new();
                         if yield_ms.is_some() {
                             conflicts.push("yield_ms");
                         }
                         if on_timeout.is_some() {
                             conflicts.push("on_timeout");
+                        }
+                        if let Some(budget) = output_budget {
+                            if budget.max_lines.is_some() {
+                                conflicts.push("max_output_lines");
+                            }
+                            if budget.max_bytes.is_some() {
+                                conflicts.push("max_output_bytes");
+                            }
                         }
                         return DaemonResponse::error_msg(
                             "config",
@@ -617,6 +641,7 @@ impl DaemonCore {
                             &out.route,
                             raw_output,
                             start.elapsed().as_millis() as u64,
+                            output_budget,
                             caller,
                         );
                         resp.cancelled = out.cancelled;
@@ -705,7 +730,13 @@ impl DaemonCore {
                 pattern,
                 ignore_case,
                 request_key,
+                output_budget,
             } => {
+                if let Some(budget) = output_budget {
+                    if let Err(msg) = budget.validate() {
+                        return DaemonResponse::error_msg("config", format!("{msg}\n"));
+                    }
+                }
                 let will_wait = wait_for.is_some() || wait_ms.is_some_and(|ms| ms > 0);
                 let cancel: Option<CancelFlag> = if will_wait {
                     request_key.as_ref().map(|key| {
@@ -731,6 +762,7 @@ impl DaemonCore {
                         pattern: pattern.as_deref(),
                         ignore_case,
                         cancel: cancel.as_deref(),
+                        output_budget,
                     },
                     caller,
                 );
@@ -755,15 +787,24 @@ impl DaemonCore {
                 wait_for,
                 wait_ms,
                 wait_for_prompt,
-            } => job_response(self.jobs.input(
-                &id,
-                input.as_deref(),
-                eof,
-                wait_for.as_deref(),
-                Duration::from_millis(wait_ms.unwrap_or(DEFAULT_JOB_INPUT_WAIT_MS)),
-                wait_for_prompt,
-                caller,
-            )),
+                output_budget,
+            } => {
+                if let Some(budget) = output_budget {
+                    if let Err(msg) = budget.validate() {
+                        return DaemonResponse::error_msg("config", format!("{msg}\n"));
+                    }
+                }
+                job_response(self.jobs.input(
+                    &id,
+                    input.as_deref(),
+                    eof,
+                    wait_for.as_deref(),
+                    Duration::from_millis(wait_ms.unwrap_or(DEFAULT_JOB_INPUT_WAIT_MS)),
+                    wait_for_prompt,
+                    output_budget,
+                    caller,
+                ))
+            }
             DaemonRequest::JobResize { id, cols, rows } => {
                 job_response(self.jobs.resize(&id, cols, rows, caller))
             }
@@ -773,7 +814,20 @@ impl DaemonCore {
                 args,
                 cwd,
                 raw_output,
+                output_budget,
             } => {
+                if let Some(budget) = output_budget {
+                    if let Err(msg) = budget.validate() {
+                        return DaemonResponse::error_msg("config", format!("{msg}\n"));
+                    }
+                    if raw_output && !budget.is_empty() {
+                        return DaemonResponse::error_msg(
+                            "config",
+                            "[AXI: invalid_config] max_output_lines and max_output_bytes cannot be used with raw=true\n"
+                                .to_string(),
+                        );
+                    }
+                }
                 let cwd_path = PathBuf::from(&cwd);
                 let cfg = self.config.read().unwrap().clone();
                 if let Err(msg) = cfg.check_allowed_directory(&cwd_path) {
@@ -803,6 +857,7 @@ impl DaemonCore {
                             route,
                             raw_output,
                             start.elapsed().as_millis() as u64,
+                            output_budget,
                             caller,
                         )
                     }
@@ -823,6 +878,7 @@ impl DaemonCore {
                                 "fallback",
                                 raw_output,
                                 start.elapsed().as_millis() as u64,
+                                output_budget,
                                 caller,
                             ),
                             Err(e) => DaemonResponse {
@@ -886,6 +942,7 @@ impl DaemonCore {
                                 "python-warm",
                                 raw_output,
                                 start.elapsed().as_millis() as u64,
+                                None,
                                 caller,
                             );
                         }
@@ -908,6 +965,7 @@ impl DaemonCore {
                         "fallback",
                         raw_output,
                         start.elapsed().as_millis() as u64,
+                        None,
                         caller,
                     ),
                     Err(e) => DaemonResponse {
@@ -1009,9 +1067,14 @@ impl DaemonCore {
         route: &str,
         raw_output: bool,
         duration_ms: u64,
+        output_budget: Option<OutputBudget>,
         caller: CallerInterface,
     ) -> DaemonResponse {
-        let policy = self.active_policy();
+        let policy = if raw_output {
+            self.active_policy()
+        } else {
+            self.active_policy().with_budget_overrides(output_budget)
+        };
         let (stdout, out_raw_b, out_emit_b, out_trunc) = if raw_output {
             let s = raw_out.to_string_lossy();
             let len = s.len();
@@ -1449,6 +1512,7 @@ mod tests {
                     tty: false,
                     cols: None,
                     rows: None,
+                    output_budget: None,
                 };
                 let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &req).unwrap();
                 assert_eq!(resp.exit_code, 0);
@@ -1556,6 +1620,7 @@ mod tests {
             tty: false,
             cols: None,
             rows: None,
+            output_budget: None,
         });
         assert!(
             resp.cancelled,
@@ -1698,6 +1763,7 @@ mod tests {
                 tty: false,
                 cols: None,
                 rows: None,
+                output_budget: None,
             },
             CallerInterface::Mcp,
         );
@@ -1723,6 +1789,7 @@ mod tests {
                 tty: false,
                 cols: None,
                 rows: None,
+                output_budget: None,
             },
             CallerInterface::Mcp,
         );
@@ -1984,6 +2051,7 @@ mod tests {
                 tty: false,
                 cols: None,
                 rows: None,
+                output_budget: None,
             });
             assert_ne!(resp.exit_code, 0, "{resp:?}");
             assert!(
@@ -2050,6 +2118,7 @@ mod tests {
             tty: false,
             cols: None,
             rows: None,
+            output_budget: None,
         });
         assert_eq!(promoted.exit_code, 0, "{promoted:?}");
         assert_eq!(promoted.route, "job", "{promoted:?}");
@@ -2115,6 +2184,7 @@ mod tests {
             tty: false,
             cols: None,
             rows: None,
+            output_budget: None,
         });
         assert!(resp.cancelled, "expected cancel, got {resp:?}");
         assert_ne!(resp.route, "job");
@@ -2147,6 +2217,7 @@ mod tests {
                 cols,
                 rows,
                 env_overrides: Default::default(),
+                output_budget: None,
             });
             assert_ne!(resp.exit_code, 0, "{resp:?}");
             assert!(
@@ -2180,6 +2251,7 @@ mod tests {
             cols: Some(100),
             rows: Some(30),
             env_overrides: Default::default(),
+            output_budget: None,
         });
         assert!(resp.cancelled, "expected cancel, got {resp:?}");
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
@@ -2211,6 +2283,7 @@ mod tests {
             "exec",
             false,
             5,
+            None,
             CallerInterface::Mcp,
         );
         assert!(resp.stdout.contains("stdout-line"), "{}", resp.stdout);
@@ -2268,6 +2341,7 @@ mod tests {
                 tty: false,
                 cols: None,
                 rows: None,
+                output_budget: None,
             },
             CallerInterface::Mcp,
         );
@@ -2292,6 +2366,7 @@ mod tests {
                 tty: false,
                 cols: None,
                 rows: None,
+                output_budget: None,
             },
             CallerInterface::Mcp,
         );
@@ -2315,6 +2390,138 @@ mod tests {
             denied.stderr.contains("[AXI: permission_denied]"),
             "{}",
             denied.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_response_applies_per_call_output_budget_and_rejects_invalid() {
+        let dir = std::env::temp_dir().join(format!("axish-dbudget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let log_dir = dir.join("logs");
+        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
+
+        // 220 lines (> default 180): default policy truncates, expanded per-call budget does not.
+        let payload: String = (1..=220).map(|i| format!("row-{i:03}\n")).collect();
+        let mut raw_default = SpillBuffer::from_vec(payload.as_bytes().to_vec());
+        let mut raw_err = SpillBuffer::new();
+        let default_resp = core.finalize_response(
+            0,
+            &mut raw_default,
+            &mut raw_err,
+            false,
+            "exec",
+            false,
+            1,
+            None,
+            CallerInterface::Mcp,
+        );
+        assert!(
+            default_resp.stdout.contains("read_log"),
+            "{}",
+            default_resp.stdout
+        );
+
+        let mut raw_expanded = SpillBuffer::from_vec(payload.as_bytes().to_vec());
+        let mut raw_err2 = SpillBuffer::new();
+        let expanded_resp = core.finalize_response(
+            0,
+            &mut raw_expanded,
+            &mut raw_err2,
+            false,
+            "exec",
+            false,
+            1,
+            Some(OutputBudget {
+                max_lines: Some(250),
+                max_bytes: Some(64 * 1024),
+            }),
+            CallerInterface::Mcp,
+        );
+        assert!(
+            !expanded_resp.stdout.contains("read_log"),
+            "{}",
+            expanded_resp.stdout
+        );
+        assert!(expanded_resp.stdout.contains("row-001"));
+        assert!(expanded_resp.stdout.contains("row-220"));
+
+        // Smaller per-call cap truncates a 30-line output and emits read_log hint.
+        let small_payload: String = (1..=30).map(|i| format!("small-{i:02}\n")).collect();
+        let mut raw_tight = SpillBuffer::from_vec(small_payload.as_bytes().to_vec());
+        let mut raw_err3 = SpillBuffer::new();
+        let tight_resp = core.finalize_response(
+            0,
+            &mut raw_tight,
+            &mut raw_err3,
+            false,
+            "exec",
+            false,
+            1,
+            Some(OutputBudget {
+                max_lines: Some(10),
+                max_bytes: None,
+            }),
+            CallerInterface::Mcp,
+        );
+        assert!(
+            tight_resp.stdout.contains("read_log"),
+            "{}",
+            tight_resp.stdout
+        );
+
+        // Zero budget and raw_output conflict are rejected with [AXI: invalid_config].
+        let zero_exec = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "echo hi".into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(0),
+                    max_bytes: None,
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(zero_exec.exit_code, 0);
+        assert!(
+            zero_exec.stderr.contains("[AXI: invalid_config]"),
+            "{}",
+            zero_exec.stderr
+        );
+
+        let raw_conflict = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec!["-n".into(), "foo".into()],
+                cwd: current_cwd_string(),
+                raw_output: true,
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(50),
+                    max_bytes: None,
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(raw_conflict.exit_code, 0);
+        assert!(
+            raw_conflict.stderr.contains("[AXI: invalid_config]"),
+            "{}",
+            raw_conflict.stderr
         );
 
         let _ = std::fs::remove_dir_all(&dir);

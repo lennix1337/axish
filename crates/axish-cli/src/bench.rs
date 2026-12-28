@@ -159,6 +159,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 tty: false,
                 cols: None,
                 rows: None,
+                output_budget: None,
             };
             let resp =
                 send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
@@ -175,6 +176,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 args: vec!["-n".into(), "AxiPolicy".into(), search_target.into()],
                 cwd: cwd.clone(),
                 raw_output: false,
+                output_budget: None,
             };
             let resp =
                 send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
