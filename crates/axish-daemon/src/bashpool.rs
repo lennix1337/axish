@@ -259,7 +259,8 @@ mod tests {
         let mut vars: BTreeMap<String, String> = env::vars().collect();
         vars.insert("WHO".to_string(), "one".to_string());
         vars.insert("OLDPWD".to_string(), first.display().to_string());
-        let script = r#"echo "$WHO|$(basename "$PWD")|$(basename "$OLDPWD")|$SECONDS"; cat; echo "[$__s$__d]"; exit 3"#;
+        // SECONDS is read first: a `basename` that crosses a second boundary would turn 0 into 1.
+        let script = r#"s=$SECONDS; echo "$WHO|$(basename "$PWD")|$(basename "$OLDPWD")|$s"; cat; echo "[$__s$__d]"; exit 3"#;
         let expected = |who: &str, dir: &str| (3, format!("{who}|{dir}|first dir|0\n[]\n"));
 
         assert_eq!(
