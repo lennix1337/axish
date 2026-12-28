@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -180,6 +180,8 @@ struct Shared {
     bytes: AtomicUsize,
     /// Paths that the loader has yet to read.
     wanted: Mutex<HashSet<PathBuf>>,
+    /// Notified whenever the loader removes a path from `wanted`.
+    wanted_done: Condvar,
     /// The loader reads nothing before this time.
     paused: Mutex<Option<Instant>>,
     /// Counts the entries that were removed or replaced: while it stands still, every content
@@ -538,6 +540,7 @@ impl Loader {
             }
             if let Ok(mut wanted) = self.shared.wanted.lock() {
                 wanted.remove(&path);
+                self.shared.wanted_done.notify_all();
             }
         }
     }
@@ -610,6 +613,14 @@ impl Loader {
             info.nFileIndexLow,
         )))
     }
+}
+
+enum CacheLookup {
+    Hit(Arc<Cached>),
+    /// Present in `entries` (loading in progress, drive mismatch, or discarded stale name).
+    SkipEnqueue,
+    /// Not present in `entries`.
+    Miss,
 }
 
 /// Contents of files on a local NTFS or ReFS drive, reached without links.
@@ -687,28 +698,85 @@ impl FileCache {
     /// nothing reports them.
     pub fn get(&self, path: &Path, drive: (u32, u64), names: u64) -> Option<Arc<Cached>> {
         let path = &*one_spelling(path);
-        let entry = {
-            let entries = self.shared.entries.read().ok()?;
-            entries.get(path.as_os_str()).map(Arc::clone)
-        };
-        if let Some(entry) = entry {
-            let data = entry.data.get().filter(|_| entry.drive == drive)?;
-            if names != 0 && entry.named.load(Ordering::Relaxed) == names {
-                return Some(Arc::clone(data));
+        match self.lookup_entry(path, drive, names) {
+            CacheLookup::Hit(data) => return Some(data),
+            CacheLookup::SkipEnqueue => return None,
+            CacheLookup::Miss => {}
+        }
+        let inserted = self.shared.wanted.lock().ok()?.insert(path.to_path_buf());
+        if inserted && self.loads.send((path.to_path_buf(), drive)).is_err() {
+            // Fails only when the loader is gone, and then nothing is cached.
+            if let Ok(mut wanted) = self.shared.wanted.lock() {
+                wanted.remove(path);
+                self.shared.wanted_done.notify_all();
             }
-            if file_name(&entry.handle).as_ref() == Some(&entry.name) {
-                entry.named.store(names, Ordering::Relaxed);
-                return Some(Arc::clone(data));
-            }
-            self.mailbox
-                .send(Message::Discard(path.to_path_buf(), entry.id));
             return None;
         }
-        if self.shared.wanted.lock().ok()?.insert(path.to_path_buf()) {
-            // Fails only when the loader is gone, and then nothing is cached.
-            self.loads.send((path.to_path_buf(), drive)).ok()?;
-        }
         None
+    }
+
+    /// Like [`get`](Self::get), but returns `None` without enqueuing `path` on a cache miss.
+    pub fn get_if_cached(&self, path: &Path, drive: (u32, u64), names: u64) -> Option<Arc<Cached>> {
+        let path = &*one_spelling(path);
+        match self.lookup_entry(path, drive, names) {
+            CacheLookup::Hit(data) => Some(data),
+            CacheLookup::SkipEnqueue | CacheLookup::Miss => None,
+        }
+    }
+
+    fn lookup_entry(&self, path: &Path, drive: (u32, u64), names: u64) -> CacheLookup {
+        let Ok(entries) = self.shared.entries.read() else {
+            return CacheLookup::SkipEnqueue;
+        };
+        let entry = entries.get(path.as_os_str()).map(Arc::clone);
+        drop(entries);
+        let Some(entry) = entry else {
+            return CacheLookup::Miss;
+        };
+        let Some(data) = entry.data.get().filter(|_| entry.drive == drive) else {
+            return CacheLookup::SkipEnqueue;
+        };
+        if names != 0 && entry.named.load(Ordering::Relaxed) == names {
+            return CacheLookup::Hit(Arc::clone(data));
+        }
+        if file_name(&entry.handle).as_ref() == Some(&entry.name) {
+            entry.named.store(names, Ordering::Relaxed);
+            return CacheLookup::Hit(Arc::clone(data));
+        }
+        self.mailbox
+            .send(Message::Discard(path.to_path_buf(), entry.id));
+        CacheLookup::SkipEnqueue
+    }
+
+    /// Waits until the loader has finished attempting every path in `paths` and the guardian has
+    /// applied all resulting updates, or until `timeout` expires.
+    pub fn wait_loaded(&self, paths: &[PathBuf], timeout: Duration) -> bool {
+        if paths.is_empty() {
+            return true;
+        }
+        let normalized: Vec<Cow<'_, Path>> = paths.iter().map(|p| one_spelling(p)).collect();
+        let deadline = Instant::now() + timeout;
+        let Ok(mut wanted) = self.shared.wanted.lock() else {
+            return false;
+        };
+        while normalized.iter().any(|p| wanted.contains(p.as_ref())) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let Ok((guard, wait_res)) = self.shared.wanted_done.wait_timeout(wanted, remaining)
+            else {
+                return false;
+            };
+            wanted = guard;
+            if wait_res.timed_out() && normalized.iter().any(|p| wanted.contains(p.as_ref())) {
+                return false;
+            }
+        }
+        drop(wanted);
+        self.sync()
     }
 
     /// Drops the contents, so that an idle process keeps neither their memory nor their handles.
@@ -1054,6 +1122,65 @@ mod tests {
         assert!(cache.sync());
         assert!(cache.get(&target_rename, DRIVE, 0).is_none());
         assert!(cache.get(&target_delete, DRIVE, 0).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wait_loaded_wakes_promptly_on_cacheable_and_uncacheable_files() {
+        let base =
+            std::env::temp_dir().join(format!("axish-file-cache-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let limits = Limits {
+            file_bytes: 64,
+            ..Limits::default()
+        };
+        let cache = FileCache::start(limits).unwrap();
+
+        let ok_file = base.join(".gitignore");
+        let big_file = base.join(".ignore");
+        let locked_file = base.join(".rgignore");
+        fs::write(&ok_file, b"target/\n").unwrap();
+        fs::write(&big_file, vec![b'x'; 128]).unwrap();
+        fs::write(&locked_file, b"*.tmp\n").unwrap();
+
+        // Hold an exclusive lock on `locked_file` so `Loader` cannot open it.
+        let _lock = OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .unwrap();
+
+        assert!(cache.get(&ok_file, DRIVE, 0).is_none());
+        assert!(cache.get(&big_file, DRIVE, 0).is_none());
+        assert!(cache.get(&locked_file, DRIVE, 0).is_none());
+
+        let started = Instant::now();
+        let finished = cache.wait_loaded(
+            &[ok_file.clone(), big_file.clone(), locked_file.clone()],
+            Duration::from_secs(1),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            finished,
+            "wait_loaded should finish once Loader attempts all files"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "wait_loaded stalled for {elapsed:?}"
+        );
+        assert_eq!(
+            cache
+                .get_if_cached(&ok_file, DRIVE, 0)
+                .map(|c| c.bytes.clone()),
+            Some(b"target/\n".to_vec())
+        );
+        assert!(cache.get_if_cached(&big_file, DRIVE, 0).is_none());
+        assert!(cache.get_if_cached(&locked_file, DRIVE, 0).is_none());
+
+        drop(_lock);
         let _ = fs::remove_dir_all(&base);
     }
 }

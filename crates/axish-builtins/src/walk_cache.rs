@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_win32::dir_watch::{
-    can_watch_reliably, folder_identity, is_link, TreeChanges, TreeWatch,
+    can_watch_reliably, folder_identity, probe_path, PathKind, TreeChanges, TreeWatch,
 };
 use axish_win32::file_cache::{Cached, FileCache, Limits};
 
@@ -56,6 +56,15 @@ impl Contents {
     /// `path` must come from the walk of the folder, which follows no links.
     pub(crate) fn get(&self, path: &Path) -> Option<Arc<Cached>> {
         self.cache.get(path, self.drive, self.names_for(path))
+    }
+
+    pub(crate) fn get_if_cached(&self, path: &Path) -> Option<Arc<Cached>> {
+        self.cache
+            .get_if_cached(path, self.drive, self.names_for(path))
+    }
+
+    pub(crate) fn wait_loaded(&self, paths: &[PathBuf], timeout: Duration) -> bool {
+        self.cache.wait_loaded(paths, timeout)
     }
 
     pub(crate) fn drive(&self) -> (u32, u64) {
@@ -314,6 +323,8 @@ pub(crate) struct Ticket {
     identity: (u32, u64),
     hidden: bool,
     generation: u64,
+    all_generation: u64,
+    all_state: u64,
     outside: Vec<u8>,
     root: PathBuf,
 }
@@ -399,6 +410,8 @@ pub(crate) fn lookup_with<T: Send + Sync + 'static>(
             identity,
             hidden,
             generation,
+            all_generation: state.all,
+            all_state: state.all_state,
             outside: depends.outside,
             root: root.to_path_buf(),
         })),
@@ -419,6 +432,20 @@ impl Ticket {
         let state = watched(&mut roots, &self.repository, self.identity)?;
         self.generation = state.generation(self.hidden);
         Some(self)
+    }
+
+    /// True when no name event or ignore-file write has occurred in the repository since this
+    /// ticket was created.
+    fn all_unchanged(&self) -> bool {
+        let mut roots = roots();
+        let Some(state) = roots.get_mut(&self.repository) else {
+            return false;
+        };
+        if state.identity != self.identity || !state.refresh() {
+            roots.remove(&self.repository);
+            return false;
+        }
+        state.all == self.all_generation && state.all_state == self.all_state
     }
 
     /// `before` are the contents pinned before the walk, `found` the ignore files that it saw.
@@ -594,39 +621,78 @@ pub(crate) fn listed<T: Send + Sync + 'static>(
     items
 }
 
+const PIN_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Resolves [`contents`] once, enqueues any uncached ignore files once, and waits on the cache's
+/// load-completion notification until every file has been attempted. Returns `None` immediately if
+/// any ignore file remains uncached.
+fn pin_and_wait(root: &Path, paths: &[PathBuf]) -> Option<Rules> {
+    let contents = contents(root)?;
+    let wanted: Rules = paths.iter().map(|path| (path.clone(), None)).collect();
+    let mut pinned = pin(Some(contents), &wanted);
+    let missing: Vec<PathBuf> = pinned
+        .iter()
+        .filter(|(_, content)| content.is_none())
+        .map(|(path, _)| path.clone())
+        .collect();
+    if !missing.is_empty() {
+        if !contents.wait_loaded(&missing, PIN_WAIT_TIMEOUT) {
+            return None;
+        }
+        for (path, content) in &mut pinned {
+            if content.is_none() {
+                *content = contents.get_if_cached(path);
+            }
+        }
+    }
+    pinned
+        .iter()
+        .all(|(_, content)| content.is_some())
+        .then_some(pinned)
+}
+
+fn same_folders(a: &mut [PathBuf], b: &mut [PathBuf]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
 /// Stores the list of a walk. One with ignore files inside the folder is read a second time, with
 /// the oplocks of those files held, which proves what the walk read.
 fn keep<T: Send + Sync + 'static>(
     ticket: Ticket,
     items: Arc<Vec<T>>,
-    folders: Vec<PathBuf>,
+    mut folders: Vec<PathBuf>,
     builder: &ignore::WalkBuilder,
     pick: fn(&ignore::DirEntry) -> Option<T>,
     path: fn(&T) -> &Path,
 ) {
-    let Some(found) = local_ignore_files(&folders) else {
+    let Some(first_found) = local_ignore_files(&folders) else {
         return;
     };
-    if found.is_empty() {
+    if first_found.is_empty() {
         ticket.commit(items, Vec::new(), Vec::new());
         return;
     }
-    let wanted: Rules = found.into_iter().map(|path| (path, None)).collect();
-    // The first pin asks for the contents; they arrive soon unless a file cannot be kept.
-    let pinned = (0..200).find_map(|_| {
-        let pinned = pin(contents(&ticket.root), &wanted);
-        let all = pinned.iter().all(|(_, content)| content.is_some());
-        if !all {
-            thread::sleep(Duration::from_millis(5));
-        }
-        all.then_some(pinned)
-    });
-    let (Some(pinned), Some(ticket)) = (pinned, ticket.renew()) else {
+    let Some(pinned) = pin_and_wait(&ticket.root, &first_found) else {
         return;
     };
-    let walked = walk_tree(builder, pick, path, &|| false);
-    let found = local_ignore_files(&walked.folders);
-    if let Some(found) = found.filter(|_| walked.complete) {
+    let Some(ticket) = ticket.renew() else {
+        return;
+    };
+    let mut walked = walk_tree(builder, pick, path, &|| false);
+    if !walked.complete {
+        return;
+    }
+    let found = if ticket.all_unchanged() && same_folders(&mut folders, &mut walked.folders) {
+        Some(first_found)
+    } else {
+        local_ignore_files(&walked.folders)
+    };
+    if let Some(found) = found {
         ticket.commit(Arc::new(walked.items), pinned, found);
     }
 }
@@ -772,9 +838,25 @@ pub(crate) fn outside_rules(root: &Path, own: &str) -> Vec<u8> {
     rules
 }
 
+#[cfg(test)]
+static LOCAL_IGNORE_PASSES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+
 /// The ignore files that a walk of these folders reads. `None` when one of them is a link: a write
 /// to its target is a change that nothing here sees.
 fn local_ignore_files(folders: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    #[cfg(test)]
+    if let Some(first) = folders.first() {
+        if let Ok(mut passes) = LOCAL_IGNORE_PASSES.get_or_init(Mutex::default).lock() {
+            passes.push(first.clone());
+        }
+    }
+    local_ignore_files_with(folders, probe_path)
+}
+
+fn local_ignore_files_with<F>(folders: &[PathBuf], probe: F) -> Option<Vec<PathBuf>>
+where
+    F: Fn(&Path) -> PathKind + Sync,
+{
     let local = |folders: &[PathBuf]| {
         let mut found = Vec::new();
         for folder in folders {
@@ -786,11 +868,10 @@ fn local_ignore_files(folders: &[PathBuf]) -> Option<Vec<PathBuf>> {
                 ".git/info/exclude",
             ] {
                 let path = folder.join(name);
-                if is_link(&path) {
-                    return None;
-                }
-                if path.symlink_metadata().is_ok() {
-                    found.push(path);
+                match probe(&path) {
+                    PathKind::Missing => {}
+                    PathKind::Present => found.push(path),
+                    PathKind::Link => return None,
                 }
             }
         }
@@ -1069,5 +1150,164 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_ignore_files_uses_single_probe_per_candidate_and_rejects_links() {
+        use std::sync::atomic::AtomicUsize;
+
+        let folders = vec![PathBuf::from("a"), PathBuf::from("b")];
+        let probes = AtomicUsize::new(0);
+        let found = local_ignore_files_with(&folders, |path| {
+            probes.fetch_add(1, Ordering::Relaxed);
+            if path == Path::new("a").join(".gitignore")
+                || path == Path::new("b").join(".git/info/exclude")
+            {
+                PathKind::Present
+            } else {
+                PathKind::Missing
+            }
+        })
+        .expect("no links present");
+
+        assert_eq!(probes.load(Ordering::Relaxed), folders.len() * 5);
+        assert_eq!(
+            found,
+            vec![
+                PathBuf::from("a").join(".gitignore"),
+                PathBuf::from("b").join(".git/info/exclude"),
+            ]
+        );
+
+        let link_found = local_ignore_files_with(&folders, |path| {
+            if path == Path::new("b").join(".ignore") {
+                PathKind::Link
+            } else {
+                PathKind::Missing
+            }
+        });
+        assert!(link_found.is_none(), "link candidate must abort");
+    }
+
+    #[test]
+    fn keep_skips_second_ignore_pass_when_generation_unchanged() {
+        enable();
+        let root = std::env::temp_dir().join(format!(
+            "axish-walk-cache-single-pass-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join(".gitignore"), "*.bak\n").unwrap();
+        fs::write(root.join("sub/a.txt"), "ok\n").unwrap();
+
+        let passes_for_root = || {
+            LOCAL_IGNORE_PASSES
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.starts_with(&root))
+                .count()
+        };
+        let before = passes_for_root();
+
+        let list = || {
+            let lookup = lookup::<String>(&root, "single-pass".into(), Depends::default());
+            let hit = matches!(lookup, Lookup::Hit(_));
+            let builder = ignore::WalkBuilder::new(&root);
+            let names = listed(
+                lookup,
+                &builder,
+                |entry| {
+                    entry
+                        .file_type()
+                        .is_some_and(|t| t.is_file())
+                        .then(|| entry.file_name().to_string_lossy().into_owned())
+                },
+                |name| Path::new(name),
+                &|| false,
+            );
+            run_deferred();
+            (names.to_vec(), hit)
+        };
+
+        let (_, hit) = list();
+        assert!(!hit);
+        let kept = (0..200).any(|_| {
+            thread::sleep(Duration::from_millis(5));
+            matches!(
+                lookup::<String>(&root, "single-pass".into(), Depends::default()),
+                Lookup::Hit(_)
+            )
+        });
+        assert!(kept, "list should be cached");
+        assert_eq!(
+            passes_for_root() - before,
+            1,
+            "second local_ignore_files pass should be skipped when generation is unchanged"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keep_aborts_promptly_on_locked_ignore_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        enable();
+        let root = std::env::temp_dir().join(format!(
+            "axish-walk-cache-locked-ignore-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("a.txt"), "ok\n").unwrap();
+        let ignore_path = root.join(".gitignore");
+        fs::write(&ignore_path, "*.bak\n").unwrap();
+
+        let _locked = fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&ignore_path)
+            .unwrap();
+
+        let Lookup::Miss(Some(ticket)) =
+            lookup::<String>(&root, "locked-ignore".into(), Depends::default())
+        else {
+            panic!("expected a miss with ticket");
+        };
+        let builder = ignore::WalkBuilder::new(&root);
+        let items = Arc::new(vec!["a.txt".to_string()]);
+        let folders = vec![root.clone()];
+
+        let started = Instant::now();
+        keep(
+            ticket,
+            items,
+            folders,
+            &builder,
+            |entry| {
+                entry
+                    .file_type()
+                    .is_some_and(|t| t.is_file())
+                    .then(|| entry.file_name().to_string_lossy().into_owned())
+            },
+            |name| Path::new(name),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "keep stalled for {elapsed:?} on locked ignore file"
+        );
+        assert!(matches!(
+            lookup::<String>(&root, "locked-ignore".into(), Depends::default()),
+            Lookup::Miss(_)
+        ));
+
+        drop(_locked);
+        let _ = fs::remove_dir_all(&root);
     }
 }
