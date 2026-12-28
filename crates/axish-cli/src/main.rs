@@ -524,13 +524,14 @@ fn handle_stats_cmd() -> ExitCode {
         Err(_) => TelemetryStats::load(&TelemetryStats::default_path()),
     };
     println!(
-        "calls={} rg_fast={} py_warm={} builtins={} external={} fallbacks={} truncations={} bytes_saved={} est_ms_saved={}",
+        "calls={} rg_fast={} py_warm={} builtins={} external={} fallbacks={} errors={} truncations={} bytes_saved={} est_ms_saved={}",
         stats.total_calls,
         stats.fast_rg_calls,
         stats.fast_python_calls,
         stats.fast_builtin_calls,
         stats.external_calls,
         stats.fallback_calls,
+        stats.error_calls,
         stats.truncations,
         stats.bytes_saved(),
         stats.estimated_ms_saved
