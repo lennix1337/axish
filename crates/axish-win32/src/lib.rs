@@ -6,6 +6,7 @@ pub mod dir_watch;
 pub mod file_cache;
 pub mod job;
 pub mod lock;
+pub mod memory;
 pub mod os_pipe;
 pub mod pipe;
 pub mod runner;

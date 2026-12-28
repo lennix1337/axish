@@ -68,6 +68,7 @@
    - `walk_cache.rs` keeps names only: NTFS does not report a write through an open handle, so directory notifications and file times must never guard contents. A list is used only after the pending changes are read, and a folder is watched at the root of its Git repository, so that folders inside it can still be renamed.
    - `tree_index.rs` answers from memory only for the very same kept list and, for results that read contents, while `FileCache::version` counts no removed content and every file of the list was kept. An ignore file in the folder is proven by the oplock of its content, not by the watch.
    - Nothing that only serves later commands delays a reply: file lists are kept by jobs that `run_deferred` starts after the daemon answered, and the content loader waits while a command is answered.
+   - Idle memory is a requirement: after `CACHES_IDLE` the daemon keeps no file contents (ignore files excepted), index or result, and after `WORKERS_IDLE` no warm worker.
    - `file_cache.rs` keeps contents only under a granted read+handle oplock, and compares the name of the held file after a change of names (a POSIX rename over it breaks no oplock). Its guardian thread must never do I/O that can block: renames and deletes of other processes wait for it.
 
 7. **Safe Windows binary upgrades**

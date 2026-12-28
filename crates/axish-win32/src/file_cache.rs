@@ -114,7 +114,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             files: 50_000,
-            bytes: 256 * 1024 * 1024,
+            bytes: 128 * 1024 * 1024,
             file_bytes: 32 * 1024 * 1024,
         }
     }
@@ -178,6 +178,8 @@ enum Message {
     Discard(PathBuf, usize),
     /// Answered after every break that happened before the message was sent.
     Sync(SyncSender<()>),
+    /// Drop every content and close every handle.
+    Release,
 }
 
 struct Port(HANDLE);
@@ -266,6 +268,7 @@ impl Guardian {
                     self.used = Instant::now();
                     let _ = answer.send(());
                 }
+                Ok(Message::Release) => self.drop_contents(),
                 Err(_) => {}
             }
         } else {
@@ -393,6 +396,25 @@ impl Guardian {
             self.shared.removed.fetch_add(1, Ordering::SeqCst);
             self.release(old);
         }
+    }
+
+    /// Drops the contents of all but the ignore files, which are small and which the kept file
+    /// lists stand on.
+    fn drop_contents(&mut self) {
+        if let Ok(mut entries) = self.shared.entries.write() {
+            // A new map: an emptied one keeps its memory.
+            for (path, entry) in std::mem::take(&mut *entries) {
+                if is_ignore_file(Path::new(&path)) {
+                    entries.insert(path, entry);
+                } else {
+                    if let Some(oplock) = self.oplocks.get_mut(&entry.id) {
+                        oplock.handle = None;
+                    }
+                    self.release(Some(entry));
+                }
+            }
+        }
+        self.shared.removed.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Closes every handle. The boxes stay until their cancelled requests complete.
@@ -628,6 +650,14 @@ impl FileCache {
             self.loads.send((path.to_path_buf(), drive)).ok()?;
         }
         None
+    }
+
+    /// Drops the contents, so that an idle process keeps neither their memory nor their handles.
+    pub fn release(&self) {
+        if let Ok(mut wanted) = self.shared.wanted.lock() {
+            wanted.shrink_to_fit();
+        }
+        self.mailbox.send(Message::Release);
     }
 
     /// How many contents were dropped and how many arrived, up to the last [`sync`](Self::sync).

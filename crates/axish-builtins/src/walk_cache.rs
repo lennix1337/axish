@@ -58,13 +58,24 @@ impl Contents {
     }
 }
 
+/// The file contents of the daemon, started by the first search.
+static CONTENTS: OnceLock<Option<FileCache>> = OnceLock::new();
+
+/// Drops what was kept for later commands and is large: contents, indexes and results. The file
+/// lists and their watches stay for [`IDLE`]. Everything is read again when it is asked for.
+pub fn release() {
+    crate::tree_index::release();
+    if let Some(cache) = CONTENTS.get().and_then(Option::as_ref) {
+        cache.release();
+    }
+}
+
 /// Call once before a search of `root`.
 pub(crate) fn contents(root: &Path) -> Option<Contents> {
-    static CACHE: OnceLock<Option<FileCache>> = OnceLock::new();
     if !ENABLED.load(Ordering::Relaxed) || !can_watch_reliably(root) {
         return None;
     }
-    let cache = CACHE
+    let cache = CONTENTS
         .get_or_init(|| FileCache::start(Limits::default()).ok())
         .as_ref()?;
     let drive = folder_identity(root.ancestors().last()?)?;

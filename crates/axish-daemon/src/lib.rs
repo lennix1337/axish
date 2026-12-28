@@ -137,6 +137,10 @@ fn resolve_exec_timing(
     }
 }
 
+/// How long the daemon keeps searched contents, and warm workers, without a request.
+const CACHES_IDLE: Duration = Duration::from_secs(5);
+const WORKERS_IDLE: Duration = Duration::from_secs(45);
+
 /// How long a `Cancel` for a not-yet-started command stays armed.
 const PRE_CANCEL_TTL: Duration = Duration::from_secs(60);
 
@@ -245,6 +249,42 @@ impl DaemonCore {
             Duration::from_secs(self.config.read().unwrap().idle_secs)
         } else {
             initial
+        }
+    }
+
+    /// Gives back what is only kept to answer the next request sooner: contents, indexes and
+    /// results after [`CACHES_IDLE`], and warm workers, which cost more to start again, after
+    /// [`WORKERS_IDLE`].
+    fn release_when_idle(&self) {
+        let (mut caches, mut workers) = (None, None);
+        while !self.is_closed() {
+            thread::sleep(CACHES_IDLE / 5);
+            let last = *self.last_activity.lock().unwrap();
+            let idle = *self.active_requests.lock().unwrap() == Some(0)
+                && self.jobs.in_daemon_live_count() == 0;
+            if !idle {
+                continue;
+            }
+            let mut released = false;
+            if caches != Some(last) && last.elapsed() >= CACHES_IDLE {
+                caches = Some(last);
+                released = true;
+                axish_builtins::walk_cache::release();
+                axish_core::axi::release_formatted();
+            }
+            if workers != Some(last) && last.elapsed() >= WORKERS_IDLE {
+                workers = Some(last);
+                released = true;
+                if let Some(pool) = &self.pypool {
+                    pool.release();
+                }
+                bashpool::clear();
+            }
+            if released {
+                // The contents are dropped on the thread of the oplocks.
+                thread::sleep(Duration::from_millis(200));
+                axish_win32::memory::release_unused();
+            }
         }
     }
 
@@ -1099,6 +1139,11 @@ pub fn run_daemon_server_with_build_id(
     let core = Arc::new(DaemonCore::with_build_id(build_id));
     axish_builtins::walk_cache::enable();
     bashpool::enable();
+
+    {
+        let core = core.clone();
+        thread::spawn(move || core.release_when_idle());
+    }
 
     {
         let core = core.clone();

@@ -219,6 +219,12 @@ fn indexes() -> MutexGuard<'static, HashMap<usize, Index>> {
         })
 }
 
+/// Forgets every index and result.
+pub(crate) fn release() {
+    *indexes() = HashMap::new();
+    *results() = HashMap::new();
+}
+
 /// What the index of a list says about a search of it.
 #[derive(Default)]
 pub(crate) struct Plan {
@@ -321,6 +327,8 @@ fn build(list: &List, id: u64, changed: Vec<(usize, Option<Arc<Cached>>)>) {
 /// Results that may be answered again.
 const MAX_RESULT: usize = 1 << 20;
 const MAX_RESULTS: usize = 64;
+/// Bytes of all of them together.
+const MAX_KEPT: usize = 8 << 20;
 
 struct Kept {
     list: List,
@@ -369,16 +377,16 @@ pub(crate) fn recorded<R>(
         let quiet = err.seen.is_some_and(|seen| seen.is_empty());
         if let Some(output) = out.seen.filter(|_| quiet && !stop()) {
             let mut results = results();
-            if results.len() >= MAX_RESULTS {
+            let kept: usize = results.values().map(|kept| kept.output.len()).sum();
+            if results.len() >= MAX_RESULTS || kept + output.len() > MAX_KEPT {
                 results.clear();
             }
-            let output = Arc::new(output);
             results.insert(
                 key,
                 Kept {
                     list,
                     removed,
-                    output,
+                    output: Arc::new(output),
                     code,
                 },
             );

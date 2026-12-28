@@ -74,6 +74,13 @@ pub const MAX_FORMATTED_INPUT: usize = 1 << 20;
 /// The oldest logs go first when the folder is trimmed, so an old one is not handed out again.
 const FORMATTED_TTL: Duration = Duration::from_secs(600);
 
+static FORMATTED: Mutex<VecDeque<Formatted>> = Mutex::new(VecDeque::new());
+
+/// Forgets the formatted outputs.
+pub fn release_formatted() {
+    *FORMATTED.lock().unwrap_or_else(PoisonError::into_inner) = VecDeque::new();
+}
+
 /// [`format_axi_output_reader`], or the one for `rg`, of `raw`. The same bytes under the same
 /// policy give the same result, so a truncated one is answered again with the log that it wrote,
 /// which costs far less than writing that log a second time.
@@ -83,14 +90,13 @@ pub fn format_axi_output_again(
     policy: &AxiPolicy,
     caller: CallerInterface,
 ) -> io::Result<AxiFormatted> {
-    static KEPT: Mutex<VecDeque<Formatted>> = Mutex::new(VecDeque::new());
     let limits = [
         policy.max_lines,
         policy.head_lines,
         policy.tail_lines,
         policy.max_bytes,
     ];
-    let kept = KEPT
+    let kept = FORMATTED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
@@ -119,7 +125,7 @@ pub fn format_axi_output_again(
         .as_ref()
         .filter(|_| raw.len() <= MAX_FORMATTED_INPUT)
     {
-        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
         // A log that was gone, or an old entry, gives way.
         kept.retain(|k| !(k.rg == rg && k.caller == caller && k.raw == raw));
         if kept.len() >= MAX_FORMATTED {
