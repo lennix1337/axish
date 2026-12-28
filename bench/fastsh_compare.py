@@ -32,7 +32,10 @@ CASES={
  'wc':'wc -l django/db/models/query.py',
  'grep-file':"grep -n 'def ' django/db/models/query.py",
  'grep-r':"grep -rn 'class QuerySet' django",
+ 'grep-r-new':"grep -rn 'absent_{n}' django",
  'rg':"rg -n 'def get_queryset' .",
+ # `{n}` is new on every call: a pattern that no server has seen.
+ 'rg-new':"rg -n 'absent_{n}' .",
  'rg-l':"rg -l 'import os' django",
  'rg-count':"rg -c 'def ' django",
  'rg-files':'rg --files django',
@@ -64,11 +67,12 @@ for name,c in CASES.items():
     if only and name not in only: continue
     res={}
     for k,f in (('axish',axcall),('fastsh',fscall)):
-        t=time.perf_counter(); r=f(c,BIG); first=(time.perf_counter()-t)*1000
+        t=time.perf_counter(); r=f(c.replace('{n}','0'),BIG); first=(time.perf_counter()-t)*1000
         ts=[]
         for i in range(N):
             time.sleep(0.03)
-            t=time.perf_counter(); r=f(c,BIG); ts.append((time.perf_counter()-t)*1000)
+            line=c.replace('{n}',str(i+1))
+            t=time.perf_counter(); r=f(line,BIG); ts.append((time.perf_counter()-t)*1000)
         res[k]=(first,statistics.median(ts),text(r))
     a,b=res['axish'],res['fastsh']
     rows.append((name,a,b))
