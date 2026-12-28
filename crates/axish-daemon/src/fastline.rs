@@ -713,7 +713,11 @@ impl Line<'_> {
             // `wc` and `-l` with their terminators.
             let mut used = 6;
             let mut end = start;
-            while end < names.len() && used + names[end].len() < limit {
+            // It also stops at a count of arguments, `wc` and `-l` included.
+            while end < names.len()
+                && used + names[end].len() < limit
+                && end - start + 4 < limit / 8
+            {
                 used += names[end].len() + 1;
                 end += 1;
             }
@@ -1168,6 +1172,11 @@ mod tests {
                 &b"l\n".repeat(i % 7 + 1),
             );
         }
+        // Short names, so that `xargs` stops at the number of arguments.
+        fs::create_dir_all(dir.join("s")).unwrap();
+        for i in 0..3500 {
+            write(&format!("s/{i}"), b"l\n");
+        }
         let mut vars: BTreeMap<String, String> = std::env::vars().collect();
         vars.retain(|k, _| !k.starts_with("LC_") && k != "LANG");
         let config = RuntimeConfig::default();
@@ -1205,6 +1214,7 @@ mod tests {
             "find . -type f | sort | head -n 3",
             "find many -type f | xargs wc -l",
             "find many -type f | xargs wc -l | sort -rn | head",
+            "find s -type f | xargs wc -l | sort -rn | head",
             "find src -name '*.txt' | wc -l",
             "rg -o '^from [a-z]+' src -N -I | sort | uniq -c | sort -rn | head",
             "rg -o 'zzz' src -N -I | sort | uniq -c",
@@ -1255,7 +1265,21 @@ mod tests {
                 .current_dir(&dir)
                 .output()
                 .unwrap();
-            assert_eq!(got.stdout, real.stdout, "pad {pad}");
+            let (got, real) = (
+                String::from_utf8_lossy(&got.stdout).into_owned(),
+                String::from_utf8_lossy(&real.stdout).into_owned(),
+            );
+            let lines = |a: &str, b: &str| -> Vec<String> {
+                let b: std::collections::HashSet<&str> = b.lines().collect();
+                let only = a.lines().filter(|l| !b.contains(l));
+                only.take(8).map(str::to_string).collect()
+            };
+            assert!(
+                got == real,
+                "pad {pad}: only axish {:?}, only bash {:?}",
+                lines(&got, &real),
+                lines(&real, &got)
+            );
         }
         // The orders of `sort` and `uniq` on mixed text.
         let text = fs::read(dir.join("src/n.txt")).unwrap();
