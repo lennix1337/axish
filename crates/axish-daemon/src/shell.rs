@@ -12,6 +12,7 @@ use crate::bashpool;
 use crate::fastline;
 use crate::gitbash;
 use crate::heredoc;
+use crate::pwshpool;
 use axish_builtins::{
     command_name, find, msys_to_windows, text, try_run_builtin_stream, StreamBuiltinOutcome,
 };
@@ -695,18 +696,7 @@ fn run_explicit_powershell(
     args.push("-Command".into());
     args.push(script);
     let program = exe.to_string_lossy();
-    match run_command_or_yield(
-        &program,
-        &args,
-        Some(cwd),
-        Some(vars),
-        None,
-        timeout,
-        cancel,
-        !options.detach_on_timeout,
-        options.detach_on_timeout && (options.interactive || options.tty),
-        options.tty_size(),
-    ) {
+    match run_powershell(exe, &args, cwd, vars, timeout, cancel, options) {
         Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
             exit_code: res.exit_code,
             stdout: res.stdout,
@@ -730,6 +720,54 @@ fn run_explicit_powershell(
             route: "spawn-error".to_string(),
         }),
     }
+}
+
+/// Starts PowerShell with `args`, the script last, or hands the script to a waiting process.
+fn run_powershell(
+    exe: &Path,
+    args: &[String],
+    cwd: &Path,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    options: EvalOptions,
+) -> std::io::Result<ProcessOutcome> {
+    let keeps_stdin = options.detach_on_timeout && (options.interactive || options.tty);
+    let pooled = (!options.tty && !keeps_stdin)
+        .then(|| pwshpool::Call::new(exe, args, vars))
+        .flatten();
+    let deadline = Instant::now() + timeout;
+    let warm = pooled
+        .as_ref()
+        .and_then(|call| call.start(cwd, deadline, cancel));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let run = match warm {
+        Some(worker) => Ok(finish_process_or_yield(
+            worker,
+            None,
+            remaining,
+            cancel,
+            !options.detach_on_timeout,
+            false,
+        )),
+        None => run_command_or_yield(
+            &exe.to_string_lossy(),
+            args,
+            Some(cwd),
+            Some(vars),
+            None,
+            remaining,
+            cancel,
+            !options.detach_on_timeout,
+            keeps_stdin,
+            options.tty_size(),
+        ),
+    };
+    // After the script, so that it does not see the next process or share the processor with it.
+    if let Some(call) = pooled {
+        call.replenish();
+    }
+    run
 }
 
 /// Runs a whole line verbatim in `cmd.exe /D /S /C "<command>"`.
@@ -907,18 +945,11 @@ fn run_pwsh_fallback(
     }
     args.push("-Command".into());
     args.push(script);
-    match run_command_or_yield(
-        program,
-        &args,
-        Some(cwd),
-        Some(vars),
-        None,
-        timeout,
-        cancel,
-        !options.detach_on_timeout,
-        options.detach_on_timeout && (options.interactive || options.tty),
-        options.tty_size(),
-    ) {
+    let run = match resolve_program(program, None, Some(vars)) {
+        Some(exe) => run_powershell(&exe, &args, cwd, vars, timeout, cancel, options),
+        None => Err(std::io::ErrorKind::NotFound.into()),
+    };
+    match run {
         Ok(ProcessOutcome::Finished(res)) => {
             let mut stderr = res.stderr;
             if res.exit_code != 0 {

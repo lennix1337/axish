@@ -2,6 +2,7 @@
 """Times axish and fastsh side by side through their MCP servers."""
 import json,subprocess,time,os,sys,statistics,tempfile
 # python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django checkout> [case ...]
+# N sets the calls per case and GAP the seconds between them.
 AX,FS,BIG=sys.argv[1:4]
 class M:
     def __init__(s,cmd,env=None):
@@ -70,7 +71,7 @@ for name,c in CASES.items():
         t=time.perf_counter(); r=f(c.replace('{n}','0'),BIG); first=(time.perf_counter()-t)*1000
         ts=[]
         for i in range(N):
-            time.sleep(0.03)
+            time.sleep(float(os.environ.get('GAP','0.03')))
             line=c.replace('{n}',str(i+1))
             t=time.perf_counter(); r=f(line,BIG); ts.append((time.perf_counter()-t)*1000)
         res[k]=(first,statistics.median(ts),text(r))
