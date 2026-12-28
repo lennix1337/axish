@@ -4,6 +4,7 @@ mod gitbash;
 mod heredoc;
 pub mod jobs;
 pub mod prompt;
+mod pwshpool;
 pub mod shell;
 
 use std::collections::{BTreeMap, HashMap};
@@ -279,6 +280,7 @@ impl DaemonCore {
                     pool.release();
                 }
                 bashpool::clear();
+                pwshpool::clear();
             }
             if released {
                 // The contents are dropped on the thread of the oplocks.
@@ -1139,6 +1141,7 @@ pub fn run_daemon_server_with_build_id(
     let core = Arc::new(DaemonCore::with_build_id(build_id));
     axish_builtins::walk_cache::enable();
     bashpool::enable();
+    pwshpool::enable();
 
     {
         let core = core.clone();
@@ -1236,6 +1239,7 @@ pub fn run_daemon_server_with_build_id(
 
     core.save_stats();
     bashpool::clear();
+    pwshpool::clear();
     Ok(())
 }
 

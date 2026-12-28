@@ -8,7 +8,7 @@
 - `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain and native ConPTY process runners, shim resolver, and Restart Manager (`RmGetList`).
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), `find` (`find.rs`), the file list cache of the daemon (`walk_cache.rs`; contents are in `axish-win32/src/file_cache.rs`), the trigram index and remembered results over both (`tree_index.rs`), folder reads on several threads (`folders.rs`), and simple PowerShell translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
-- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`) and its pool of waiting one-shot bash processes (`bashpool.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
+- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`) and its pool of waiting one-shot bash processes (`bashpool.rs`), the waiting `pwsh` (`pwshpool.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
 - `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`). `hook claude` is a retired no-op.
 
 ## How a Command Line Is Routed
@@ -51,6 +51,8 @@
 - Its main thread is suspended while it waits, so that Cygwin does not poll the pipe for up to 16 ms. Never suspend the whole process: `ps` of another bash then waits about 1 s for each worker.
 - It writes `S` right before the script. Only a script without it may start again in a new bash.
 - A new environment variable that changes how bash starts goes in `needs_own_start`.
+
+   - The waiting `pwsh` (`pwshpool.rs`) follows the same rules: at most one, nothing before the first PowerShell line, one script, stdin NUL, idle in the root of the system drive, `S` right before the script. It dot-sources the script, so a script that can see that goes in `can_tell`. Compare it with a normal start in `a_waiting_pwsh_answers_like_one_that_starts`. Node has no waiting process: a warm `node -e` prints other stack frames and another `typeof module`.
 
 5. **Guaranteed process-tree cleanup and deadlock-free pipes**
    - External commands must run inside a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.

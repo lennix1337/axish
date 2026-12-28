@@ -25,7 +25,7 @@ Both are resident Windows shells for agents. Measured through MCP on a `django/d
 | `awk`, `jq`, `test`/`basename`/`dirname` | **0.3–0.4 ms** | 0.6–1.2 ms |
 | `sed -n`, `head`, `wc` | **0.3 ms** | 0.6–1.0 ms |
 | `git`, `node`, `cargo` | 24–40 ms | 24–41 ms |
-| `pwsh` cmdlets | 245 ms | 255 ms |
+| `pwsh` cmdlets, calls 1.5 s apart (first call, or right after another: about 250 ms) | 85–90 ms | 245–270 ms |
 | `echo`, `pwd`, `ls`, `$((..))`, short loops | **0.2–0.3 ms** | 0.3–0.5 ms |
 | `fd` | **0.7 ms** | 2.0 ms |
 | `cat` of a large file | **0.8 ms** | 1.8 ms |
@@ -34,7 +34,7 @@ Both are resident Windows shells for agents. Measured through MCP on a `django/d
 
 **Pick axish when the answer has to match Git Bash.** Of the 501 `grep`, `sed`, `cut` and pipeline cases in our own parity suite, axish differs from Git Bash in **0** and fastsh in **59** (not counting line-ending differences). For example, `grep -n 'end$ ^top' a.txt` finds nothing in fastsh, with exit code 1, and `grep '\d' a.txt` returns another line. An agent cannot tell that such a result is wrong.
 
-axish also answers with what is on disk now. It keeps file contents only while it holds a Windows oplock on each file, which the kernel breaks before any change. A search issued right after a write sees it, also while the writer keeps the file open. The first search of a tree is faster in fastsh (about 0.1 s against 0.2 s), and it has built-in web fetch and a dashboard.
+axish also answers with what is on disk now. It keeps file contents only while it holds a Windows oplock on each file, which the kernel breaks before any change. A search issued right after a write sees it, also while the writer keeps the file open. The first search of a tree takes about 25 ms against 100 ms. A search uses more memory in axish until 5 seconds of idle (about 200 MB on this repository). fastsh has built-in web fetch and a dashboard.
 
 Reproduce: `python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django checkout>` and `python bench/git_bash_parity.py <axish.exe or fastsh.exe>`.
 
@@ -47,7 +47,7 @@ Reproduce: `python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django chec
 | Slow shell cold starts (`pwsh` ~300 ms) | Single static ~3 MB Rust binary + resident daemon (`axishd`) over Win32 Named Pipes |
 | Repeated `CreateProcess` for `rg`, `grep`, `sed` & coreutils | In-process Ripgrep engine, `grep`, `sed -n` line ranges, `cut -c` and coreutils (`cat`, `head`, `tail`, `ls`, `fd`, `wc`, etc.) |
 | Each search walks the whole tree again | Inside a Git repository the daemon keeps the file lists of `rg`, `fd`, `grep -r` and `find` until a name or an ignore rule changes (`ReadDirectoryChangesW`, read right before each use). The contents that recursive `rg` and `grep -r` read are kept under oplocks, so a kept file is never older than the disk |
-| Agents write bash, and PowerShell answers with an error or a wrong result | Lists, pipelines, variables and heredocs run in-process with the rules of bash. Simple loops, `$((..))` and common `awk`, `jq`, `find` and `sort` forms also run without a process; the rest runs in Git Bash (kept warm), chosen per command line. PowerShell runs only PowerShell |
+| Agents write bash, and PowerShell answers with an error or a wrong result | Lists, pipelines, variables and heredocs run in-process with the rules of bash. Simple loops, `$((..))` and common `awk`, `jq`, `find` and `sort` forms also run without a process; the rest runs in Git Bash (kept warm), chosen per command line. PowerShell runs only PowerShell, in one waiting `pwsh` when the script cannot tell the difference |
 | Slow `python -c`, scripts and heredocs | One warm Python process (~10 MB) waits for the next call, for 45 seconds. It runs one program and exits like `python.exe`, with the same output, traceback and exit code |
 | A broken connection or an upgrade repeats a `git push` or a deploy | A command that may have started is never run twice: the daemon confirms each start, and the caller gets an error instead of a second run |
 | Upgrades cut running commands | Each build has its own daemon. The old one finishes its commands, and new commands go to the new one |
@@ -123,7 +123,7 @@ Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20
 - `crates/axish-win32` — Win32 Job Objects, Named Pipe client/server with `ERROR_PIPE_BUSY` retry, non-blocking pipe drain runner, shim anti-loop resolver, and `RmGetList` lock diagnostics.
 - `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), in-memory coreutils (`cat`, `head`, `tail`, `wc`, `ls`, `fd`, `pwd`, `which`, `stat`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `echo`, `true`, `false`, `env`), `grep` / `sed -n` / `cut -c` with the exact output of Git for Windows (`text.rs`), and simple PowerShell cmdlet translation.
 - `crates/axish-pypool` — Warm one-shot Python worker pool. `worker.py` waits with the interpreter started and the common modules loaded, then gives its whole process to the program.
-- `crates/axish-daemon` — Concurrent Named Pipe server (one pipe per build), `deno_task_shell` command evaluator (`shell.rs`), Git Bash routing (`gitbash.rs`) with waiting one-shot bash processes (`bashpool.rs`), and background jobs (`jobs.rs`).
+- `crates/axish-daemon` — Concurrent Named Pipe server (one pipe per build), `deno_task_shell` command evaluator (`shell.rs`), Git Bash routing (`gitbash.rs`) with waiting one-shot bash processes (`bashpool.rs`) and one waiting `pwsh` (`pwshpool.rs`), and background jobs (`jobs.rs`).
 - `crates/axish-cli` — Single-binary entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`, `hook uninstall`).
 
 ---
@@ -387,9 +387,10 @@ axish reads each command line and picks the fastest engine that gives the same r
 | `./script.sh`, `./node_modules/.bin/tool`, files with a `#!` line | The `.exe` or `.cmd` when there is one, else Git Bash |
 | Loops, `if`, functions, heredocs with `$x` in the text, `[[ ]]`, `$((..))`, `${..}`, `a & b`, unquoted `$(..)` | Git Bash |
 | `awk`, `find`, `sort`, `xargs`, `date`, other `sed` and `grep` forms, and the rest of the GNU tools | Git Bash |
-| Cmdlets, `$x = ...`, script blocks, `[Type]::Member` | PowerShell (`pwsh`) |
+| Cmdlets, `$x = ...`, script blocks, `[Type]::Member` | PowerShell (`pwsh`), waiting from the command before when possible |
 | Everything else (`git`, `node`, `cargo`, ...) | The program, started directly |
 
+- **A waiting `pwsh`.** Nothing starts before the first PowerShell line. After a line ends, one `pwsh` starts for the next one with the same program and environment, waits at most 45 seconds and runs one script (about 30 MB private, 90 MB working set). A script that could see the difference (`$MyInvocation`, the call stack, variables or modules lists, the command line, the location history, `return`/`break`/`continue`), one that does not parse, a terminal or interactive call and Windows PowerShell start a new process. `Get-PSCallStack` inside a script file that the line runs shows one more frame.
 - **Git Bash is optional.** Without Git for Windows, lines that need it go to PowerShell, as in older versions.
 - **Drive paths** work in both forms (`/c/Users` and `C:/Users`), and `/dev/null` is the null device.
 - **Restricted folders:** when `allowed_directories` is set, axish evaluates every line that it can parse in-process, because external shells do not check that list. Explicit shell selection is blocked in this mode.
