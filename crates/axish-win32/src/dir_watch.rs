@@ -379,12 +379,32 @@ impl TreeWatch {
     }
 }
 
-/// True when `path` exists and is a link. It opens no handle, so thousands of calls stay cheap.
-pub fn is_link(path: &Path) -> bool {
+/// Result of probing a path's Win32 attributes with a single `GetFileAttributesW` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    Missing,
+    Present,
+    Link,
+}
+
+/// Probes whether `path` is missing, a reparse-point link, or a present non-link path in a single
+/// `GetFileAttributesW` call without opening a handle.
+pub fn probe_path(path: &Path) -> PathKind {
     let wide = crate::to_wide_null(path);
     // SAFETY: `wide` is NUL-terminated UTF-16.
     let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        PathKind::Missing
+    } else if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        PathKind::Link
+    } else {
+        PathKind::Present
+    }
+}
+
+/// True when `path` exists and is a link. It opens no handle, so thousands of calls stay cheap.
+pub fn is_link(path: &Path) -> bool {
+    probe_path(path) == PathKind::Link
 }
 
 /// Volume and file number of a folder: another folder at the same path has other numbers.
@@ -586,6 +606,49 @@ mod tests {
         );
 
         drop(watcher);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_path_distinguishes_missing_present_and_link() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("axish-probe-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.txt");
+        let file = dir.join("present.txt");
+        let target_dir = dir.join("target");
+        let junction = dir.join("junction");
+        fs::write(&file, b"ok").unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        assert_eq!(probe_path(&missing), PathKind::Missing);
+        assert!(!is_link(&missing));
+
+        assert_eq!(probe_path(&file), PathKind::Present);
+        assert!(!is_link(&file));
+
+        assert_eq!(probe_path(&target_dir), PathKind::Present);
+        assert!(!is_link(&target_dir));
+
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                target_dir.to_str().unwrap(),
+            ])
+            .status()
+            .expect("cmd mklink /J should run");
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        assert_eq!(probe_path(&junction), PathKind::Link);
+        assert!(is_link(&junction));
+
+        let _ = fs::remove_dir(&junction);
         let _ = fs::remove_dir_all(&dir);
     }
 }
