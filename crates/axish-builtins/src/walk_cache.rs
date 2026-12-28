@@ -519,6 +519,10 @@ where
 pub(crate) fn outside_rules(root: &Path, own: &str) -> Vec<u8> {
     let mut rules = Vec::new();
     let mut add = |path: &Path| {
+        // Most of these do not exist, and asking for attributes costs less than a failed open.
+        if !axish_win32::dir_watch::exists(path) {
+            return;
+        }
         if let Ok(content) = std::fs::read(path) {
             rules.extend_from_slice(path.as_os_str().as_encoded_bytes());
             rules.push(0);

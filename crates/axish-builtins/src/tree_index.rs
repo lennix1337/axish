@@ -32,6 +32,9 @@ const SMALL: usize = 32 * 1024;
 const INLINE: usize = 64;
 const MAX_INDEXES: usize = 4;
 
+/// Up to this many candidates, one thread searches them.
+pub(crate) const FEW_FILES: usize = 32;
+
 /// The trigrams that a line must hold to match one of the patterns: one list per pattern.
 pub(crate) struct Needles(Vec<Vec<u32>>);
 

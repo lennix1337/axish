@@ -1071,6 +1071,8 @@ fn search_operands(
         }
         None => Lookup::Miss(None),
     };
+    // Threads cost more to start than a few files cost to search.
+    let mut few = false;
     // A kept list can be answered from an earlier run, or searched only where a match can be.
     if let (Lookup::Hit(list), Some(contents)) = (&lookup, contents) {
         let kept: tree_index::List = list.clone();
@@ -1090,6 +1092,7 @@ fn search_operands(
         let plan = tree_index::plan(&kept, list.len(), paths, contents, opts.needles.as_ref());
         *keep = plan.complete.then_some((key, kept, removed));
         if let Some(only) = plan.only {
+            few = only.len() <= tree_index::FEW_FILES;
             lookup = Lookup::Hit(Arc::new(
                 only.into_iter().map(|i| list[i].clone()).collect(),
             ));
@@ -1105,7 +1108,7 @@ fn search_operands(
         .flatten()
     };
 
-    if workers == 1 || single_file {
+    if workers == 1 || single_file || few {
         let searcher = &mut grep_searcher(opts);
         for item in files() {
             if stop() {

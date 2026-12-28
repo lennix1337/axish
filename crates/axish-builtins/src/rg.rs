@@ -14,7 +14,7 @@ use ignore::types::TypesBuilder;
 use ignore::WalkBuilder;
 
 use crate::ordered_pool::{self, PoolConfig, PoolOutcome};
-use crate::tree_index::{self, Keep, Needles};
+use crate::tree_index::{self, Keep, Needles, FEW_FILES};
 use crate::walk_cache::{self, Contents, Depends, Items, Lookup};
 use crate::{is_broken_pipe, write_all_checked, StreamBuiltinOutcome};
 
@@ -556,6 +556,8 @@ fn search(
         .flatten()
         .and_then(walk_cache::contents);
 
+    // Threads cost more to start than a few files cost to search.
+    let mut few = false;
     // A kept list can be answered from an earlier run, or searched only where a match can be.
     if let Lookup::Hit(list) = &lookup {
         let kept: tree_index::List = list.clone();
@@ -595,6 +597,7 @@ fn search(
             .filter(|_| complete)
             .map(|removed| (key, kept, removed));
         if let Some(only) = only {
+            few = only.len() <= FEW_FILES;
             let files: Vec<PathBuf> = only.into_iter().map(|i| list[i].clone()).collect();
             lookup = Lookup::Hit(Arc::new(files));
         }
@@ -730,7 +733,7 @@ fn search(
     let single_file = resolved_paths.len() == 1 && resolved_paths[0].is_file();
     let mut matched_any = false;
 
-    if workers == 1 || single_file {
+    if workers == 1 || single_file || few {
         let mut searcher = searcher_builder.build();
         let mut seen = BTreeSet::new();
         // A single named file is not walked.

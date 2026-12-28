@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
-    default_data_dir, format_axi_output_reader, format_rg_axi_output_reader,
-    format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
+    default_data_dir, format_axi_output_again, format_axi_output_reader,
+    format_rg_axi_output_reader, format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -974,13 +974,17 @@ impl DaemonCore {
             let len = s.len();
             (s, len, len, false)
         } else {
-            let fmt_res = raw_out.reader().and_then(|mut reader| {
-                if route == "rg-inproc" {
-                    format_rg_axi_output_reader(&mut reader, &policy, caller)
-                } else {
-                    format_axi_output_reader(&mut reader, &policy, caller)
-                }
-            });
+            let rg = route == "rg-inproc";
+            let fmt_res = match raw_out.as_slice() {
+                Some(bytes) => format_axi_output_again(bytes, rg, &policy, caller),
+                None => raw_out.reader().and_then(|mut reader| {
+                    if rg {
+                        format_rg_axi_output_reader(&mut reader, &policy, caller)
+                    } else {
+                        format_axi_output_reader(&mut reader, &policy, caller)
+                    }
+                }),
+            };
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
                 Err(err) => {

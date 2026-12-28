@@ -641,8 +641,8 @@ impl Default for OutputCapture {
 }
 
 /// Fixed chunk size (64 KiB) used when streaming file-backed stdin to a child process,
-/// matching [`DEFAULT_SPILL_RAM_THRESHOLD`] to keep daemon memory bounded at O(1).
-pub const STDIN_STREAM_CHUNK_SIZE: usize = DEFAULT_SPILL_RAM_THRESHOLD;
+/// to keep daemon memory bounded at O(1).
+pub const STDIN_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Structured stdin payload for [`finish_process_with_stdin`] and
 /// [`finish_process_or_yield_with_stdin`].
