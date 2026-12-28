@@ -241,6 +241,10 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
     }
 
     let filtered_env = cfg.to_env_policy().apply(&current_env_map(), None);
+    let Some((program, _)) = shell::resolve_powershell_program(Some(&filtered_env)) else {
+        eprintln!("[AXI: pwsh_spawn_error] neither pwsh nor powershell found on PATH");
+        return ExitCode::from(1);
+    };
     let timeout_ms = cfg.default_timeout_ms;
     let args = vec![
         "-NoProfile".to_string(),
@@ -249,7 +253,7 @@ fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
         shell::pwsh_script(cmd_line),
     ];
     match run_command(
-        "pwsh",
+        program,
         &args,
         Some(Path::new(&cwd)),
         Some(&filtered_env),
@@ -527,13 +531,14 @@ fn handle_stats_cmd() -> ExitCode {
         Err(_) => TelemetryStats::load(&TelemetryStats::default_path()),
     };
     println!(
-        "calls={} rg_fast={} py_warm={} builtins={} external={} fallbacks={} truncations={} bytes_saved={} est_ms_saved={}",
+        "calls={} rg_fast={} py_warm={} builtins={} external={} fallbacks={} errors={} truncations={} bytes_saved={} est_ms_saved={}",
         stats.total_calls,
         stats.fast_rg_calls,
         stats.fast_python_calls,
         stats.fast_builtin_calls,
         stats.external_calls,
         stats.fallback_calls,
+        stats.error_calls,
         stats.truncations,
         stats.bytes_saved(),
         stats.estimated_ms_saved

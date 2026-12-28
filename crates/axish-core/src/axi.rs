@@ -691,15 +691,6 @@ pub fn cleanup_spill_logs(
     Ok(removed)
 }
 
-/// Returns the largest byte index `<= max_bytes` that lies on a UTF-8 character boundary in `s`.
-pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    let mut end = max_bytes.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
 /// Clips `line` to at most `max_bytes` UTF-8 bytes, appending an inline clipping marker when
 /// shortened and space permits.
 pub fn clip_line_to_bytes(line: &str, max_bytes: usize) -> String {
@@ -707,11 +698,11 @@ pub fn clip_line_to_bytes(line: &str, max_bytes: usize) -> String {
         return line.to_string();
     }
     if max_bytes <= LINE_CLIP_MARKER.len() {
-        let end = floor_char_boundary(line, max_bytes);
+        let end = line.floor_char_boundary(max_bytes);
         return line[..end].to_string();
     }
     let keep = max_bytes - LINE_CLIP_MARKER.len();
-    let end = floor_char_boundary(line, keep);
+    let end = line.floor_char_boundary(keep);
     let mut out = String::with_capacity(end + LINE_CLIP_MARKER.len());
     out.push_str(&line[..end]);
     out.push_str(LINE_CLIP_MARKER);
@@ -730,7 +721,7 @@ pub fn format_spill_error_fallback(
     policy: &AxiPolicy,
 ) -> AxiFormatted {
     let cleaned = clean_output(preview_bytes);
-    let byte_end = floor_char_boundary(&cleaned, policy.max_bytes);
+    let byte_end = cleaned.floor_char_boundary(policy.max_bytes);
     let mut out = String::new();
     out.push_str(&cleaned[..byte_end]);
     if !out.is_empty() && !out.ends_with('\n') {
@@ -949,7 +940,7 @@ fn render_byte_truncated(
     };
 
     let prefix_budget = policy.max_bytes.saturating_sub(salient_section.len());
-    let byte_end = floor_char_boundary(byte_prefix, prefix_budget);
+    let byte_end = byte_prefix.floor_char_boundary(prefix_budget);
     let end_line = bounded_page_end(1, total_lines.max(1));
     let range_hint = format_log_range_hint(run_id, 1, end_line, caller);
     let pattern_hint = format_log_pattern_hint(run_id, caller);
@@ -1121,10 +1112,7 @@ fn push_capped_utf8(dst: &mut String, src: &str, max_bytes: usize, full: &mut bo
     if src.len() <= remaining {
         dst.push_str(src);
     } else {
-        let mut end = remaining;
-        while end > 0 && !src.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = src.floor_char_boundary(remaining);
         dst.push_str(&src[..end]);
         *full = true;
     }
@@ -1227,7 +1215,7 @@ impl BoundedLine {
         };
         let orig_len = cleaned.len();
         if cleaned.len() > max_bytes {
-            let end = floor_char_boundary(&cleaned, max_bytes);
+            let end = cleaned.floor_char_boundary(max_bytes);
             cleaned.truncate(end);
             cleaned.shrink_to_fit();
         }

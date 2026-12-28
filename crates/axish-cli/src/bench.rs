@@ -5,7 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axish_core::ipc::{pipe_name, DaemonRequest, BUILD_ID};
-use axish_daemon::{current_cwd_string, current_env_map, send_rpc_on_conn, shutdown_pipe_daemon};
+use axish_daemon::{
+    current_cwd_string, current_env_map, send_rpc_on_conn, shell, shutdown_pipe_daemon,
+};
 use axish_win32::pipe::{connect_pipe_client, try_connect_pipe_once};
 
 struct BenchRow {
@@ -77,7 +79,10 @@ pub fn run_bench(runs: usize) -> ExitCode {
         eprintln!("[AXI: bench_error] cannot resolve current_exe");
         return ExitCode::from(1);
     };
-    let pwsh_exe = Path::new("pwsh");
+    let Some((pwsh_name, pwsh_exe)) = shell::resolve_powershell_program(None) else {
+        eprintln!("[AXI: bench_error] neither pwsh nor powershell found on PATH");
+        return ExitCode::from(1);
+    };
     let search_target = if Path::new("crates").is_dir() {
         "crates"
     } else {
@@ -136,8 +141,8 @@ pub fn run_bench(runs: usize) -> ExitCode {
     }];
 
     let checks: Vec<Result<BenchRow, String>> = vec![
-        measure("pwsh -Command echo", runs, || {
-            run_exe(pwsh_exe, &["-NoProfile", "-Command", "echo ok"]).map(|_| String::new())
+        measure(&format!("{pwsh_name} -Command echo"), runs, || {
+            run_exe(&pwsh_exe, &["-NoProfile", "-Command", "echo ok"]).map(|_| String::new())
         }),
         measure("axish -c echo (WARM)", runs, || {
             run_exe(&self_exe, &["-c", "echo ok"]).map(|_| String::new())
@@ -165,8 +170,8 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
-        measure("pwsh -Command rg -n", runs, || {
-            run_exe(pwsh_exe, &["-NoProfile", "-Command", &rg_pwsh_cmd]).map(|_| String::new())
+        measure(&format!("{pwsh_name} -Command rg -n"), runs, || {
+            run_exe(&pwsh_exe, &["-NoProfile", "-Command", &rg_pwsh_cmd]).map(|_| String::new())
         }),
         measure("axish -c rg -n (WARM)", runs, || {
             run_exe(&self_exe, &["-c", &rg_axish_cmd]).map(|_| String::new())
@@ -182,8 +187,8 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
-        measure("pwsh -Command python -c", runs, || {
-            run_exe(pwsh_exe, &["-NoProfile", "-Command", &py_cmd]).map(|_| String::new())
+        measure(&format!("{pwsh_name} -Command python -c"), runs, || {
+            run_exe(&pwsh_exe, &["-NoProfile", "-Command", &py_cmd]).map(|_| String::new())
         }),
         measure("axish -c python -c (WARM)", runs, || {
             run_exe(&self_exe, &["-c", &py_cmd]).map(|_| String::new())
