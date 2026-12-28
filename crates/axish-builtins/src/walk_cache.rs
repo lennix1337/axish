@@ -36,14 +36,24 @@ pub(crate) struct Contents {
     cache: &'static FileCache,
     /// The top folder of the drive: after a drive letter is mapped elsewhere, its number differs.
     drive: (u32, u64),
-    /// From [`names_state`]; zero outside a Git repository.
-    names: u64,
+    /// From [`names_states`]; `(0, 0)` outside a Git repository.
+    /// `visible_names` changes on non-`.git` name events; `all_names` changes on every name event.
+    visible_names: u64,
+    all_names: u64,
 }
 
 impl Contents {
+    fn names_for(&self, path: &Path) -> u64 {
+        if self.visible_names == self.all_names || !path_in_git_folder(path) {
+            self.visible_names
+        } else {
+            self.all_names
+        }
+    }
+
     /// `path` must come from the walk of the folder, which follows no links.
     pub(crate) fn get(&self, path: &Path) -> Option<Arc<Cached>> {
-        self.cache.get(path, self.drive, self.names)
+        self.cache.get(path, self.drive, self.names_for(path))
     }
 }
 
@@ -57,11 +67,12 @@ pub(crate) fn contents(root: &Path) -> Option<Contents> {
         .get_or_init(|| FileCache::start(Limits::default()).ok())
         .as_ref()?;
     let drive = folder_identity(root.ancestors().last()?)?;
-    let names = names_state(root).unwrap_or(0);
+    let (visible_names, all_names) = names_states(root).unwrap_or((0, 0));
     cache.sync().then_some(Contents {
         cache,
         drive,
-        names,
+        visible_names,
+        all_names,
     })
 }
 
@@ -90,21 +101,25 @@ struct Root {
     /// Counts the changes that alter any list, and those that alter lists without hidden files.
     all: u64,
     visible: u64,
-    /// A new number for every new state of the names, never used twice.
-    state: u64,
+    /// Monotonic name-state tokens, never used twice: `all_state` advances on any repository name
+    /// event, while `visible_state` advances only on non-`.git` name events.
+    all_state: u64,
+    visible_state: u64,
     used: Instant,
     lists: HashMap<String, List>,
 }
 
 impl Root {
     fn open(path: &Path, identity: (u32, u64)) -> Option<Self> {
+        let state = new_state();
         Some(Self {
             identity,
             names: TreeWatch::new(path, TreeChanges::Names).ok()?,
             writes: TreeWatch::new(path, TreeChanges::Writes).ok()?,
             all: 0,
             visible: 0,
-            state: new_state(),
+            all_state: state,
+            visible_state: state,
             used: Instant::now(),
             lists: HashMap::new(),
         })
@@ -112,19 +127,23 @@ impl Root {
 
     /// Reads the pending changes. False when some were lost.
     fn refresh(&mut self) -> bool {
-        let (mut all, mut visible) = (false, false);
+        let (mut name_all, mut name_visible) = (false, false);
         let names = self.names.drain(&mut |path| {
-            all = true;
-            visible |= !inside_git_folder(path);
+            name_all = true;
+            name_visible |= !inside_git_folder(path);
         });
+        let (mut all, mut visible) = (name_all, name_visible);
         let writes = self.writes.drain(&mut |path| {
             if is_ignore_file(path) {
                 all = true;
                 visible = true;
             }
         });
-        if all {
-            self.state = new_state();
+        if name_all {
+            self.all_state = new_state();
+        }
+        if name_visible {
+            self.visible_state = new_state();
         }
         self.all += u64::from(all);
         self.visible += u64::from(visible);
@@ -181,11 +200,12 @@ fn repository_of(folder: &Path) -> Option<&Path> {
         .find(|folder| folder.join(".git").exists())
 }
 
-/// A number that stays the same while no name changes in the repository of `folder`.
-fn names_state(folder: &Path) -> Option<u64> {
+/// Numbers that stay the same while no name changes in the repository of `folder`:
+/// `(visible_state, all_state)` for non-`.git` and all repository name events respectively.
+fn names_states(folder: &Path) -> Option<(u64, u64)> {
     let repository = repository_of(folder)?;
     let identity = folder_identity(repository)?;
-    watched(&mut roots(), repository, identity).map(|root| root.state)
+    watched(&mut roots(), repository, identity).map(|root| (root.visible_state, root.all_state))
 }
 
 fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
@@ -205,6 +225,11 @@ fn is_ignore_file(path: &str) -> bool {
 fn inside_git_folder(path: &str) -> bool {
     let mut names = parts(path);
     names.any(|n| n.eq_ignore_ascii_case(".git")) && names.next().is_some() && !is_ignore_file(path)
+}
+
+fn path_in_git_folder(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
 }
 
 fn roots() -> MutexGuard<'static, HashMap<PathBuf, Root>> {
@@ -556,6 +581,140 @@ mod tests {
         ticket.store(vec![1u8]);
         let again = lookup::<u8>(&root, "raced".into(), Depends::default());
         assert!(matches!(again, Lookup::Miss(_)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn load_contents(root: &Path, path: &Path) -> Option<Arc<Cached>> {
+        for _ in 0..5 {
+            let c = contents(root)?;
+            if let Some(data) = c.get(path) {
+                return Some(data);
+            }
+            while !c.cache.idle() {
+                thread::yield_now();
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn git_churn_does_not_change_working_tree_names_state() {
+        enable();
+        let base =
+            std::env::temp_dir().join(format!("axish-walk-cache-git-churn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repository = base.join("repo");
+        let root = repository.join("src");
+        let git_dir = repository.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let work_file = root.join("a.txt");
+        let git_file = git_dir.join("HEAD");
+        fs::write(&work_file, "working tree\n").unwrap();
+        fs::write(&git_file, "ref: refs/heads/main\n").unwrap();
+
+        assert!(load_contents(&repository, &work_file).is_some());
+        let before = contents(&repository).expect("contents available");
+        assert_ne!(before.visible_names, 0);
+        assert_eq!(before.names_for(&work_file), before.visible_names);
+
+        // Create, rename, and delete files under `.git`.
+        let tmp_a = git_dir.join("index.lock");
+        let tmp_b = git_dir.join("index.next");
+        fs::write(&tmp_a, "lock").unwrap();
+        fs::rename(&tmp_a, &tmp_b).unwrap();
+        fs::remove_file(&tmp_b).unwrap();
+
+        let after = contents(&repository).expect("contents available");
+        assert_eq!(
+            after.visible_names, before.visible_names,
+            ".git churn must not change working-tree names state"
+        );
+        assert_ne!(
+            after.all_names, before.all_names,
+            ".git churn must advance all_names state"
+        );
+        assert_eq!(after.names_for(&work_file), before.visible_names);
+        assert_eq!(after.names_for(&git_file), after.all_names);
+        assert_eq!(
+            after.get(&work_file).map(|d| d.bytes.clone()),
+            Some(b"working tree\n".to_vec())
+        );
+
+        // Outside a Git repository, both tokens stay 0.
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_c = contents(&outside).expect("contents available outside git");
+        assert_eq!(outside_c.visible_names, 0);
+        assert_eq!(outside_c.all_names, 0);
+        assert_eq!(outside_c.names_for(&outside.join("x.txt")), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn posix_rename_invalidates_git_and_working_tree_entries() {
+        enable();
+        let base = std::env::temp_dir().join(format!(
+            "axish-walk-cache-posix-rename-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repository = base.join("repo");
+        let git_dir = repository.join(".git");
+        let src_dir = repository.join("src");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let git_target = git_dir.join("HEAD");
+        let work_target = src_dir.join("work.txt");
+        fs::write(&git_target, "old-git\n").unwrap();
+        fs::write(&work_target, "old-work\n").unwrap();
+
+        assert_eq!(
+            load_contents(&repository, &git_target).map(|d| d.bytes.clone()),
+            Some(b"old-git\n".to_vec())
+        );
+        assert_eq!(
+            load_contents(&repository, &work_target).map(|d| d.bytes.clone()),
+            Some(b"old-work\n".to_vec())
+        );
+
+        let before = contents(&repository).expect("contents available");
+
+        // POSIX rename over a file inside `.git` invalidates that `.git` entry (for hidden-file
+        // searches) without bumping working-tree `visible_names`.
+        let git_tmp = git_dir.join("HEAD.tmp");
+        fs::write(&git_tmp, "new-git\n").unwrap();
+        fs::rename(&git_tmp, &git_target).unwrap();
+
+        let after_git = contents(&repository).expect("contents available");
+        assert_eq!(after_git.visible_names, before.visible_names);
+        assert_ne!(after_git.all_names, before.all_names);
+        let kept_git = after_git.get(&git_target).map(|d| d.bytes.clone());
+        assert!(
+            kept_git.is_none() || kept_git == Some(b"new-git\n".to_vec()),
+            "stale .git entry after POSIX rename"
+        );
+        assert_eq!(
+            after_git.get(&work_target).map(|d| d.bytes.clone()),
+            Some(b"old-work\n".to_vec())
+        );
+
+        // POSIX rename over a working-tree file bumps `visible_names` and invalidates the entry.
+        let work_tmp = src_dir.join("work.tmp");
+        fs::write(&work_tmp, "new-work\n").unwrap();
+        fs::rename(&work_tmp, &work_target).unwrap();
+
+        let after_work = contents(&repository).expect("contents available");
+        assert_ne!(after_work.visible_names, after_git.visible_names);
+        assert_ne!(after_work.all_names, after_git.all_names);
+        let kept_work = after_work.get(&work_target).map(|d| d.bytes.clone());
+        assert!(
+            kept_work.is_none() || kept_work == Some(b"new-work\n".to_vec()),
+            "stale working-tree entry after POSIX rename"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

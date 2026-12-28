@@ -102,12 +102,13 @@ struct Entry {
     id: usize,
     /// Number of the top folder of the drive when the file was asked for.
     drive: (u32, u64),
-    /// The handle that holds the oplock; open for as long as the entry is in the map.
-    handle: usize,
+    /// The handle that holds the oplock; kept open while referenced by the guardian or an
+    /// in-flight name verification.
+    handle: Arc<OwnedHandle>,
     name: FileName,
     /// The state of the names in which the name was last compared.
     named: AtomicU64,
-    data: Option<Arc<Cached>>,
+    data: OnceLock<Arc<Cached>>,
 }
 
 /// `FILE_NAME_INFO` of a handle: the length in bytes and the path below the drive.
@@ -116,13 +117,30 @@ struct FileName {
     words: [u32; 256],
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILE_NAME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ON_FILE_NAME: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// `None` for a name that does not fit, and then the file is not kept.
-fn file_name(handle: usize) -> Option<FileName> {
+fn file_name(handle: &OwnedHandle) -> Option<FileName> {
+    #[cfg(test)]
+    {
+        FILE_NAME_CALLS.with(|count| count.set(count.get() + 1));
+        ON_FILE_NAME.with(|hook| {
+            if let Some(f) = hook.borrow().as_ref() {
+                f();
+            }
+        });
+    }
     let mut name = FileName { words: [0; 256] };
-    // SAFETY: the buffer is writable and its size is passed with it.
+    // SAFETY: `handle` is open for the duration of this call; the buffer is writable and its size
+    // is passed with it.
     let ok = unsafe {
         GetFileInformationByHandleEx(
-            handle as HANDLE,
+            handle.as_raw_handle() as HANDLE,
             FileNameInfo,
             name.words.as_mut_ptr().cast(),
             size_of_val(&name.words) as u32,
@@ -135,7 +153,7 @@ fn file_name(handle: usize) -> Option<FileName> {
 struct Shared {
     /// Keyed by the text of the path: hashing the components of a `Path` costs more than the
     /// search of a small file.
-    entries: RwLock<HashMap<OsString, Entry>>,
+    entries: RwLock<HashMap<OsString, Arc<Entry>>>,
     bytes: AtomicUsize,
     /// Paths that the loader has yet to read.
     wanted: Mutex<HashSet<PathBuf>>,
@@ -177,7 +195,7 @@ struct Oplock {
     overlapped: OVERLAPPED,
     input: REQUEST_OPLOCK_INPUT_BUFFER,
     output: REQUEST_OPLOCK_OUTPUT_BUFFER,
-    handle: Option<OwnedHandle>,
+    handle: Option<Arc<OwnedHandle>>,
     path: PathBuf,
 }
 
@@ -273,6 +291,7 @@ impl Guardian {
     fn guard(&mut self, path: PathBuf, drive: (u32, u64), handle: OwnedHandle) -> Option<usize> {
         self.next_id += 1;
         let id = self.next_id;
+        let handle = Arc::new(handle);
         let raw = handle.as_raw_handle() as HANDLE;
         // SAFETY: both handles are open.
         if unsafe { CreateIoCompletionPort(raw, self.port.0, id, 0) }.is_null() {
@@ -288,7 +307,7 @@ impl Guardian {
                 Flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
             },
             output: unsafe { std::mem::zeroed() },
-            handle: Some(handle),
+            handle: Some(Arc::clone(&handle)),
             path: path.clone(),
         });
         let block = &mut *oplock;
@@ -310,18 +329,31 @@ impl Guardian {
             return None;
         }
         self.oplocks.insert(id, oplock);
-        let name = file_name(raw as usize)?;
-        let old = self.shared.entries.write().ok()?.insert(
-            path.into_os_string(),
-            Entry {
-                id,
-                drive,
-                handle: raw as usize,
-                name,
-                named: AtomicU64::new(0),
-                data: None,
-            },
-        );
+        let Some(name) = file_name(&handle) else {
+            if let Some(oplock) = self.oplocks.get_mut(&id) {
+                oplock.handle = None;
+            }
+            return None;
+        };
+        let old = {
+            let Ok(mut entries) = self.shared.entries.write() else {
+                if let Some(oplock) = self.oplocks.get_mut(&id) {
+                    oplock.handle = None;
+                }
+                return None;
+            };
+            entries.insert(
+                path.into_os_string(),
+                Arc::new(Entry {
+                    id,
+                    drive,
+                    handle,
+                    name,
+                    named: AtomicU64::new(0),
+                    data: OnceLock::new(),
+                }),
+            )
+        };
         if let Some(replaced) = old.as_ref().and_then(|old| self.oplocks.get_mut(&old.id)) {
             replaced.handle = None;
         }
@@ -330,21 +362,20 @@ impl Guardian {
     }
 
     fn fill(&mut self, path: &Path, id: usize, data: Arc<Cached>) {
-        let Ok(mut entries) = self.shared.entries.write() else {
+        let Ok(entries) = self.shared.entries.read() else {
             return;
         };
         // Absent or another id: the oplock broke while the file was read.
-        if let Some(entry) = entries
-            .get_mut(path.as_os_str())
-            .filter(|entry| entry.id == id)
-        {
-            self.shared.bytes.fetch_add(data.cost(), Ordering::Relaxed);
-            entry.data = Some(data);
+        if let Some(entry) = entries.get(path.as_os_str()).filter(|entry| entry.id == id) {
+            let cost = data.cost();
+            if entry.data.set(data).is_ok() {
+                self.shared.bytes.fetch_add(cost, Ordering::Relaxed);
+            }
         }
     }
 
-    fn release(&self, entry: Option<Entry>) {
-        if let Some(data) = entry.and_then(|entry| entry.data) {
+    fn release(&self, entry: Option<Arc<Entry>>) {
+        if let Some(data) = entry.as_ref().and_then(|entry| entry.data.get()) {
             self.shared.bytes.fetch_sub(data.cost(), Ordering::Relaxed);
         }
     }
@@ -365,10 +396,13 @@ impl Guardian {
 
     /// Closes every handle. The boxes stay until their cancelled requests complete.
     fn drop_all(&mut self) {
-        if let Ok(mut entries) = self.shared.entries.write() {
-            entries.clear();
+        let dropped = if let Ok(mut entries) = self.shared.entries.write() {
             self.shared.bytes.store(0, Ordering::Relaxed);
-        }
+            std::mem::take(&mut *entries)
+        } else {
+            HashMap::new()
+        };
+        drop(dropped);
         for oplock in self.oplocks.values_mut() {
             oplock.handle = None;
         }
@@ -538,22 +572,22 @@ impl FileCache {
     /// `names` is a number that changes with every change of names around `path`, or zero when
     /// nothing reports them.
     pub fn get(&self, path: &Path, drive: (u32, u64), names: u64) -> Option<Arc<Cached>> {
-        {
-            // The guardian closes a handle only after it removed the entry, which this lock stops.
+        let entry = {
             let entries = self.shared.entries.read().ok()?;
-            if let Some(entry) = entries.get(path.as_os_str()) {
-                let data = entry.data.as_ref().filter(|_| entry.drive == drive)?;
-                if names != 0 && entry.named.load(Ordering::Relaxed) == names {
-                    return Some(Arc::clone(data));
-                }
-                if file_name(entry.handle).as_ref() == Some(&entry.name) {
-                    entry.named.store(names, Ordering::Relaxed);
-                    return Some(Arc::clone(data));
-                }
-                self.mailbox
-                    .send(Message::Discard(path.to_path_buf(), entry.id));
-                return None;
+            entries.get(path.as_os_str()).map(Arc::clone)
+        };
+        if let Some(entry) = entry {
+            let data = entry.data.get().filter(|_| entry.drive == drive)?;
+            if names != 0 && entry.named.load(Ordering::Relaxed) == names {
+                return Some(Arc::clone(data));
             }
+            if file_name(&entry.handle).as_ref() == Some(&entry.name) {
+                entry.named.store(names, Ordering::Relaxed);
+                return Some(Arc::clone(data));
+            }
+            self.mailbox
+                .send(Message::Discard(path.to_path_buf(), entry.id));
+            return None;
         }
         if self.shared.wanted.lock().ok()?.insert(path.to_path_buf()) {
             // Fails only when the loader is gone, and then nothing is cached.
@@ -779,6 +813,116 @@ mod tests {
                 .unwrap();
             alone.write_all(b"ONE!").unwrap();
         });
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn get_releases_entries_read_lock_before_file_name_and_uses_fast_path() {
+        let base =
+            std::env::temp_dir().join(format!("axish-file-cache-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("a.txt");
+        fs::write(&path, OLD).unwrap();
+
+        let cache = FileCache::start(Limits::default()).unwrap();
+        assert!(load(&cache, &path).is_some());
+
+        let shared = Arc::clone(&cache.shared);
+        let saw_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_unlocked_hook = Arc::clone(&saw_unlocked);
+        ON_FILE_NAME.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // Guardian must be able to acquire `entries.write()` while `file_name` runs.
+                assert!(
+                    shared.entries.try_write().is_ok(),
+                    "entries.read() was still held during file_name"
+                );
+                saw_unlocked_hook.store(true, Ordering::Relaxed);
+            }));
+        });
+
+        FILE_NAME_CALLS.with(|c| c.set(0));
+        assert!(cache.get(&path, DRIVE, 42).is_some());
+        assert!(saw_unlocked.load(Ordering::Relaxed));
+        assert_eq!(FILE_NAME_CALLS.with(|c| c.get()), 1);
+
+        // Same non-zero `names` token must take the zero-syscall fast path.
+        assert!(cache.get(&path, DRIVE, 42).is_some());
+        assert_eq!(FILE_NAME_CALLS.with(|c| c.get()), 1);
+
+        // Zero `names` token always re-verifies with `file_name` (still outside `entries.read()`).
+        saw_unlocked.store(false, Ordering::Relaxed);
+        assert!(cache.get(&path, DRIVE, 0).is_some());
+        assert!(saw_unlocked.load(Ordering::Relaxed));
+        assert_eq!(FILE_NAME_CALLS.with(|c| c.get()), 2);
+
+        ON_FILE_NAME.with(|hook| *hook.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_get_with_zero_names_does_not_stall_oplock_break() {
+        use std::sync::atomic::AtomicBool;
+
+        let base =
+            std::env::temp_dir().join(format!("axish-file-cache-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let cache = Arc::new(FileCache::start(Limits::default()).unwrap());
+        let mut scanned = Vec::new();
+        for i in 0..16 {
+            let p = base.join(format!("scan-{i}.txt"));
+            fs::write(&p, OLD).unwrap();
+            assert!(load(&cache, &p).is_some());
+            scanned.push(p);
+        }
+        let target_rename = base.join("rename-me.txt");
+        let target_delete = base.join("delete-me.txt");
+        fs::write(&target_rename, OLD).unwrap();
+        fs::write(&target_delete, OLD).unwrap();
+        assert!(load(&cache, &target_rename).is_some());
+        assert!(load(&cache, &target_delete).is_some());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let scanned = Arc::new(scanned);
+        let mut workers = Vec::new();
+        for worker_id in 0..8 {
+            let cache = Arc::clone(&cache);
+            let scanned = Arc::clone(&scanned);
+            let stop = Arc::clone(&stop);
+            workers.push(thread::spawn(move || {
+                let mut i = worker_id;
+                while !stop.load(Ordering::Relaxed) {
+                    let path = &scanned[i % scanned.len()];
+                    let _ = cache.get(path, DRIVE, 0);
+                    i = i.wrapping_add(1);
+                }
+            }));
+        }
+
+        // Let the 8 workers hammer `FileCache::get(..., 0)` before triggering oplock breaks.
+        thread::sleep(Duration::from_millis(20));
+
+        let started = Instant::now();
+        let moved = base.join("renamed.txt");
+        fs::rename(&target_rename, &moved).unwrap();
+        fs::remove_file(&target_delete).unwrap();
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "rename/delete stalled for {elapsed:?} under parallel FileCache::get"
+        );
+        assert!(cache.sync());
+        assert!(cache.get(&target_rename, DRIVE, 0).is_none());
+        assert!(cache.get(&target_delete, DRIVE, 0).is_none());
         let _ = fs::remove_dir_all(&base);
     }
 }
