@@ -7,6 +7,7 @@ pub mod prompt;
 mod pwshpool;
 pub mod shell;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fmt;
@@ -1083,8 +1084,11 @@ impl DaemonCore {
             let rg = route == "rg-inproc";
             // An output that is small enough to compare may have been formatted before.
             let fmt_res = if raw_out.len() <= MAX_FORMATTED_INPUT as u64 {
-                let bytes = raw_out.to_vec_capped(MAX_FORMATTED_INPUT);
-                format_axi_output_again(&bytes, rg, &policy, caller)
+                let raw = match raw_out.as_slice() {
+                    Some(slice) => Cow::Borrowed(slice),
+                    None => Cow::Owned(raw_out.to_vec_capped(MAX_FORMATTED_INPUT)),
+                };
+                format_axi_output_again(raw, rg, &policy, caller)
             } else {
                 raw_out.reader().and_then(|mut reader| {
                     if rg {

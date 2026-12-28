@@ -1,10 +1,13 @@
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -153,7 +156,9 @@ pub struct AxiFormatted {
 
 /// A truncated result and the input that gave it.
 struct Formatted {
-    raw: Vec<u8>,
+    hash: u64,
+    raw_len: usize,
+    raw: Arc<[u8]>,
     rg: bool,
     caller: CallerInterface,
     /// `max_lines`, `head_lines`, `tail_lines` and `max_bytes`.
@@ -170,6 +175,12 @@ const FORMATTED_TTL: Duration = Duration::from_secs(600);
 
 static FORMATTED: Mutex<VecDeque<Formatted>> = Mutex::new(VecDeque::new());
 
+fn hash_raw_output(raw: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Forgets the formatted outputs.
 pub fn release_formatted() {
     *FORMATTED.lock().unwrap_or_else(PoisonError::into_inner) = VecDeque::new();
@@ -178,11 +189,21 @@ pub fn release_formatted() {
 /// [`format_axi_output_reader`], or the one for `rg`, of `raw`. The same bytes under the same
 /// policy give the same result, so a truncated one is answered again with the log that it wrote,
 /// which costs far less than writing that log a second time.
-pub fn format_axi_output_again(
-    raw: &[u8],
+pub fn format_axi_output_again<'a>(
+    raw: impl Into<Cow<'a, [u8]>>,
     rg: bool,
     policy: &AxiPolicy,
     caller: CallerInterface,
+) -> io::Result<AxiFormatted> {
+    format_axi_output_again_with_ttl(raw.into(), rg, policy, caller, FORMATTED_TTL)
+}
+
+fn format_axi_output_again_with_ttl(
+    raw: Cow<'_, [u8]>,
+    rg: bool,
+    policy: &AxiPolicy,
+    caller: CallerInterface,
+    ttl: Duration,
 ) -> io::Result<AxiFormatted> {
     let limits = [
         policy.max_lines,
@@ -190,49 +211,66 @@ pub fn format_axi_output_again(
         policy.tail_lines,
         policy.max_bytes,
     ];
-    let kept = FORMATTED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|k| {
-            k.rg == rg
-                && k.caller == caller
-                && k.limits == limits
-                && k.log.parent() == Some(&policy.log_dir)
-                && k.made.elapsed() < FORMATTED_TTL
-                && k.raw == raw
-        })
-        .map(|k| (k.log.clone(), k.result.clone()));
-    if let Some((log, result)) = kept {
-        if log.exists() {
-            return Ok(result);
+    let raw_len = raw.len();
+    let cacheable = raw_len <= MAX_FORMATTED_INPUT;
+    let hash = if cacheable {
+        let hash = hash_raw_output(raw.as_ref());
+        let candidates: Vec<(Arc<[u8]>, PathBuf, AxiFormatted)> = {
+            let kept = FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.iter()
+                .filter(|k| {
+                    k.hash == hash
+                        && k.raw_len == raw_len
+                        && k.rg == rg
+                        && k.caller == caller
+                        && k.limits == limits
+                        && k.log.parent() == Some(&policy.log_dir)
+                        && k.made.elapsed() < ttl
+                })
+                .map(|k| (Arc::clone(&k.raw), k.log.clone(), k.result.clone()))
+                .collect()
+        };
+        for (candidate_raw, log, result) in candidates {
+            if candidate_raw.as_ref() == raw.as_ref() && log.exists() {
+                return Ok(result);
+            }
         }
-    }
-    let mut reader = raw;
+        Some(hash)
+    } else {
+        None
+    };
+
+    let mut reader = raw.as_ref();
     let result = if rg {
         format_rg_axi_output_reader(&mut reader, policy, caller)?
     } else {
         format_axi_output_reader(&mut reader, policy, caller)?
     };
-    if let Some(run_id) = result
-        .run_id
-        .as_ref()
-        .filter(|_| raw.len() <= MAX_FORMATTED_INPUT)
-    {
+    if let (Some(hash), Some(run_id)) = (hash, result.run_id.as_ref()) {
+        let raw_arc: Arc<[u8]> = match raw {
+            Cow::Borrowed(slice) => Arc::from(slice),
+            Cow::Owned(vec) => Arc::from(vec),
+        };
+        let log = policy.log_dir.join(format!("{run_id}.log"));
+        let entry_result = result.clone();
         let mut kept = FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
         // A log that was gone, or an old entry, gives way.
-        kept.retain(|k| !(k.rg == rg && k.caller == caller && k.raw == raw));
+        kept.retain(|k| {
+            !(k.rg == rg && k.caller == caller && k.hash == hash && k.raw_len == raw_len)
+        });
         if kept.len() >= MAX_FORMATTED {
             kept.pop_front();
         }
         kept.push_back(Formatted {
-            raw: raw.to_vec(),
+            hash,
+            raw_len,
+            raw: raw_arc,
             rg,
             caller,
             limits,
-            log: policy.log_dir.join(format!("{run_id}.log")),
+            log,
             made: Instant::now(),
-            result: result.clone(),
+            result: entry_result,
         });
     }
     Ok(result)
@@ -3470,6 +3508,404 @@ mod tests {
         assert!(res_big.text.contains("row-001"));
         assert!(res_big.text.contains("row-220"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    static FORMATTED_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_truncating_output(tag: &str, lines: usize) -> Vec<u8> {
+        let mut out = String::new();
+        for i in 1..=lines {
+            let _ = writeln!(&mut out, "{tag}-line-{i:04}");
+        }
+        out.into_bytes()
+    }
+
+    fn count_log_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some("log"))
+            .count()
+    }
+
+    #[test]
+    fn format_axi_output_again_hits_cache_and_distinguishes_misses() {
+        let _guard = FORMATTED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        release_formatted();
+
+        let dir1 =
+            std::env::temp_dir().join(format!("axish-fmt-cache-hit-1-{}", std::process::id()));
+        let dir2 =
+            std::env::temp_dir().join(format!("axish-fmt-cache-hit-2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 4,
+            tail_lines: 4,
+            max_bytes: 16 * 1024,
+            log_dir: dir1.clone(),
+        };
+        let payload = make_truncating_output("alpha", 30);
+
+        // First call is a miss and writes one log file.
+        let first = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert!(first.truncated);
+        assert!(first.run_id.is_some());
+        assert_eq!(count_log_files(&dir1), 1);
+
+        // Second call with borrowed bytes hits the cache without creating a new log file.
+        let second = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_eq!(second, first);
+        assert_eq!(count_log_files(&dir1), 1);
+
+        // Calling with owned bytes also hits the same cached entry.
+        let third = format_axi_output_again(
+            Cow::Owned(payload.clone()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_eq!(third, first);
+        assert_eq!(count_log_files(&dir1), 1);
+
+        // Different content misses.
+        let other_payload = make_truncating_output("bravo", 30);
+        let diff_content = format_axi_output_again(
+            Cow::Owned(other_payload),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_ne!(diff_content.run_id, first.run_id);
+
+        // Different caller misses.
+        let diff_caller = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Cli,
+        )
+        .unwrap();
+        assert_ne!(diff_caller.run_id, first.run_id);
+
+        // Different rg flag misses.
+        let diff_rg = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            true,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_ne!(diff_rg.run_id, first.run_id);
+
+        // Different policy limits miss.
+        let tighter = AxiPolicy {
+            max_lines: 8,
+            head_lines: 3,
+            tail_lines: 3,
+            ..policy.clone()
+        };
+        let diff_limits = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &tighter,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_ne!(diff_limits.run_id, first.run_id);
+
+        // Different log_dir misses.
+        let other_dir_policy = AxiPolicy {
+            log_dir: dir2.clone(),
+            ..policy.clone()
+        };
+        let diff_dir = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &other_dir_policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_ne!(diff_dir.run_id, first.run_id);
+        assert_eq!(count_log_files(&dir2), 1);
+
+        // Non-truncated output is never cached.
+        release_formatted();
+        let small = b"short output\n".to_vec();
+        let small_res = format_axi_output_again(
+            Cow::Borrowed(small.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert!(!small_res.truncated);
+        assert!(small_res.run_id.is_none());
+        assert!(FORMATTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+
+        release_formatted();
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn format_axi_output_again_expires_entries_after_ttl() {
+        let _guard = FORMATTED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        release_formatted();
+
+        let dir = std::env::temp_dir().join(format!("axish-fmt-cache-ttl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 4,
+            tail_lines: 4,
+            max_bytes: 16 * 1024,
+            log_dir: dir.clone(),
+        };
+        let payload = make_truncating_output("ttl", 30);
+
+        let first = format_axi_output_again_with_ttl(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let first_id = first.run_id.clone().unwrap();
+
+        // Zero TTL forces the existing entry to be treated as expired.
+        let expired = format_axi_output_again_with_ttl(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_ne!(expired.run_id.as_deref(), Some(first_id.as_str()));
+        assert_eq!(count_log_files(&dir), 2);
+
+        release_formatted();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_axi_output_again_invalidates_deleted_log_file() {
+        let _guard = FORMATTED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        release_formatted();
+
+        let dir = std::env::temp_dir().join(format!("axish-fmt-cache-del-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 4,
+            tail_lines: 4,
+            max_bytes: 16 * 1024,
+            log_dir: dir.clone(),
+        };
+        let payload = make_truncating_output("deleted-log", 30);
+
+        let first = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        let first_id = first.run_id.clone().unwrap();
+        let first_log = dir.join(format!("{first_id}.log"));
+        assert!(first_log.exists());
+
+        // Remove the spill log on disk; the next call must not hand back the stale run_id.
+        fs::remove_file(&first_log).unwrap();
+
+        let second = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        let second_id = second.run_id.clone().unwrap();
+        assert_ne!(second_id, first_id);
+        assert!(dir.join(format!("{second_id}.log")).exists());
+
+        release_formatted();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_axi_output_again_verifies_exact_bytes_on_hash_collision() {
+        let _guard = FORMATTED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        release_formatted();
+
+        let dir =
+            std::env::temp_dir().join(format!("axish-fmt-cache-collide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 4,
+            tail_lines: 4,
+            max_bytes: 16 * 1024,
+            log_dir: dir.clone(),
+        };
+        let input_a = make_truncating_output("aaaaa", 30);
+        let input_b = make_truncating_output("bbbbb", 30);
+        assert_eq!(input_a.len(), input_b.len());
+        assert_ne!(input_a, input_b);
+
+        // Format input_a to get a valid log file and AxiFormatted result.
+        let res_a = format_axi_output_again(
+            Cow::Borrowed(input_a.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        let run_a = res_a.run_id.clone().unwrap();
+
+        // Spoof the cached entry's hash to collide with input_b while keeping input_a's bytes.
+        let hash_b = hash_raw_output(&input_b);
+        {
+            let mut kept = FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(kept.len(), 1);
+            kept[0].hash = hash_b;
+        }
+
+        // Lookup for input_b must reject the colliding entry and format input_b freshly.
+        let res_b = format_axi_output_again(
+            Cow::Borrowed(input_b.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_ne!(res_b.run_id, res_a.run_id);
+        assert!(res_b.text.contains("bbbbb-line-0001"));
+        assert!(!res_b.text.contains("aaaaa-line-0001"));
+
+        // Re-insert the colliding entry ahead of the genuine input_b entry and verify lookup
+        // skips the collision and still hits the genuine entry.
+        {
+            let mut kept = FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.push_front(Formatted {
+                hash: hash_b,
+                raw_len: input_b.len(),
+                raw: Arc::from(input_a.as_slice()),
+                rg: false,
+                caller: CallerInterface::Mcp,
+                limits: [
+                    policy.max_lines,
+                    policy.head_lines,
+                    policy.tail_lines,
+                    policy.max_bytes,
+                ],
+                log: dir.join(format!("{run_a}.log")),
+                made: Instant::now(),
+                result: res_a.clone(),
+            });
+        }
+        let hit_b = format_axi_output_again(
+            Cow::Borrowed(input_b.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_eq!(hit_b, res_b);
+
+        release_formatted();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_formatted_clears_cached_entries() {
+        let _guard = FORMATTED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        release_formatted();
+
+        let dir = std::env::temp_dir().join(format!("axish-fmt-cache-rel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 4,
+            tail_lines: 4,
+            max_bytes: 16 * 1024,
+            log_dir: dir.clone(),
+        };
+        let payload = make_truncating_output("release", 30);
+
+        let first = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_eq!(
+            FORMATTED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1
+        );
+
+        release_formatted();
+        assert!(FORMATTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+
+        let second = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            false,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_ne!(second.run_id, first.run_id);
+
+        release_formatted();
         let _ = fs::remove_dir_all(&dir);
     }
 }
