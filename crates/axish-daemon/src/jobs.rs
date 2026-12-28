@@ -1072,6 +1072,44 @@ struct WaitStatusTracker {
     last_json_gen: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitReadinessMode {
+    None,
+    Prompt,
+    SettleQuiet,
+}
+
+impl WaitReadinessMode {
+    fn for_wait(enabled: bool, use_prompt: bool) -> Self {
+        match (enabled, use_prompt) {
+            (false, _) => Self::None,
+            (true, true) => Self::Prompt,
+            (true, false) => Self::SettleQuiet,
+        }
+    }
+}
+
+struct JobWaitConfig<'a> {
+    rec: &'a JobRecord,
+    initial_json_gen: u64,
+    cancel: Option<&'a AtomicBool>,
+    wait_matcher: Option<&'a LineMatcher>,
+    wait_for_pattern: Option<&'a str>,
+    min_line: usize,
+    checked_lines: usize,
+    last_scanned_len: u64,
+    baseline_scanned_len: u64,
+    since_line: Option<usize>,
+    wait: Duration,
+    deadline: Instant,
+    readiness: WaitReadinessMode,
+}
+
+struct JobWaitOutcome {
+    ready_note: String,
+    cancelled: bool,
+}
+
 fn next_wait_timeout(deadline: Instant, last_change: Option<Instant>, now: Instant) -> Duration {
     let mut timeout = deadline
         .saturating_duration_since(now)
@@ -2156,30 +2194,15 @@ impl JobRegistry {
             };
             let wait = Duration::from_millis(wait_ms);
             let deadline = Instant::now() + wait;
-            let log_path = file(&self.dir, &rec.id, "log");
             let pre_meta_snap = self.waiters.snapshot(&rec.id);
-            let (initial_total, baseline_scanned_len, initial_prompt_ready) = {
-                let entry = self.log_index_for(&rec.id);
-                let mut idx = entry.lock().unwrap();
-                let stats = if wait_matcher.is_some() {
-                    idx.advance_with_offsets_with_gen(&log_path, Some(pre_meta_snap.log_gen))
-                } else {
-                    idx.advance_count_only_with_gen(&log_path, Some(pre_meta_snap.log_gen))
-                };
-                let total = idx.total_lines();
-                let scanned = idx.scanned_len;
-                let prompt_ready = use_prompt_detection
-                    && prompt::analyze_trailing_line(idx.trailing_line()).waiting_for_input;
-                drop(idx);
-                self.record_advance_stats(stats);
-                (total, scanned, prompt_ready)
-            };
+            let (initial_total, baseline_scanned_len, initial_prompt_ready) = self
+                .advance_log_progress_with_gen(
+                    &rec.id,
+                    Some(pre_meta_snap.log_gen),
+                    wait_matcher.is_some(),
+                    use_prompt_detection,
+                );
             let min_line = opts.since_line.unwrap_or(initial_total);
-
-            let mut checked_lines = min_line;
-            let mut last_scanned_len = 0u64;
-            let mut prev_len = baseline_scanned_len;
-            let mut last_change: Option<Instant> = None;
 
             // If caller asked for unread lines after `since_line` without `wait_for` and unread
             // lines already exist, return immediately without sleeping (unless `wait_for_prompt`
@@ -2189,90 +2212,26 @@ impl JobRegistry {
                 && (!use_prompt_detection || initial_prompt_ready || !rec.status.is_live());
 
             if !unread_already_present {
-                self.waiters.ensure_watcher(&self.dir);
-                let mut status_tracker = WaitStatusTracker {
-                    rec: Some(rec.clone()),
-                    last_json_gen: initial_snap.json_gen,
-                };
-                loop {
-                    if opts.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                        cancelled = true;
-                        break;
-                    }
-                    let snap = self.waiters.snapshot(&rec.id);
-                    let cur_status = self.check_wait_status(&rec.id, &mut status_tracker, snap);
-                    if let Some(m) = &wait_matcher {
-                        if let Some(hit) = self.find_match_from_line_with_gen(
-                            &rec.id,
-                            m,
-                            min_line,
-                            &mut checked_lines,
-                            &mut last_scanned_len,
-                            Some(snap.log_gen),
-                        ) {
-                            ready_note =
-                                format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
-                            break;
-                        }
-                    }
-                    if !cur_status.is_live() {
-                        break;
-                    }
-                    if wait_matcher.is_none() {
-                        let (cur_total, cur_len, prompt_ready) = {
-                            let entry = self.log_index_for(&rec.id);
-                            let mut idx = entry.lock().unwrap();
-                            let stats =
-                                idx.advance_count_only_with_gen(&log_path, Some(snap.log_gen));
-                            let total = idx.total_lines();
-                            let len = idx.scanned_len;
-                            let ready = use_prompt_detection
-                                && prompt::analyze_trailing_line(idx.trailing_line())
-                                    .waiting_for_input;
-                            drop(idx);
-                            self.record_advance_stats(stats);
-                            (total, len, ready)
-                        };
-                        if use_prompt_detection {
-                            let has_new = match opts.since_line {
-                                Some(since) => cur_total > since || cur_len > baseline_scanned_len,
-                                None => cur_len > baseline_scanned_len,
-                            };
-                            if has_new && prompt_ready {
-                                break;
-                            }
-                        } else {
-                            let has_new = match opts.since_line {
-                                Some(since) => cur_total > since || cur_len > prev_len,
-                                None => cur_len > prev_len,
-                            };
-                            if has_new && (cur_len > prev_len || last_change.is_none()) {
-                                prev_len = cur_len;
-                                last_change = Some(Instant::now());
-                            }
-                            if let Some(changed_at) = last_change {
-                                if changed_at.elapsed() >= INPUT_SETTLE_QUIET {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if Instant::now() >= deadline {
-                        if let Some(p) = opts.wait_for {
-                            ready_note = format!(
-                                "[AXI: wait_for {p:?} not matched after {}ms; job still running]\n",
-                                wait.as_millis()
-                            );
-                        }
-                        break;
-                    }
-                    let settle_change = if use_prompt_detection {
-                        None
-                    } else {
-                        last_change
-                    };
-                    self.wait_for_change(&rec.id, snap, deadline, settle_change);
-                }
+                let outcome = self.wait_for_job_ready(JobWaitConfig {
+                    rec: &rec,
+                    initial_json_gen: initial_snap.json_gen,
+                    cancel: opts.cancel,
+                    wait_matcher: wait_matcher.as_ref(),
+                    wait_for_pattern: opts.wait_for,
+                    min_line,
+                    checked_lines: min_line,
+                    last_scanned_len: 0,
+                    baseline_scanned_len,
+                    since_line: opts.since_line,
+                    wait,
+                    deadline,
+                    readiness: WaitReadinessMode::for_wait(
+                        wait_matcher.is_none(),
+                        use_prompt_detection,
+                    ),
+                });
+                ready_note = outcome.ready_note;
+                cancelled = outcome.cancelled;
             }
         }
 
@@ -2339,7 +2298,7 @@ impl JobRegistry {
         // Record baseline LogIndex position before writing so incomplete trailing prompts (e.g.
         // `>>> `) stay attached to the response lines written onto them.
         let log_path = file(&self.dir, &rec.id, "log");
-        let (baseline_line, mut checked_lines, mut last_scanned_len) = {
+        let (baseline_line, checked_lines, last_scanned_len) = {
             let entry = self.log_index_for(&rec.id);
             let mut idx = entry.lock().unwrap();
             let stats = idx.advance_with_offsets(&log_path);
@@ -2373,73 +2332,24 @@ impl JobRegistry {
         }
         drop(conn);
 
-        self.waiters.ensure_watcher(&self.dir);
-        let mut status_tracker = WaitStatusTracker {
-            rec: Some(rec.clone()),
-            last_json_gen: initial_snap.json_gen,
-        };
-        let deadline = Instant::now() + wait;
-        let mut ready_note = String::new();
-        let mut prev_len = baseline_scanned_len;
-        let mut last_change: Option<Instant> = None;
-        loop {
-            let snap = self.waiters.snapshot(&rec.id);
-            let cur_status = self.check_wait_status(&rec.id, &mut status_tracker, snap);
-            if let Some(m) = &matcher {
-                if let Some(hit) = self.find_match_from_line_with_gen(
-                    &rec.id,
-                    m,
-                    0,
-                    &mut checked_lines,
-                    &mut last_scanned_len,
-                    Some(snap.log_gen),
-                ) {
-                    ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
-                    break;
-                }
-            }
-            if !cur_status.is_live() {
-                break;
-            }
-            if matcher.is_none() && !eof {
-                if use_prompt_detection {
-                    let (cur_len, prompt_ready) =
-                        self.advance_len_and_prompt_with_gen(&rec.id, Some(snap.log_gen));
-                    if cur_len > baseline_scanned_len && prompt_ready {
-                        break;
-                    }
-                } else {
-                    let cur_len = self.advance_scanned_len_with_gen(&rec.id, Some(snap.log_gen));
-                    if cur_len > prev_len {
-                        prev_len = cur_len;
-                        last_change = Some(Instant::now());
-                    }
-                    if let Some(changed_at) = last_change {
-                        if changed_at.elapsed() >= INPUT_SETTLE_QUIET {
-                            break;
-                        }
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                if let Some(p) = wait_for {
-                    ready_note = format!(
-                        "[AXI: wait_for {p:?} not matched after {}ms; job still running]\n",
-                        wait.as_millis()
-                    );
-                }
-                break;
-            }
-            let settle_change = if use_prompt_detection {
-                None
-            } else {
-                last_change
-            };
-            self.wait_for_change(&rec.id, snap, deadline, settle_change);
-        }
+        let outcome = self.wait_for_job_ready(JobWaitConfig {
+            rec: &rec,
+            initial_json_gen: initial_snap.json_gen,
+            cancel: None,
+            wait_matcher: matcher.as_ref(),
+            wait_for_pattern: wait_for,
+            min_line: 0,
+            checked_lines,
+            last_scanned_len,
+            baseline_scanned_len,
+            since_line: None,
+            wait,
+            deadline: Instant::now() + wait,
+            readiness: WaitReadinessMode::for_wait(matcher.is_none() && !eof, use_prompt_detection),
+        });
 
         let mut text = self.render(&rec.id, Some(baseline_line), MAX_OUTPUT_LINES, caller)?;
-        text.push_str(&ready_note);
+        text.push_str(&outcome.ready_note);
         Ok(text)
     }
 
@@ -2503,32 +2413,121 @@ impl JobRegistry {
         ))
     }
 
-    fn advance_scanned_len_with_gen(&self, id: &str, log_gen: Option<u64>) -> u64 {
+    fn wait_for_job_ready(&self, cfg: JobWaitConfig<'_>) -> JobWaitOutcome {
+        self.waiters.ensure_watcher(&self.dir);
+        let mut status_tracker = WaitStatusTracker {
+            rec: Some(cfg.rec.clone()),
+            last_json_gen: cfg.initial_json_gen,
+        };
+        let mut ready_note = String::new();
+        let mut cancelled = false;
+        let mut checked_lines = cfg.checked_lines;
+        let mut last_scanned_len = cfg.last_scanned_len;
+        let mut prev_len = cfg.baseline_scanned_len;
+        let mut last_change: Option<Instant> = None;
+
+        loop {
+            if cfg.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                cancelled = true;
+                break;
+            }
+            let snap = self.waiters.snapshot(&cfg.rec.id);
+            let cur_status = self.check_wait_status(&cfg.rec.id, &mut status_tracker, snap);
+            if let Some(m) = cfg.wait_matcher {
+                if let Some(hit) = self.find_match_from_line_with_gen(
+                    &cfg.rec.id,
+                    m,
+                    cfg.min_line,
+                    &mut checked_lines,
+                    &mut last_scanned_len,
+                    Some(snap.log_gen),
+                ) {
+                    ready_note = format!("[AXI: ready — matched: {}]\n", truncate(&hit, 160));
+                    break;
+                }
+            }
+            if !cur_status.is_live() {
+                break;
+            }
+            if cfg.readiness != WaitReadinessMode::None {
+                let check_prompt = cfg.readiness == WaitReadinessMode::Prompt;
+                let (cur_total, cur_len, prompt_ready) = self.advance_log_progress_with_gen(
+                    &cfg.rec.id,
+                    Some(snap.log_gen),
+                    false,
+                    check_prompt,
+                );
+                let ref_len = if check_prompt {
+                    cfg.baseline_scanned_len
+                } else {
+                    prev_len
+                };
+                let has_new =
+                    cfg.since_line.is_some_and(|since| cur_total > since) || cur_len > ref_len;
+                if check_prompt {
+                    if has_new && prompt_ready {
+                        break;
+                    }
+                } else {
+                    if has_new && (cur_len > prev_len || last_change.is_none()) {
+                        prev_len = cur_len;
+                        last_change = Some(Instant::now());
+                    }
+                    if last_change.is_some_and(|at| at.elapsed() >= INPUT_SETTLE_QUIET) {
+                        break;
+                    }
+                }
+            }
+            if Instant::now() >= cfg.deadline {
+                if let Some(p) = cfg.wait_for_pattern {
+                    ready_note = format!(
+                        "[AXI: wait_for {p:?} not matched after {}ms; job still running]\n",
+                        cfg.wait.as_millis()
+                    );
+                }
+                break;
+            }
+            self.wait_for_change(&cfg.rec.id, snap, cfg.deadline, last_change);
+        }
+
+        JobWaitOutcome {
+            ready_note,
+            cancelled,
+        }
+    }
+
+    fn advance_log_progress_with_gen(
+        &self,
+        id: &str,
+        log_gen: Option<u64>,
+        with_offsets: bool,
+        check_prompt: bool,
+    ) -> (usize, u64, bool) {
         let log_path = file(&self.dir, id, "log");
         let entry = self.log_index_for(id);
         let mut idx = entry.lock().unwrap();
-        let stats = idx.advance_count_only_with_gen(&log_path, log_gen);
+        let stats = if with_offsets {
+            idx.advance_with_offsets_with_gen(&log_path, log_gen)
+        } else {
+            idx.advance_count_only_with_gen(&log_path, log_gen)
+        };
+        let total = idx.total_lines();
         let len = idx.scanned_len;
+        let prompt_ready =
+            check_prompt && prompt::analyze_trailing_line(idx.trailing_line()).waiting_for_input;
         drop(idx);
         self.record_advance_stats(stats);
-        len
+        (total, len, prompt_ready)
     }
 
     fn advance_len_and_prompt_with_gen(&self, id: &str, log_gen: Option<u64>) -> (u64, bool) {
-        let log_path = file(&self.dir, id, "log");
-        let entry = self.log_index_for(id);
-        let mut idx = entry.lock().unwrap();
-        let stats = idx.advance_count_only_with_gen(&log_path, log_gen);
-        let len = idx.scanned_len;
-        let prompt_ready = prompt::analyze_trailing_line(idx.trailing_line()).waiting_for_input;
-        drop(idx);
-        self.record_advance_stats(stats);
+        let (_, len, prompt_ready) = self.advance_log_progress_with_gen(id, log_gen, false, true);
         (len, prompt_ready)
     }
 
     #[cfg(test)]
     fn advance_scanned_len(&self, id: &str) -> u64 {
-        self.advance_scanned_len_with_gen(id, None)
+        self.advance_log_progress_with_gen(id, None, false, false).1
     }
 
     /// Kills one job (or every live job for `all`) and waits for its supervisor to confirm.
