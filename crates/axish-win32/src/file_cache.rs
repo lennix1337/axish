@@ -15,7 +15,7 @@
 //! A rename or a delete waits until the holder closes its handle, so one thread does nothing but
 //! serve the breaks and never does I/O that can block.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -55,6 +55,28 @@ const BURST_BREAKS: u32 = 8;
 const AFTER_BURST: Duration = Duration::from_secs(1);
 /// Completion key of a message; every other key is the id of an oplock.
 const MESSAGE: usize = 0;
+
+/// Commands that are being answered. The loader reads nothing for later while one is, since the
+/// same disk and processors serve both.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
+/// A long command does not stop the loader for longer than this.
+const YIELD_LIMIT: Duration = Duration::from_millis(500);
+
+/// Held while a command is answered.
+pub struct Answering(());
+
+impl Answering {
+    pub fn start() -> Self {
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        ANSWERING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// The bytes of one file.
 pub struct Cached {
@@ -386,6 +408,14 @@ impl Guardian {
     }
 }
 
+fn is_ignore_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        [".gitignore", ".ignore", ".rgignore", ".fdignore", "exclude"]
+            .iter()
+            .any(|ignore| name.eq_ignore_ascii_case(ignore))
+    })
+}
+
 /// Reads the files that searches asked for, away from the searches and from the breaks.
 struct Loader {
     shared: Arc<Shared>,
@@ -395,7 +425,34 @@ struct Loader {
 
 impl Loader {
     fn run(self, paths: Receiver<(PathBuf, (u32, u64))>) {
-        for (path, drive) in paths {
+        let mut busy_since = None;
+        let mut queue = VecDeque::new();
+        loop {
+            if queue.is_empty() {
+                let Ok(next) = paths.recv() else {
+                    return;
+                };
+                queue.push_back(next);
+            }
+            // Ignore files go first: a file list waits for their contents before it can be kept.
+            for next in paths.try_iter() {
+                if is_ignore_file(&next.0) {
+                    queue.push_front(next);
+                } else {
+                    queue.push_back(next);
+                }
+            }
+            let Some((path, drive)) = queue.pop_front() else {
+                continue;
+            };
+            while ANSWERING.load(Ordering::SeqCst) > 0
+                && busy_since.get_or_insert_with(Instant::now).elapsed() < YIELD_LIMIT
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if ANSWERING.load(Ordering::SeqCst) == 0 {
+                busy_since = None;
+            }
             if let Err(_refused) = self.load(&path, drive) {
                 // Gone, locked or not a plain file: the next search reads the disk again.
             }

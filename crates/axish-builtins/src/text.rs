@@ -5,12 +5,13 @@
 //! starts, and `run` can still decline when a file has content that the real tool treats specially.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use crate::folders;
 use crate::tree_index::{self, Keep, Needles};
 use crate::walk_cache::{self, Contents, Depends, Items, Lookup, Step};
 use std::path::{Path, PathBuf};
@@ -1100,7 +1101,7 @@ fn search_operands(
     }
     let files = move || {
         Items::new(lookup, || {
-            LazyGrepWalk::new(opts, initial_items).map(|item| match item {
+            LazyGrepWalk::new(opts, initial_items, stop).map(|item| match item {
                 Ok(file) => Step::Keep(Ok(file)),
                 Err(error) => Step::Fail(Some(Err(Arc::new(error)))),
             })
@@ -1231,15 +1232,59 @@ struct WalkError {
 struct LazyGrepWalk<'a> {
     opts: &'a GrepOpts,
     stack: Vec<VecDeque<WalkItem>>,
+    /// Folders that were read ahead. One that is not here is read when the walk comes to it.
+    ahead: HashMap<PathBuf, Frame>,
+}
+
+type Frame = Result<VecDeque<WalkItem>, WalkError>;
+
+/// The frames of the tree of one folder operand, read on several threads.
+fn read_ahead(
+    opts: &GrepOpts,
+    root: &Path,
+    shown: &str,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> HashMap<PathBuf, Frame> {
+    folders::read_tree(root, stop, |folder, _| {
+        let below_root: Vec<_> = folder
+            .strip_prefix(root)
+            .into_iter()
+            .flat_map(|rest| rest.iter())
+            .filter_map(|name| name.to_str())
+            .collect();
+        let shown = match (shown, below_root.join("/")) {
+            (shown, below) if below.is_empty() => shown.to_string(),
+            ("", below) => below,
+            (shown, below) => format!("{}/{below}", shown.trim_end_matches('/')),
+        };
+        let frame = read_dir_frame(opts, folder, &shown);
+        let below = frame
+            .iter()
+            .flatten()
+            .filter_map(|item| match item {
+                WalkItem::Dir { path, .. } => Some(path.clone()),
+                WalkItem::File(_) => None,
+            })
+            .collect();
+        (frame, below)
+    })
 }
 
 impl<'a> LazyGrepWalk<'a> {
-    fn new(opts: &'a GrepOpts, initial: VecDeque<WalkItem>) -> Self {
+    fn new(
+        opts: &'a GrepOpts,
+        initial: VecDeque<WalkItem>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Self {
+        let ahead = match (initial.len(), initial.front()) {
+            (1, Some(WalkItem::Dir { path, shown })) => read_ahead(opts, path, shown, stop),
+            _ => HashMap::new(),
+        };
         let mut stack = Vec::new();
         if !initial.is_empty() {
             stack.push(initial);
         }
-        Self { opts, stack }
+        Self { opts, stack, ahead }
     }
 }
 
@@ -1251,7 +1296,10 @@ impl Iterator for LazyGrepWalk<'_> {
             if let Some(item) = top.pop_front() {
                 match item {
                     WalkItem::File(file) => return Some(Ok(file)),
-                    WalkItem::Dir { path, shown } => match read_dir_frame(self.opts, &path, &shown)
+                    WalkItem::Dir { path, shown } => match self
+                        .ahead
+                        .remove(&path)
+                        .unwrap_or_else(|| read_dir_frame(self.opts, &path, &shown))
                     {
                         Ok(frame) => {
                             if !frame.is_empty() {

@@ -6,10 +6,10 @@
 //! are not used for contents: [`axish_win32::file_cache`] guards those with oplocks.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -280,10 +280,6 @@ pub(crate) struct Ticket {
     generation: u64,
     outside: Vec<u8>,
     root: PathBuf,
-    /// Pinned before the walk.
-    before: Rules,
-    /// The ignore files that the walk found.
-    rules: Vec<PathBuf>,
 }
 
 pub(crate) enum Lookup<T> {
@@ -369,8 +365,6 @@ pub(crate) fn lookup_with<T: Send + Sync + 'static>(
             generation,
             outside: depends.outside,
             root: root.to_path_buf(),
-            before,
-            rules: Vec::new(),
         })),
     }
 }
@@ -379,17 +373,35 @@ impl Ticket {
     /// Stores a complete list, unless the folder changed while it was read.
     pub(crate) fn store<T: Send + Sync + 'static>(self, items: Vec<T>) -> Arc<Vec<T>> {
         let items = Arc::new(items);
-        // Asking for a content that is not kept also makes the next walk able to pin it.
-        let now = if self.rules.is_empty() {
+        self.commit(Arc::clone(&items), Vec::new(), Vec::new());
+        items
+    }
+
+    /// The same permission for a walk that starts now.
+    fn renew(mut self) -> Option<Self> {
+        let mut roots = roots();
+        let state = watched(&mut roots, &self.repository, self.identity)?;
+        self.generation = state.generation(self.hidden);
+        Some(self)
+    }
+
+    /// `before` are the contents pinned before the walk, `found` the ignore files that it saw.
+    fn commit<T: Send + Sync + 'static>(
+        self,
+        items: Arc<Vec<T>>,
+        before: Rules,
+        found: Vec<PathBuf>,
+    ) {
+        let now = if found.is_empty() {
             Vec::new()
         } else {
-            let found = self.rules.into_iter().map(|path| (path, None)).collect();
+            let found = found.into_iter().map(|path| (path, None)).collect();
             pin(contents(&self.root), &found)
         };
         let rules = now
             .into_iter()
             .map(|(path, now)| {
-                let pinned = self.before.iter().find(|(before, _)| *before == path);
+                let pinned = before.iter().find(|(before, _)| *before == path);
                 let proven = pinned.is_some_and(|(_, before)| same(before, &now));
                 (path, now.filter(|_| proven))
             })
@@ -404,32 +416,28 @@ impl Ticket {
             roots.values_mut().for_each(|r| r.lists.clear());
         }
         let Some(state) = roots.get_mut(&self.repository) else {
-            return items;
+            return;
         };
         if state.identity != self.identity || !state.refresh() {
             roots.remove(&self.repository);
-            return items;
+            return;
         }
         if state.generation(self.hidden) == self.generation && items.len() <= MAX_ENTRIES {
             let list = List {
                 generation: self.generation,
                 outside: self.outside,
                 len: items.len(),
-                items: Arc::clone(&items) as Stored,
+                items: items as Stored,
                 rules,
             };
             state.lists.insert(self.key, list);
         }
-        items
     }
 }
 
 /// One step of a walk.
 pub(crate) enum Step<T> {
     Keep(T),
-    Skip,
-    /// The ignore files inside the folder, after the last entry.
-    Rules(Vec<PathBuf>),
     /// The walk is incomplete, so its list is never stored.
     Fail(Option<T>),
 }
@@ -439,30 +447,196 @@ enum Source<T, I> {
     Disk(I, Option<(Ticket, Vec<T>)>),
 }
 
-/// Turns the walk of the `ignore` crate into steps: `pick` chooses what the list keeps of each entry.
-pub(crate) fn ignore_walk<T>(
-    walk: ignore::Walk,
-    stored: bool,
-    mut pick: impl FnMut(&ignore::DirEntry) -> Option<T>,
-) -> impl Iterator<Item = Step<T>> {
-    let mut walk = Some(walk);
-    let mut folders = Vec::new();
-    std::iter::from_fn(move || match walk.as_mut()?.next() {
-        Some(Ok(entry)) => {
-            if stored && entry.file_type().is_some_and(|t| t.is_dir()) {
-                folders.push(entry.path().to_path_buf());
+/// Threads that read the folders of a tree. Folders are waited for more than they are computed.
+fn walk_threads() -> usize {
+    thread::available_parallelism().map_or(1, |n| n.get().min(16))
+}
+
+/// The order of `sort_by_file_path`, depth first with the names of a folder in order, as bytes:
+/// comparing paths component by component costs more than the walk of a small tree.
+fn order(path: &Path) -> Vec<u8> {
+    let mut key = path.as_os_str().as_encoded_bytes().to_vec();
+    key.iter_mut()
+        .filter(|b| matches!(b, b'\\' | b'/'))
+        .for_each(|b| *b = 0);
+    key
+}
+
+struct Walked<T> {
+    items: Vec<T>,
+    folders: Vec<PathBuf>,
+    /// No error and no stop.
+    complete: bool,
+}
+
+/// What one thread of a walk saw, added to the whole when the thread ends.
+struct Part<'a, T> {
+    seen: Walked<T>,
+    all: &'a Mutex<Walked<T>>,
+}
+
+impl<T> Drop for Part<'_, T> {
+    fn drop(&mut self) {
+        if let Ok(mut all) = self.all.lock() {
+            all.items.append(&mut self.seen.items);
+            all.folders.append(&mut self.seen.folders);
+            all.complete &= self.seen.complete;
+        }
+    }
+}
+
+fn empty<T>() -> Walked<T> {
+    Walked {
+        items: Vec::new(),
+        folders: Vec::new(),
+        complete: true,
+    }
+}
+
+/// Walks on several threads and puts the entries in the order of a walk on one.
+fn walk_tree<T: Send>(
+    builder: &ignore::WalkBuilder,
+    pick: fn(&ignore::DirEntry) -> Option<T>,
+    path: fn(&T) -> &Path,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Walked<T> {
+    let all = Mutex::new(empty());
+    let mut builder = builder.clone();
+    builder.threads(walk_threads()).build_parallel().run(|| {
+        let mut part = Part {
+            seen: empty(),
+            all: &all,
+        };
+        Box::new(move |entry| {
+            if stop() {
+                part.seen.complete = false;
+                return ignore::WalkState::Quit;
             }
-            Some(pick(&entry).map_or(Step::Skip, Step::Keep))
+            match entry {
+                Ok(entry) => {
+                    if entry.file_type().is_some_and(|t| t.is_dir()) {
+                        part.seen.folders.push(entry.path().to_path_buf());
+                    }
+                    part.seen.items.extend(pick(&entry));
+                }
+                Err(_) => part.seen.complete = false,
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    let mut walked = all.into_inner().unwrap_or_else(|poisoned| {
+        let mut walked = poisoned.into_inner();
+        walked.complete = false;
+        walked
+    });
+    walked.items.sort_by_cached_key(|item| order(path(item)));
+    walked
+}
+
+/// The entries of a tree, from the stored list or from disk. `pick` chooses what the list keeps of
+/// each entry. A list read from disk is stored after the reply: see [`run_deferred`].
+pub(crate) fn listed<T: Send + Sync + 'static>(
+    lookup: Lookup<T>,
+    builder: &ignore::WalkBuilder,
+    pick: fn(&ignore::DirEntry) -> Option<T>,
+    path: fn(&T) -> &Path,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Arc<Vec<T>> {
+    let ticket = match lookup {
+        Lookup::Hit(items) => return items,
+        Lookup::Miss(ticket) => ticket,
+    };
+    let walked = walk_tree(builder, pick, path, stop);
+    let items = Arc::new(walked.items);
+    if let Some(ticket) = ticket.filter(|_| walked.complete) {
+        let (builder, items) = (builder.clone(), Arc::clone(&items));
+        let folders = walked.folders;
+        defer(ticket.key.clone(), move || {
+            keep(ticket, items, folders, &builder, pick, path);
+        });
+    }
+    items
+}
+
+/// Stores the list of a walk. One with ignore files inside the folder is read a second time, with
+/// the oplocks of those files held, which proves what the walk read.
+fn keep<T: Send + Sync + 'static>(
+    ticket: Ticket,
+    items: Arc<Vec<T>>,
+    folders: Vec<PathBuf>,
+    builder: &ignore::WalkBuilder,
+    pick: fn(&ignore::DirEntry) -> Option<T>,
+    path: fn(&T) -> &Path,
+) {
+    let Some(found) = local_ignore_files(&folders) else {
+        return;
+    };
+    if found.is_empty() {
+        ticket.commit(items, Vec::new(), Vec::new());
+        return;
+    }
+    let wanted: Rules = found.into_iter().map(|path| (path, None)).collect();
+    // The first pin asks for the contents; they arrive soon unless a file cannot be kept.
+    let pinned = (0..200).find_map(|_| {
+        let pinned = pin(contents(&ticket.root), &wanted);
+        let all = pinned.iter().all(|(_, content)| content.is_some());
+        if !all {
+            thread::sleep(Duration::from_millis(5));
         }
-        Some(Err(_)) => Some(Step::Fail(None)),
-        None => {
-            walk = None;
-            stored.then(|| match local_ignore_files(&folders) {
-                Some(rules) => Step::Rules(rules),
-                None => Step::Fail(None),
-            })
-        }
-    })
+        all.then_some(pinned)
+    });
+    let (Some(pinned), Some(ticket)) = (pinned, ticket.renew()) else {
+        return;
+    };
+    let walked = walk_tree(builder, pick, path, &|| false);
+    let found = local_ignore_files(&walked.folders);
+    if let Some(found) = found.filter(|_| walked.complete) {
+        ticket.commit(Arc::new(walked.items), pinned, found);
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The names of the jobs that are queued or running, and the queued ones.
+#[derive(Default)]
+struct Deferred {
+    names: HashSet<String>,
+    queued: Vec<(String, Job)>,
+}
+
+/// Work that only serves later commands, by the name of what it makes.
+fn deferred() -> MutexGuard<'static, Deferred> {
+    static DEFERRED: OnceLock<Mutex<Deferred>> = OnceLock::new();
+    DEFERRED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn defer(name: String, job: impl FnOnce() + Send + 'static) {
+    let mut deferred = deferred();
+    if deferred.names.insert(name.clone()) {
+        deferred.queued.push((name, Box::new(job)));
+    }
+}
+
+/// Starts what commands put off. The daemon calls it after it has sent a reply.
+pub fn run_deferred() {
+    let jobs = std::mem::take(&mut deferred().queued);
+    if jobs.is_empty() {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("after-reply".into())
+        .spawn(move || {
+            for (name, job) in jobs {
+                job();
+                deferred().names.remove(&name);
+            }
+        });
+    if spawned.is_err() {
+        deferred().names.clear();
+    }
 }
 
 /// The items of a walk: from the stored list, or from disk and then stored when the caller takes
@@ -497,19 +671,12 @@ where
                 Some(Some(item))
             }
             Source::Disk(walk, record) => match walk.next() {
-                Some(Step::Rules(rules)) => {
-                    if let Some((ticket, _)) = record {
-                        ticket.rules = rules;
-                    }
-                    Some(None)
-                }
                 Some(Step::Keep(item)) => {
                     if let Some((_, seen)) = record {
                         seen.push(item.clone());
                     }
                     Some(Some(item))
                 }
-                Some(Step::Skip) => Some(None),
                 Some(Step::Fail(item)) => {
                     *record = None;
                     Some(item)
@@ -631,16 +798,21 @@ mod tests {
         let list = || {
             let lookup = lookup::<String>(&root, "rules".into(), Depends::default());
             let hit = matches!(lookup, Lookup::Hit(_));
-            let walk = ignore::WalkBuilder::new(&root).build();
-            let items = Items::new(lookup, || {
-                ignore_walk(walk, true, |entry| {
+            let builder = ignore::WalkBuilder::new(&root);
+            let names = listed(
+                lookup,
+                &builder,
+                |entry| {
                     entry
                         .file_type()
                         .is_some_and(|t| t.is_file())
                         .then(|| entry.file_name().to_string_lossy().into_owned())
-                })
-            });
-            (items.flatten().collect::<Vec<_>>(), hit)
+                },
+                |name| Path::new(name),
+                &|| false,
+            );
+            run_deferred();
+            (names.to_vec(), hit)
         };
         let until_kept = || {
             (0..200).any(|_| {

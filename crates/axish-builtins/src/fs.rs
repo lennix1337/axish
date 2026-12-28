@@ -10,7 +10,7 @@ use axish_win32::time::modified;
 use ignore::WalkBuilder;
 
 use crate::tree_index::{self, Keep};
-use crate::walk_cache::{self, Depends, Items, Lookup};
+use crate::walk_cache::{self, Depends, Lookup};
 
 use crate::{msys_to_windows, write_all_checked, BuiltinOutcome, StreamBuiltinOutcome};
 
@@ -1015,15 +1015,13 @@ fn cmd_fd_stream_inner(
         }
         *keep = Some((key, kept, 0));
     }
-    let stored = matches!(lookup, Lookup::Miss(Some(_)));
-    let entries = Items::new(lookup, || {
-        walk_cache::ignore_walk(wb.build(), stored, |dent| {
-            let kind = dent.file_type()?;
-            (dent.depth() > 0).then(|| (dent.path().to_path_buf(), kind.is_dir(), kind.is_file()))
-        })
-    });
+    fn pick(entry: &ignore::DirEntry) -> Option<(PathBuf, bool, bool)> {
+        let kind = entry.file_type()?;
+        (entry.depth() > 0).then(|| (entry.path().to_path_buf(), kind.is_dir(), kind.is_file()))
+    }
+    let entries = walk_cache::listed(lookup, &wb, pick, |entry| &entry.0, stop);
 
-    for (path, is_dir, is_file) in entries.flatten() {
+    for (path, is_dir, is_file) in entries.iter().cloned() {
         if stop() {
             break;
         }

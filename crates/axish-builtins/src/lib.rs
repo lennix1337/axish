@@ -1,4 +1,5 @@
 pub mod find;
+mod folders;
 pub mod fs;
 mod ordered_pool;
 pub mod pwsh;

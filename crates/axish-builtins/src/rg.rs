@@ -15,7 +15,7 @@ use ignore::WalkBuilder;
 
 use crate::ordered_pool::{self, PoolConfig, PoolOutcome};
 use crate::tree_index::{self, Keep, Needles, FEW_FILES};
-use crate::walk_cache::{self, Contents, Depends, Items, Lookup};
+use crate::walk_cache::{self, Contents, Depends, Lookup};
 use crate::{is_broken_pipe, write_all_checked, StreamBuiltinOutcome};
 
 #[derive(Debug, Default)]
@@ -603,15 +603,19 @@ fn search(
             lookup = Lookup::Hit(Arc::new(files));
         }
     }
-    let files = move || {
-        let stored = matches!(lookup, Lookup::Miss(Some(_)));
-        Items::new(lookup, || {
-            walk_cache::ignore_walk(walk_builder.build(), stored, |dent| {
-                dent.file_type()
-                    .is_some_and(|ft| ft.is_file())
-                    .then(|| dent.path().to_path_buf())
-            })
-        })
+    // One folder is listed whole, on several threads; other targets are walked as they are read.
+    let list = searched_root
+        .is_some()
+        .then(|| walk_cache::listed(lookup, &walk_builder, pick_file, PathBuf::as_path, stop));
+    let files = move || -> Box<dyn Iterator<Item = Option<PathBuf>>> {
+        match list {
+            Some(list) => Box::new((0..list.len()).map(move |i| Some(list[i].clone()))),
+            None => Box::new(
+                walk_builder
+                    .build()
+                    .map(|entry| entry.ok().as_ref().and_then(pick_file)),
+            ),
+        }
     };
 
     if opts.files_only {
@@ -878,6 +882,13 @@ fn emit_rg_match(
 }
 
 const FILES_BLOCK: usize = 8 * 1024;
+
+fn pick_file(entry: &ignore::DirEntry) -> Option<PathBuf> {
+    entry
+        .file_type()
+        .is_some_and(|kind| kind.is_file())
+        .then(|| entry.path().to_path_buf())
+}
 
 #[allow(clippy::too_many_arguments)]
 fn run_files_only_stream(

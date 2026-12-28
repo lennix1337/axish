@@ -1170,8 +1170,13 @@ pub fn run_daemon_server_with_build_id(
                 if !core_ref.begin_request() {
                     break;
                 }
-                let answered = reader.write_all(&[REQUEST_STARTED]).is_ok()
-                    && write_frame(&mut reader, &core_ref.handle_envelope(env)).is_ok();
+                let answered = {
+                    let _answering = axish_win32::file_cache::Answering::start();
+                    reader.write_all(&[REQUEST_STARTED]).is_ok()
+                        && write_frame(&mut reader, &core_ref.handle_envelope(env)).is_ok()
+                };
+                // What only serves later commands waits for the reply to be on its way.
+                axish_builtins::walk_cache::run_deferred();
                 if core_ref.end_request() {
                     // Wake the accept loop so that it sees the closed daemon and exits.
                     let _ = connect_pipe_client(&pipe_wake, 50);
