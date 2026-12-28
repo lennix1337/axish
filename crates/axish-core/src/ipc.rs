@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
+use crate::axi::OutputBudget;
+
 pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
 
 /// Byte the daemon sends right before it executes a request. A client that never received it knows
@@ -207,6 +209,9 @@ pub enum DaemonRequest {
         /// Initial ConPTY height in rows (default 30 when `tty` is true).
         #[serde(default)]
         rows: Option<u16>,
+        /// Optional per-call output line/byte budget overrides.
+        #[serde(default)]
+        output_budget: Option<OutputBudget>,
     },
     /// Stops the in-flight `ExecShell` registered under `request_key` and kills its process trees.
     Cancel {
@@ -265,6 +270,8 @@ pub enum DaemonRequest {
         ignore_case: bool,
         #[serde(default)]
         request_key: Option<String>,
+        #[serde(default)]
+        output_budget: Option<OutputBudget>,
     },
     /// Writes input bytes (and optionally EOF) to an interactive job and waits for new output.
     JobInput {
@@ -279,6 +286,8 @@ pub enum DaemonRequest {
         wait_ms: Option<u64>,
         #[serde(default)]
         wait_for_prompt: Option<bool>,
+        #[serde(default)]
+        output_budget: Option<OutputBudget>,
     },
     /// Resizes the ConPTY pseudoconsole of a running `tty=true` background job.
     JobResize {
@@ -294,6 +303,8 @@ pub enum DaemonRequest {
         args: Vec<String>,
         cwd: String,
         raw_output: bool,
+        #[serde(default)]
+        output_budget: Option<OutputBudget>,
     },
     ExecPython {
         args: Vec<String>,
@@ -473,6 +484,10 @@ mod tests {
             wait_for: Some("2".into()),
             wait_ms: Some(1500),
             wait_for_prompt: Some(false),
+            output_budget: Some(OutputBudget {
+                max_lines: Some(50),
+                max_bytes: Some(4096),
+            }),
         };
         let json = serde_json::to_string(&input_req).unwrap();
         let decoded: DaemonRequest = serde_json::from_str(&json).unwrap();
@@ -484,6 +499,7 @@ mod tests {
                 wait_for,
                 wait_ms,
                 wait_for_prompt,
+                output_budget,
             } => {
                 assert_eq!(id, "j1");
                 assert_eq!(input.as_deref(), Some("1 + 1\n"));
@@ -491,6 +507,13 @@ mod tests {
                 assert_eq!(wait_for.as_deref(), Some("2"));
                 assert_eq!(wait_ms, Some(1500));
                 assert_eq!(wait_for_prompt, Some(false));
+                assert_eq!(
+                    output_budget,
+                    Some(OutputBudget {
+                        max_lines: Some(50),
+                        max_bytes: Some(4096),
+                    })
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -688,6 +711,10 @@ mod tests {
             tty: true,
             cols: Some(100),
             rows: Some(32),
+            output_budget: Some(OutputBudget {
+                max_lines: Some(400),
+                max_bytes: Some(65536),
+            }),
         };
         let encoded = serde_json::to_string(&explicit).unwrap();
         let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
@@ -701,6 +728,7 @@ mod tests {
                 tty,
                 cols,
                 rows,
+                output_budget,
                 ..
             } => {
                 assert_eq!(
@@ -714,6 +742,13 @@ mod tests {
                 assert!(tty);
                 assert_eq!(cols, Some(100));
                 assert_eq!(rows, Some(32));
+                assert_eq!(
+                    output_budget,
+                    Some(OutputBudget {
+                        max_lines: Some(400),
+                        max_bytes: Some(65536),
+                    })
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -738,6 +773,7 @@ mod tests {
                 pattern,
                 ignore_case,
                 request_key,
+                output_budget,
             } => {
                 assert_eq!(id, "j1");
                 assert_eq!(since_line, Some(5));
@@ -748,6 +784,7 @@ mod tests {
                 assert_eq!(pattern, None);
                 assert!(!ignore_case);
                 assert_eq!(request_key, None);
+                assert_eq!(output_budget, None);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -762,6 +799,10 @@ mod tests {
             pattern: Some("ERROR|FAIL".into()),
             ignore_case: true,
             request_key: Some("mcp-1-2".into()),
+            output_budget: Some(OutputBudget {
+                max_lines: Some(75),
+                max_bytes: Some(8192),
+            }),
         };
         let encoded = serde_json::to_string(&full).unwrap();
         let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
@@ -776,6 +817,7 @@ mod tests {
                 pattern,
                 ignore_case,
                 request_key,
+                output_budget,
             } => {
                 assert_eq!(id, "j2");
                 assert_eq!(since_line, Some(10));
@@ -786,6 +828,13 @@ mod tests {
                 assert_eq!(pattern.as_deref(), Some("ERROR|FAIL"));
                 assert!(ignore_case);
                 assert_eq!(request_key.as_deref(), Some("mcp-1-2"));
+                assert_eq!(
+                    output_budget,
+                    Some(OutputBudget {
+                        max_lines: Some(75),
+                        max_bytes: Some(8192),
+                    })
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -802,5 +851,50 @@ mod tests {
             let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
             assert!(matches!(decoded, DaemonRequest::Shutdown { force: f } if f == force));
         }
+    }
+
+    #[test]
+    fn output_budget_defaults_to_none_and_round_trips_for_rg_and_job_input() {
+        let legacy_rg = r#"{"kind":"exec_rg","args":["-n","foo"],"cwd":".","raw_output":false}"#;
+        let req_rg: DaemonRequest = serde_json::from_str(legacy_rg).unwrap();
+        assert!(matches!(
+            req_rg,
+            DaemonRequest::ExecRg {
+                output_budget: None,
+                ..
+            }
+        ));
+
+        let legacy_input = r#"{"kind":"job_input","id":"j1","input":"hi\n"}"#;
+        let req_input: DaemonRequest = serde_json::from_str(legacy_input).unwrap();
+        assert!(matches!(
+            req_input,
+            DaemonRequest::JobInput {
+                output_budget: None,
+                ..
+            }
+        ));
+
+        let rg_with_budget = DaemonRequest::ExecRg {
+            args: vec!["-n".into(), "foo".into()],
+            cwd: ".".into(),
+            raw_output: false,
+            output_budget: Some(OutputBudget {
+                max_lines: Some(300),
+                max_bytes: None,
+            }),
+        };
+        let encoded = serde_json::to_string(&rg_with_budget).unwrap();
+        let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonRequest::ExecRg {
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(300),
+                    max_bytes: None,
+                }),
+                ..
+            }
+        ));
     }
 }

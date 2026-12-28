@@ -8,6 +8,8 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::ipc::CallerInterface;
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -18,7 +20,56 @@ pub const DEFAULT_SPILL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_SPILL_MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_LOG_PAGE_LINES: usize = 200;
 pub const DEFAULT_LOG_READ_MAX_BYTES: usize = 32 * 1024;
+/// Upper ceiling for per-call `max_output_lines` overrides to bound daemon memory.
+pub const MAX_PER_CALL_OUTPUT_LINES: usize = 10_000;
+/// Upper ceiling for per-call `max_output_bytes` overrides to bound daemon memory.
+pub const MAX_PER_CALL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const LINE_CLIP_MARKER: &str = " ... [clipped]";
+
+/// Optional per-call output line and byte caps applied on top of global policy defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+impl OutputBudget {
+    /// Returns `true` when neither `max_lines` nor `max_bytes` is set.
+    pub fn is_empty(self) -> bool {
+        self.max_lines.is_none() && self.max_bytes.is_none()
+    }
+
+    /// Rejects zero values with `[AXI: invalid_config]` errors.
+    pub fn validate(self) -> Result<(), String> {
+        if self.max_lines == Some(0) {
+            return Err(
+                "[AXI: invalid_config] 'max_output_lines' must be a positive integer (>= 1)"
+                    .to_string(),
+            );
+        }
+        if self.max_bytes == Some(0) {
+            return Err(
+                "[AXI: invalid_config] 'max_output_bytes' must be a positive integer (>= 1)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Clamps any provided limits into `1..=MAX_PER_CALL_OUTPUT_*`.
+    pub fn clamped(self) -> Self {
+        Self {
+            max_lines: self
+                .max_lines
+                .map(|n| n.clamp(1, MAX_PER_CALL_OUTPUT_LINES)),
+            max_bytes: self
+                .max_bytes
+                .map(|n| n.clamp(1, MAX_PER_CALL_OUTPUT_BYTES)),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AxiPolicy {
@@ -27,6 +78,49 @@ pub struct AxiPolicy {
     pub tail_lines: usize,
     pub max_bytes: usize,
     pub log_dir: PathBuf,
+}
+
+impl AxiPolicy {
+    /// Returns a copy of this policy with optional per-call line/byte budget overrides applied.
+    ///
+    /// Provided limits are clamped to `1..=MAX_PER_CALL_OUTPUT_*`. When `max_lines` is overridden,
+    /// `head_lines` and `tail_lines` are scaled proportionally so `head_lines + tail_lines <= max_lines`
+    /// always holds.
+    pub fn with_budget_overrides(&self, budget: Option<OutputBudget>) -> Self {
+        let Some(raw_budget) = budget.filter(|b| !b.is_empty()) else {
+            return self.clone();
+        };
+        let budget = raw_budget.clamped();
+        let mut policy = self.clone();
+        if let Some(max_bytes) = budget.max_bytes {
+            policy.max_bytes = max_bytes;
+        }
+        if let Some(new_max_lines) = budget.max_lines {
+            policy.max_lines = new_max_lines;
+            let orig_max = self.max_lines.max(1) as u128;
+            let mut new_head = ((self.head_lines as u128).saturating_mul(new_max_lines as u128)
+                / orig_max) as usize;
+            let mut new_tail = ((self.tail_lines as u128).saturating_mul(new_max_lines as u128)
+                / orig_max) as usize;
+            if new_head == 0 && new_tail == 0 && new_max_lines > 0 {
+                if self.tail_lines >= self.head_lines && self.tail_lines > 0 {
+                    new_tail = 1;
+                } else if self.head_lines > 0 {
+                    new_head = 1;
+                }
+            }
+            if new_head.saturating_add(new_tail) > new_max_lines {
+                let excess = new_head.saturating_add(new_tail) - new_max_lines;
+                let trim_tail = excess.min(new_tail);
+                new_tail -= trim_tail;
+                let remaining = excess - trim_tail;
+                new_head = new_head.saturating_sub(remaining);
+            }
+            policy.head_lines = new_head;
+            policy.tail_lines = new_tail;
+        }
+        policy
+    }
 }
 
 impl Default for AxiPolicy {
@@ -3226,6 +3320,155 @@ mod tests {
                 before_ms / after_ms.max(0.001)
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_budget_validates_and_clamps() {
+        assert!(OutputBudget::default().is_empty());
+        assert!(OutputBudget::default().validate().is_ok());
+        assert!(OutputBudget {
+            max_lines: Some(10),
+            max_bytes: Some(1024),
+        }
+        .validate()
+        .is_ok());
+
+        let zero_lines = OutputBudget {
+            max_lines: Some(0),
+            max_bytes: None,
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            zero_lines.contains("[AXI: invalid_config]"),
+            "unexpected error: {zero_lines}"
+        );
+
+        let zero_bytes = OutputBudget {
+            max_lines: None,
+            max_bytes: Some(0),
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            zero_bytes.contains("[AXI: invalid_config]"),
+            "unexpected error: {zero_bytes}"
+        );
+
+        let clamped = OutputBudget {
+            max_lines: Some(usize::MAX),
+            max_bytes: Some(usize::MAX),
+        }
+        .clamped();
+        assert_eq!(clamped.max_lines, Some(MAX_PER_CALL_OUTPUT_LINES));
+        assert_eq!(clamped.max_bytes, Some(MAX_PER_CALL_OUTPUT_BYTES));
+    }
+
+    #[test]
+    fn with_budget_overrides_scales_head_and_tail_proportionally() {
+        let base = AxiPolicy::default();
+
+        // None and empty budget preserve base policy exactly.
+        let same_none = base.with_budget_overrides(None);
+        assert_eq!(same_none.max_lines, base.max_lines);
+        assert_eq!(same_none.head_lines, base.head_lines);
+        assert_eq!(same_none.tail_lines, base.tail_lines);
+        assert_eq!(same_none.max_bytes, base.max_bytes);
+
+        let same_empty = base.with_budget_overrides(Some(OutputBudget::default()));
+        assert_eq!(same_empty.max_lines, base.max_lines);
+        assert_eq!(same_empty.head_lines, base.head_lines);
+        assert_eq!(same_empty.tail_lines, base.tail_lines);
+        assert_eq!(same_empty.max_bytes, base.max_bytes);
+
+        // Smaller cap scales proportionally: 180 -> 90 gives head 30, tail 50.
+        let smaller = base.with_budget_overrides(Some(OutputBudget {
+            max_lines: Some(90),
+            max_bytes: Some(4096),
+        }));
+        assert_eq!(smaller.max_lines, 90);
+        assert_eq!(smaller.head_lines, 30);
+        assert_eq!(smaller.tail_lines, 50);
+        assert_eq!(smaller.max_bytes, 4096);
+        assert!(smaller.head_lines + smaller.tail_lines <= smaller.max_lines);
+
+        // Larger cap scales proportionally: 180 -> 360 gives head 120, tail 200.
+        let larger = base.with_budget_overrides(Some(OutputBudget {
+            max_lines: Some(360),
+            max_bytes: None,
+        }));
+        assert_eq!(larger.max_lines, 360);
+        assert_eq!(larger.head_lines, 120);
+        assert_eq!(larger.tail_lines, 200);
+        assert_eq!(larger.max_bytes, base.max_bytes);
+        assert!(larger.head_lines + larger.tail_lines <= larger.max_lines);
+
+        // Extreme minimum max_lines = 1 keeps at least 1 line and maintains invariant.
+        let tiny = base.with_budget_overrides(Some(OutputBudget {
+            max_lines: Some(1),
+            max_bytes: Some(64),
+        }));
+        assert_eq!(tiny.max_lines, 1);
+        assert_eq!(tiny.head_lines + tiny.tail_lines, 1);
+        assert_eq!(tiny.max_bytes, 64);
+
+        // Ceiling clamping applies to huge values.
+        let huge = base.with_budget_overrides(Some(OutputBudget {
+            max_lines: Some(999_999),
+            max_bytes: Some(999_999_999),
+        }));
+        assert_eq!(huge.max_lines, MAX_PER_CALL_OUTPUT_LINES);
+        assert_eq!(huge.max_bytes, MAX_PER_CALL_OUTPUT_BYTES);
+        assert!(huge.head_lines + huge.tail_lines <= huge.max_lines);
+    }
+
+    #[test]
+    fn budget_overrides_control_truncation_and_preserve_ansi_cleaning_and_spill_log() {
+        let dir =
+            std::env::temp_dir().join(format!("axish-budget-override-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base = AxiPolicy {
+            log_dir: dir.clone(),
+            ..AxiPolicy::default()
+        };
+        let mut raw = String::new();
+        for i in 1..=25 {
+            raw.push_str(&format!("\x1b[32mline-{i:02}\x1b[0m\n"));
+        }
+
+        // Smaller per-call line budget triggers truncation + spill log while stripping ANSI.
+        let tight = base.with_budget_overrides(Some(OutputBudget {
+            max_lines: Some(10),
+            max_bytes: None,
+        }));
+        let res =
+            format_axi_output_reader(&mut raw.as_bytes(), &tight, CallerInterface::Mcp).unwrap();
+        assert!(res.truncated);
+        assert!(res.run_id.is_some());
+        assert!(!res.text.contains("\x1b["));
+        assert!(res.text.contains("line-01"));
+        assert!(res.text.contains("line-25"));
+        assert!(res.text.contains("read_log"));
+
+        // Larger per-call budget than default (e.g. 250 lines) returns all 220 lines untruncated.
+        let mut big = String::new();
+        for i in 1..=220 {
+            big.push_str(&format!("row-{i:03}\n"));
+        }
+        let expanded = base.with_budget_overrides(Some(OutputBudget {
+            max_lines: Some(250),
+            max_bytes: Some(64 * 1024),
+        }));
+        let res_big =
+            format_axi_output_reader(&mut big.as_bytes(), &expanded, CallerInterface::Mcp).unwrap();
+        assert!(!res_big.truncated);
+        assert!(res_big.run_id.is_none());
+        assert!(res_big.text.contains("row-001"));
+        assert!(res_big.text.contains("row-220"));
 
         let _ = fs::remove_dir_all(&dir);
     }

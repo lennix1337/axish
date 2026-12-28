@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axish_builtins::LineMatcher;
 use axish_core::axi::{
-    clean_output, clip_line_to_bytes, default_data_dir, TrailingLineTracker,
+    clean_output, clip_line_to_bytes, default_data_dir, OutputBudget, TrailingLineTracker,
     DEFAULT_LOG_READ_MAX_BYTES,
 };
 use axish_core::ipc::{
@@ -2162,6 +2162,9 @@ impl JobRegistry {
         if opts.since_line.is_some() && opts.tail.is_some() {
             return Err("cannot combine 'since_line' and 'tail'; pass only one".to_string());
         }
+        if let Some(budget) = opts.output_budget {
+            budget.validate()?;
+        }
         let wait_matcher = opts
             .wait_for
             .map(|p| {
@@ -2236,12 +2239,24 @@ impl JobRegistry {
         }
 
         let mut text = if let Some(m) = &filter_matcher {
-            self.render_filtered(&rec.id, opts.since_line, opts.tail, m, caller)?
-        } else {
-            self.render(
+            self.render_filtered(
                 &rec.id,
                 opts.since_line,
-                opts.tail.unwrap_or(DEFAULT_TAIL_LINES),
+                opts.tail,
+                opts.output_budget,
+                m,
+                caller,
+            )?
+        } else {
+            let effective_tail = opts
+                .tail
+                .or(opts.output_budget.and_then(|b| b.max_lines))
+                .unwrap_or(DEFAULT_TAIL_LINES);
+            self.render_with_budget(
+                &rec.id,
+                opts.since_line,
+                effective_tail,
+                opts.output_budget,
                 caller,
             )?
         };
@@ -2261,8 +2276,12 @@ impl JobRegistry {
         wait_for: Option<&str>,
         wait: Duration,
         wait_for_prompt: Option<bool>,
+        output_budget: Option<OutputBudget>,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        if let Some(budget) = output_budget {
+            budget.validate()?;
+        }
         let matcher = wait_for
             .map(|p| LineMatcher::new(p, false).map_err(|e| format!("invalid wait_for: {e}")))
             .transpose()?;
@@ -2348,7 +2367,14 @@ impl JobRegistry {
             readiness: WaitReadinessMode::for_wait(matcher.is_none() && !eof, use_prompt_detection),
         });
 
-        let mut text = self.render(&rec.id, Some(baseline_line), MAX_OUTPUT_LINES, caller)?;
+        let (max_lines, _) = effective_job_limits(output_budget);
+        let mut text = self.render_with_budget(
+            &rec.id,
+            Some(baseline_line),
+            max_lines,
+            output_budget,
+            caller,
+        )?;
         text.push_str(&outcome.ready_note);
         Ok(text)
     }
@@ -2710,6 +2736,20 @@ impl JobRegistry {
         tail: usize,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        self.render_with_budget(id, since_line, tail, None, caller)
+    }
+
+    /// Renders the header plus either lines after `since_line` (capped) or the last `tail` lines,
+    /// applying optional per-call line and byte budgets.
+    fn render_with_budget(
+        &self,
+        id: &str,
+        since_line: Option<usize>,
+        tail: usize,
+        output_budget: Option<OutputBudget>,
+        caller: CallerInterface,
+    ) -> Result<String, String> {
+        let (max_lines, max_bytes) = effective_job_limits(output_budget);
         let rec = self.record(id)?;
         let (rec, status) = if !rec.status.is_live() {
             let status = rec.status;
@@ -2730,9 +2770,9 @@ impl JobRegistry {
             let (start, end) = match since_line {
                 Some(n) => {
                     let s = n.min(total);
-                    (s, (s + MAX_OUTPUT_LINES).min(total))
+                    (s, (s + max_lines).min(total))
                 }
-                None => (total.saturating_sub(tail.min(MAX_OUTPUT_LINES)), total),
+                None => (total.saturating_sub(tail.min(max_lines)), total),
             };
             let span = idx.byte_span(start, end);
             let detected_prompt = if status.is_live() && rec.interactive {
@@ -2752,32 +2792,81 @@ impl JobRegistry {
             None => Vec::new(),
         };
         let cleaned = clean_output(&raw);
+        let mut body_out = String::new();
+        let mut body_bytes = 0usize;
+        let mut emitted_end = start;
+        let mut byte_capped = false;
+        let mut clipped_line_no: Option<usize> = None;
+        for (idx, line) in cleaned.lines().enumerate() {
+            let line_no = start + idx + 1;
+            let needed = line.len() + 1;
+            if body_bytes.saturating_add(needed) <= max_bytes {
+                body_out.push_str(line);
+                body_out.push('\n');
+                body_bytes += needed;
+                emitted_end = line_no;
+            } else if body_bytes == 0 {
+                let avail = max_bytes.saturating_sub(1);
+                let clipped = clip_line_to_bytes(line, avail);
+                body_out.push_str(&clipped);
+                body_out.push('\n');
+                emitted_end = line_no;
+                clipped_line_no = Some(line_no);
+                byte_capped = true;
+                break;
+            } else {
+                byte_capped = true;
+                break;
+            }
+        }
         let mut out = self.header_with_status(&rec, status, total, detected_prompt.as_deref());
         out.push('\n');
         if start > 0 && since_line.is_none() {
-            out.push_str(&format!("[AXI: showing lines {}..{total}]\n", start + 1));
+            let shown_end = if byte_capped { emitted_end } else { total };
+            out.push_str(&format!(
+                "[AXI: showing lines {}..{shown_end}]\n",
+                start + 1
+            ));
         }
-        for line in cleaned.lines() {
-            out.push_str(line);
-            out.push('\n');
-        }
-        if end < total {
+        out.push_str(&body_out);
+        if byte_capped {
+            let range_hint = match caller {
+                CallerInterface::Cli => format!("axish job output {id} --since-line {emitted_end}"),
+                CallerInterface::Mcp => {
+                    format!("job(action=\"output\", id=\"{id}\", since_line={emitted_end})")
+                }
+            };
+            if let Some(clipped_no) = clipped_line_no {
+                let _ = writeln!(
+                    out,
+                    "[AXI: output capped at {max_bytes} bytes (line {clipped_no} clipped) -> {range_hint}]"
+                );
+            } else {
+                let remaining = total.saturating_sub(emitted_end);
+                let _ = writeln!(
+                    out,
+                    "[AXI: output capped at {max_bytes} bytes ({remaining} more lines) -> {range_hint}]"
+                );
+            }
+        } else if end < total {
             out.push_str(&format_job_more_lines_hint(id, total - end, end, caller));
         }
         Ok(out)
     }
 
-    /// Streams the requested line range and returns up to `MAX_OUTPUT_LINES` matching lines
-    /// bounded by `DEFAULT_LOG_READ_MAX_BYTES`, with 1-based line numbers and a summary or
+    /// Streams the requested line range and returns up to `max_lines` matching lines
+    /// bounded by `max_bytes`, with 1-based line numbers and a summary or
     /// continuation hint when truncated.
     fn render_filtered(
         &self,
         id: &str,
         since_line: Option<usize>,
         tail: Option<usize>,
+        output_budget: Option<OutputBudget>,
         matcher: &LineMatcher,
         caller: CallerInterface,
     ) -> Result<String, String> {
+        let (max_lines, max_bytes) = effective_job_limits(output_budget);
         let rec = self.record(id)?;
         let (rec, status) = if !rec.status.is_live() {
             let status = rec.status;
@@ -2792,9 +2881,13 @@ impl JobRegistry {
         let log_path = file(&self.dir, id, "log");
 
         let (total, collector, detected_prompt) = if since_line.is_none() && tail.is_none() {
-            self.scan_filtered_single_pass(id, &log_path, &rec, status, matcher)
+            self.scan_filtered_single_pass(
+                id, &log_path, &rec, status, matcher, max_lines, max_bytes,
+            )
         } else {
-            self.scan_filtered_indexed(id, &log_path, &rec, status, since_line, tail, matcher)
+            self.scan_filtered_indexed(
+                id, &log_path, &rec, status, since_line, tail, matcher, max_lines, max_bytes,
+            )
         };
 
         let mut out = self.header_with_status(&rec, status, total, detected_prompt.as_deref());
@@ -2811,22 +2904,22 @@ impl JobRegistry {
                 if let Some(clipped_no) = collector.clipped_line_no {
                     let _ = writeln!(
                         out,
-                        "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes (line {clipped_no} clipped); narrow the pattern or use {range_hint}]"
+                        "[AXI: output capped at {max_bytes} bytes (line {clipped_no} clipped); narrow the pattern or use {range_hint}]"
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "[AXI: output capped at {DEFAULT_LOG_READ_MAX_BYTES} bytes; narrow the pattern or use {range_hint}]"
+                        "[AXI: output capped at {max_bytes} bytes; narrow the pattern or use {range_hint}]"
                     );
                 }
-            } else if collector.hits > MAX_OUTPUT_LINES {
+            } else if collector.hits > max_lines {
                 let range_hint = match caller {
                     CallerInterface::Cli => format!("--since-line {}", collector.last_shown_line),
                     CallerInterface::Mcp => format!("since_line={}", collector.last_shown_line),
                 };
                 let _ = writeln!(
                     out,
-                    "[AXI: {} matches, first {MAX_OUTPUT_LINES} shown; narrow the pattern or use {range_hint}]",
+                    "[AXI: {} matches, first {max_lines} shown; narrow the pattern or use {range_hint}]",
                     collector.hits
                 );
             }
@@ -2836,6 +2929,7 @@ impl JobRegistry {
 
     /// Streams `<id>.log` from byte 0 in a single `BufReader` pass without building `line_offsets`.
     /// Updates `LogIndex` in count-only mode when scanning reaches EOF.
+    #[allow(clippy::too_many_arguments)]
     fn scan_filtered_single_pass(
         &self,
         id: &str,
@@ -2843,8 +2937,10 @@ impl JobRegistry {
         rec: &JobRecord,
         status: JobStatus,
         matcher: &LineMatcher,
+        max_lines: usize,
+        max_bytes: usize,
     ) -> (usize, MatchCollector, Option<String>) {
-        let mut collector = MatchCollector::new(0, DEFAULT_LOG_READ_MAX_BYTES);
+        let mut collector = MatchCollector::new(0, max_lines, max_bytes);
         let f = match File::open(log_path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -2987,7 +3083,7 @@ impl JobRegistry {
     }
 
     /// Uses `LogIndex` byte offsets to seek directly to the requested `since_line` or `tail`
-    /// range and filters matching lines under `DEFAULT_LOG_READ_MAX_BYTES`.
+    /// range and filters matching lines under `max_lines` and `max_bytes`.
     #[allow(clippy::too_many_arguments)]
     fn scan_filtered_indexed(
         &self,
@@ -2998,6 +3094,8 @@ impl JobRegistry {
         since_line: Option<usize>,
         tail: Option<usize>,
         matcher: &LineMatcher,
+        max_lines: usize,
+        max_bytes: usize,
     ) -> (usize, MatchCollector, Option<String>) {
         let (total, start, span, detected_prompt, index_stats) = {
             let entry = self.log_index_for(id);
@@ -3019,7 +3117,7 @@ impl JobRegistry {
         };
         self.record_advance_stats(index_stats);
 
-        let mut collector = MatchCollector::new(start, DEFAULT_LOG_READ_MAX_BYTES);
+        let mut collector = MatchCollector::new(start, max_lines, max_bytes);
         if let Some((start_byte, end_byte)) = span {
             if let Ok(mut f) = File::open(log_path) {
                 if f.seek(SeekFrom::Start(start_byte)).is_ok() {
@@ -3056,24 +3154,33 @@ impl JobRegistry {
     }
 }
 
-/// Accumulates numbered filtered matches while enforcing both `MAX_OUTPUT_LINES` and a byte budget.
+fn effective_job_limits(output_budget: Option<OutputBudget>) -> (usize, usize) {
+    let budget = output_budget.unwrap_or_default().clamped();
+    let max_lines = budget.max_lines.unwrap_or(MAX_OUTPUT_LINES);
+    let max_bytes = budget.max_bytes.unwrap_or(DEFAULT_LOG_READ_MAX_BYTES);
+    (max_lines, max_bytes)
+}
+
+/// Accumulates numbered filtered matches while enforcing both line and byte budgets.
 struct MatchCollector {
     matches_out: String,
     hits: usize,
     last_shown_line: usize,
     continue_since: Option<usize>,
     clipped_line_no: Option<usize>,
+    max_lines: usize,
     max_bytes: usize,
 }
 
 impl MatchCollector {
-    fn new(start: usize, max_bytes: usize) -> Self {
+    fn new(start: usize, max_lines: usize, max_bytes: usize) -> Self {
         Self {
             matches_out: String::new(),
             hits: 0,
             last_shown_line: start,
             continue_since: None,
             clipped_line_no: None,
+            max_lines,
             max_bytes,
         }
     }
@@ -3082,7 +3189,7 @@ impl MatchCollector {
     /// reached and matching should stop immediately.
     fn record_match(&mut self, line_no: usize, cleaned: &str) -> bool {
         self.hits += 1;
-        if self.hits > MAX_OUTPUT_LINES {
+        if self.hits > self.max_lines {
             return false;
         }
         let prefix = format!("{line_no}: ");
@@ -3121,6 +3228,7 @@ pub struct JobOutputOptions<'a> {
     pub pattern: Option<&'a str>,
     pub ignore_case: bool,
     pub cancel: Option<&'a AtomicBool>,
+    pub output_budget: Option<OutputBudget>,
 }
 
 /// Resolves whether built-in prompt detection is active for a wait loop.
@@ -4036,6 +4144,7 @@ mod tests {
                 None,
                 Duration::from_millis(100),
                 None,
+                None,
                 CallerInterface::Mcp,
             )
             .unwrap_err();
@@ -4057,6 +4166,7 @@ mod tests {
                 None,
                 Duration::from_millis(100),
                 None,
+                None,
                 CallerInterface::Cli,
             )
             .unwrap_err();
@@ -4071,6 +4181,7 @@ mod tests {
                 false,
                 None,
                 Duration::from_millis(100),
+                None,
                 None,
                 CallerInterface::Cli,
             )
@@ -6313,6 +6424,152 @@ mod tests {
 
         drop(_lock);
         drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_with_options_honors_per_call_line_and_byte_budgets() {
+        let dir = temp_job_dir("budget");
+        let reg = JobRegistry::with_dir(dir.clone());
+        let mut log = String::new();
+        for i in 1..=250 {
+            let _ = writeln!(log, "entry-{i:03}: payload-data-0123456789");
+        }
+        seed_job(&dir, "j1", log.as_bytes());
+
+        // Smaller per-call max_lines cap on since_line=0 returns exact slice and continuation hint.
+        let small_lines = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(0),
+                    output_budget: Some(OutputBudget {
+                        max_lines: Some(5),
+                        max_bytes: None,
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        let body = render_body_lines(&small_lines.text);
+        assert_eq!(body.len(), 5);
+        assert!(body[0].starts_with("entry-001:"));
+        assert!(body[4].starts_with("entry-005:"));
+        assert!(
+            small_lines
+                .text
+                .contains("job(action=\"output\", id=\"j1\", since_line=5)"),
+            "{}",
+            small_lines.text
+        );
+
+        // Larger per-call max_lines cap (> MAX_OUTPUT_LINES = 200) returns all 250 lines.
+        let large_lines = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(0),
+                    output_budget: Some(OutputBudget {
+                        max_lines: Some(250),
+                        max_bytes: None,
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        let large_body = render_body_lines(&large_lines.text);
+        assert_eq!(large_body.len(), 250);
+        assert!(large_body[249].starts_with("entry-250:"));
+        assert!(!large_lines.text.contains("more lines"));
+
+        // Per-call max_bytes cap stops at line boundary and provides accurate since_line hint.
+        let small_bytes = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: Some(0),
+                    output_budget: Some(OutputBudget {
+                        max_lines: None,
+                        max_bytes: Some(100),
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        let bytes_body = render_body_lines(&small_bytes.text);
+        assert_eq!(bytes_body.len(), 2, "{}", small_bytes.text);
+        assert!(
+            small_bytes
+                .text
+                .contains("[AXI: output capped at 100 bytes (248 more lines) -> job(action=\"output\", id=\"j1\", since_line=2)]"),
+            "{}",
+            small_bytes.text
+        );
+
+        // Filtered output honors per-call max_lines and max_bytes caps.
+        let filtered_lines = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("entry-"),
+                    output_budget: Some(OutputBudget {
+                        max_lines: Some(3),
+                        max_bytes: None,
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(
+            filtered_lines.text.contains(
+                "[AXI: 250 matches, first 3 shown; narrow the pattern or use since_line=3]"
+            ),
+            "{}",
+            filtered_lines.text
+        );
+
+        let filtered_bytes = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    pattern: Some("entry-"),
+                    output_budget: Some(OutputBudget {
+                        max_lines: None,
+                        max_bytes: Some(90),
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        assert!(
+            filtered_bytes.text.contains(
+                "[AXI: output capped at 90 bytes; narrow the pattern or use since_line=2]"
+            ),
+            "{}",
+            filtered_bytes.text
+        );
+
+        // Zero budget is rejected with [AXI: invalid_config].
+        let zero_err = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    output_budget: Some(OutputBudget {
+                        max_lines: Some(0),
+                        max_bytes: None,
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap_err();
+        assert!(zero_err.contains("[AXI: invalid_config]"), "{zero_err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
