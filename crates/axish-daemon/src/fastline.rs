@@ -2,12 +2,14 @@
 //! Git Bash prints. Anything else, any error and any message on stderr declines: nothing was written
 //! anywhere, so the line then takes its normal route from the start.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeMap;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axish_builtins::{find, try_run_builtin_stream, StreamBuiltinOutcome};
 use axish_core::config::RuntimeConfig;
@@ -671,7 +673,7 @@ impl Line<'_> {
             serde_json::Value::Null => "null".to_string(),
             _ => return None,
         };
-        let newline = jq_newline(self.cwd, self.vars)?;
+        let newline = jq_newline(self.cwd, self.vars, self.stop)?;
         Some(format!("{text}\n").replace('\n', newline).into_bytes())
     }
 
@@ -906,10 +908,196 @@ fn head(options: &[&str], mut input: Vec<u8>) -> Option<Vec<u8>> {
     Some(input)
 }
 
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const JQ_CACHE_CAPACITY: usize = 8;
+const XARGS_CACHE_CAPACITY: usize = 64;
+
+struct ProbeOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Runs a short probe subprocess while polling `stop` so `INPROC_LIMIT` or caller cancellation
+/// terminates and reaps the child promptly. Stdout and stderr are drained concurrently to prevent
+/// 4 KB Windows pipe buffer deadlocks.
+fn run_probe_output(cmd: &mut std::process::Command, stop: Stop<'_>) -> Option<ProbeOutput> {
+    if stop() {
+        return None;
+    }
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if stop() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(PROBE_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+
+    if stop() {
+        return None;
+    }
+
+    let stdout = stdout_reader.join().ok()?;
+    let stderr = stderr_reader.join().ok()?;
+    Some(ProbeOutput { stdout, stderr })
+}
+
+/// Bounded in-memory LRU cache that holds its lock only for lookups and insertions, never while
+/// running a probe callback.
+struct ProbeCache<K, V, const CAP: usize> {
+    entries: Mutex<Vec<(K, V)>>,
+}
+
+impl<K, V, const CAP: usize> ProbeCache<K, V, CAP> {
+    const fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<V>
+    where
+        K: PartialEq,
+        V: Copy,
+    {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let idx = entries.iter().position(|(k, _)| k == key)?;
+        let value = entries[idx].1;
+        if idx + 1 < entries.len() {
+            entries[idx..].rotate_left(1);
+        }
+        Some(value)
+    }
+
+    fn insert(&self, key: K, value: V)
+    where
+        K: PartialEq,
+    {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(idx) = entries.iter().position(|(k, _)| k == &key) {
+            entries[idx].1 = value;
+            if idx + 1 < entries.len() {
+                entries[idx..].rotate_left(1);
+            }
+            return;
+        }
+        if entries.len() >= CAP {
+            entries.remove(0);
+        }
+        entries.push((key, value));
+    }
+
+    fn get_or_probe<F>(&self, key: K, stop: Stop<'_>, probe: F) -> Option<V>
+    where
+        K: PartialEq,
+        V: Copy,
+        F: FnOnce(&K, Stop<'_>) -> Option<V>,
+    {
+        if let Some(value) = self.get(&key) {
+            return Some(value);
+        }
+        if stop() {
+            return None;
+        }
+        let value = probe(&key, stop)?;
+        self.insert(key, value);
+        Some(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct XargsKey(u64, u64);
+
+fn xargs_cache_key(cwd: &Path, vars: &BTreeMap<String, String>) -> XargsKey {
+    let mut h1 = DefaultHasher::new();
+    0x01u8.hash(&mut h1);
+    cwd.hash(&mut h1);
+    vars.len().hash(&mut h1);
+    for (k, v) in vars {
+        k.len().hash(&mut h1);
+        k.hash(&mut h1);
+        v.len().hash(&mut h1);
+        v.hash(&mut h1);
+    }
+
+    let mut h2 = DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut h2);
+    vars.len().hash(&mut h2);
+    cwd.hash(&mut h2);
+    for (k, v) in vars {
+        v.len().hash(&mut h2);
+        v.hash(&mut h2);
+        k.len().hash(&mut h2);
+        k.hash(&mut h2);
+    }
+
+    XargsKey(h1.finish(), h2.finish())
+}
+
+fn parse_jq_newline(stdout: &[u8]) -> Option<&'static str> {
+    match stdout {
+        b"a\n" => Some("\n"),
+        b"a\r\n" => Some("\r\n"),
+        _ => None,
+    }
+}
+
+fn parse_xargs_limit(stderr: &[u8]) -> Option<usize> {
+    let report = std::str::from_utf8(stderr).ok()?;
+    report
+        .lines()
+        .find_map(|l| l.strip_prefix("Size of command buffer we are actually using: "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn probe_jq_newline_cmd(cmd: &mut std::process::Command, stop: Stop<'_>) -> Option<&'static str> {
+    let probe = run_probe_output(cmd, stop)?;
+    parse_jq_newline(&probe.stdout)
+}
+
+fn probe_xargs_limit_cmd(cmd: &mut std::process::Command, stop: Stop<'_>) -> Option<usize> {
+    let probe = run_probe_output(cmd, stop)?;
+    parse_xargs_limit(&probe.stderr)
+}
+
 /// The end of line that the `jq` of the caller writes: its Windows builds differ.
-fn jq_newline(cwd: &Path, vars: &BTreeMap<String, String>) -> Option<&'static str> {
+fn jq_newline(cwd: &Path, vars: &BTreeMap<String, String>, stop: Stop<'_>) -> Option<&'static str> {
     type Key = (PathBuf, u64, Option<SystemTime>);
-    static SEEN: Mutex<Vec<(Key, &str)>> = Mutex::new(Vec::new());
+    static SEEN: ProbeCache<Key, &'static str, JQ_CACHE_CAPACITY> = ProbeCache::new();
     let program = resolve_program("jq", Some(cwd), Some(vars))?;
     if !program
         .extension()
@@ -919,63 +1107,32 @@ fn jq_newline(cwd: &Path, vars: &BTreeMap<String, String>) -> Option<&'static st
     }
     let meta = fs::metadata(&program).ok()?;
     let key = (program, meta.len(), meta.modified().ok());
-    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, newline)) = seen.iter().find(|(k, _)| *k == key) {
-        return Some(newline);
-    }
-    let probe = std::process::Command::new(&key.0)
-        .args(["-rn", "\"a\""])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let newline = match probe.stdout.as_slice() {
-        b"a\n" => "\n",
-        b"a\r\n" => "\r\n",
-        _ => return None,
-    };
-    seen.truncate(7);
-    seen.push((key, newline));
-    Some(newline)
+    SEEN.get_or_probe(key, stop, |key, stop| {
+        let mut cmd = std::process::Command::new(&key.0);
+        cmd.args(["-rn", "\"a\""])
+            .stdin(std::process::Stdio::null());
+        probe_jq_newline_cmd(&mut cmd, stop)
+    })
 }
 
 /// The command buffer of `xargs`. It depends on the size of the environment as Git Bash builds it,
 /// so the real `xargs` reports it once for each folder and environment.
 fn xargs_limit(cwd: &Path, vars: &BTreeMap<String, String>, stop: Stop<'_>) -> Option<usize> {
-    type Key = (PathBuf, BTreeMap<String, String>);
-    static SEEN: Mutex<Option<HashMap<Key, usize>>> = Mutex::new(None);
-    let key = (cwd.to_path_buf(), vars.clone());
-    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let seen = seen.get_or_insert_with(HashMap::new);
-    if let Some(limit) = seen.get(&key) {
-        return Some(*limit);
-    }
-    if stop() {
-        return None;
-    }
-    let call = gitbash::bash_call(&gitbash::git_root()?, "true | xargs --show-limits -r", vars);
-    if call.stdin.is_some() {
-        return None;
-    }
-    let probe = std::process::Command::new(&call.program)
-        .args(&call.args)
-        .env_clear()
-        .envs(&call.env)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let report = String::from_utf8(probe.stderr).ok()?;
-    let limit = report
-        .lines()
-        .find_map(|l| l.strip_prefix("Size of command buffer we are actually using: "))?
-        .trim()
-        .parse()
-        .ok()?;
-    if seen.len() >= 64 {
-        seen.clear();
-    }
-    seen.insert(key, limit);
-    Some(limit)
+    static SEEN: ProbeCache<XargsKey, usize, XARGS_CACHE_CAPACITY> = ProbeCache::new();
+    let key = xargs_cache_key(cwd, vars);
+    SEEN.get_or_probe(key, stop, |_, stop| {
+        let call = gitbash::bash_call(&gitbash::git_root()?, "true | xargs --show-limits -r", vars);
+        if call.stdin.is_some() {
+            return None;
+        }
+        let mut cmd = std::process::Command::new(&call.program);
+        cmd.args(&call.args)
+            .env_clear()
+            .envs(&call.env)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null());
+        probe_xargs_limit_cmd(&mut cmd, stop)
+    })
 }
 
 #[cfg(test)]
@@ -1155,5 +1312,191 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn probe_cache_releases_lock_during_slow_probe() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Instant;
+
+        let cache = Arc::new(ProbeCache::<u64, usize, 8>::new());
+        cache.insert(1, 42);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let slow_cache = Arc::clone(&cache);
+        let slow_thread = std::thread::spawn(move || {
+            let never = || false;
+            slow_cache.get_or_probe(2, &never, |_, _| {
+                entered_tx.send(()).unwrap();
+                // Stay in the probe until the concurrent cached lookup finishes.
+                // If the cache lock were held across this probe, the hit thread would block
+                // and this recv would time out.
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("cached lookup stalled behind slow probe");
+                Some(99)
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow probe did not start");
+
+        let start = Instant::now();
+        let never = || false;
+        let hit = cache.get_or_probe(1, &never, |_, _| {
+            panic!("cached key must not invoke probe");
+        });
+        let hit_elapsed = start.elapsed();
+        assert_eq!(hit, Some(42));
+        assert!(
+            hit_elapsed < Duration::from_millis(200),
+            "cached lookup took too long: {hit_elapsed:?}"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(slow_thread.join().unwrap(), Some(99));
+        assert_eq!(cache.get(&2), Some(99));
+    }
+
+    #[test]
+    fn jq_and_xargs_probes_cancel_and_reap_child_on_stop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let slow_command = || {
+            if let Some(root) = gitbash::git_root() {
+                let call = gitbash::bash_call(&root, "sleep 10", &BTreeMap::new());
+                let mut cmd = std::process::Command::new(&call.program);
+                cmd.args(&call.args)
+                    .env_clear()
+                    .envs(&call.env)
+                    .stdin(std::process::Stdio::null());
+                cmd
+            } else {
+                let mut cmd = std::process::Command::new("cmd.exe");
+                cmd.args(["/C", "ping -n 11 127.0.0.1 >NUL"])
+                    .stdin(std::process::Stdio::null());
+                cmd
+            }
+        };
+
+        // Test jq probe path cancellation.
+        let jq_cache = ProbeCache::<u64, &'static str, JQ_CACHE_CAPACITY>::new();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let trigger_flag = Arc::clone(&stop_flag);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            trigger_flag.store(true, Ordering::SeqCst);
+        });
+        let stop = || stop_flag.load(Ordering::SeqCst);
+        let start = Instant::now();
+        let jq_res = jq_cache.get_or_probe(1, &stop, |_, stop| {
+            let mut cmd = slow_command();
+            probe_jq_newline_cmd(&mut cmd, stop)
+        });
+        let jq_elapsed = start.elapsed();
+        trigger.join().unwrap();
+        assert_eq!(jq_res, None);
+        assert_eq!(jq_cache.get(&1), None);
+        assert!(
+            jq_elapsed < Duration::from_secs(2),
+            "jq probe did not cancel promptly: {jq_elapsed:?}"
+        );
+
+        // Test xargs probe path cancellation.
+        let xargs_cache = ProbeCache::<XargsKey, usize, XARGS_CACHE_CAPACITY>::new();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let trigger_flag = Arc::clone(&stop_flag);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            trigger_flag.store(true, Ordering::SeqCst);
+        });
+        let stop = || stop_flag.load(Ordering::SeqCst);
+        let start = Instant::now();
+        let key = xargs_cache_key(Path::new("."), &BTreeMap::new());
+        let xargs_res = xargs_cache.get_or_probe(key, &stop, |_, stop| {
+            let mut cmd = slow_command();
+            probe_xargs_limit_cmd(&mut cmd, stop)
+        });
+        let xargs_elapsed = start.elapsed();
+        trigger.join().unwrap();
+        assert_eq!(xargs_res, None);
+        assert_eq!(xargs_cache.get(&key), None);
+        assert!(
+            xargs_elapsed < Duration::from_secs(2),
+            "xargs probe did not cancel promptly: {xargs_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn probe_output_drains_large_stdout_and_stderr_without_deadlock() {
+        let Some(root) = gitbash::git_root() else {
+            return;
+        };
+        let call = gitbash::bash_call(
+            &root,
+            "head -c 65536 /dev/zero | tr '\\0' 'o'; head -c 65536 /dev/zero | tr '\\0' 'e' >&2",
+            &BTreeMap::new(),
+        );
+        let mut cmd = std::process::Command::new(&call.program);
+        cmd.args(&call.args)
+            .env_clear()
+            .envs(&call.env)
+            .stdin(std::process::Stdio::null());
+        let never = || false;
+        let out = run_probe_output(&mut cmd, &never).expect("probe output");
+        assert_eq!(out.stdout.len(), 65536);
+        assert_eq!(out.stderr.len(), 65536);
+    }
+
+    #[test]
+    fn xargs_cache_key_is_compact_and_evicts_single_oldest_entry() {
+        assert_eq!(std::mem::size_of::<XargsKey>(), 16);
+
+        let mut vars_a = BTreeMap::new();
+        vars_a.insert("PATH".to_string(), r"C:\Windows\System32".to_string());
+        vars_a.insert("FOO".to_string(), "1".to_string());
+
+        let mut vars_b = vars_a.clone();
+        vars_b.insert("FOO".to_string(), "2".to_string());
+
+        let k1 = xargs_cache_key(Path::new(r"C:\repo\a"), &vars_a);
+        let k1_again = xargs_cache_key(Path::new(r"C:\repo\a"), &vars_a);
+        let k2 = xargs_cache_key(Path::new(r"C:\repo\b"), &vars_a);
+        let k3 = xargs_cache_key(Path::new(r"C:\repo\a"), &vars_b);
+        assert_eq!(k1, k1_again);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+
+        let cache = ProbeCache::<XargsKey, usize, XARGS_CACHE_CAPACITY>::new();
+        let mut keys = Vec::with_capacity(XARGS_CACHE_CAPACITY + 1);
+        for i in 0..=XARGS_CACHE_CAPACITY {
+            let cwd = PathBuf::from(format!(r"C:\repo\dir_{i}"));
+            keys.push(xargs_cache_key(&cwd, &vars_a));
+        }
+
+        for (i, &key) in keys.iter().take(XARGS_CACHE_CAPACITY).enumerate() {
+            cache.insert(key, 10_000 + i);
+        }
+
+        // Touch key 0 so it becomes hot (most recently used); key 1 is now the oldest.
+        assert_eq!(cache.get(&keys[0]), Some(10_000));
+
+        // Inserting the 65th distinct key evicts only the single least-recently-used entry (key 1).
+        cache.insert(keys[XARGS_CACHE_CAPACITY], 10_000 + XARGS_CACHE_CAPACITY);
+
+        assert_eq!(cache.get(&keys[1]), None, "oldest entry should be evicted");
+        assert_eq!(cache.get(&keys[0]), Some(10_000), "hot entry should remain");
+        for (i, &key) in keys.iter().enumerate().skip(2) {
+            assert_eq!(
+                cache.get(&key),
+                Some(10_000 + i),
+                "recent entry {i} should remain cached"
+            );
+        }
     }
 }

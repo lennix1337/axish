@@ -192,27 +192,292 @@ fn decode_utf8_or_win1252(bytes: &[u8]) -> String {
     out
 }
 
+fn clean_segment(seg: &[u8]) -> String {
+    if seg.is_empty() {
+        return String::new();
+    }
+    // Nearly every segment: printable ASCII has nothing to decode or strip.
+    if seg.iter().all(|b| (0x20..0x7f).contains(b)) {
+        return seg.iter().map(|&b| b as char).collect();
+    }
+    // Decode legacy CP1252 before ANSI stripping so `vte` does not replace 0x80..0xFF with U+FFFD
+    let decoded = decode_utf8_or_win1252(seg);
+    let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
+    String::from_utf8_lossy(&stripped).into_owned()
+}
+
 fn collapse_cr_and_strip(line: &[u8]) -> String {
     // Nearly every line: printable ASCII has nothing to decode or strip.
     if line.iter().all(|b| (0x20..0x7f).contains(b)) {
         return line.iter().map(|&b| b as char).collect();
     }
     if !line.contains(&b'\r') {
-        // Decode legacy CP1252 before ANSI stripping so `vte` does not replace 0x80..0xFF with U+FFFD
-        let decoded = decode_utf8_or_win1252(line);
-        let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
-        return String::from_utf8_lossy(&stripped).into_owned();
+        return clean_segment(line);
     }
-    let mut chosen = String::new();
-    for seg in line.split(|&b| b == b'\r') {
-        let decoded = decode_utf8_or_win1252(seg);
-        let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
-        let text = String::from_utf8_lossy(&stripped);
+    for seg in line.rsplit(|&b| b == b'\r') {
+        let text = clean_segment(seg);
         if !text.is_empty() {
-            chosen = text.into_owned();
+            return text;
         }
     }
-    chosen
+    String::new()
+}
+
+/// Fixed raw byte cap for the active `\r`-delimited segment buffer inside `TrailingLineTracker`.
+const MAX_RAW_SEGMENT_BYTES: usize = 4 * 1024;
+/// Maximum trailing raw bytes preserved across compaction so split ANSI escapes or UTF-8
+/// codepoints near the buffer boundary are not broken.
+const MAX_PRESERVED_TAIL_BYTES: usize = 64;
+
+fn safe_compaction_split(buf: &[u8]) -> usize {
+    let mut split_at = buf.len();
+
+    // Avoid splitting an incomplete multi-byte UTF-8 character at the end of `buf`.
+    let mut cont = 0usize;
+    while cont < 3 && split_at > 0 && (buf[split_at - 1] & 0xC0) == 0x80 {
+        split_at -= 1;
+        cont += 1;
+    }
+    if split_at > 0 {
+        let lead = buf[split_at - 1];
+        let expected_len = if (lead & 0xE0) == 0xC0 {
+            2
+        } else if (lead & 0xF0) == 0xE0 {
+            3
+        } else if (lead & 0xF8) == 0xF0 {
+            4
+        } else {
+            0
+        };
+        if expected_len > 0 && cont + 1 < expected_len {
+            split_at -= 1;
+        } else {
+            // Either complete UTF-8 or non-UTF-8 (e.g. CP1252); restore `split_at`.
+            split_at = buf.len();
+        }
+    }
+
+    // Avoid splitting an incomplete ANSI escape sequence near the end of `buf`.
+    let search_start = split_at.saturating_sub(MAX_PRESERVED_TAIL_BYTES);
+    if let Some(rel_esc) = buf[search_start..split_at].iter().rposition(|&b| b == 0x1b) {
+        let esc_idx = search_start + rel_esc;
+        if esc_idx > 0 {
+            split_at = esc_idx;
+        }
+    }
+
+    if split_at == 0 {
+        buf.len()
+    } else {
+        split_at
+    }
+}
+
+/// Bounded incremental tracker for an incomplete trailing line (bytes after the last `\n`).
+///
+/// Mirrors `collapse_cr_and_strip` semantics in O(delta) time and O(1) memory: tracks the active
+/// `\r`-delimited segment up to `MAX_RAW_SEGMENT_BYTES`, compacts on overflow, drops further bytes
+/// once cleaned output exceeds `max_line_bytes`, and falls back to the last non-empty `\r`-ended
+/// segment when the active segment cleans to empty.
+#[derive(Debug, Clone)]
+pub struct TrailingLineTracker {
+    max_line_bytes: usize,
+    compacted_prefix: String,
+    current_segment: Vec<u8>,
+    current_segment_oversized: bool,
+    committed_non_empty: bool,
+    committed_line: String,
+}
+
+impl TrailingLineTracker {
+    pub fn new(max_line_bytes: usize) -> Self {
+        Self {
+            max_line_bytes,
+            compacted_prefix: String::new(),
+            current_segment: Vec::new(),
+            current_segment_oversized: false,
+            committed_non_empty: false,
+            committed_line: String::new(),
+        }
+    }
+
+    /// Clears all trailing-line state (called when `\n` arrives or the index resets).
+    pub fn reset(&mut self) {
+        self.clear_current_segment();
+        self.committed_non_empty = false;
+        self.committed_line.clear();
+    }
+
+    fn clear_current_segment(&mut self) {
+        self.compacted_prefix.clear();
+        self.current_segment.clear();
+        self.current_segment_oversized = false;
+    }
+
+    /// Feeds bytes known to contain no `\n` (may contain `\r`) into the tracker.
+    pub fn feed_without_newlines(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(first_cr) = bytes.iter().position(|&b| b == b'\r') else {
+            self.push_segment_bytes(bytes);
+            return;
+        };
+        let last_cr = bytes.iter().rposition(|&b| b == b'\r').unwrap();
+        let after_last_cr = &bytes[last_cr + 1..];
+
+        // If there are complete `\r`-delimited segments strictly inside `bytes`
+        // (between `first_cr` and `last_cr`), scan right-to-left: the rightmost
+        // non-empty cleaned segment supersedes everything before it.
+        let mut superseded = false;
+        if first_cr < last_cr {
+            for seg in bytes[first_cr + 1..last_cr].rsplit(|&b| b == b'\r') {
+                if seg.is_empty() {
+                    continue;
+                }
+                if seg.len() <= MAX_RAW_SEGMENT_BYTES {
+                    let cleaned = clean_segment(seg);
+                    if !cleaned.is_empty() {
+                        self.committed_non_empty = true;
+                        if cleaned.len() <= self.max_line_bytes {
+                            self.committed_line = cleaned;
+                        } else {
+                            self.committed_line.clear();
+                        }
+                        self.clear_current_segment();
+                        superseded = true;
+                        break;
+                    }
+                } else {
+                    let mut probe = Self::new(self.max_line_bytes);
+                    probe.push_segment_bytes(seg);
+                    probe.finish_segment();
+                    if probe.committed_non_empty {
+                        self.committed_non_empty = true;
+                        self.committed_line = probe.committed_line;
+                        self.clear_current_segment();
+                        superseded = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !superseded {
+            self.push_segment_bytes(&bytes[..first_cr]);
+            self.finish_segment();
+        }
+
+        self.push_segment_bytes(after_last_cr);
+    }
+
+    fn push_segment_bytes(&mut self, mut bytes: &[u8]) {
+        if self.current_segment_oversized || bytes.is_empty() {
+            return;
+        }
+        while !bytes.is_empty() && !self.current_segment_oversized {
+            let space = MAX_RAW_SEGMENT_BYTES.saturating_sub(self.current_segment.len());
+            if space == 0 {
+                self.compact_current_segment();
+                if self.current_segment_oversized {
+                    break;
+                }
+                continue;
+            }
+            let take = bytes.len().min(space);
+            self.current_segment.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.current_segment.len() >= MAX_RAW_SEGMENT_BYTES {
+                self.compact_current_segment();
+            }
+        }
+    }
+
+    fn compact_current_segment(&mut self) {
+        if self.current_segment.is_empty() || self.current_segment_oversized {
+            return;
+        }
+        let split_at = safe_compaction_split(&self.current_segment);
+        let cleaned = clean_segment(&self.current_segment[..split_at]);
+        if self.compacted_prefix.len() + cleaned.len() > self.max_line_bytes {
+            self.current_segment_oversized = true;
+            self.compacted_prefix.clear();
+            self.current_segment.clear();
+        } else {
+            self.compacted_prefix.push_str(&cleaned);
+            self.current_segment.drain(..split_at);
+        }
+    }
+
+    fn finish_segment(&mut self) {
+        if self.current_segment_oversized {
+            self.committed_non_empty = true;
+            self.committed_line.clear();
+            self.clear_current_segment();
+            return;
+        }
+        if !self.compacted_prefix.is_empty() || !self.current_segment.is_empty() {
+            let tail_cleaned = if self.current_segment.is_empty() {
+                String::new()
+            } else {
+                clean_segment(&self.current_segment)
+            };
+            let total_len = self.compacted_prefix.len() + tail_cleaned.len();
+            if total_len > 0 {
+                self.committed_non_empty = true;
+                if total_len <= self.max_line_bytes {
+                    if self.compacted_prefix.is_empty() {
+                        self.committed_line = tail_cleaned;
+                    } else {
+                        let mut combined = std::mem::take(&mut self.compacted_prefix);
+                        combined.push_str(&tail_cleaned);
+                        self.committed_line = combined;
+                    }
+                } else {
+                    self.committed_line.clear();
+                }
+            }
+            self.clear_current_segment();
+        }
+    }
+
+    /// Resolves `(trailing_non_empty, trailing_line)` for the current incomplete line.
+    ///
+    /// When the cleaned trailing line exceeds `max_line_bytes`, `trailing_non_empty` is `true`
+    /// and `trailing_line` is empty.
+    pub fn resolve_trailing(&self) -> (bool, String) {
+        if self.current_segment_oversized {
+            return (true, String::new());
+        }
+        if !self.compacted_prefix.is_empty() || !self.current_segment.is_empty() {
+            let tail_cleaned = if self.current_segment.is_empty() {
+                String::new()
+            } else {
+                clean_segment(&self.current_segment)
+            };
+            let total_len = self.compacted_prefix.len() + tail_cleaned.len();
+            if total_len > 0 {
+                if total_len <= self.max_line_bytes {
+                    if self.compacted_prefix.is_empty() {
+                        return (true, tail_cleaned);
+                    }
+                    let mut combined = String::with_capacity(total_len);
+                    combined.push_str(&self.compacted_prefix);
+                    combined.push_str(&tail_cleaned);
+                    return (true, combined);
+                }
+                return (true, String::new());
+            }
+        }
+        (self.committed_non_empty, self.committed_line.clone())
+    }
+
+    /// Current heap capacity held by the tracker's internal buffers (for memory-bound tests).
+    pub fn buffered_bytes(&self) -> usize {
+        self.current_segment.capacity()
+            + self.compacted_prefix.capacity()
+            + self.committed_line.capacity()
+    }
 }
 
 /// Schedules spill log GC on a coalesced background thread at most once every 60 seconds.
@@ -2754,6 +3019,225 @@ mod tests {
             "remaining bytes {remaining_bytes} exceeded cap {DEFAULT_SPILL_MAX_BYTES}"
         );
         assert!(dir.join("51_newer.log").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collapse_cr_and_strip_scans_right_to_left_with_identical_semantics() {
+        assert_eq!(collapse_cr_and_strip(b""), "");
+        assert_eq!(collapse_cr_and_strip(b"\r\r\r"), "");
+        assert_eq!(collapse_cr_and_strip(b"step 1\rstep 2\rstep 3"), "step 3");
+        assert_eq!(
+            collapse_cr_and_strip(b"visible\r\r\x1b[32m\x1b[0m"),
+            "visible"
+        );
+        assert_eq!(
+            collapse_cr_and_strip(b"\x1b[31mold\x1b[0m\r\x1b[32mcaf\xe9\x1b[0m\r"),
+            "café"
+        );
+        assert_eq!(collapse_cr_and_strip(b"\x1b[32m\r\x1b[0m"), "");
+    }
+
+    #[test]
+    fn trailing_line_tracker_matches_clean_output_across_incremental_edge_cases() {
+        const MAX_LINE: usize = 512;
+
+        // Helper: feed chunks into TrailingLineTracker and compare against clean_output.
+        let check_chunks = |name: &str, chunks: &[&[u8]]| {
+            let mut tracker = TrailingLineTracker::new(MAX_LINE);
+            let mut full = Vec::new();
+            for chunk in chunks {
+                tracker.feed_without_newlines(chunk);
+                full.extend_from_slice(chunk);
+
+                let expected_cleaned = clean_output(&full);
+                let expected_non_empty = !expected_cleaned.is_empty();
+                let expected_line = if expected_cleaned.len() <= MAX_LINE {
+                    expected_cleaned
+                } else {
+                    String::new()
+                };
+                assert_eq!(
+                    tracker.resolve_trailing(),
+                    (expected_non_empty, expected_line),
+                    "mismatch in case {name} after {} bytes",
+                    full.len()
+                );
+            }
+        };
+
+        // 1. Trailing prompt following a large oversized segment after `\r`.
+        let oversized = vec![b'x'; MAX_RAW_SEGMENT_BYTES * 3 + 123];
+        check_chunks("oversized_then_prompt", &[&oversized, b"\r", b">>> "]);
+
+        // 2. Trailing `\r` and ANSI-only bytes following a valid prompt.
+        check_chunks(
+            "prompt_then_cr_and_ansi_only",
+            &[b"PS C:\\work> ", b"\r", b"\x1b[32m", b"\x1b[0m", b"\r\r"],
+        );
+
+        // 3. Split ANSI escape sequence across writes.
+        check_chunks(
+            "split_ansi",
+            &[b"PS C:\\work> \r\x1b", b"[32m>>> ", b"\x1b[", b"0m"],
+        );
+
+        // 4. Split multi-byte UTF-8 character across writes.
+        check_chunks(
+            "split_utf8",
+            &[b"caf\xc3", b"\xa9 \xe2", b"\x82", b"\xac>>> "],
+        );
+
+        // 5. Oversized segment followed by `\r` and ANSI-only bytes keeps non-empty + empty line.
+        check_chunks(
+            "oversized_then_cr_ansi_only",
+            &[&oversized, b"\r\x1b[32m\x1b[0m"],
+        );
+
+        // 6. Heavy ANSI-only overhead (> MAX_RAW_SEGMENT_BYTES) followed by a short prompt.
+        let mut ansi_storm = Vec::new();
+        for _ in 0..800 {
+            ansi_storm.extend_from_slice(b"\x1b[32m\x1b[0m");
+        }
+        check_chunks("ansi_storm_then_prompt", &[&ansi_storm, b">>> "]);
+
+        // 7. CP1252 bytes preserved across compaction boundary.
+        let mut cp1252_with_ansi = Vec::from(&b"caf\xe9 "[..]);
+        for _ in 0..500 {
+            cp1252_with_ansi.extend_from_slice(b"\x1b[33m\x1b[0m");
+        }
+        cp1252_with_ansi.extend_from_slice(b"\x80100");
+        check_chunks("cp1252_across_compaction", &[&cp1252_with_ansi]);
+    }
+
+    #[test]
+    fn trailing_line_tracker_bounds_memory_on_large_single_line() {
+        const MAX_LINE: usize = 512;
+        let mut tracker = TrailingLineTracker::new(MAX_LINE);
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..32 {
+            // 2 MiB single line without \r or \n
+            tracker.feed_without_newlines(&chunk);
+        }
+        assert_eq!(tracker.resolve_trailing(), (true, String::new()));
+        assert!(
+            tracker.buffered_bytes() <= MAX_RAW_SEGMENT_BYTES * 2,
+            "buffered bytes {} exceeded O(1) cap",
+            tracker.buffered_bytes()
+        );
+
+        // A subsequent `\r` + prompt recovers cleanly.
+        tracker.feed_without_newlines(b"\r>>> ");
+        assert_eq!(tracker.resolve_trailing(), (true, ">>> ".to_string()));
+    }
+
+    #[test]
+    #[ignore = "Before-and-after benchmark for incremental CR trailing-line updates; run with cargo test -p axish-core --release -- --ignored --exact axi::tests::bench_incremental_cr_trailing_line_updates --nocapture"]
+    fn bench_incremental_cr_trailing_line_updates() {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::time::Instant;
+
+        fn legacy_forward_collapse_cr_and_strip(line: &[u8]) -> String {
+            let mut chosen = String::new();
+            for seg in line.split(|&b| b == b'\r') {
+                let decoded = decode_utf8_or_win1252(seg);
+                let stripped = strip_ansi_escapes::strip(decoded.as_bytes());
+                let text = String::from_utf8_lossy(&stripped);
+                if !text.is_empty() {
+                    chosen = text.into_owned();
+                }
+            }
+            chosen
+        }
+
+        let dir = std::env::temp_dir().join(format!("axish-cr-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for frames in [500usize, 2000usize] {
+            let pad = "=".repeat(160);
+            let frame_payloads: Vec<Vec<u8>> = (0..frames)
+                .map(|i| format!("\x1b[32m[{i:04}/{frames}] {pad}\x1b[0m\r").into_bytes())
+                .collect();
+            let total_written: u64 = frame_payloads.iter().map(|f| f.len() as u64).sum();
+
+            // --- BEFORE: seek to committed_offset (0), buffer full tail, forward split + strip ---
+            let before_path = dir.join(format!("before_{frames}.log"));
+            fs::write(&before_path, b"").unwrap();
+            let t_before = Instant::now();
+            let mut before_bytes_read = 0u64;
+            let mut before_peak_buf = 0usize;
+            let mut before_last = String::new();
+            for frame in &frame_payloads {
+                {
+                    let mut w = fs::OpenOptions::new()
+                        .append(true)
+                        .open(&before_path)
+                        .unwrap();
+                    w.write_all(frame).unwrap();
+                }
+                let mut f = File::open(&before_path).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                let mut tail_buf = Vec::new();
+                let n = f.read_to_end(&mut tail_buf).unwrap() as u64;
+                before_bytes_read += n;
+                before_peak_buf = before_peak_buf.max(tail_buf.capacity());
+                let cleaned = legacy_forward_collapse_cr_and_strip(&tail_buf);
+                before_last = if cleaned.len() <= 512 {
+                    cleaned
+                } else {
+                    String::new()
+                };
+            }
+            let before_ms = t_before.elapsed().as_secs_f64() * 1000.0;
+
+            // --- AFTER: seek to scanned_len, feed delta to bounded TrailingLineTracker ---
+            let after_path = dir.join(format!("after_{frames}.log"));
+            fs::write(&after_path, b"").unwrap();
+            let t_after = Instant::now();
+            let mut scanned_len = 0u64;
+            let mut after_bytes_read = 0u64;
+            let mut after_peak_buf = 0usize;
+            let mut tracker = TrailingLineTracker::new(512);
+            let mut after_last = String::new();
+            let mut read_buf = [0u8; 64 * 1024];
+            for frame in &frame_payloads {
+                {
+                    let mut w = fs::OpenOptions::new()
+                        .append(true)
+                        .open(&after_path)
+                        .unwrap();
+                    w.write_all(frame).unwrap();
+                }
+                let mut f = File::open(&after_path).unwrap();
+                f.seek(SeekFrom::Start(scanned_len)).unwrap();
+                loop {
+                    let n = f.read(&mut read_buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    after_bytes_read += n as u64;
+                    scanned_len += n as u64;
+                    tracker.feed_without_newlines(&read_buf[..n]);
+                }
+                after_peak_buf = after_peak_buf.max(tracker.buffered_bytes());
+                let (_, line) = tracker.resolve_trailing();
+                after_last = line;
+            }
+            let after_ms = t_after.elapsed().as_secs_f64() * 1000.0;
+
+            assert_eq!(after_last, before_last);
+            assert_eq!(after_bytes_read, total_written);
+            assert!(after_peak_buf <= 16 * 1024);
+
+            println!(
+                "K={frames} (~{} B/frame, total={} B): BEFORE={before_ms:.2} ms ({before_bytes_read} B read, peak_buf={before_peak_buf} B) | AFTER={after_ms:.2} ms ({after_bytes_read} B read, peak_buf={after_peak_buf} B) | speedup={:.1}x",
+                total_written / frames as u64,
+                total_written,
+                before_ms / after_ms.max(0.001)
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
