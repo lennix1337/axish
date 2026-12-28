@@ -17,24 +17,24 @@ Both are resident Windows shells for agents. Measured through MCP on a `django/d
 
 | Command | axish | fastsh |
 | :--- | ---: | ---: |
-| `python -c` / Python heredoc | **6 ms** | 24–30 ms |
-| `where git` (a `cmd` tool) | **0.3 ms** | 51 ms |
-| `grep -n` in one file | **0.6 ms** | 5.8 ms |
-| `find . -name '*.py'` | **1.6 ms** | 15 ms |
-| `find \| xargs wc -l \| sort \| head` | **3.8 ms** | 12 ms |
-| `awk`, `jq`, `test`/`basename`/`dirname` | **0.3–0.6 ms** | 0.6–1.1 ms |
+| `python -c` / Python heredoc | **7 ms** | 23–33 ms |
+| `where git` (a `cmd` tool) | **0.3 ms** | 53 ms |
+| `grep -n` in one file | **0.5 ms** | 6.3 ms |
+| `find . -name '*.py'` | **1.1 ms** | 9.2 ms |
+| `find \| xargs wc -l \| sort \| head` | **3.6 ms** | 12 ms |
+| `awk`, `jq`, `test`/`basename`/`dirname` | **0.3–0.4 ms** | 0.6–1.2 ms |
 | `sed -n`, `head`, `wc` | **0.3 ms** | 0.6–1.0 ms |
-| `git`, `node`, `cargo` | 23–35 ms | 23–37 ms |
-| `pwsh` cmdlets | 225 ms | 237 ms |
+| `git`, `node`, `cargo` | 24–40 ms | 24–41 ms |
+| `pwsh` cmdlets | 245 ms | 255 ms |
 | `echo`, `pwd`, `ls`, `$((..))`, short loops | **0.2–0.3 ms** | 0.3–0.5 ms |
-| `fd` | 2.8 ms | 2.6 ms |
-| `cat` of a large file | 1.9 ms | **1.7 ms** |
-| repeated `rg` / `grep -r` over 7,000 files | 1.5–3.1 ms | **0.6–2.3 ms** |
-| `rg` / `grep -r` with a pattern not searched before | 1.4–2.5 ms | **0.5–0.7 ms** |
+| `fd` | **0.7 ms** | 2.0 ms |
+| `cat` of a large file | **0.8 ms** | 1.8 ms |
+| repeated `rg` / `grep -r` / `rg --files` over 7,000 files | **0.5–1.4 ms** | 0.6–2.7 ms |
+| `rg` / `grep -r` with a pattern not searched before | 0.5–0.8 ms | 0.6–0.7 ms |
 
 **Pick axish when the answer has to match Git Bash.** Of the 501 `grep`, `sed`, `cut` and pipeline cases in our own parity suite, axish differs from Git Bash in **0** and fastsh in **59** (not counting line-ending differences). For example, `grep -n 'end$ ^top' a.txt` finds nothing in fastsh, with exit code 1, and `grep '\d' a.txt` returns another line. An agent cannot tell that such a result is wrong.
 
-axish also answers with what is on disk now. It keeps file contents only while it holds a Windows oplock on each file, which the kernel breaks before any change. A search issued right after a write sees it, also while the writer keeps the file open. fastsh is still faster on most searches (it has a trigram index), and it has built-in web fetch and a dashboard.
+axish also answers with what is on disk now. It keeps file contents only while it holds a Windows oplock on each file, which the kernel breaks before any change. A search issued right after a write sees it, also while the writer keeps the file open. The first search of a tree is faster in fastsh (about 0.1 s against 0.2 s), and it has built-in web fetch and a dashboard.
 
 Reproduce: `python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django checkout>` and `python bench/git_bash_parity.py <axish.exe or fastsh.exe>`.
 
