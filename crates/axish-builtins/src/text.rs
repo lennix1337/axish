@@ -810,29 +810,43 @@ fn emit_grep_line(
     write_all_checked(stdout, &line_buf)
 }
 
-fn run_grep_stdin_stream(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamReadErrorPolicy {
+    StopAndSummarize,
+    ReturnError,
+}
+
+struct StreamGrepResult {
+    selected: bool,
+    broken_pipe: bool,
+    io_err: Option<io::Error>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_grep_reader<R: Read>(
     opts: &GrepOpts,
-    stdin: Option<&mut dyn Read>,
+    reader: R,
+    shown: &str,
+    show_name: bool,
+    context: bool,
+    wrote_any: &mut bool,
     stdout: &mut dyn Write,
     stop: &(dyn Fn() -> bool + Sync),
-) -> i32 {
-    let mut empty = io::empty();
-    let reader: &mut dyn Read = match stdin {
-        Some(r) => r,
-        None => &mut empty,
-    };
-    let mut br = BufReader::new(reader);
-    let mut line = Vec::new();
-    let show_name = opts.with_name == Some(true);
-    let label = show_name.then_some("(standard input)");
+    read_error_policy: StreamReadErrorPolicy,
+) -> StreamGrepResult {
+    let label = show_name.then_some(shown);
     let stop_after_first = matches!(opts.output, Output::Files | Output::Quiet);
     let max = if stop_after_first { Some(1) } else { opts.max };
 
-    let mut selected = 0u64;
+    let mut br = BufReader::new(reader);
+    let mut line = Vec::new();
     let mut line_no = 0u64;
+    let mut selected = 0u64;
     let mut before_buf: VecDeque<(u64, Vec<u8>)> = VecDeque::with_capacity(opts.before);
     let mut after_remaining = 0usize;
     let mut last_printed_line: Option<u64> = None;
+    let mut wrote_in_file = false;
+    let mut broken_pipe = false;
 
     loop {
         if stop() {
@@ -843,7 +857,16 @@ fn run_grep_stdin_stream(
             Ok(0) => break,
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => match read_error_policy {
+                StreamReadErrorPolicy::StopAndSummarize => break,
+                StreamReadErrorPolicy::ReturnError => {
+                    return StreamGrepResult {
+                        selected: selected > 0,
+                        broken_pipe,
+                        io_err: Some(e),
+                    };
+                }
+            },
         }
         strip_line_cr(&mut line);
         line_no += 1;
@@ -854,26 +877,40 @@ fn run_grep_stdin_stream(
         if is_selected {
             selected += 1;
             if matches!(opts.output, Output::Lines | Output::OnlyMatching) && line.contains(&0) {
-                let _ = write_all_checked(stdout, b"Binary file (standard input) matches\n");
+                let notice = format!("Binary file {shown} matches\n");
+                if !write_all_checked(stdout, notice.as_bytes()) {
+                    broken_pipe = true;
+                }
                 break;
             }
             match opts.output {
                 Output::Lines => {
                     let first_ctx_line = before_buf.front().map_or(line_no, |(n, _)| *n);
-                    if (opts.before > 0 || opts.after > 0)
-                        && last_printed_line.is_some_and(|prev| first_ctx_line > prev + 1)
-                        && !write_all_checked(stdout, b"--\n")
-                    {
+                    let need_sep = if !wrote_in_file {
+                        context && *wrote_any
+                    } else {
+                        context && last_printed_line.is_some_and(|prev| first_ctx_line > prev + 1)
+                    };
+                    if need_sep && !write_all_checked(stdout, b"--\n") {
+                        broken_pipe = true;
                         break;
                     }
                     while let Some((ctx_no, ctx_line)) = before_buf.pop_front() {
                         if !emit_grep_line(opts, label, ctx_no, '-', &ctx_line, stdout) {
-                            return 0;
+                            return StreamGrepResult {
+                                selected: true,
+                                broken_pipe: true,
+                                io_err: None,
+                            };
                         }
+                        *wrote_any = true;
                     }
                     if !emit_grep_line(opts, label, line_no, ':', &line, stdout) {
+                        broken_pipe = true;
                         break;
                     }
+                    wrote_in_file = true;
+                    *wrote_any = true;
                     last_printed_line = Some(line_no);
                     after_remaining = opts.after;
                 }
@@ -887,8 +924,14 @@ fn run_grep_stdin_stream(
                     });
                     for (start, end) in spans {
                         if !emit_grep_line(opts, label, line_no, ':', &body[start..end], stdout) {
-                            return 0;
+                            return StreamGrepResult {
+                                selected: true,
+                                broken_pipe: true,
+                                io_err: None,
+                            };
                         }
+                        wrote_in_file = true;
+                        *wrote_any = true;
                     }
                 }
                 Output::Count | Output::Files | Output::Quiet => {}
@@ -899,8 +942,11 @@ fn run_grep_stdin_stream(
         } else if matches!(opts.output, Output::Lines) {
             if after_remaining > 0 {
                 if !emit_grep_line(opts, label, line_no, '-', &line, stdout) {
+                    broken_pipe = true;
                     break;
                 }
+                wrote_in_file = true;
+                *wrote_any = true;
                 last_printed_line = Some(line_no);
                 after_remaining -= 1;
             } else if opts.before > 0 {
@@ -912,22 +958,65 @@ fn run_grep_stdin_stream(
         }
     }
 
-    match opts.output {
-        Output::Count => {
-            let out = if show_name {
-                format!("(standard input):{selected}\n")
-            } else {
-                format!("{selected}\n")
-            };
-            let _ = write_all_checked(stdout, out.as_bytes());
+    if !broken_pipe {
+        match opts.output {
+            Output::Count => {
+                let out = if show_name {
+                    format!("{shown}:{selected}\n")
+                } else {
+                    format!("{selected}\n")
+                };
+                if !write_all_checked(stdout, out.as_bytes()) {
+                    broken_pipe = true;
+                } else {
+                    *wrote_any = true;
+                }
+            }
+            Output::Files if selected > 0 => {
+                let out = format!("{shown}\n");
+                if !write_all_checked(stdout, out.as_bytes()) {
+                    broken_pipe = true;
+                } else {
+                    *wrote_any = true;
+                }
+            }
+            _ => {}
         }
-        Output::Files if selected > 0 => {
-            let _ = write_all_checked(stdout, b"(standard input)\n");
-        }
-        _ => {}
     }
 
-    if selected > 0 {
+    StreamGrepResult {
+        selected: selected > 0,
+        broken_pipe,
+        io_err: None,
+    }
+}
+
+fn run_grep_stdin_stream(
+    opts: &GrepOpts,
+    stdin: Option<&mut dyn Read>,
+    stdout: &mut dyn Write,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> i32 {
+    let mut empty = io::empty();
+    let reader: &mut dyn Read = match stdin {
+        Some(r) => r,
+        None => &mut empty,
+    };
+    let show_name = opts.with_name == Some(true);
+    let context = opts.before > 0 || opts.after > 0;
+    let mut wrote_any = false;
+    let res = stream_grep_reader(
+        opts,
+        reader,
+        "(standard input)",
+        show_name,
+        context,
+        &mut wrote_any,
+        stdout,
+        stop,
+        StreamReadErrorPolicy::StopAndSummarize,
+    );
+    if res.selected {
         0
     } else {
         1
@@ -1594,139 +1683,18 @@ fn stream_large_grep_file(
         Ok(f) => f,
         Err(e) => return (false, false, Some(e)),
     };
-    let label = show_name.then_some(shown);
-    let stop_after_first = matches!(opts.output, Output::Files | Output::Quiet);
-    let max = if stop_after_first { Some(1) } else { opts.max };
-
-    let mut br = BufReader::new(file);
-    let mut line = Vec::new();
-    let mut line_no = 0u64;
-    let mut selected = 0u64;
-    let mut before_buf: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
-    let mut after_remaining = 0usize;
-    let mut last_printed_line: Option<u64> = None;
-    let mut wrote_in_file = false;
-    let mut broken_pipe = false;
-
-    loop {
-        if stop() {
-            break;
-        }
-        line.clear();
-        match br.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => return (selected > 0, broken_pipe, Some(e)),
-        }
-        strip_line_cr(&mut line);
-        line_no += 1;
-        let body = line.strip_suffix(b"\n").unwrap_or(&line);
-        let raw_match = opts.matcher.is_match(body).unwrap_or(false);
-        let is_selected = if opts.invert { !raw_match } else { raw_match };
-
-        if is_selected {
-            selected += 1;
-            if matches!(opts.output, Output::Lines | Output::OnlyMatching) && line.contains(&0) {
-                let notice = format!("Binary file {shown} matches\n");
-                if !write_all_checked(stdout, notice.as_bytes()) {
-                    broken_pipe = true;
-                }
-                break;
-            }
-            match opts.output {
-                Output::Lines => {
-                    let first_ctx_line = before_buf.front().map_or(line_no, |(n, _)| *n);
-                    let need_sep = if !wrote_in_file {
-                        context && *wrote_any
-                    } else {
-                        context && last_printed_line.is_some_and(|prev| first_ctx_line > prev + 1)
-                    };
-                    if need_sep && !write_all_checked(stdout, b"--\n") {
-                        broken_pipe = true;
-                        break;
-                    }
-                    while let Some((ctx_no, ctx_line)) = before_buf.pop_front() {
-                        if !emit_grep_line(opts, label, ctx_no, '-', &ctx_line, stdout) {
-                            return (true, true, None);
-                        }
-                        *wrote_any = true;
-                    }
-                    if !emit_grep_line(opts, label, line_no, ':', &line, stdout) {
-                        broken_pipe = true;
-                        break;
-                    }
-                    wrote_in_file = true;
-                    *wrote_any = true;
-                    last_printed_line = Some(line_no);
-                    after_remaining = opts.after;
-                }
-                Output::OnlyMatching => {
-                    let mut spans = Vec::new();
-                    let _ = opts.matcher.find_iter(body, |m| {
-                        if m.end() > m.start() {
-                            spans.push((m.start(), m.end()));
-                        }
-                        true
-                    });
-                    for (start, end) in spans {
-                        if !emit_grep_line(opts, label, line_no, ':', &body[start..end], stdout) {
-                            return (true, true, None);
-                        }
-                        wrote_in_file = true;
-                        *wrote_any = true;
-                    }
-                }
-                Output::Count | Output::Files | Output::Quiet => {}
-            }
-            if max.is_some_and(|m| selected >= m) {
-                break;
-            }
-        } else if matches!(opts.output, Output::Lines) {
-            if after_remaining > 0 {
-                if !emit_grep_line(opts, label, line_no, '-', &line, stdout) {
-                    broken_pipe = true;
-                    break;
-                }
-                wrote_in_file = true;
-                *wrote_any = true;
-                last_printed_line = Some(line_no);
-                after_remaining -= 1;
-            } else if opts.before > 0 {
-                if before_buf.len() == opts.before {
-                    before_buf.pop_front();
-                }
-                before_buf.push_back((line_no, line.clone()));
-            }
-        }
-    }
-
-    if !broken_pipe {
-        match opts.output {
-            Output::Count => {
-                let out = if show_name {
-                    format!("{shown}:{selected}\n")
-                } else {
-                    format!("{selected}\n")
-                };
-                if !write_all_checked(stdout, out.as_bytes()) {
-                    broken_pipe = true;
-                } else {
-                    *wrote_any = true;
-                }
-            }
-            Output::Files if selected > 0 => {
-                let out = format!("{shown}\n");
-                if !write_all_checked(stdout, out.as_bytes()) {
-                    broken_pipe = true;
-                } else {
-                    *wrote_any = true;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    (selected > 0, broken_pipe, None)
+    let res = stream_grep_reader(
+        opts,
+        file,
+        shown,
+        show_name,
+        context,
+        wrote_any,
+        stdout,
+        stop,
+        StreamReadErrorPolicy::ReturnError,
+    );
+    (res.selected, res.broken_pipe, res.io_err)
 }
 
 /// Test-only helper kept for `a_stopped_search_reads_no_file`.
@@ -2153,5 +2121,250 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "first/a.txt:needle text line\nBinary file second/b.bin matches\n"
         );
+    }
+
+    struct ScriptedReader {
+        steps: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl ScriptedReader {
+        fn new(steps: Vec<io::Result<Vec<u8>>>) -> Self {
+            Self {
+                steps: steps.into(),
+            }
+        }
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                None => Ok(0),
+                Some(Err(e)) => Err(e),
+                Some(Ok(chunk)) => {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.steps.push_front(Ok(chunk[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    struct BrokenPipeWriter {
+        allow_writes: usize,
+        written: Vec<u8>,
+    }
+
+    impl BrokenPipeWriter {
+        fn new(allow_writes: usize) -> Self {
+            Self {
+                allow_writes,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.allow_writes == 0 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"));
+            }
+            self.allow_writes -= 1;
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stdin_streaming_handles_context_only_matching_max_and_summaries() {
+        let input = "l1\r\nhit one\r\nl3\r\nl4\r\nl5\r\nhit two hit\r\nl7\r\n";
+
+        let opts = GrepOpts::parse("grep", &words(&["-n", "-B1", "-A1", "hit"])).unwrap();
+        let mut cursor = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let code = run_grep_stdin_stream(&opts, Some(&mut cursor), &mut out, &|| false);
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "1-l1\n2:hit one\n3-l3\n--\n5-l5\n6:hit two hit\n7-l7\n"
+        );
+
+        let opts = GrepOpts::parse("grep", &words(&["-on", "-m2", "hit"])).unwrap();
+        let mut cursor = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let code = run_grep_stdin_stream(&opts, Some(&mut cursor), &mut out, &|| false);
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "2:hit\n6:hit\n6:hit\n");
+
+        let opts = GrepOpts::parse("grep", &words(&["-Hc", "hit"])).unwrap();
+        let mut cursor = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let code = run_grep_stdin_stream(&opts, Some(&mut cursor), &mut out, &|| false);
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "(standard input):2\n");
+
+        let opts = GrepOpts::parse("grep", &words(&["-l", "hit"])).unwrap();
+        let mut cursor = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let code = run_grep_stdin_stream(&opts, Some(&mut cursor), &mut out, &|| false);
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "(standard input)\n");
+    }
+
+    #[test]
+    fn large_file_streaming_emits_separators_after_prior_output() {
+        let dir = std::env::temp_dir().join(format!("axish-large-sep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.txt");
+        fs::write(&path, "a\r\nmatch1\r\nb\r\nc\r\nd\r\nmatch2\r\ne\r\n").unwrap();
+
+        let opts = GrepOpts::parse("grep", &words(&["-n", "-B1", "-A1", "match"])).unwrap();
+        let mut wrote_any = true;
+        let mut out = Vec::new();
+        let (selected, broken_pipe, io_err) = stream_large_grep_file(
+            &opts,
+            &path,
+            "big.txt",
+            true,
+            true,
+            &mut wrote_any,
+            &mut out,
+            &|| false,
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(selected);
+        assert!(!broken_pipe);
+        assert!(io_err.is_none());
+        assert!(wrote_any);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "--\nbig.txt-1-a\nbig.txt:2:match1\nbig.txt-3-b\n--\nbig.txt-5-d\nbig.txt:6:match2\nbig.txt-7-e\n"
+        );
+    }
+
+    #[test]
+    fn streaming_grep_detects_binary_in_stdin_and_large_file() {
+        let opts = GrepOpts::parse("grep", &words(&["needle"])).unwrap();
+
+        let mut cursor = Cursor::new(b"prefix\nneedle\0rest\nneedle again\n".as_slice());
+        let mut out = Vec::new();
+        let code = run_grep_stdin_stream(&opts, Some(&mut cursor), &mut out, &|| false);
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Binary file (standard input) matches\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("axish-large-bin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blob.bin");
+        fs::write(&path, b"prefix\nneedle\0rest\nneedle again\n").unwrap();
+
+        let mut wrote_any = true;
+        let mut out = Vec::new();
+        let (selected, broken_pipe, io_err) = stream_large_grep_file(
+            &opts,
+            &path,
+            "blob.bin",
+            true,
+            false,
+            &mut wrote_any,
+            &mut out,
+            &|| false,
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(selected);
+        assert!(!broken_pipe);
+        assert!(io_err.is_none());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Binary file blob.bin matches\n"
+        );
+    }
+
+    #[test]
+    fn streaming_grep_handles_broken_pipe_early_exit() {
+        let opts = GrepOpts::parse("grep", &words(&["-B1", "match"])).unwrap();
+        let input = "ctx\nmatch 1\nctx\nmatch 2\nctx\nmatch 3\n";
+
+        let mut writer = BrokenPipeWriter::new(1);
+        let mut wrote_any = false;
+        let res = stream_grep_reader(
+            &opts,
+            Cursor::new(input.as_bytes()),
+            "large.txt",
+            true,
+            true,
+            &mut wrote_any,
+            &mut writer,
+            &|| false,
+            StreamReadErrorPolicy::ReturnError,
+        );
+        assert!(res.selected);
+        assert!(res.broken_pipe);
+        assert!(res.io_err.is_none());
+        assert!(wrote_any);
+        assert_eq!(
+            String::from_utf8(writer.written).unwrap(),
+            "large.txt-ctx\n"
+        );
+    }
+
+    #[test]
+    fn streaming_grep_retries_interrupted_and_respects_read_error_policy() {
+        let opts = GrepOpts::parse("grep", &words(&["-c", "hit"])).unwrap();
+
+        // Stdin policy: retries Interrupted, stops on other read error, and still emits -c summary.
+        let mut stdin_reader = ScriptedReader::new(vec![
+            Err(io::Error::new(io::ErrorKind::Interrupted, "retry")),
+            Ok(b"hit 1\n".to_vec()),
+            Err(io::Error::new(io::ErrorKind::Interrupted, "retry")),
+            Err(io::Error::other("disk read failed")),
+            Ok(b"hit 2\n".to_vec()),
+        ]);
+        let mut out = Vec::new();
+        let code = run_grep_stdin_stream(&opts, Some(&mut stdin_reader), &mut out, &|| false);
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "1\n");
+
+        // Large-file policy: retries Interrupted, returns io::Error on non-Interrupted error without summary.
+        let file_reader = ScriptedReader::new(vec![
+            Err(io::Error::new(io::ErrorKind::Interrupted, "retry")),
+            Ok(b"hit 1\n".to_vec()),
+            Err(io::Error::new(io::ErrorKind::Interrupted, "retry")),
+            Err(io::Error::other("disk read failed")),
+            Ok(b"hit 2\n".to_vec()),
+        ]);
+        let mut wrote_any = false;
+        let mut out = Vec::new();
+        let res = stream_grep_reader(
+            &opts,
+            file_reader,
+            "big.txt",
+            true,
+            false,
+            &mut wrote_any,
+            &mut out,
+            &|| false,
+            StreamReadErrorPolicy::ReturnError,
+        );
+        assert!(res.selected);
+        assert!(!res.broken_pipe);
+        assert_eq!(
+            res.io_err.as_ref().map(io::Error::to_string).as_deref(),
+            Some("disk read failed")
+        );
+        assert!(out.is_empty());
+        assert!(!wrote_any);
     }
 }
