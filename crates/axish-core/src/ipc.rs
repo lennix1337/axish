@@ -188,7 +188,8 @@ pub enum DaemonRequest {
         /// Owner of a job started by a trailing `&` (see `JobStart::owner_pid`).
         #[serde(default)]
         owner_pid: Option<u32>,
-        /// Optional per-call shell override (`auto`, `bash`, `pwsh`, `powershell`, `cmd`).
+        /// Optional per-call shell override (`auto`, `bash`, `pwsh`, `powershell`, `cmd`, or
+        /// internal `pwsh-auto` for CLI `-Command` auto-selection).
         #[serde(default)]
         shell: Option<String>,
         /// Optional initial foreground wait window in ms before handing off to a background job.
@@ -756,6 +757,33 @@ mod tests {
         assert_eq!(TimeoutPolicy::parse("kill"), Ok(TimeoutPolicy::Kill));
         assert_eq!(TimeoutPolicy::parse("DETACH"), Ok(TimeoutPolicy::Detach));
         assert!(TimeoutPolicy::parse("ignore").is_err());
+
+        let pwsh_auto = DaemonRequest::ExecShell {
+            command: "Get-Date".into(),
+            cwd: ".".into(),
+            env: BTreeMap::new(),
+            env_overrides: BTreeMap::new(),
+            timeout_ms: 0,
+            raw_output: false,
+            request_key: None,
+            owner_pid: None,
+            shell: Some(crate::config::PWSH_AUTO_SHELL.into()),
+            yield_ms: None,
+            on_timeout: None,
+            interactive: false,
+            tty: false,
+            cols: None,
+            rows: None,
+            output_budget: None,
+        };
+        let decoded_pwsh_auto: DaemonRequest =
+            serde_json::from_str(&serde_json::to_string(&pwsh_auto).unwrap()).unwrap();
+        match decoded_pwsh_auto {
+            DaemonRequest::ExecShell { shell, .. } => {
+                assert_eq!(shell.as_deref(), Some(crate::config::PWSH_AUTO_SHELL));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

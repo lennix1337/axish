@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use axish_builtins::{try_run_builtin, BuiltinOutcome};
 use axish_core::axi::{
     default_data_dir, format_axi_output_again, format_axi_output_reader,
-    format_rg_axi_output_reader, format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
-    OutputBudget, MAX_FORMATTED_INPUT,
+    format_rg_axi_output_reader_with_mode, format_spill_error_fallback, maybe_gc_spill_logs,
+    AxiPolicy, OutputBudget, RgOutputMode, MAX_FORMATTED_INPUT,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -40,7 +40,9 @@ use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, verify_pipe_client_identity,
     wait_for_client,
 };
-use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
+use axish_win32::runner::{
+    resolve_real_binary, run_command, running_exe, spawn_detached_no_inherit,
+};
 use axish_win32::SpillBuffer;
 use jobs::{JobOutputOptions, JobRegistry};
 pub use jobs::{DEFAULT_JOB_INPUT_WAIT_MS, DEFAULT_JOB_OUTPUT_WAIT_FOR_MS};
@@ -97,7 +99,7 @@ fn resolve_effective_shell(
     config: &RuntimeConfig,
 ) -> Result<ShellKind, ConfigError> {
     match requested {
-        Some(raw) => ShellKind::parse(raw),
+        Some(raw) => ShellKind::parse_request(raw),
         None => ShellKind::parse(&config.default_shell),
     }
 }
@@ -504,51 +506,64 @@ impl DaemonCore {
                         "[AXI: invalid_config] 'cols' and 'rows' require tty=true\n".to_string(),
                     );
                 }
-                // `cmd &` asks for a background process: start a job instead of blocking.
-                if let Some(bg) = shell::strip_single_async(&command) {
-                    if yield_ms.is_some()
-                        || on_timeout.is_some()
-                        || output_budget.is_some_and(|b| !b.is_empty())
-                    {
-                        let mut conflicts = Vec::new();
-                        if yield_ms.is_some() {
-                            conflicts.push("yield_ms");
-                        }
-                        if on_timeout.is_some() {
-                            conflicts.push("on_timeout");
-                        }
-                        if let Some(budget) = output_budget {
-                            if budget.max_lines.is_some() {
-                                conflicts.push("max_output_lines");
-                            }
-                            if budget.max_bytes.is_some() {
-                                conflicts.push("max_output_bytes");
-                            }
-                        }
+                let cfg = self.config.read().unwrap().clone();
+                let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
+                    Ok(s) => s,
+                    Err(err) => {
                         return DaemonResponse::error_msg(
                             "config",
-                            format!(
-                                "[AXI: invalid_config] {} cannot be used with a trailing '&' background command\n",
-                                conflicts.join(", ")
-                            ),
+                            format!("{}\n", err.format_axi()),
                         );
                     }
-                    return self.start_job(
-                        &bg,
-                        &cwd,
-                        env,
-                        env_overrides,
-                        shell.as_deref(),
-                        None,
-                        DEFAULT_JOB_WAIT_MS,
-                        None,
-                        owner_pid,
-                        interactive,
-                        tty,
-                        cols,
-                        rows,
-                        caller,
-                    );
+                };
+                // `cmd &` asks for a background process: start a job instead of blocking.
+                // `pwsh-auto` (CLI `-Command`) hands the whole script to PowerShell.
+                if effective_shell != ShellKind::PwshAuto {
+                    if let Some(bg) = shell::strip_single_async(&command) {
+                        if yield_ms.is_some()
+                            || on_timeout.is_some()
+                            || output_budget.is_some_and(|b| !b.is_empty())
+                        {
+                            let mut conflicts = Vec::new();
+                            if yield_ms.is_some() {
+                                conflicts.push("yield_ms");
+                            }
+                            if on_timeout.is_some() {
+                                conflicts.push("on_timeout");
+                            }
+                            if let Some(budget) = output_budget {
+                                if budget.max_lines.is_some() {
+                                    conflicts.push("max_output_lines");
+                                }
+                                if budget.max_bytes.is_some() {
+                                    conflicts.push("max_output_bytes");
+                                }
+                            }
+                            return DaemonResponse::error_msg(
+                                "config",
+                                format!(
+                                    "[AXI: invalid_config] {} cannot be used with a trailing '&' background command\n",
+                                    conflicts.join(", ")
+                                ),
+                            );
+                        }
+                        return self.start_job(
+                            &bg,
+                            &cwd,
+                            env,
+                            env_overrides,
+                            shell.as_deref(),
+                            None,
+                            DEFAULT_JOB_WAIT_MS,
+                            None,
+                            owner_pid,
+                            interactive,
+                            tty,
+                            cols,
+                            rows,
+                            caller,
+                        );
+                    }
                 }
                 if let Err(err) = validate_env_overrides(&env_overrides) {
                     return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
@@ -572,17 +587,7 @@ impl DaemonCore {
                 } else {
                     (None, None)
                 };
-                let cfg = self.config.read().unwrap().clone();
                 let effective_env = cfg.to_env_policy().apply(&env, Some(&env_overrides));
-                let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        return DaemonResponse::error_msg(
-                            "config",
-                            format!("{}\n", err.format_axi()),
-                        );
-                    }
-                };
                 if let Some(0) = yield_ms {
                     return DaemonResponse::error_msg(
                         "config",
@@ -842,6 +847,7 @@ impl DaemonCore {
                     );
                 }
                 let env_empty = BTreeMap::new();
+                let rg_mode = detect_rg_output_mode(&args);
                 match try_run_builtin("rg", &args, &cwd_path, &env_empty, None) {
                     BuiltinOutcome::Handled {
                         exit_code,
@@ -851,12 +857,13 @@ impl DaemonCore {
                     } => {
                         let mut out_buf = SpillBuffer::from_vec(stdout);
                         let mut err_buf = SpillBuffer::from_vec(stderr);
-                        self.finalize_response(
+                        self.finalize_response_with_rg_mode(
                             exit_code,
                             &mut out_buf,
                             &mut err_buf,
                             false,
                             route,
+                            Some(rg_mode),
                             raw_output,
                             start.elapsed().as_millis() as u64,
                             output_budget,
@@ -1072,6 +1079,34 @@ impl DaemonCore {
         output_budget: Option<OutputBudget>,
         caller: CallerInterface,
     ) -> DaemonResponse {
+        self.finalize_response_with_rg_mode(
+            exit_code,
+            raw_out,
+            raw_err,
+            timed_out,
+            route,
+            None,
+            raw_output,
+            duration_ms,
+            output_budget,
+            caller,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_response_with_rg_mode(
+        &self,
+        exit_code: i32,
+        raw_out: &mut SpillBuffer,
+        raw_err: &mut SpillBuffer,
+        timed_out: bool,
+        route: &str,
+        rg_mode: Option<RgOutputMode>,
+        raw_output: bool,
+        duration_ms: u64,
+        output_budget: Option<OutputBudget>,
+        caller: CallerInterface,
+    ) -> DaemonResponse {
         let policy = if raw_output {
             self.active_policy()
         } else {
@@ -1082,22 +1117,30 @@ impl DaemonCore {
             let len = s.len();
             (s, len, len, false)
         } else {
-            let rg = route == "rg-inproc";
+            let effective_rg_mode = if route == "rg-inproc" {
+                Some(rg_mode.unwrap_or(RgOutputMode::Content))
+            } else {
+                None
+            };
             // An output that is small enough to compare may have been formatted before.
             let fmt_res = if raw_out.len() <= MAX_FORMATTED_INPUT as u64 {
                 let raw = match raw_out.as_slice() {
                     Some(slice) => Cow::Borrowed(slice),
                     None => Cow::Owned(raw_out.to_vec_capped(MAX_FORMATTED_INPUT)),
                 };
-                format_axi_output_again(raw, rg, &policy, caller)
+                format_axi_output_again(raw, effective_rg_mode, &policy, caller)
             } else {
-                raw_out.reader().and_then(|mut reader| {
-                    if rg {
-                        format_rg_axi_output_reader(&mut reader, &policy, caller)
-                    } else {
-                        format_axi_output_reader(&mut reader, &policy, caller)
-                    }
-                })
+                raw_out
+                    .reader()
+                    .and_then(|mut reader| match effective_rg_mode {
+                        Some(mode) => format_rg_axi_output_reader_with_mode(
+                            &mut reader,
+                            mode,
+                            &policy,
+                            caller,
+                        ),
+                        None => format_axi_output_reader(&mut reader, &policy, caller),
+                    })
             };
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
@@ -1174,6 +1217,70 @@ fn job_response(res: Result<String, String>) -> DaemonResponse {
     match res {
         Ok(text) => DaemonResponse::ok_msg("job", text),
         Err(e) => DaemonResponse::error_msg("job", format!("[AXI: job_error] {e}\n")),
+    }
+}
+
+/// Detects the effective ripgrep output mode from `args`, respecting `--` and skipping values of
+/// flags that take a separate argument so pattern/glob values are never misread as mode flags.
+fn detect_rg_output_mode(args: &[String]) -> RgOutputMode {
+    let mut files_only = false;
+    let mut files_with_matches = false;
+    let mut count = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            break;
+        }
+        if a.starts_with("--") {
+            let (flag, has_eq_val) = match a.split_once('=') {
+                Some((f, _)) => (f, true),
+                None => (a.as_str(), false),
+            };
+            match flag {
+                "--files" => files_only = true,
+                "--files-with-matches" => files_with_matches = true,
+                "--count" => count = true,
+                "--regexp" | "--file" | "--glob" | "--iglob" | "--type" | "--type-not"
+                | "--max-count" | "--after-context" | "--before-context" | "--context"
+                | "--color"
+                    if !has_eq_val =>
+                {
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            let bytes = a.as_bytes();
+            let mut j = 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'l' => files_with_matches = true,
+                    b'c' => count = true,
+                    b'e' | b'f' | b'g' | b't' | b'T' | b'm' | b'A' | b'B' | b'C' => {
+                        if j + 1 == bytes.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+
+    if files_only || files_with_matches {
+        RgOutputMode::Files
+    } else if count {
+        RgOutputMode::Count
+    } else {
+        RgOutputMode::Content
     }
 }
 
@@ -1453,7 +1560,12 @@ pub fn send_or_autostart_as(
             Err(_) => break,
         }
     }
-    spawn_daemon_detached().map_err(RpcError::NotStarted)?;
+    spawn_daemon_detached().map_err(|e| {
+        RpcError::NotStarted(io::Error::new(
+            e.kind(),
+            format!("axishd {BUILD_ID} cannot start ({e}); restart this session"),
+        ))
+    })?;
     let mut conn = connect_pipe_client(&pipe, 1500).map_err(|e| {
         RpcError::NotStarted(io::Error::new(
             e.kind(),
@@ -1466,8 +1578,7 @@ pub fn send_or_autostart_as(
 }
 
 fn spawn_daemon_detached() -> io::Result<()> {
-    let exe = env::current_exe()?;
-    spawn_detached_no_inherit(&exe, &["--daemon"])
+    spawn_detached_no_inherit(&running_exe()?, &["--daemon"])
 }
 
 pub fn current_env_map() -> BTreeMap<String, String> {
@@ -2690,5 +2801,314 @@ mod tests {
         );
 
         let _ = core.handle(DaemonRequest::Shutdown { force: true });
+    }
+
+    #[test]
+    fn detect_rg_output_mode_handles_flags_values_and_double_dash() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            detect_rg_output_mode(&s(&["-n", "-e", "foo"])),
+            RgOutputMode::Content
+        );
+        assert_eq!(detect_rg_output_mode(&s(&["--files"])), RgOutputMode::Files);
+        assert_eq!(
+            detect_rg_output_mode(&s(&["-n", "-l", "-e", "foo"])),
+            RgOutputMode::Files
+        );
+        assert_eq!(
+            detect_rg_output_mode(&s(&["--files-with-matches", "-e", "foo"])),
+            RgOutputMode::Files
+        );
+        assert_eq!(
+            detect_rg_output_mode(&s(&["-c", "-e", "foo"])),
+            RgOutputMode::Count
+        );
+        assert_eq!(
+            detect_rg_output_mode(&s(&["--count", "-e", "foo"])),
+            RgOutputMode::Count
+        );
+        // Bundled short flags.
+        assert_eq!(
+            detect_rg_output_mode(&s(&["-ic", "foo"])),
+            RgOutputMode::Count
+        );
+        assert_eq!(
+            detect_rg_output_mode(&s(&["-cl", "foo"])),
+            RgOutputMode::Files
+        );
+        // Flag-like values after `-e` or `--` must not alter the detected mode.
+        assert_eq!(
+            detect_rg_output_mode(&s(&["-n", "-e", "-c", "--", "--files"])),
+            RgOutputMode::Content
+        );
+        assert_eq!(
+            detect_rg_output_mode(&s(&["-g", "-l", "-e", "--count"])),
+            RgOutputMode::Content
+        );
+    }
+
+    #[test]
+    fn exec_rg_supports_files_count_word_asymmetric_context_type_not_and_multi_glob() {
+        let dir = std::env::temp_dir().join(format!("axish-exec-rg-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("skip")).unwrap();
+
+        std::fs::write(
+            repo.join("src").join("alpha.rs"),
+            "before_1\nbefore_2\nfn foo() {}\nafter_1\nafter_2\nlet foobar = 1;\nfoo();\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("src").join("beta.txt"), "foo in txt\n").unwrap();
+        std::fs::write(repo.join("skip").join("ignored.rs"), "foo in skip\n").unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let log_dir = dir.join("logs");
+        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
+        let cwd = repo.to_string_lossy().to_string();
+
+        // 1. --files with repeated -g globs and -T type-not.
+        let files_resp = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec![
+                    "--files".into(),
+                    "-g".into(),
+                    "*.rs".into(),
+                    "-g".into(),
+                    "!skip/**".into(),
+                    "-T".into(),
+                    "txt".into(),
+                ],
+                cwd: cwd.clone(),
+                raw_output: false,
+                output_budget: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(files_resp.exit_code, 0, "stderr: {}", files_resp.stderr);
+        assert_eq!(files_resp.route, "rg-inproc");
+        assert!(
+            files_resp.stdout.contains("alpha.rs"),
+            "{}",
+            files_resp.stdout
+        );
+        assert!(
+            !files_resp.stdout.contains("ignored.rs"),
+            "{}",
+            files_resp.stdout
+        );
+        assert!(
+            !files_resp.stdout.contains("beta.txt"),
+            "{}",
+            files_resp.stdout
+        );
+
+        // 2. -c with -w (word regexp) matches `foo` twice in alpha.rs, ignoring `foobar`.
+        let count_resp = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec![
+                    "-c".into(),
+                    "-w".into(),
+                    "-T".into(),
+                    "txt".into(),
+                    "-g".into(),
+                    "!skip/**".into(),
+                    "-e".into(),
+                    "foo".into(),
+                ],
+                cwd: cwd.clone(),
+                raw_output: false,
+                output_budget: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(count_resp.exit_code, 0, "stderr: {}", count_resp.stderr);
+        assert_eq!(count_resp.route, "rg-inproc");
+        assert!(
+            count_resp.stdout.contains("alpha.rs:2"),
+            "{}",
+            count_resp.stdout
+        );
+        assert!(
+            !count_resp.stdout.contains("beta.txt"),
+            "{}",
+            count_resp.stdout
+        );
+        assert!(
+            !count_resp.stdout.contains("ignored.rs"),
+            "{}",
+            count_resp.stdout
+        );
+
+        // 3. Asymmetric context (-B 1 -A 2) after -C 0 overrides symmetric context, with -w.
+        let ctx_resp = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec![
+                    "-n".into(),
+                    "-w".into(),
+                    "-C".into(),
+                    "0".into(),
+                    "-B".into(),
+                    "1".into(),
+                    "-A".into(),
+                    "2".into(),
+                    "-g".into(),
+                    "*.rs".into(),
+                    "-g".into(),
+                    "!skip/**".into(),
+                    "-e".into(),
+                    "foo".into(),
+                ],
+                cwd: cwd.clone(),
+                raw_output: false,
+                output_budget: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(ctx_resp.exit_code, 0, "stderr: {}", ctx_resp.stderr);
+        assert_eq!(ctx_resp.route, "rg-inproc");
+        assert!(ctx_resp.stdout.contains("before_2"), "{}", ctx_resp.stdout);
+        assert!(!ctx_resp.stdout.contains("before_1"), "{}", ctx_resp.stdout);
+        assert!(ctx_resp.stdout.contains("after_1"), "{}", ctx_resp.stdout);
+        assert!(ctx_resp.stdout.contains("after_2"), "{}", ctx_resp.stdout);
+
+        // 4. Truncated --files uses Files spill formatting (no `(1 matches):` headers).
+        for i in 1..=8 {
+            std::fs::write(repo.join("src").join(format!("extra_{i:02}.rs")), "x\n").unwrap();
+        }
+        let spill_files = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec!["--files".into(), "-g".into(), "*.rs".into()],
+                cwd: cwd.clone(),
+                raw_output: false,
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(5),
+                    max_bytes: None,
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(spill_files.exit_code, 0);
+        assert_eq!(spill_files.route, "rg-inproc");
+        assert!(
+            spill_files.stdout.contains("[AXI: rg listed "),
+            "{}",
+            spill_files.stdout
+        );
+        assert!(
+            spill_files.stdout.contains("read_log"),
+            "{}",
+            spill_files.stdout
+        );
+        assert!(
+            !spill_files.stdout.contains("matches):"),
+            "{}",
+            spill_files.stdout
+        );
+
+        // 5. Truncated -c uses Count spill formatting.
+        let spill_count = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec![
+                    "-c".into(),
+                    "-g".into(),
+                    "*.rs".into(),
+                    "-e".into(),
+                    "x".into(),
+                ],
+                cwd,
+                raw_output: false,
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(5),
+                    max_bytes: None,
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(spill_count.exit_code, 0);
+        assert_eq!(spill_count.route, "rg-inproc");
+        assert!(
+            spill_count.stdout.contains("[AXI: rg counted "),
+            "{}",
+            spill_count.stdout
+        );
+        assert!(
+            spill_count.stdout.contains("read_log"),
+            "{}",
+            spill_count.stdout
+        );
+        assert!(
+            !spill_count.stdout.contains("(1 matches):"),
+            "{}",
+            spill_count.stdout
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_shell_pwsh_auto_overrides_default_shell_skips_posix_async_and_returns_127_when_missing()
+    {
+        let mut cfg = RuntimeConfig::default();
+        for default_shell in ["bash", "cmd"] {
+            cfg.default_shell = default_shell.to_string();
+            assert_eq!(
+                resolve_effective_shell(Some(axish_core::config::PWSH_AUTO_SHELL), &cfg).unwrap(),
+                ShellKind::PwshAuto
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("axish-pwsh-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = DaemonCore::with_config_and_log_dir(
+            "test-build".to_string(),
+            dir.join("config.json"),
+            dir.join("logs"),
+        );
+
+        // Even with a trailing '&' and default_shell=cmd, pwsh-auto skips POSIX async stripping
+        // and reports [AXI: shell_not_found] with exit code 127 when PATH has no PowerShell.
+        let set_resp = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "default_shell".to_string(),
+                value: serde_json::json!("cmd"),
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(set_resp.exit_code, 0, "{}", set_resp.stderr);
+
+        let empty_path: BTreeMap<String, String> = [("PATH".to_string(), String::new())].into();
+        let resp = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "Get-Date &".to_string(),
+                cwd: dir.to_string_lossy().into_owned(),
+                env: empty_path,
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: Some(axish_core::config::PWSH_AUTO_SHELL.to_string()),
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: None,
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(resp.exit_code, SHELL_NOT_FOUND_EXIT_CODE);
+        assert_eq!(resp.route, "shell-not-found");
+        assert!(
+            resp.stderr.contains("[AXI: shell_not_found]"),
+            "{}",
+            resp.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
