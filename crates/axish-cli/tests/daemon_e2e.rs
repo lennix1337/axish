@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,21 +51,33 @@ impl Sandbox {
 
     /// Copies the binary with another build id, which is what an older release looks like.
     fn install_previous_build(&self) -> PathBuf {
-        let mut bytes = std::fs::read(AXISH).unwrap();
-        let id = BUILD_ID.as_bytes();
-        let hits: Vec<usize> = bytes
-            .windows(id.len())
-            .enumerate()
-            .filter(|(_, window)| *window == id)
-            .map(|(at, _)| at)
-            .collect();
-        assert!(!hits.is_empty(), "build id not found in {AXISH}");
-        for at in hits {
-            bytes[at..at + 3].copy_from_slice(b"old");
-        }
         let exe = self.previous_exe();
-        std::fs::write(&exe, bytes).unwrap();
+        copy_with_build_id(b"old", &exe);
         exe
+    }
+
+    fn next_exe(&self) -> PathBuf {
+        self.data.join("next.exe")
+    }
+
+    fn installed_exe(&self) -> PathBuf {
+        self.data.join("axish").join("bin").join("axish.exe")
+    }
+
+    /// Runs the real `axish install` of `exe` into the sandbox.
+    fn install(&self, exe: &Path) {
+        let out = self
+            .command(exe, &["install"])
+            .env("USERPROFILE", &self.data)
+            .env("APPDATA", &self.data)
+            .output()
+            .expect("axish ran");
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn stop_daemon(&self, exe: &Path) {
+        let out = self.run(exe, &["daemon", "stop"]);
+        assert!(out.status.success(), "{out:?}");
     }
 
     /// Starts a daemon that the test can kill.
@@ -108,12 +120,76 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        for exe in [PathBuf::from(AXISH), self.previous_exe()] {
+        for exe in [PathBuf::from(AXISH), self.previous_exe(), self.next_exe()] {
             if exe.exists() {
                 let _ = self.run(&exe, &["daemon", "stop"]);
             }
         }
         let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+fn copy_with_build_id(tag: &[u8; 3], exe: &Path) {
+    let mut bytes = std::fs::read(AXISH).unwrap();
+    let id = BUILD_ID.as_bytes();
+    let hits: Vec<usize> = bytes
+        .windows(id.len())
+        .enumerate()
+        .filter(|(_, window)| *window == id)
+        .map(|(at, _)| at)
+        .collect();
+    assert!(!hits.is_empty(), "build id not found in {AXISH}");
+    for at in hits {
+        bytes[at..at + 3].copy_from_slice(tag);
+    }
+    std::fs::write(exe, bytes).unwrap();
+}
+
+/// An `axish --mcp` session that stays open for the whole test.
+struct McpSession {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl McpSession {
+    fn open(sb: &Sandbox, exe: &Path) -> Self {
+        let mut child = sb
+            .command(exe, &["--mcp"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn exec(&mut self, command: &str) -> Value {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "exec", "arguments": { "command": command } }
+        });
+        writeln!(self.stdin, "{call}").unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    }
+
+    fn assert_runs(&mut self, when: &str) {
+        let result = self.exec("echo alive");
+        assert_eq!(result["isError"], false, "{when}: {result}");
+    }
+}
+
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -230,5 +306,62 @@ fn mcp_command_cut_by_a_dead_daemon_is_reported_and_not_repeated() {
             .unwrap()
             .contains("was not run again"),
         "{result}"
+    );
+}
+
+#[test]
+fn mcp_session_keeps_working_after_two_upgrades() {
+    let sb = Sandbox::new("keeps");
+    let previous = sb.install_previous_build();
+    let next = sb.next_exe();
+    copy_with_build_id(b"new", &next);
+    sb.install(&previous);
+
+    let mut session = McpSession::open(&sb, &sb.installed_exe());
+    session.assert_runs("before the upgrade");
+
+    for (upgrade, build) in [("first", Path::new(AXISH)), ("second", next.as_path())] {
+        sb.install(build);
+        sb.stop_daemon(&previous);
+        session.assert_runs(upgrade);
+        let status = sb.run(&previous, &["daemon", "status"]);
+        let previous_id = format!("old{}", &BUILD_ID[3..]);
+        assert!(text(&status.stdout).contains(&previous_id), "{status:?}");
+    }
+
+    // Once nothing runs the old binaries, the next install removes them.
+    drop(session);
+    for exe in [&previous, &PathBuf::from(AXISH), &next] {
+        sb.stop_daemon(exe);
+    }
+    let bin = sb.installed_exe().parent().unwrap().to_path_buf();
+    wait_until("old binaries are removed", || {
+        sb.install(&next);
+        std::fs::read_dir(&bin).unwrap().count() == 1
+    });
+}
+
+#[test]
+fn mcp_session_asks_for_a_restart_when_its_binary_is_gone() {
+    let sb = Sandbox::new("gone");
+    let previous = sb.install_previous_build();
+    // Windows deletes a running image only while the file keeps another name.
+    let other_name = sb.data.join("keep.exe");
+    std::fs::hard_link(&previous, &other_name).unwrap();
+
+    let mut session = McpSession::open(&sb, &previous);
+    session.assert_runs("before the binary is gone");
+    std::fs::remove_file(&previous).unwrap();
+    sb.stop_daemon(&other_name);
+
+    let result = session.exec("echo alive");
+    assert_eq!(result["isError"], true, "{result}");
+    let message = result["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("restart this session"), "{result}");
+    assert!(message.contains("cannot start"), "{result}");
+    let status = sb.run(&other_name, &["daemon", "status"]);
+    assert!(
+        text(&status.stdout).contains("axishd stopped"),
+        "{status:?}"
     );
 }

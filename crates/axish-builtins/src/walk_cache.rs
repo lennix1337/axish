@@ -1211,8 +1211,6 @@ mod tests {
                 .filter(|p| p.starts_with(&root))
                 .count()
         };
-        let before = passes_for_root();
-
         let list = || {
             let lookup = lookup::<String>(&root, "single-pass".into(), Depends::default());
             let hit = matches!(lookup, Lookup::Hit(_));
@@ -1233,18 +1231,24 @@ mod tests {
             (names.to_vec(), hit)
         };
 
-        let (_, hit) = list();
-        assert!(!hit);
-        let kept = (0..200).any(|_| {
-            thread::sleep(Duration::from_millis(5));
-            matches!(
-                lookup::<String>(&root, "single-pass".into(), Depends::default()),
-                Lookup::Hit(_)
-            )
+        // The other tests share the content cache, which reads nothing for a moment after they
+        // remove many files. A list is then not kept, and the next walk tries again.
+        let passes = (0..10).find_map(|attempt| {
+            let before = passes_for_root();
+            let (_, hit) = list();
+            assert!(attempt > 0 || !hit);
+            (0..200)
+                .any(|_| {
+                    thread::sleep(Duration::from_millis(5));
+                    matches!(
+                        lookup::<String>(&root, "single-pass".into(), Depends::default()),
+                        Lookup::Hit(_)
+                    )
+                })
+                .then(|| passes_for_root() - before)
         });
-        assert!(kept, "list should be cached");
         assert_eq!(
-            passes_for_root() - before,
+            passes.expect("list should be cached"),
             1,
             "second local_ignore_files pass should be skipped when generation is unchanged"
         );
