@@ -30,7 +30,7 @@ const DEFAULT_READY_WAIT_MS: u64 = 30_000;
 
 const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell for agents. \
 Use `exec` for commands (bash or PowerShell) and `search` for fast ripgrep code search, \
-file listing (`mode=\"files\"`), and match counts (`mode=\"count\"`). \
+file listing (`mode=\"files\"`), and matching-line counts (`mode=\"count\"`). \
 Independent calls run in parallel. Long output is truncated with a run_id: read more with \
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
@@ -370,11 +370,11 @@ fn tool_definitions() -> Value {
         {
             "name": "search",
             "title": "Search code (ripgrep)",
-            "description": "In-process ripgrep: respects .gitignore. Supports mode=\"content\" (default, prints path:line:text), mode=\"files\" (list files without a pattern), and mode=\"count\" (per-file match counts). Large results are compacted with a run_id for read_log.",
+            "description": "In-process ripgrep: respects .gitignore. Supports mode=\"content\" (default, prints path:line:text), mode=\"files\" (list files without a pattern), and mode=\"count\" (matching lines per file, not occurrences). Large results are compacted with a run_id for read_log.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["content", "files", "count"], "description": "Search mode: \"content\" (default, matching lines), \"files\" (list files matching path/glob/type filters without a pattern), or \"count\" (per-file match counts)." },
+                    "mode": { "type": "string", "enum": ["content", "files", "count"], "description": "Search mode: \"content\" (default, matching lines), \"files\" (list files matching path/glob/type filters without a pattern), or \"count\" (matching lines per file, not occurrences)." },
                     "pattern": { "type": "string", "description": "Regex (or literal text with fixed_strings). Required for mode=\"content\" and mode=\"count\"; disallowed for mode=\"files\"." },
                     "path": { "type": "string", "description": "File or directory to search. Default: cwd." },
                     "cwd": { "type": "string", "description": "Base directory for relative paths. Default: the MCP server's directory." },
@@ -635,7 +635,6 @@ fn optional_output_budget_arg(args: &Value) -> Result<Option<OutputBudget>, Stri
     if budget.is_empty() {
         Ok(None)
     } else {
-        budget.validate()?;
         Ok(Some(budget))
     }
 }
