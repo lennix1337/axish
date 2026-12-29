@@ -16,7 +16,7 @@
 `eval_posix_command` in `shell.rs` decides once per line, in this order:
 
 1. Blocklist and `allowed_directories` checks.
-2. Explicit shell dispatch when per-call `shell` or `config.default_shell` is `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `cmd.exe /D /S /C`), failing fast with `[AXI: shell_not_found]` if the requested binary is absent.
+2. Explicit shell dispatch when per-call `shell` or `config.default_shell` is `bash`, `pwsh`, `powershell`, `cmd` (verbatim `cmd.exe /D /S /C`), or internal `pwsh-auto` (used by non-trivial CLI `-Command` scripts to prefer `pwsh` and fall back to `powershell` via `pwshpool`), failing fast with `[AXI: shell_not_found]` (exit code 127) if the requested binary is absent.
 3. In `auto` mode, `fastline.rs` answers lines that need Git Bash (or start with `jq`) when every command is in its read-only tables. It writes nothing, so any doubt declines and the next steps run the whole line.
 4. Then Git Bash, when the line parses but `gitbash::needs_bash` finds something that the evaluator runs differently, or when it does not parse and `gitbash::looks_like_powershell` is false.
 5. `pwsh`, for PowerShell only.

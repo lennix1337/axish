@@ -97,7 +97,7 @@ fn resolve_effective_shell(
     config: &RuntimeConfig,
 ) -> Result<ShellKind, ConfigError> {
     match requested {
-        Some(raw) => ShellKind::parse(raw),
+        Some(raw) => ShellKind::parse_request(raw),
         None => ShellKind::parse(&config.default_shell),
     }
 }
@@ -504,51 +504,65 @@ impl DaemonCore {
                         "[AXI: invalid_config] 'cols' and 'rows' require tty=true\n".to_string(),
                     );
                 }
-                // `cmd &` asks for a background process: start a job instead of blocking.
-                if let Some(bg) = shell::strip_single_async(&command) {
-                    if yield_ms.is_some()
-                        || on_timeout.is_some()
-                        || output_budget.is_some_and(|b| !b.is_empty())
-                    {
-                        let mut conflicts = Vec::new();
-                        if yield_ms.is_some() {
-                            conflicts.push("yield_ms");
-                        }
-                        if on_timeout.is_some() {
-                            conflicts.push("on_timeout");
-                        }
-                        if let Some(budget) = output_budget {
-                            if budget.max_lines.is_some() {
-                                conflicts.push("max_output_lines");
-                            }
-                            if budget.max_bytes.is_some() {
-                                conflicts.push("max_output_bytes");
-                            }
-                        }
+                let cfg = self.config.read().unwrap().clone();
+                let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
+                    Ok(s) => s,
+                    Err(err) => {
                         return DaemonResponse::error_msg(
                             "config",
-                            format!(
-                                "[AXI: invalid_config] {} cannot be used with a trailing '&' background command\n",
-                                conflicts.join(", ")
-                            ),
+                            format!("{}\n", err.format_axi()),
                         );
                     }
-                    return self.start_job(
-                        &bg,
-                        &cwd,
-                        env,
-                        env_overrides,
-                        shell.as_deref(),
-                        None,
-                        DEFAULT_JOB_WAIT_MS,
-                        None,
-                        owner_pid,
-                        interactive,
-                        tty,
-                        cols,
-                        rows,
-                        caller,
-                    );
+                };
+                // `cmd &` asks for a background process: start a job instead of blocking.
+                // Skip POSIX trailing-`&` stripping when running an explicit PowerShell shell
+                // mode, where `&` is PowerShell syntax.
+                if !effective_shell.is_powershell() {
+                    if let Some(bg) = shell::strip_single_async(&command) {
+                        if yield_ms.is_some()
+                            || on_timeout.is_some()
+                            || output_budget.is_some_and(|b| !b.is_empty())
+                        {
+                            let mut conflicts = Vec::new();
+                            if yield_ms.is_some() {
+                                conflicts.push("yield_ms");
+                            }
+                            if on_timeout.is_some() {
+                                conflicts.push("on_timeout");
+                            }
+                            if let Some(budget) = output_budget {
+                                if budget.max_lines.is_some() {
+                                    conflicts.push("max_output_lines");
+                                }
+                                if budget.max_bytes.is_some() {
+                                    conflicts.push("max_output_bytes");
+                                }
+                            }
+                            return DaemonResponse::error_msg(
+                                "config",
+                                format!(
+                                    "[AXI: invalid_config] {} cannot be used with a trailing '&' background command\n",
+                                    conflicts.join(", ")
+                                ),
+                            );
+                        }
+                        return self.start_job(
+                            &bg,
+                            &cwd,
+                            env,
+                            env_overrides,
+                            shell.as_deref(),
+                            None,
+                            DEFAULT_JOB_WAIT_MS,
+                            None,
+                            owner_pid,
+                            interactive,
+                            tty,
+                            cols,
+                            rows,
+                            caller,
+                        );
+                    }
                 }
                 if let Err(err) = validate_env_overrides(&env_overrides) {
                     return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
@@ -572,17 +586,7 @@ impl DaemonCore {
                 } else {
                     (None, None)
                 };
-                let cfg = self.config.read().unwrap().clone();
                 let effective_env = cfg.to_env_policy().apply(&env, Some(&env_overrides));
-                let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        return DaemonResponse::error_msg(
-                            "config",
-                            format!("{}\n", err.format_axi()),
-                        );
-                    }
-                };
                 if let Some(0) = yield_ms {
                     return DaemonResponse::error_msg(
                         "config",
@@ -2526,6 +2530,71 @@ mod tests {
             raw_conflict.stderr.contains("[AXI: invalid_config]"),
             "{}",
             raw_conflict.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_shell_pwsh_auto_overrides_default_shell_skips_posix_async_and_returns_127_when_missing()
+    {
+        let mut cfg = RuntimeConfig::default();
+        for default_shell in ["bash", "cmd"] {
+            cfg.default_shell = default_shell.to_string();
+            assert_eq!(
+                resolve_effective_shell(Some(axish_core::config::PWSH_AUTO_SHELL), &cfg).unwrap(),
+                ShellKind::PwshAuto
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("axish-pwsh-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = DaemonCore::with_config_and_log_dir(
+            "test-build".to_string(),
+            dir.join("config.json"),
+            dir.join("logs"),
+        );
+
+        // Even with a trailing '&' and default_shell=cmd, pwsh-auto skips POSIX async stripping
+        // and reports [AXI: shell_not_found] with exit code 127 when PATH has no PowerShell.
+        let set_resp = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "default_shell".to_string(),
+                value: serde_json::json!("cmd"),
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(set_resp.exit_code, 0, "{}", set_resp.stderr);
+
+        let empty_path: BTreeMap<String, String> = [("PATH".to_string(), String::new())].into();
+        let resp = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "Get-Date &".to_string(),
+                cwd: dir.to_string_lossy().into_owned(),
+                env: empty_path,
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: Some(axish_core::config::PWSH_AUTO_SHELL.to_string()),
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: None,
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(resp.exit_code, SHELL_NOT_FOUND_EXIT_CODE);
+        assert_eq!(resp.route, "shell-not-found");
+        assert!(
+            resp.stderr.contains("[AXI: shell_not_found]"),
+            "{}",
+            resp.stderr
         );
 
         let _ = std::fs::remove_dir_all(&dir);

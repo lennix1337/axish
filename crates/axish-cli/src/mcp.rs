@@ -844,7 +844,12 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         Err(msg) => return tool_error(&msg),
     };
 
-    if axish_daemon::shell::strip_single_async(command).is_some()
+    let explicit_powershell = shell
+        .as_deref()
+        .and_then(|s| ShellKind::parse(s).ok())
+        .is_some_and(ShellKind::is_powershell);
+    if !explicit_powershell
+        && axish_daemon::shell::strip_single_async(command).is_some()
         && (yield_ms.is_some() || on_timeout.is_some() || output_budget.is_some())
     {
         let mut conflicts = Vec::new();

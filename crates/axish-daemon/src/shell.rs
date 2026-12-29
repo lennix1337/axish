@@ -290,7 +290,9 @@ pub(crate) fn check_shell_guardrails(
 ) -> Result<(), String> {
     let matched = match shell {
         ShellKind::Auto | ShellKind::Bash => config.find_blocked_in_command_line(command),
-        ShellKind::Pwsh | ShellKind::PowerShell => config.find_blocked_in_raw_command_line(command),
+        ShellKind::Pwsh | ShellKind::PowerShell | ShellKind::PwshAuto => {
+            config.find_blocked_in_raw_command_line(command)
+        }
         ShellKind::Cmd => config.find_blocked_in_cmd_command_line(command),
     };
     if let Some(matched) = matched {
@@ -397,6 +399,23 @@ pub fn eval_posix_command_with_options(
             return run_explicit_powershell(
                 &exe,
                 "powershell",
+                command,
+                cwd,
+                &vars,
+                timeout,
+                cancel.as_deref(),
+                options,
+            );
+        }
+        ShellKind::PwshAuto => {
+            let Some((program, exe)) = resolve_powershell_program(Some(&vars)) else {
+                return ShellExecOutcome::Finished(shell_not_found_output(
+                    "neither pwsh nor powershell found on PATH",
+                ));
+            };
+            return run_explicit_powershell(
+                &exe,
+                program,
                 command,
                 cwd,
                 &vars,
@@ -2619,6 +2638,21 @@ fn plan_command(
                 raw_cmdline: None,
             });
         }
+        ShellKind::PwshAuto => {
+            let Some((_, exe)) = resolve_powershell_program(Some(&vars)) else {
+                return Err(
+                    "[AXI: shell_not_found] neither pwsh nor powershell found on PATH\n"
+                        .to_string(),
+                );
+            };
+            return Ok(BackgroundPlan {
+                program: exe.to_string_lossy().into_owned(),
+                args: pwsh_args(command),
+                cwd: cwd.to_path_buf(),
+                env: vars,
+                raw_cmdline: None,
+            });
+        }
         ShellKind::Cmd => {
             let Some(exe) = resolve_program("cmd", None, Some(&vars)) else {
                 return Err("[AXI: shell_not_found] cmd.exe not found on PATH\n".to_string());
@@ -3196,6 +3230,7 @@ mod tests {
             ShellKind::Bash,
             ShellKind::Pwsh,
             ShellKind::PowerShell,
+            ShellKind::PwshAuto,
             ShellKind::Cmd,
         ] {
             let mut out = eval_posix_command(
@@ -3219,7 +3254,12 @@ mod tests {
         }
 
         // Non-POSIX shells must inspect the raw line, not strip heredoc-shaped text.
-        for shell in [ShellKind::Pwsh, ShellKind::PowerShell, ShellKind::Cmd] {
+        for shell in [
+            ShellKind::Pwsh,
+            ShellKind::PowerShell,
+            ShellKind::PwshAuto,
+            ShellKind::Cmd,
+        ] {
             let mut out = eval_posix_command(
                 "echo <<'EOF'\ndiskpart\nEOF",
                 &tmp,
@@ -3272,6 +3312,7 @@ mod tests {
             ShellKind::Bash,
             ShellKind::Pwsh,
             ShellKind::PowerShell,
+            ShellKind::PwshAuto,
             ShellKind::Cmd,
         ] {
             let mut out = eval_posix_command(
@@ -3325,7 +3366,12 @@ mod tests {
         // Missing binary on PATH fails fast with [AXI: shell_not_found] and never falls back
         let clean_cfg = RuntimeConfig::default();
         let empty_path: BTreeMap<String, String> = [("PATH".to_string(), String::new())].into();
-        for shell in [ShellKind::Pwsh, ShellKind::PowerShell, ShellKind::Cmd] {
+        for shell in [
+            ShellKind::Pwsh,
+            ShellKind::PowerShell,
+            ShellKind::PwshAuto,
+            ShellKind::Cmd,
+        ] {
             let mut out = eval_posix_command(
                 "echo hi",
                 &tmp,
@@ -3903,6 +3949,38 @@ mod tests {
 
         let empty_vars = vars_with_path(&empty_dir);
         assert_eq!(resolve_powershell_program(Some(&empty_vars)), None);
+
+        // ShellKind::PwshAuto plans with the resolved PathBuf and includes -NoLogo.
+        let both_plan = plan_background("Get-Date", &base, both_vars, ShellKind::PwshAuto).unwrap();
+        assert!(
+            Path::new(&both_plan.program).starts_with(&both_dir),
+            "unexpected program: {}",
+            both_plan.program
+        );
+        assert!(both_plan.program.to_ascii_lowercase().ends_with("pwsh.exe"));
+        assert_eq!(
+            &both_plan.args[..4],
+            &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+        );
+
+        let ps_plan =
+            plan_background("Get-Date", &base, ps_only_vars, ShellKind::PwshAuto).unwrap();
+        assert!(
+            Path::new(&ps_plan.program).starts_with(&ps_only_dir),
+            "unexpected program: {}",
+            ps_plan.program
+        );
+        assert!(ps_plan
+            .program
+            .to_ascii_lowercase()
+            .ends_with("powershell.exe"));
+        assert_eq!(
+            &ps_plan.args[..4],
+            &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+        );
+
+        let err = plan_background("Get-Date", &base, empty_vars, ShellKind::PwshAuto).unwrap_err();
+        assert!(err.contains("[AXI: shell_not_found]"), "{err}");
 
         let _ = fs::remove_dir_all(&base);
     }
