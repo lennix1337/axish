@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -846,7 +846,9 @@ pub struct SpawnedChild {
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 const RESOLVE_CACHE_MAX_ENTRIES: usize = 512;
 const POSITIVE_CACHE_TTL: Duration = Duration::from_secs(30);
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(1);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
+const DIR_INDEX_CACHE_MAX_ENTRIES: usize = 256;
+const DIR_INDEX_CACHE_TTL: Duration = Duration::from_secs(10);
 
 struct SelfBinaryInfo {
     exe: Option<PathBuf>,
@@ -967,6 +969,154 @@ fn resolve_cache() -> &'static RwLock<ResolveCache> {
     })
 }
 
+#[derive(Debug, Clone)]
+enum DirIndexState {
+    Skipped,
+    Missing,
+    Files(Arc<HashSet<String>>),
+}
+
+#[derive(Debug, Clone)]
+struct DirIndexEntry {
+    state: DirIndexState,
+    cached_at: Instant,
+}
+
+struct DirIndexCache {
+    entries: HashMap<PathBuf, DirIndexEntry>,
+    max_entries: usize,
+    ttl: Duration,
+    #[cfg(test)]
+    build_counts: HashMap<PathBuf, usize>,
+}
+
+impl DirIndexCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            ttl,
+            #[cfg(test)]
+            build_counts: HashMap::new(),
+        }
+    }
+
+    fn is_expired(&self, entry: &DirIndexEntry, now: Instant) -> bool {
+        now.saturating_duration_since(entry.cached_at) >= self.ttl
+    }
+
+    fn get(&self, dir: &Path, now: Instant) -> Option<DirIndexState> {
+        let entry = self.entries.get(dir)?;
+        if self.is_expired(entry, now) {
+            return None;
+        }
+        Some(entry.state.clone())
+    }
+
+    fn insert(&mut self, dir: PathBuf, state: DirIndexState, now: Instant) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&dir) {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.cached_at) < ttl);
+            if self.entries.len() >= self.max_entries {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.entries.insert(
+            dir,
+            DirIndexEntry {
+                state,
+                cached_at: now,
+            },
+        );
+    }
+
+    fn remove(&mut self, dir: &Path) {
+        self.entries.remove(dir);
+    }
+}
+
+fn dir_index_cache() -> &'static RwLock<DirIndexCache> {
+    static CACHE: OnceLock<RwLock<DirIndexCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        RwLock::new(DirIndexCache::new(
+            DIR_INDEX_CACHE_MAX_ENTRIES,
+            DIR_INDEX_CACHE_TTL,
+        ))
+    })
+}
+
+fn classify_dir(dir: &Path, self_info: &SelfBinaryInfo) -> DirIndexState {
+    if dir.as_os_str().is_empty() {
+        return DirIndexState::Skipped;
+    }
+    let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+    let trimmed = dir_lower.trim_end_matches(['\\', '/']);
+    if trimmed.ends_with(r"axish\shims") || trimmed.ends_with("axish/shims") {
+        return DirIndexState::Skipped;
+    }
+
+    let canon_dir = match std::fs::canonicalize(dir) {
+        Ok(p) => p,
+        Err(_) => return DirIndexState::Missing,
+    };
+    if self_info.dir.as_ref() == Some(&canon_dir) {
+        return DirIndexState::Skipped;
+    }
+
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return DirIndexState::Missing,
+    };
+
+    let mut files = HashSet::new();
+    for entry in read_dir.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() && !ft.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().to_lowercase();
+        if file_name == ".axish-shim-dir" {
+            return DirIndexState::Skipped;
+        }
+        files.insert(file_name);
+    }
+
+    DirIndexState::Files(Arc::new(files))
+}
+
+fn get_or_build_dir_index(dir: &Path, self_info: &SelfBinaryInfo, now: Instant) -> DirIndexState {
+    {
+        let guard = dir_index_cache().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get(dir, now) {
+            return state;
+        }
+    }
+
+    let state = classify_dir(dir, self_info);
+    {
+        let mut guard = dir_index_cache().write().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        {
+            *guard.build_counts.entry(dir.to_path_buf()).or_insert(0) += 1;
+        }
+        guard.insert(dir.to_path_buf(), state.clone(), now);
+    }
+    state
+}
+
 /// Resolves an executable on PATH while skipping any directory containing our own shim binary.
 pub fn resolve_real_binary(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH");
@@ -1067,31 +1217,31 @@ fn resolve_real_binary_uncached(
     } else {
         pathext_var.split(';').filter(|s| !s.is_empty()).collect()
     };
-
-    for dir in env::split_paths(path_var) {
-        if let Some(ref sd) = self_info.dir {
-            if let Ok(canon_dir) = std::fs::canonicalize(&dir) {
-                if &canon_dir == sd {
-                    continue;
-                }
-            }
-        }
-        if dir.join(".axish-shim-dir").is_file()
-            || dir
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with(r"axish\shims")
-        {
-            continue;
-        }
-
-        for ext in &exts {
+    let candidates: Vec<(String, String)> = exts
+        .iter()
+        .map(|ext| {
             let file_name = if ext.is_empty() {
                 name.to_string()
             } else {
                 format!("{name}{ext}")
             };
-            let full = dir.join(&file_name);
+            let lower = file_name.to_lowercase();
+            (file_name, lower)
+        })
+        .collect();
+
+    let now = Instant::now();
+    for dir in env::split_paths(path_var) {
+        let state = get_or_build_dir_index(&dir, self_info, now);
+        let DirIndexState::Files(files) = state else {
+            continue;
+        };
+
+        for (file_name, candidate_lower) in &candidates {
+            if !files.contains(candidate_lower) {
+                continue;
+            }
+            let full = dir.join(file_name);
             if full.is_file() {
                 // Canonicalize only to detect our own binary. Return the PATH entry itself:
                 // multi-call binaries behind symlinks (rustup's cargo.exe -> rustup.exe)
@@ -1102,6 +1252,9 @@ fn resolve_real_binary_uncached(
                     }
                 }
                 return Some(full);
+            } else {
+                let mut guard = dir_index_cache().write().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&dir);
             }
         }
     }
@@ -2606,13 +2759,19 @@ mod tests {
             .eq_ignore_ascii_case(&real2.to_string_lossy()));
 
         // Explicitly test skipping self_dir when resolving our own executable's filename.
+        // Use fresh directories so this sub-test does not rely on newly created files appearing
+        // inside already-indexed directories before DIR_INDEX_CACHE_TTL expires.
+        let self_real1 = base.join("self_real1");
+        let self_real2 = base.join("self_real2");
+        std::fs::create_dir_all(&self_real1).unwrap();
+        std::fs::create_dir_all(&self_real2).unwrap();
         let self_file_name = self_exe.file_name().unwrap().to_string_lossy().to_string();
-        let real_self_name1 = real_dir1.join(&self_file_name);
-        let real_self_name2 = real_dir2.join(&self_file_name);
+        let real_self_name1 = self_real1.join(&self_file_name);
+        let real_self_name2 = self_real2.join(&self_file_name);
         std::fs::write(&real_self_name1, b"not-self-1").unwrap();
         std::fs::write(&real_self_name2, b"not-self-2").unwrap();
 
-        let self_path = env::join_paths([&self_dir, &real_dir1, &real_dir2]).unwrap();
+        let self_path = env::join_paths([&self_dir, &self_real1, &self_real2]).unwrap();
         let s1 = resolve_real_binary_with_path(&self_file_name, Some(&self_path)).unwrap();
         assert!(s1
             .to_string_lossy()
@@ -2751,6 +2910,277 @@ mod tests {
             cached_elapsed * 2 < uncached_elapsed,
             "expected cached ({cached_elapsed:?}) to be >2x faster than uncached ({uncached_elapsed:?})"
         );
+    }
+
+    fn dir_index_build_count(dir: &Path) -> usize {
+        let guard = dir_index_cache().read().unwrap_or_else(|e| e.into_inner());
+        guard.build_counts.get(dir).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn dir_index_cache_respects_ttl_and_max_capacity_bounds() {
+        let mut cache = DirIndexCache::new(2, Duration::from_secs(10));
+        let t0 = Instant::now();
+        let d1 = PathBuf::from(r"C:\dir1");
+        let d2 = PathBuf::from(r"C:\dir2");
+        let d3 = PathBuf::from(r"C:\dir3");
+
+        cache.insert(d1.clone(), DirIndexState::Missing, t0);
+        cache.insert(
+            d2.clone(),
+            DirIndexState::Skipped,
+            t0 + Duration::from_millis(10),
+        );
+
+        assert!(matches!(
+            cache.get(&d1, t0 + Duration::from_secs(9)),
+            Some(DirIndexState::Missing)
+        ));
+        assert!(cache.get(&d1, t0 + Duration::from_secs(10)).is_none());
+
+        // Capacity bound evicts oldest live entry when full.
+        cache.insert(d1.clone(), DirIndexState::Missing, t0);
+        cache.insert(
+            d2.clone(),
+            DirIndexState::Skipped,
+            t0 + Duration::from_millis(10),
+        );
+        cache.insert(
+            d3.clone(),
+            DirIndexState::Files(Arc::new(HashSet::from(["tool.exe".to_string()]))),
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.get(&d1, t0 + Duration::from_millis(20)).is_none());
+        assert!(matches!(
+            cache.get(&d2, t0 + Duration::from_millis(20)),
+            Some(DirIndexState::Skipped)
+        ));
+        assert!(matches!(
+            cache.get(&d3, t0 + Duration::from_millis(20)),
+            Some(DirIndexState::Files(_))
+        ));
+    }
+
+    #[test]
+    fn reuses_dir_indexes_across_modified_path_prefixes_and_skips_missing_and_shims() {
+        let base =
+            std::env::temp_dir().join(format!("axish-dir-index-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix_a = base.join("prefix_a");
+        let prefix_b = base.join("prefix_b");
+        let missing_dir = base.join("does_not_exist");
+        let shim_marker_dir = base.join("shim_marker");
+        let shim_suffix_dir = base.join("axish").join("shims");
+        let shared_dir1 = base.join("shared1");
+        let shared_dir2 = base.join("shared2");
+        for d in [
+            &prefix_a,
+            &prefix_b,
+            &shim_marker_dir,
+            &shim_suffix_dir,
+            &shared_dir1,
+            &shared_dir2,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        std::fs::write(shim_marker_dir.join(".axish-shim-dir"), b"").unwrap();
+        std::fs::write(shim_marker_dir.join("reusetool.exe"), b"marker-shim").unwrap();
+        std::fs::write(shim_suffix_dir.join("reusetool.exe"), b"suffix-shim").unwrap();
+
+        let real_bin = shared_dir2.join("reusetool.exe");
+        std::fs::write(&real_bin, b"real-reuse-binary").unwrap();
+
+        let path_a = env::join_paths([
+            &prefix_a,
+            &missing_dir,
+            &shim_marker_dir,
+            &shim_suffix_dir,
+            &shared_dir1,
+            &shared_dir2,
+        ])
+        .unwrap();
+        let path_b = env::join_paths([
+            &prefix_b,
+            &missing_dir,
+            &shim_marker_dir,
+            &shim_suffix_dir,
+            &shared_dir1,
+            &shared_dir2,
+        ])
+        .unwrap();
+
+        // First lookup with prefix_a builds indexes for all directories.
+        let r1 = resolve_real_binary_with_path("reusetool", Some(&path_a)).unwrap();
+        assert!(r1
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&real_bin.to_string_lossy()));
+
+        // Negative lookup with prefix_a reuses all directory indexes.
+        assert!(resolve_real_binary_with_path("Get-MissingCmdlet", Some(&path_a)).is_none());
+
+        // Modified PATH prefix (prefix_b) misses ResolveCache but must reuse unchanged directory indexes.
+        let r2 = resolve_real_binary_with_path("reusetool", Some(&path_b)).unwrap();
+        assert!(r2
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&real_bin.to_string_lossy()));
+        assert!(resolve_real_binary_with_path("python3_missing_test", Some(&path_b)).is_none());
+
+        for dir in [
+            &missing_dir,
+            &shim_marker_dir,
+            &shim_suffix_dir,
+            &shared_dir1,
+            &shared_dir2,
+        ] {
+            assert_eq!(
+                dir_index_build_count(dir),
+                1,
+                "expected unchanged directory {dir:?} to be indexed exactly once across modified PATH prefixes"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_index_cache_handles_symlinks_and_evicts_deleted_files() {
+        let base =
+            std::env::temp_dir().join(format!("axish-dir-index-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir1 = base.join("dir1");
+        let dir2 = base.join("dir2");
+        let target_dir = base.join("targets");
+        for d in [&dir1, &dir2, &target_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let target = target_dir.join("real_target.exe");
+        let fallback = dir2.join("symtool.exe");
+        std::fs::write(&target, b"symlink-target").unwrap();
+        std::fs::write(&fallback, b"fallback-target").unwrap();
+
+        let link = dir1.join("symtool.exe");
+        let symlink_created = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        let primary = if symlink_created {
+            link.clone()
+        } else {
+            let file = dir1.join("symtool.exe");
+            std::fs::write(&file, b"primary-file").unwrap();
+            file
+        };
+
+        let joined = env::join_paths([&dir1, &dir2]).unwrap();
+        let r1 = resolve_real_binary_with_path("symtool", Some(&joined)).unwrap();
+        assert!(r1
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&primary.to_string_lossy()));
+
+        // Deleting primary must evict dir1's directory index and resolve fallback in dir2.
+        std::fs::remove_file(&primary).unwrap();
+        let r2 = resolve_real_binary_with_path("symtool", Some(&joined)).unwrap();
+        assert!(r2
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&fallback.to_string_lossy()));
+        assert_eq!(dir_index_build_count(&dir2), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn negative_cache_ttl_covers_repeated_cmdlet_interval() {
+        assert!(
+            NEGATIVE_CACHE_TTL >= Duration::from_secs(10),
+            "NEGATIVE_CACHE_TTL should be at least 10s, got {NEGATIVE_CACHE_TTL:?}"
+        );
+        assert_eq!(POSITIVE_CACHE_TTL, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn benchmark_dir_index_cache_40_dirs_negative_and_modified_path() {
+        let base =
+            std::env::temp_dir().join(format!("axish-dir-index-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let mut shared_dirs = Vec::with_capacity(40);
+        for i in 0..30 {
+            let d = base.join(format!("existing_{i:02}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("bin_{i:02}.exe")), b"bin").unwrap();
+            shared_dirs.push(d);
+        }
+        for i in 0..10 {
+            shared_dirs.push(base.join(format!("missing_{i:02}")));
+        }
+
+        let pathext = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH";
+        let self_info = self_binary_info();
+        let base_path = env::join_paths(&shared_dirs).unwrap();
+
+        // Cold first pass indexes all 40 directories once.
+        let t_cold = Instant::now();
+        assert!(resolve_real_binary_uncached(
+            "Get-NonexistentCmdlet",
+            &base_path,
+            pathext,
+            self_info
+        )
+        .is_none());
+        let cold_us = t_cold.elapsed().as_micros();
+
+        // Repeated negative lookups with modified PATH prefixes (50 iterations).
+        let iterations = 50usize;
+        let mut warm_samples_us = Vec::with_capacity(iterations);
+        for i in 0..iterations {
+            let prefix = base.join(format!("venv_{i:02}"));
+            std::fs::create_dir_all(&prefix).unwrap();
+            let mut dirs = Vec::with_capacity(41);
+            dirs.push(prefix);
+            dirs.extend(shared_dirs.iter().cloned());
+            let modified_path = env::join_paths(&dirs).unwrap();
+
+            let t = Instant::now();
+            assert!(resolve_real_binary_with_path_and_ext(
+                "Get-NonexistentCmdlet",
+                Some(&modified_path),
+                pathext,
+            )
+            .is_none());
+            warm_samples_us.push(t.elapsed().as_micros());
+        }
+        warm_samples_us.sort_unstable();
+        let median_modified_us = warm_samples_us[warm_samples_us.len() / 2];
+
+        // Repeated negative lookups with unchanged PATH (hits ResolveCache directly).
+        let mut neg_cache_samples_us = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let t = Instant::now();
+            assert!(resolve_real_binary_with_path_and_ext(
+                "Get-NonexistentCmdlet",
+                Some(&base_path),
+                pathext,
+            )
+            .is_none());
+            neg_cache_samples_us.push(t.elapsed().as_micros());
+        }
+        neg_cache_samples_us.sort_unstable();
+        let median_neg_cache_us = neg_cache_samples_us[neg_cache_samples_us.len() / 2];
+
+        eprintln!(
+            "dir_index_bench (40 dirs [10 missing], 10 PATHEXT): cold={cold_us}us, \
+             modified_path_median={median_modified_us}us, neg_cache_median={median_neg_cache_us}us"
+        );
+
+        for d in &shared_dirs {
+            assert_eq!(
+                dir_index_build_count(d),
+                1,
+                "shared dir {d:?} should only be indexed once"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
