@@ -41,8 +41,8 @@ use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, wait_for_client,
 };
 use axish_win32::runner::{
-    spawn_conpty_in_job, spawn_detached_with_env, spawn_piped_in_job, spawn_verbatim_conpty_in_job,
-    spawn_verbatim_in_job, ProcessHandle, YieldedProcess,
+    running_exe, spawn_conpty_in_job, spawn_detached_with_env, spawn_piped_in_job,
+    spawn_verbatim_conpty_in_job, spawn_verbatim_in_job, ProcessHandle, YieldedProcess,
 };
 use axish_win32::SpillBuffer;
 use serde::{Deserialize, Serialize};
@@ -1583,7 +1583,7 @@ impl JobRegistry {
         )
         .map_err(|e| format!("write job spec: {e}"))
         .and_then(|()| {
-            let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+            let exe = running_exe().map_err(|e| format!("job supervisor: {e}"))?;
             let dir = self.dir.to_string_lossy().into_owned();
             spawn_detached_with_env(&exe, &["--job-host", &dir, &id], Some(&plan.env))
                 .map_err(|e| format!("spawn job supervisor: {e}"))

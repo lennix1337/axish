@@ -40,7 +40,9 @@ use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, verify_pipe_client_identity,
     wait_for_client,
 };
-use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
+use axish_win32::runner::{
+    resolve_real_binary, run_command, running_exe, spawn_detached_no_inherit,
+};
 use axish_win32::SpillBuffer;
 use jobs::{JobOutputOptions, JobRegistry};
 pub use jobs::{DEFAULT_JOB_INPUT_WAIT_MS, DEFAULT_JOB_OUTPUT_WAIT_FOR_MS};
@@ -1558,7 +1560,12 @@ pub fn send_or_autostart_as(
             Err(_) => break,
         }
     }
-    spawn_daemon_detached().map_err(RpcError::NotStarted)?;
+    spawn_daemon_detached().map_err(|e| {
+        RpcError::NotStarted(io::Error::new(
+            e.kind(),
+            format!("axishd {BUILD_ID} cannot start ({e}); restart this session"),
+        ))
+    })?;
     let mut conn = connect_pipe_client(&pipe, 1500).map_err(|e| {
         RpcError::NotStarted(io::Error::new(
             e.kind(),
@@ -1571,8 +1578,7 @@ pub fn send_or_autostart_as(
 }
 
 fn spawn_daemon_detached() -> io::Result<()> {
-    let exe = env::current_exe()?;
-    spawn_detached_no_inherit(&exe, &["--daemon"])
+    spawn_detached_no_inherit(&running_exe()?, &["--daemon"])
 }
 
 pub fn current_env_map() -> BTreeMap<String, String> {
