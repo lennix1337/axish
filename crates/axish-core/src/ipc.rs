@@ -144,6 +144,33 @@ impl TimeoutPolicy {
     }
 }
 
+/// Rejects foreground-only `ExecShell` options that cannot be combined with a trailing `&`
+/// background command.
+pub fn validate_trailing_async_conflicts(
+    yield_ms: Option<u64>,
+    on_timeout: Option<TimeoutPolicy>,
+    output_budget: Option<OutputBudget>,
+) -> Result<(), String> {
+    let mut conflicts = Vec::new();
+    if yield_ms.is_some() {
+        conflicts.push("yield_ms");
+    }
+    if on_timeout.is_some() {
+        conflicts.push("on_timeout");
+    }
+    if let Some(budget) = output_budget {
+        budget.push_active_flags(&mut conflicts);
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "[AXI: invalid_config] {} cannot be used with a trailing '&' background command",
+            conflicts.join(", ")
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcEnvelope {
     #[serde(default)]
@@ -896,5 +923,52 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn validate_trailing_async_conflicts_reports_active_options() {
+        assert!(validate_trailing_async_conflicts(None, None, None).is_ok());
+        assert!(
+            validate_trailing_async_conflicts(None, None, Some(OutputBudget::default())).is_ok()
+        );
+
+        assert_eq!(
+            validate_trailing_async_conflicts(
+                None,
+                None,
+                Some(OutputBudget {
+                    max_lines: Some(50),
+                    max_bytes: None,
+                }),
+            )
+            .unwrap_err(),
+            "[AXI: invalid_config] max_output_lines cannot be used with a trailing '&' background command"
+        );
+
+        assert_eq!(
+            validate_trailing_async_conflicts(
+                None,
+                None,
+                Some(OutputBudget {
+                    max_lines: None,
+                    max_bytes: Some(1024),
+                }),
+            )
+            .unwrap_err(),
+            "[AXI: invalid_config] max_output_bytes cannot be used with a trailing '&' background command"
+        );
+
+        assert_eq!(
+            validate_trailing_async_conflicts(
+                Some(500),
+                Some(TimeoutPolicy::Detach),
+                Some(OutputBudget {
+                    max_lines: Some(50),
+                    max_bytes: Some(1024),
+                }),
+            )
+            .unwrap_err(),
+            "[AXI: invalid_config] yield_ms, on_timeout, max_output_lines, max_output_bytes cannot be used with a trailing '&' background command"
+        );
     }
 }

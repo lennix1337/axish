@@ -11,8 +11,8 @@ use axish_core::env_policy::{
     insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
 };
 use axish_core::ipc::{
-    pipe_name, CallerInterface, DaemonRequest, DaemonResponse, IpcEnvelope, TimeoutPolicy,
-    BUILD_ID, MAX_TTY_DIM,
+    pipe_name, validate_trailing_async_conflicts, CallerInterface, DaemonRequest, DaemonResponse,
+    IpcEnvelope, TimeoutPolicy, BUILD_ID, MAX_TTY_DIM,
 };
 use axish_daemon::{
     current_cwd_string, current_env_map, send_envelope, send_or_autostart_as, RpcError,
@@ -565,6 +565,15 @@ fn optional_positive_usize_arg(args: &Value, key: &str) -> Result<Option<usize>,
     }
 }
 
+fn push_present_output_budget_args(args: &Value, conflicts: &mut Vec<&'static str>) {
+    if has_arg(args, "max_output_lines") {
+        conflicts.push("max_output_lines");
+    }
+    if has_arg(args, "max_output_bytes") {
+        conflicts.push("max_output_bytes");
+    }
+}
+
 fn optional_output_budget_arg(args: &Value) -> Result<Option<OutputBudget>, String> {
     let max_lines = optional_positive_usize_arg(args, "max_output_lines")
         .map_err(|msg| format!("[AXI: invalid_config] {msg}"))?;
@@ -735,12 +744,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         if has_arg(args, "timeout_ms") {
             conflicts.push("timeout_ms");
         }
-        if has_arg(args, "max_output_lines") {
-            conflicts.push("max_output_lines");
-        }
-        if has_arg(args, "max_output_bytes") {
-            conflicts.push("max_output_bytes");
-        }
+        push_present_output_budget_args(args, &mut conflicts);
         if !conflicts.is_empty() {
             return tool_error(&format!(
                 "[AXI: invalid_config] {} cannot be used with background=true",
@@ -826,12 +830,7 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
 
     if raw_output {
         let mut raw_conflicts = Vec::new();
-        if has_arg(args, "max_output_lines") {
-            raw_conflicts.push("max_output_lines");
-        }
-        if has_arg(args, "max_output_bytes") {
-            raw_conflicts.push("max_output_bytes");
-        }
+        push_present_output_budget_args(args, &mut raw_conflicts);
         if !raw_conflicts.is_empty() {
             return tool_error(&format!(
                 "[AXI: invalid_config] {} cannot be used with raw=true",
@@ -844,28 +843,10 @@ fn exec_tool(client: &PipeRpcClient, args: &Value, request_key: &str) -> Value {
         Err(msg) => return tool_error(&msg),
     };
 
-    if axish_daemon::shell::strip_single_async(command).is_some()
-        && (yield_ms.is_some() || on_timeout.is_some() || output_budget.is_some())
-    {
-        let mut conflicts = Vec::new();
-        if yield_ms.is_some() {
-            conflicts.push("yield_ms");
+    if axish_daemon::shell::strip_single_async(command).is_some() {
+        if let Err(msg) = validate_trailing_async_conflicts(yield_ms, on_timeout, output_budget) {
+            return tool_error(&msg);
         }
-        if on_timeout.is_some() {
-            conflicts.push("on_timeout");
-        }
-        if let Some(budget) = output_budget {
-            if budget.max_lines.is_some() {
-                conflicts.push("max_output_lines");
-            }
-            if budget.max_bytes.is_some() {
-                conflicts.push("max_output_bytes");
-            }
-        }
-        return tool_error(&format!(
-            "[AXI: invalid_config] {} cannot be used with a trailing '&' background command",
-            conflicts.join(", ")
-        ));
     }
 
     let parsed_timeout_ms = match optional_positive_u64_arg(args, "timeout_ms") {
@@ -1098,12 +1079,7 @@ fn job_tool_with_key(client: &PipeRpcClient, args: &Value, request_key: Option<&
     };
     if !matches!(action, "output" | "input") {
         let mut budget_conflicts = Vec::new();
-        if has_arg(args, "max_output_lines") {
-            budget_conflicts.push("max_output_lines");
-        }
-        if has_arg(args, "max_output_bytes") {
-            budget_conflicts.push("max_output_bytes");
-        }
+        push_present_output_budget_args(args, &mut budget_conflicts);
         if !budget_conflicts.is_empty() {
             return tool_error(&format!(
                 "[AXI: invalid_config] {} are only supported for job actions \"output\" and \"input\"",
@@ -2681,36 +2657,42 @@ mod tests {
             assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
         }
 
-        // exec rejects output budget with raw=true, background=true, and trailing '&'.
+        // exec rejects output budget with raw=true (exact single-flag and dual-flag messages),
+        // background=true, and trailing '&'.
         for (args, expected) in [
             (
                 json!({"command": "echo hi", "raw": true, "max_output_lines": 50}),
-                "raw=true",
+                "[AXI: invalid_config] max_output_lines cannot be used with raw=true",
             ),
             (
                 json!({"command": "echo hi", "raw": true, "max_output_bytes": 1024}),
-                "raw=true",
+                "[AXI: invalid_config] max_output_bytes cannot be used with raw=true",
+            ),
+            (
+                json!({"command": "echo hi", "raw": true, "max_output_lines": 50, "max_output_bytes": 1024}),
+                "[AXI: invalid_config] max_output_lines, max_output_bytes cannot be used with raw=true",
             ),
             (
                 json!({"command": "echo hi", "background": true, "max_output_lines": 50}),
-                "background=true",
+                "[AXI: invalid_config] max_output_lines cannot be used with background=true",
             ),
             (
                 json!({"command": "echo hi", "background": true, "max_output_bytes": 1024}),
-                "background=true",
+                "[AXI: invalid_config] max_output_bytes cannot be used with background=true",
             ),
             (
                 json!({"command": "echo hi &", "max_output_lines": 50}),
-                "trailing '&'",
+                "[AXI: invalid_config] max_output_lines cannot be used with a trailing '&' background command",
+            ),
+            (
+                json!({"command": "echo hi &", "yield_ms": 500, "max_output_lines": 50}),
+                "[AXI: invalid_config] yield_ms, max_output_lines cannot be used with a trailing '&' background command",
             ),
         ] {
             let err = exec_tool(&client, &args, "req-budget-conflict");
             assert_eq!(err["isError"], true, "{args}");
             let msg = err["content"][0]["text"].as_str().unwrap();
-            assert!(
-                msg.contains("[AXI: invalid_config]") && msg.contains(expected),
-                "{msg}"
-            );
+            assert_eq!(msg, expected, "{args}");
         }
 
         // job rejects output budget on actions other than output and input.

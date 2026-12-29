@@ -31,8 +31,8 @@ use axish_core::config::{
 };
 use axish_core::env_policy::validate_env_overrides;
 use axish_core::ipc::{
-    pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
-    IpcEnvelope, TimeoutPolicy, BUILD_ID, REQUEST_STARTED,
+    pipe_name, read_frame, validate_trailing_async_conflicts, write_frame, CallerInterface,
+    DaemonRequest, DaemonResponse, IpcEnvelope, TimeoutPolicy, BUILD_ID, REQUEST_STARTED,
 };
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
@@ -47,6 +47,20 @@ pub use jobs::{DEFAULT_JOB_INPUT_WAIT_MS, DEFAULT_JOB_OUTPUT_WAIT_FOR_MS};
 use shell::{
     CancelFlag, EvalOptions, ShellExecOutcome, BLOCKED_EXIT_CODE, SHELL_NOT_FOUND_EXIT_CODE,
 };
+
+fn config_error(msg: String) -> DaemonResponse {
+    DaemonResponse::error_msg("config", format!("{msg}\n"))
+}
+
+fn validate_request_output_budget(
+    output_budget: Option<OutputBudget>,
+    raw_output: bool,
+) -> Result<(), DaemonResponse> {
+    if let Some(budget) = output_budget {
+        budget.validate_for_raw(raw_output).map_err(config_error)?;
+    }
+    Ok(())
+}
 
 pub struct DaemonCore {
     build_id: String,
@@ -486,17 +500,8 @@ impl DaemonCore {
                 rows,
                 output_budget,
             } => {
-                if let Some(budget) = output_budget {
-                    if let Err(msg) = budget.validate() {
-                        return DaemonResponse::error_msg("config", format!("{msg}\n"));
-                    }
-                    if raw_output && !budget.is_empty() {
-                        return DaemonResponse::error_msg(
-                            "config",
-                            "[AXI: invalid_config] max_output_lines and max_output_bytes cannot be used with raw=true\n"
-                                .to_string(),
-                        );
-                    }
+                if let Err(resp) = validate_request_output_budget(output_budget, raw_output) {
+                    return resp;
                 }
                 if !tty && (cols.is_some() || rows.is_some()) {
                     return DaemonResponse::error_msg(
@@ -506,32 +511,10 @@ impl DaemonCore {
                 }
                 // `cmd &` asks for a background process: start a job instead of blocking.
                 if let Some(bg) = shell::strip_single_async(&command) {
-                    if yield_ms.is_some()
-                        || on_timeout.is_some()
-                        || output_budget.is_some_and(|b| !b.is_empty())
+                    if let Err(msg) =
+                        validate_trailing_async_conflicts(yield_ms, on_timeout, output_budget)
                     {
-                        let mut conflicts = Vec::new();
-                        if yield_ms.is_some() {
-                            conflicts.push("yield_ms");
-                        }
-                        if on_timeout.is_some() {
-                            conflicts.push("on_timeout");
-                        }
-                        if let Some(budget) = output_budget {
-                            if budget.max_lines.is_some() {
-                                conflicts.push("max_output_lines");
-                            }
-                            if budget.max_bytes.is_some() {
-                                conflicts.push("max_output_bytes");
-                            }
-                        }
-                        return DaemonResponse::error_msg(
-                            "config",
-                            format!(
-                                "[AXI: invalid_config] {} cannot be used with a trailing '&' background command\n",
-                                conflicts.join(", ")
-                            ),
-                        );
+                        return config_error(msg);
                     }
                     return self.start_job(
                         &bg,
@@ -733,10 +716,8 @@ impl DaemonCore {
                 request_key,
                 output_budget,
             } => {
-                if let Some(budget) = output_budget {
-                    if let Err(msg) = budget.validate() {
-                        return DaemonResponse::error_msg("config", format!("{msg}\n"));
-                    }
+                if let Err(resp) = validate_request_output_budget(output_budget, false) {
+                    return resp;
                 }
                 let will_wait = wait_for.is_some() || wait_ms.is_some_and(|ms| ms > 0);
                 let cancel: Option<CancelFlag> = if will_wait {
@@ -790,10 +771,8 @@ impl DaemonCore {
                 wait_for_prompt,
                 output_budget,
             } => {
-                if let Some(budget) = output_budget {
-                    if let Err(msg) = budget.validate() {
-                        return DaemonResponse::error_msg("config", format!("{msg}\n"));
-                    }
+                if let Err(resp) = validate_request_output_budget(output_budget, false) {
+                    return resp;
                 }
                 job_response(self.jobs.input(
                     &id,
@@ -817,17 +796,8 @@ impl DaemonCore {
                 raw_output,
                 output_budget,
             } => {
-                if let Some(budget) = output_budget {
-                    if let Err(msg) = budget.validate() {
-                        return DaemonResponse::error_msg("config", format!("{msg}\n"));
-                    }
-                    if raw_output && !budget.is_empty() {
-                        return DaemonResponse::error_msg(
-                            "config",
-                            "[AXI: invalid_config] max_output_lines and max_output_bytes cannot be used with raw=true\n"
-                                .to_string(),
-                        );
-                    }
+                if let Err(resp) = validate_request_output_budget(output_budget, raw_output) {
+                    return resp;
                 }
                 let cwd_path = PathBuf::from(&cwd);
                 let cfg = self.config.read().unwrap().clone();
@@ -2509,11 +2479,85 @@ mod tests {
             zero_exec.stderr
         );
 
-        let raw_conflict = core.handle_for(
-            DaemonRequest::ExecRg {
-                args: vec!["-n".into(), "foo".into()],
+        for (budget, expected) in [
+            (
+                OutputBudget {
+                    max_lines: Some(50),
+                    max_bytes: None,
+                },
+                "[AXI: invalid_config] max_output_lines cannot be used with raw=true\n",
+            ),
+            (
+                OutputBudget {
+                    max_lines: None,
+                    max_bytes: Some(1024),
+                },
+                "[AXI: invalid_config] max_output_bytes cannot be used with raw=true\n",
+            ),
+            (
+                OutputBudget {
+                    max_lines: Some(50),
+                    max_bytes: Some(1024),
+                },
+                "[AXI: invalid_config] max_output_lines, max_output_bytes cannot be used with raw=true\n",
+            ),
+        ] {
+            let rg_raw_conflict = core.handle_for(
+                DaemonRequest::ExecRg {
+                    args: vec!["-n".into(), "foo".into()],
+                    cwd: current_cwd_string(),
+                    raw_output: true,
+                    output_budget: Some(budget),
+                },
+                CallerInterface::Mcp,
+            );
+            assert_ne!(rg_raw_conflict.exit_code, 0);
+            assert_eq!(rg_raw_conflict.route, "config");
+            assert_eq!(rg_raw_conflict.stderr, expected);
+
+            let shell_raw_conflict = core.handle_for(
+                DaemonRequest::ExecShell {
+                    command: "echo hi".into(),
+                    cwd: current_cwd_string(),
+                    env: current_env_map(),
+                    env_overrides: BTreeMap::new(),
+                    timeout_ms: 5_000,
+                    raw_output: true,
+                    request_key: None,
+                    owner_pid: None,
+                    shell: None,
+                    yield_ms: None,
+                    on_timeout: None,
+                    interactive: false,
+                    tty: false,
+                    cols: None,
+                    rows: None,
+                    output_budget: Some(budget),
+                },
+                CallerInterface::Mcp,
+            );
+            assert_ne!(shell_raw_conflict.exit_code, 0);
+            assert_eq!(shell_raw_conflict.route, "config");
+            assert_eq!(shell_raw_conflict.stderr, expected);
+        }
+
+        let async_conflict = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "echo hi &".into(),
                 cwd: current_cwd_string(),
-                raw_output: true,
+                env: current_env_map(),
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+                yield_ms: Some(500),
+                on_timeout: None,
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
                 output_budget: Some(OutputBudget {
                     max_lines: Some(50),
                     max_bytes: None,
@@ -2521,11 +2565,11 @@ mod tests {
             },
             CallerInterface::Mcp,
         );
-        assert_ne!(raw_conflict.exit_code, 0);
-        assert!(
-            raw_conflict.stderr.contains("[AXI: invalid_config]"),
-            "{}",
-            raw_conflict.stderr
+        assert_ne!(async_conflict.exit_code, 0);
+        assert_eq!(async_conflict.route, "config");
+        assert_eq!(
+            async_conflict.stderr,
+            "[AXI: invalid_config] yield_ms, max_output_lines cannot be used with a trailing '&' background command\n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

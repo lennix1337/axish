@@ -44,6 +44,16 @@ impl OutputBudget {
         self.max_lines.is_none() && self.max_bytes.is_none()
     }
 
+    /// Appends the canonical argument names of any active budget limits to `conflicts`.
+    pub fn push_active_flags(self, conflicts: &mut Vec<&'static str>) {
+        if self.max_lines.is_some() {
+            conflicts.push("max_output_lines");
+        }
+        if self.max_bytes.is_some() {
+            conflicts.push("max_output_bytes");
+        }
+    }
+
     /// Rejects zero values with `[AXI: invalid_config]` errors.
     pub fn validate(self) -> Result<(), String> {
         if self.max_lines == Some(0) {
@@ -57,6 +67,22 @@ impl OutputBudget {
                 "[AXI: invalid_config] 'max_output_bytes' must be a positive integer (>= 1)"
                     .to_string(),
             );
+        }
+        Ok(())
+    }
+
+    /// Validates positive limits and rejects any active budget flag when `raw_output` is `true`.
+    pub fn validate_for_raw(self, raw_output: bool) -> Result<(), String> {
+        self.validate()?;
+        if raw_output {
+            let mut conflicts = Vec::new();
+            self.push_active_flags(&mut conflicts);
+            if !conflicts.is_empty() {
+                return Err(format!(
+                    "[AXI: invalid_config] {} cannot be used with raw=true",
+                    conflicts.join(", ")
+                ));
+            }
         }
         Ok(())
     }
@@ -3402,6 +3428,75 @@ mod tests {
         .clamped();
         assert_eq!(clamped.max_lines, Some(MAX_PER_CALL_OUTPUT_LINES));
         assert_eq!(clamped.max_bytes, Some(MAX_PER_CALL_OUTPUT_BYTES));
+    }
+
+    #[test]
+    fn output_budget_push_active_flags_and_validate_for_raw() {
+        let mut flags = Vec::new();
+        OutputBudget::default().push_active_flags(&mut flags);
+        assert!(flags.is_empty());
+        assert!(OutputBudget::default().validate_for_raw(true).is_ok());
+
+        let lines_only = OutputBudget {
+            max_lines: Some(50),
+            max_bytes: None,
+        };
+        flags.clear();
+        lines_only.push_active_flags(&mut flags);
+        assert_eq!(flags, vec!["max_output_lines"]);
+        assert!(lines_only.validate_for_raw(false).is_ok());
+        assert_eq!(
+            lines_only.validate_for_raw(true).unwrap_err(),
+            "[AXI: invalid_config] max_output_lines cannot be used with raw=true"
+        );
+
+        let bytes_only = OutputBudget {
+            max_lines: None,
+            max_bytes: Some(1024),
+        };
+        flags.clear();
+        bytes_only.push_active_flags(&mut flags);
+        assert_eq!(flags, vec!["max_output_bytes"]);
+        assert!(bytes_only.validate_for_raw(false).is_ok());
+        assert_eq!(
+            bytes_only.validate_for_raw(true).unwrap_err(),
+            "[AXI: invalid_config] max_output_bytes cannot be used with raw=true"
+        );
+
+        let both = OutputBudget {
+            max_lines: Some(50),
+            max_bytes: Some(1024),
+        };
+        flags.clear();
+        both.push_active_flags(&mut flags);
+        assert_eq!(flags, vec!["max_output_lines", "max_output_bytes"]);
+        assert!(both.validate_for_raw(false).is_ok());
+        assert_eq!(
+            both.validate_for_raw(true).unwrap_err(),
+            "[AXI: invalid_config] max_output_lines, max_output_bytes cannot be used with raw=true"
+        );
+
+        let zero_lines_raw = OutputBudget {
+            max_lines: Some(0),
+            max_bytes: None,
+        }
+        .validate_for_raw(true)
+        .unwrap_err();
+        assert_eq!(
+            zero_lines_raw,
+            "[AXI: invalid_config] 'max_output_lines' must be a positive integer (>= 1)"
+        );
+
+        let zero_bytes_raw = OutputBudget {
+            max_lines: None,
+            max_bytes: Some(0),
+        }
+        .validate_for_raw(true)
+        .unwrap_err();
+        assert_eq!(
+            zero_bytes_raw,
+            "[AXI: invalid_config] 'max_output_bytes' must be a positive integer (>= 1)"
+        );
     }
 
     #[test]
