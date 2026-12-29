@@ -388,31 +388,50 @@ fn command_falls_back_to_windows_powershell_when_pwsh_is_absent() {
         "ps_fallback_ok"
     );
 
-    // When neither pwsh nor powershell is on PATH, -Command and bench report structured errors.
+    // Non-trivial -Command routes through axishd when --no-daemon is omitted.
+    let status_after_cmd = sb.run(&["daemon", "status"]);
+    assert_eq!(
+        status_after_cmd.status.code(),
+        Some(0),
+        "expected -Command to start/route through axishd: stdout={} stderr={}",
+        String::from_utf8_lossy(&status_after_cmd.stdout),
+        String::from_utf8_lossy(&status_after_cmd.stderr)
+    );
+
+    // When neither pwsh nor powershell is on PATH, both daemon and --no-daemon -Command runs
+    // emit [AXI: shell_not_found] and exit with code 127.
     let empty_dir = sb.data.join("empty-path");
     std::fs::create_dir_all(&empty_dir).unwrap();
 
-    let missing_cmd = Command::new(AXISH)
-        .args(["-Command", "$x = 'missing'; Write-Output $x"])
-        .env("USERNAME", &sb.user)
-        .env("LOCALAPPDATA", &sb.data)
-        .env("USERPROFILE", &sb.home)
-        .env("PATH", &empty_dir)
-        .output()
-        .expect("axish binary executed");
-    assert_eq!(missing_cmd.status.code(), Some(1));
-    let missing_cmd_stderr = String::from_utf8_lossy(&missing_cmd.stderr);
-    assert!(
-        missing_cmd_stderr.contains("[AXI: pwsh_spawn_error]"),
-        "stderr={missing_cmd_stderr}"
-    );
+    for extra_args in [&[][..], &["--no-daemon"][..]] {
+        let mut args = extra_args.to_vec();
+        args.extend(["-Command", "$x = 'missing'; Write-Output $x"]);
+        let missing_cmd = Command::new(AXISH)
+            .args(&args)
+            .env("USERNAME", &sb.user)
+            .env("LOCALAPPDATA", &sb.data)
+            .env("USERPROFILE", &sb.home)
+            .env("PATH", &empty_dir)
+            .output()
+            .expect("axish binary executed");
+        assert_eq!(missing_cmd.status.code(), Some(127), "args={args:?}");
+        let missing_cmd_stderr = String::from_utf8_lossy(&missing_cmd.stderr);
+        assert!(
+            missing_cmd_stderr.contains("[AXI: shell_not_found]"),
+            "args={args:?} stderr={missing_cmd_stderr}"
+        );
+    }
 
+    // Verify bench reports [AXI: bench_error] before starting a daemon.
+    let bench_sb = Sandbox::new("benchmissing");
+    let bench_empty = bench_sb.data.join("empty-path");
+    std::fs::create_dir_all(&bench_empty).unwrap();
     let missing_bench = Command::new(AXISH)
         .args(["bench", "1"])
-        .env("USERNAME", &sb.user)
-        .env("LOCALAPPDATA", &sb.data)
-        .env("USERPROFILE", &sb.home)
-        .env("PATH", &empty_dir)
+        .env("USERNAME", &bench_sb.user)
+        .env("LOCALAPPDATA", &bench_sb.data)
+        .env("USERPROFILE", &bench_sb.home)
+        .env("PATH", &bench_empty)
         .output()
         .expect("axish binary executed");
     assert_eq!(missing_bench.status.code(), Some(1));
@@ -421,8 +440,84 @@ fn command_falls_back_to_windows_powershell_when_pwsh_is_absent() {
         missing_bench_stderr.contains("[AXI: bench_error]"),
         "stderr={missing_bench_stderr}"
     );
-
-    // Verify bench returned before starting a daemon.
-    let status = sb.run(&["daemon", "status"]);
+    let status = bench_sb.run(&["daemon", "status"]);
     assert_eq!(status.status.code(), Some(1));
+}
+
+#[test]
+fn command_honors_no_daemon_timeout_and_overrides_default_shell() {
+    // 1. --no-daemon -Command runs locally without starting axishd, and honors AXISH_TIMEOUT_MS.
+    let local_sb = Sandbox::new("pwshlocal");
+    let local_ok = local_sb.run(&[
+        "--no-daemon",
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$v = 2 + 3; Write-Output $v",
+    ]);
+    assert_eq!(
+        local_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&local_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&local_ok.stdout).trim(), "5");
+    assert_eq!(
+        local_sb.run(&["daemon", "status"]).status.code(),
+        Some(1),
+        "--no-daemon -Command must not start axishd"
+    );
+
+    let local_timeout = Command::new(AXISH)
+        .args(["--no-daemon", "-Command", "Start-Sleep -Seconds 5"])
+        .env("USERNAME", &local_sb.user)
+        .env("LOCALAPPDATA", &local_sb.data)
+        .env("USERPROFILE", &local_sb.home)
+        .env("AXISH_TIMEOUT_MS", "250")
+        .output()
+        .expect("axish binary executed");
+    assert_ne!(local_timeout.status.code(), Some(0));
+    let local_timeout_stderr = String::from_utf8_lossy(&local_timeout.stderr);
+    assert!(
+        local_timeout_stderr.contains("[AXI: timeout"),
+        "stderr={local_timeout_stderr}"
+    );
+
+    // 2. Daemon -Command overrides default_shell=cmd and honors AXISH_TIMEOUT_MS.
+    let daemon_sb = Sandbox::new("pwshdaemon");
+    assert_eq!(
+        daemon_sb
+            .run(&["config", "set", "default_shell", "cmd"])
+            .status
+            .code(),
+        Some(0)
+    );
+    let daemon_ok = daemon_sb.run(&["-Command", "$v = 'from_pwsh'; Write-Output $v"]);
+    assert_eq!(
+        daemon_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&daemon_ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&daemon_ok.stdout).trim(),
+        "from_pwsh"
+    );
+    assert_eq!(daemon_sb.run(&["daemon", "status"]).status.code(), Some(0));
+
+    let daemon_timeout = Command::new(AXISH)
+        .args(["-Command", "Start-Sleep -Seconds 5"])
+        .env("USERNAME", &daemon_sb.user)
+        .env("LOCALAPPDATA", &daemon_sb.data)
+        .env("USERPROFILE", &daemon_sb.home)
+        .env("AXISH_TIMEOUT_MS", "250")
+        .output()
+        .expect("axish binary executed");
+    assert_ne!(daemon_timeout.status.code(), Some(0));
+    let daemon_timeout_stderr = String::from_utf8_lossy(&daemon_timeout.stderr);
+    assert!(
+        daemon_timeout_stderr.contains("[AXI: timeout"),
+        "stderr={daemon_timeout_stderr}"
+    );
 }
