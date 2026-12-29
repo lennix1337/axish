@@ -736,6 +736,59 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        ConfigCmd::CheckCommand { command, shell } => {
+            let snapshot = try_connect_pipe_once(&pipe_name(), 50)
+                .ok()
+                .and_then(|mut conn| {
+                    send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig).ok()
+                })
+                .filter(|resp| resp.exit_code == 0)
+                .and_then(|resp| serde_json::from_str::<ConfigSnapshot>(&resp.stdout).ok());
+            let (cfg, load_error) = match snapshot {
+                Some(s) => (s.config, s.diagnostics.config_error),
+                None => (
+                    RuntimeConfig::load_with_env(&path),
+                    RuntimeConfig::try_load(&path).err(),
+                ),
+            };
+            if let Some(err) = load_error {
+                eprint!("{}", format_config_load_error(&path, &err));
+            }
+            let effective_shell = match shell.as_deref() {
+                Some(raw) => match ShellKind::parse(raw) {
+                    Ok(kind) => kind,
+                    Err(err) => {
+                        eprintln!("{}", err.format_axi());
+                        return ExitCode::from(2);
+                    }
+                },
+                None => ShellKind::parse(&cfg.default_shell).unwrap_or(ShellKind::Auto),
+            };
+            let output = match cfg.find_blocked_for_shell(&command, effective_shell) {
+                Some(matched) => {
+                    let message = format_blocked_command_error(&matched);
+                    serde_json::json!({
+                        "allowed": false,
+                        "shell": effective_shell.as_str(),
+                        "command": command,
+                        "source": matched.source,
+                        "matched": matched.matched,
+                        "justification": matched.justification,
+                        "message": message.trim_end(),
+                    })
+                }
+                None => serde_json::json!({
+                    "allowed": true,
+                    "shell": effective_shell.as_str(),
+                    "command": command,
+                }),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output).unwrap_or_default()
+            );
+            ExitCode::SUCCESS
+        }
     }
 }
 

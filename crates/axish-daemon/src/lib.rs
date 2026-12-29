@@ -834,7 +834,7 @@ impl DaemonCore {
                 if let Err(msg) = cfg.check_allowed_directory(&cwd_path) {
                     return blocked_daemon_response(msg, &self.build_id);
                 }
-                if let Some(matched) = cfg.find_blocked_program("rg") {
+                if let Some(matched) = cfg.find_blocked_in_invocation("rg", &args) {
                     return blocked_daemon_response(
                         format_blocked_command_error(&matched),
                         &self.build_id,
@@ -910,7 +910,7 @@ impl DaemonCore {
                 if let Err(msg) = cfg.check_allowed_directory(&cwd_path) {
                     return blocked_daemon_response(msg, &self.build_id);
                 }
-                if let Some(matched) = cfg.find_blocked_program("python") {
+                if let Some(matched) = cfg.find_blocked_in_invocation("python", &args) {
                     return blocked_daemon_response(
                         format_blocked_command_error(&matched),
                         &self.build_id,

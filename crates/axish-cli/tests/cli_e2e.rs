@@ -201,6 +201,47 @@ fn config_cli_persists_and_blocklist_rejects_before_spawn() {
     let key_after = sb.run(&["config", "get", "max_lines"]);
     assert_eq!(String::from_utf8_lossy(&key_after.stdout).trim(), "180");
 
+    // 3b. Subcommand prefix blocked_rules persist, dry-run via check-command, and block with rationale
+    let rules_arg = r#"[{"pattern":["git","push",["--force","-f"]],"justification":"Use --force-with-lease instead"}]"#;
+    let set_rules = sb.run(&["config", "set", "blocked_rules", rules_arg]);
+    assert_eq!(set_rules.status.code(), Some(0));
+
+    let check_blocked = sb.run(&["config", "check-command", "git push --force"]);
+    assert_eq!(check_blocked.status.code(), Some(0));
+    let check_blocked_json: serde_json::Value =
+        serde_json::from_slice(&check_blocked.stdout).expect("valid check-command json");
+    assert_eq!(check_blocked_json["allowed"], false);
+    assert_eq!(check_blocked_json["source"], "blocked_rules");
+    assert_eq!(check_blocked_json["matched"], "git push [--force|-f]");
+    assert_eq!(
+        check_blocked_json["justification"],
+        "Use --force-with-lease instead"
+    );
+
+    let check_allowed = sb.run(&["config", "check-command", "git push origin main"]);
+    assert_eq!(check_allowed.status.code(), Some(0));
+    let check_allowed_json: serde_json::Value =
+        serde_json::from_slice(&check_allowed.stdout).expect("valid check-command json");
+    assert_eq!(check_allowed_json["allowed"], true);
+
+    for args in [
+        &["--no-daemon", "-c", "git.exe push -f"][..],
+        &["-Command", "git push --force"][..],
+    ] {
+        let out = sb.run(args);
+        assert_ne!(out.status.code(), Some(0), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[AXI: blocked_command]")
+                && stderr.contains("git push [--force|-f]")
+                && stderr.contains("Use --force-with-lease instead"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
+
+    let reset_rules = sb.run(&["config", "reset"]);
+    assert_eq!(reset_rules.status.code(), Some(0));
+
     // 4. A config.json that cannot be loaded is reported and never overwritten by config set
     let cfg_path = sb.data.join("axish").join("config.json");
     let broken = r#"{"max_lines": 250,}"#;

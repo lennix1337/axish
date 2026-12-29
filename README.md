@@ -424,6 +424,13 @@ axish config set default_shell pwsh   # auto | bash | pwsh | powershell | cmd
 # Edit the advisory Windows command blocklist locally (MCP edits are blocked by default)
 axish config set blocked_commands "diskpart,format,bcdedit,reg,netsh,sc,shutdown,takeown,cipher"
 
+# Add ordered subcommand prefix rules with per-rule rationale locally (MCP edits are blocked by default)
+axish config set blocked_rules '[{"pattern":["git","push",["--force","-f"]],"justification":"Use --force-with-lease instead"}]'
+
+# Dry-run a command against blocked_commands and blocked_rules without spawning a process
+axish config check-command "git push --force"
+axish config check-command --shell cmd "npm publish"
+
 # Configure subprocess environment policy locally (MCP edits are blocked by default)
 axish config set env_inherit core             # all | core | none
 axish config set env_include_only "RUST_*,CARGO_*"
@@ -437,10 +444,10 @@ axish config reset
 axish daemon status
 ```
 
-- **Default Windows blocklist**: `diskpart`, `format`, `bcdedit`, `reg`, `netsh`, `sc`, `shutdown`, `takeown`, `cipher` (advisory safety guardrail against accidental destructive commands across the in-process evaluator, Git Bash, PowerShell, and background jobs).
+- **Default Windows blocklist & subcommand prefix rules**: `blocked_commands` defaults to `diskpart`, `format`, `bcdedit`, `reg`, `netsh`, `sc`, `shutdown`, `takeown`, `cipher`. Use `blocked_rules` to block specific ordered subcommand prefixes with optional token alternatives and per-rule `justification` text (for example `{"pattern": ["git", "push", ["--force", "-f"]], "justification": "Use --force-with-lease instead"}`) across Bash, PowerShell, Cmd, `fastline`, PowerShell fallback, and background jobs, and test rules locally with `axish config check-command`.
 - **Broken `config.json`**: a file that cannot be parsed or validated is ignored (defaults apply, including an empty `allowed_directories`). `axish daemon status` and `axish config get` report it, and `config set` refuses to overwrite it. A running daemon does not read the file again, so fix the file and run `axish daemon stop` (the next command starts a new daemon), or discard its settings with `axish config reset`.
 - **Environment policy**: `env_inherit` (`all` by default, `core` for essential Windows variables plus `env_include_only`, or `none`), `env_ignore_default_excludes` (`true` by default; set `false` to strip `*KEY*`, `*SECRET*`, and `*TOKEN*` case-insensitively), `env_exclude`, `env_include_only`, and `env_set`. Updating any `env_*` key takes effect on the next command and recycles idle warm Python workers.
-- **MCP security guardrails**: `set_config` over MCP cannot modify `blocked_commands`, `allowed_directories`, `allow_mcp_security_edits`, `env_inherit`, `env_ignore_default_excludes`, `env_exclude`, `env_include_only`, or `env_set` unless `allow_mcp_security_edits` is explicitly enabled locally.
+- **MCP security guardrails**: `set_config` over MCP cannot modify `blocked_commands`, `blocked_rules`, `allowed_directories`, `allow_mcp_security_edits`, `env_inherit`, `env_ignore_default_excludes`, `env_exclude`, `env_include_only`, or `env_set` unless `allow_mcp_security_edits` is explicitly enabled locally.
 - **Startup environment overrides**:
 
 | Variable | Default | Description |

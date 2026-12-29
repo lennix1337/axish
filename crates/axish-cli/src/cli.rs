@@ -381,7 +381,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "config",
         summary: "Inspect or update persistent runtime configuration",
-        usage: "axish config <get [key] | set <key> <value> | reset>",
+        usage: "axish config <get [key] | set <key> <value> | reset | check-command [--shell <shell>] <command>>",
         args: &[
             ArgSpec {
                 name: "get [key]",
@@ -395,8 +395,20 @@ pub const COMMANDS: &[CommandSpec] = &[
                 name: "reset",
                 description: "Reset config.json back to built-in defaults",
             },
+            ArgSpec {
+                name: "check-command <cmd>",
+                description: "Dry-run a command line against blocked_commands and blocked_rules without executing it",
+            },
         ],
-        flags: &[HELP_FLAG],
+        flags: &[
+            FlagSpec {
+                short: None,
+                long: "--shell",
+                value: Some("<shell>"),
+                description: "For check-command: shell quoting mode (auto, bash, pwsh, powershell, cmd)",
+            },
+            HELP_FLAG,
+        ],
     },
 ];
 
@@ -585,9 +597,18 @@ pub enum DaemonCmd {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigCmd {
-    Get { key: Option<String> },
-    Set { key: String, value: String },
+    Get {
+        key: Option<String>,
+    },
+    Set {
+        key: String,
+        value: String,
+    },
     Reset,
+    CheckCommand {
+        command: String,
+        shell: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1538,10 +1559,13 @@ fn parse_daemon_cmd(args: &[String]) -> Result<CliAction, CliError> {
 }
 
 fn parse_config_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    let usage = subcommand_usage("config");
+    if args.first().map(String::as_str) == Some("check-command") {
+        return parse_config_check_command(&args[1..], usage);
+    }
     if has_help_flag(args) {
         return Ok(subcommand_help("config"));
     }
-    let usage = subcommand_usage("config");
     match args {
         [action] if action == "get" => Ok(CliAction::Config(ConfigCmd::Get { key: None })),
         [action, key] if action == "get" => {
@@ -1577,6 +1601,64 @@ fn parse_config_cmd(args: &[String]) -> Result<CliAction, CliError> {
         ))),
         _ => Err(CliError::usage(usage)),
     }
+}
+
+fn parse_config_check_command(args: &[String], usage: &str) -> Result<CliAction, CliError> {
+    let mut shell: Option<String> = None;
+    let mut command: Option<String> = None;
+    let mut after_double_dash = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !after_double_dash {
+            if is_help_flag(arg) {
+                return Ok(subcommand_help("config"));
+            }
+            if arg == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            let (flag, inline) = match arg.split_once('=') {
+                Some((f @ "--shell", v)) => (f, Some(v)),
+                _ => (arg, None),
+            };
+            if flag == "--shell" {
+                if shell.is_some() {
+                    return Err(CliError::usage(format!(
+                        "duplicate '--shell' flag for 'config check-command'; usage: {usage}"
+                    )));
+                }
+                let (val, step) = flag_value(args, i, inline, "--shell", usage)?;
+                shell = Some(val.to_string());
+                i += step;
+                continue;
+            }
+            if arg.starts_with('-') {
+                return Err(CliError::usage(format!(
+                    "unknown flag '{arg}' for 'config check-command'; usage: {usage}"
+                )));
+            }
+        }
+        if command.is_some() {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}' for 'config check-command'; usage: {usage}"
+            )));
+        }
+        command = Some(arg.to_string());
+        i += 1;
+    }
+
+    let Some(command) = command else {
+        return Err(CliError::usage(format!(
+            "missing <command> for 'config check-command'; usage: {usage}"
+        )));
+    };
+    Ok(CliAction::Config(ConfigCmd::CheckCommand {
+        command,
+        shell,
+    }))
 }
 
 fn parse_shell_invocation(args: &[String]) -> Result<CliAction, CliError> {
@@ -2135,12 +2217,50 @@ mod tests {
             parse(&s(&["config", "reset"])),
             Ok(CliAction::Config(ConfigCmd::Reset))
         );
+        assert_eq!(
+            parse(&s(&["config", "check-command", "git push --force"])),
+            Ok(CliAction::Config(ConfigCmd::CheckCommand {
+                command: "git push --force".into(),
+                shell: None,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "config",
+                "check-command",
+                "--shell",
+                "cmd",
+                "git push --force",
+            ])),
+            Ok(CliAction::Config(ConfigCmd::CheckCommand {
+                command: "git push --force".into(),
+                shell: Some("cmd".into()),
+            }))
+        );
+        assert_eq!(
+            parse(&s(&[
+                "config",
+                "check-command",
+                "--shell=pwsh",
+                "--",
+                "-Command",
+            ])),
+            Ok(CliAction::Config(ConfigCmd::CheckCommand {
+                command: "-Command".into(),
+                shell: Some("pwsh".into()),
+            }))
+        );
         for bad in [
             s(&["config"]),
             s(&["config", "get", "a", "b"]),
             s(&["config", "set", "max_lines"]),
             s(&["config", "set", "max_lines", "1", "extra"]),
             s(&["config", "reset", "extra"]),
+            s(&["config", "check-command"]),
+            s(&["config", "check-command", "--shell"]),
+            s(&["config", "check-command", "--shell", "cmd"]),
+            s(&["config", "check-command", "--unknown", "git status"]),
+            s(&["config", "check-command", "git status", "extra"]),
             s(&["config", "unknown"]),
         ] {
             assert!(parse(&bad).is_err(), "expected error for {bad:?}");

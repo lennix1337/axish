@@ -436,7 +436,7 @@ fn tool_definitions() -> Value {
         {
             "name": "get_config",
             "title": "Get configuration and diagnostics",
-            "description": "Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories, env_* environment policy) and live daemon diagnostics (PythonPool health, active background jobs, detected shells).",
+            "description": "Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, blocked_rules, allowed_directories, env_* environment policy) and live daemon diagnostics (PythonPool health, active background jobs, detected shells).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -447,7 +447,7 @@ fn tool_definitions() -> Value {
         {
             "name": "set_config",
             "title": "Update runtime configuration",
-            "description": "Update a runtime configuration key in axishd and persist it to config.json. Changes take effect on the next command without restarting. Security keys (blocked_commands, allowed_directories, allow_mcp_security_edits, env_inherit, env_ignore_default_excludes, env_exclude, env_include_only, env_set) cannot be modified over MCP unless allow_mcp_security_edits is enabled locally.",
+            "description": "Update a runtime configuration key in axishd and persist it to config.json. Changes take effect on the next command without restarting. Security keys (blocked_commands, blocked_rules, allowed_directories, allow_mcp_security_edits, env_inherit, env_ignore_default_excludes, env_exclude, env_include_only, env_set) cannot be modified over MCP unless allow_mcp_security_edits is enabled locally.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -462,6 +462,7 @@ fn tool_definitions() -> Value {
                             "idle_secs",
                             "default_shell",
                             "blocked_commands",
+                            "blocked_rules",
                             "allowed_directories",
                             "allow_mcp_security_edits",
                             "env_inherit",
@@ -473,7 +474,7 @@ fn tool_definitions() -> Value {
                         "description": "Configuration key to update."
                     },
                     "value": {
-                        "description": "New value for the key (string, integer, boolean, array of strings, or object of string values depending on key)."
+                        "description": "New value for the key (string, integer, boolean, array of strings, array of rule objects for blocked_rules, or object of string values depending on key)."
                     }
                 },
                 "required": ["key", "value"]
@@ -1948,6 +1949,21 @@ mod tests {
             text(&res[&2]).contains("[AXI: permission_denied]"),
             "{}",
             text(&res[&2])
+        );
+
+        let res_rules = run_lines(
+            &call(
+                20,
+                "set_config",
+                json!({"key": "blocked_rules", "value": [{"pattern": ["git", "push", "--force"]}]}),
+            ),
+            &client,
+        );
+        assert_eq!(res_rules[&20]["result"]["isError"], true);
+        assert!(
+            text(&res_rules[&20]).contains("[AXI: permission_denied]"),
+            "{}",
+            text(&res_rules[&20])
         );
 
         // 3. blocked command fails before spawn over MCP exec

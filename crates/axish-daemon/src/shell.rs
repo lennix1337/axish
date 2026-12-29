@@ -288,12 +288,7 @@ pub(crate) fn check_shell_guardrails(
     command: &str,
     shell: ShellKind,
 ) -> Result<(), String> {
-    let matched = match shell {
-        ShellKind::Auto | ShellKind::Bash => config.find_blocked_in_command_line(command),
-        ShellKind::Pwsh | ShellKind::PowerShell => config.find_blocked_in_raw_command_line(command),
-        ShellKind::Cmd => config.find_blocked_in_cmd_command_line(command),
-    };
-    if let Some(matched) = matched {
+    if let Some(matched) = config.find_blocked_for_shell(command, shell) {
         return Err(format_blocked_command_error(&matched));
     }
     if !config.allowed_directories.is_empty() && shell != ShellKind::Auto {
@@ -3289,6 +3284,48 @@ mod tests {
                 .stderr
                 .to_string_lossy()
                 .contains("[AXI: blocked_directory]"));
+        }
+
+        // Subcommand prefix blocked_rules apply across all shell modes and emit rationale.
+        let mut rule_cfg = RuntimeConfig::default();
+        rule_cfg
+            .set_key(
+                "blocked_rules",
+                &serde_json::json!([
+                    {
+                        "pattern": ["git", "push", ["--force", "-f"]],
+                        "justification": "Use --force-with-lease instead"
+                    }
+                ]),
+                axish_core::ipc::CallerInterface::Cli,
+            )
+            .unwrap();
+        for shell in [
+            ShellKind::Auto,
+            ShellKind::Bash,
+            ShellKind::Pwsh,
+            ShellKind::PowerShell,
+            ShellKind::Cmd,
+        ] {
+            let mut out = eval_posix_command(
+                "git push --force",
+                &tmp,
+                BTreeMap::new(),
+                Duration::from_secs(5),
+                None,
+                None,
+                &rule_cfg,
+                shell,
+            );
+            assert_eq!(out.exit_code, BLOCKED_EXIT_CODE, "shell={shell:?}");
+            assert_eq!(out.route, "blocked", "shell={shell:?}");
+            let stderr = out.stderr.to_string_lossy();
+            assert!(
+                stderr.contains("[AXI: blocked_command]")
+                    && stderr.contains("git push [--force|-f]")
+                    && stderr.contains("Use --force-with-lease instead"),
+                "shell={shell:?} stderr={stderr}"
+            );
         }
 
         // Disallowed cwd is rejected before any explicit shell dispatch

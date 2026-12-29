@@ -74,6 +74,7 @@ pub const DEFAULT_BLOCKED_COMMANDS: &[&str] = &[
 /// Configuration keys that control security guardrails and cannot be mutated by MCP by default.
 pub const SECURITY_KEYS: &[&str] = &[
     "blocked_commands",
+    "blocked_rules",
     "allowed_directories",
     "allow_mcp_security_edits",
     "env_inherit",
@@ -102,6 +103,7 @@ pub const ALL_CONFIG_KEYS: &[&str] = &[
     "idle_secs",
     "default_shell",
     "blocked_commands",
+    "blocked_rules",
     "allowed_directories",
     "allow_mcp_security_edits",
     "env_inherit",
@@ -154,6 +156,114 @@ fn default_env_inherit() -> String {
     DEFAULT_ENV_INHERIT.to_string()
 }
 
+/// One positional matcher in a [`BlockedRule`] prefix pattern: either a single token or a list of
+/// alternative tokens (matching the ordered token-prefix model in Codex `execpolicy` `prefix_rule`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PatternToken {
+    Single(String),
+    Alts(Vec<String>),
+}
+
+impl PatternToken {
+    fn matches_program(&self, normalized_stem: &str) -> bool {
+        match self {
+            PatternToken::Single(s) => normalize_command_stem(s) == normalized_stem,
+            PatternToken::Alts(alts) => alts
+                .iter()
+                .any(|s| normalize_command_stem(s) == normalized_stem),
+        }
+    }
+
+    fn matches_arg(&self, arg: &str) -> bool {
+        match self {
+            PatternToken::Single(s) => s == arg,
+            PatternToken::Alts(alts) => alts.iter().any(|s| s == arg),
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            PatternToken::Single(s) => s.clone(),
+            PatternToken::Alts(alts) => {
+                if alts.len() == 1 {
+                    alts[0].clone()
+                } else {
+                    format!("[{}]", alts.join("|"))
+                }
+            }
+        }
+    }
+}
+
+/// Ordered token-prefix blocklist rule with optional human-readable rationale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockedRule {
+    pub pattern: Vec<PatternToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+}
+
+impl BlockedRule {
+    /// Formats the rule's ordered prefix pattern for display in error messages and dry-run output.
+    pub fn display_pattern(&self) -> String {
+        self.pattern
+            .iter()
+            .map(PatternToken::display)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn matches(&self, normalized_stem: &str, args: &[String]) -> bool {
+        if self.pattern.is_empty() || 1 + args.len() < self.pattern.len() {
+            return false;
+        }
+        if !self.pattern[0].matches_program(normalized_stem) {
+            return false;
+        }
+        self.pattern[1..]
+            .iter()
+            .zip(args.iter())
+            .all(|(pat, arg)| pat.matches_arg(arg))
+    }
+}
+
+/// Identifies whether a blocklist match came from legacy `blocked_commands` or `blocked_rules`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedMatchSource {
+    BlockedCommands,
+    BlockedRules,
+}
+
+/// Structured metadata returned when a command or subcommand invocation is blocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedMatch {
+    pub matched: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+    pub source: BlockedMatchSource,
+}
+
+impl BlockedMatch {
+    pub fn command(stem: impl Into<String>) -> Self {
+        Self {
+            matched: stem.into(),
+            justification: None,
+            source: BlockedMatchSource::BlockedCommands,
+        }
+    }
+
+    pub fn rule(pattern: impl Into<String>, justification: Option<String>) -> Self {
+        Self {
+            matched: pattern.into(),
+            justification,
+            source: BlockedMatchSource::BlockedRules,
+        }
+    }
+}
+
 /// Persistent daemon-managed runtime configuration stored at `%LOCALAPPDATA%\axish\config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeConfig {
@@ -173,6 +283,8 @@ pub struct RuntimeConfig {
     pub default_shell: String,
     #[serde(default = "default_blocked_commands")]
     pub blocked_commands: Vec<String>,
+    #[serde(default)]
+    pub blocked_rules: Vec<BlockedRule>,
     #[serde(default)]
     pub allowed_directories: Vec<String>,
     #[serde(default)]
@@ -201,6 +313,7 @@ impl Default for RuntimeConfig {
             idle_secs: DEFAULT_IDLE_SECS,
             default_shell: default_shell(),
             blocked_commands: default_blocked_commands(),
+            blocked_rules: Vec::new(),
             allowed_directories: Vec::new(),
             allow_mcp_security_edits: false,
             env_inherit: default_env_inherit(),
@@ -730,6 +843,7 @@ impl RuntimeConfig {
                 return Err("environment pattern cannot contain NUL bytes".to_string());
             }
         }
+        validate_blocked_rules(&self.blocked_rules)?;
         Ok(())
     }
 
@@ -775,6 +889,7 @@ impl RuntimeConfig {
             "idle_secs" => Ok(json!(self.idle_secs)),
             "default_shell" => Ok(json!(self.default_shell)),
             "blocked_commands" => Ok(json!(self.blocked_commands)),
+            "blocked_rules" => Ok(json!(self.blocked_rules)),
             "allowed_directories" => Ok(json!(self.allowed_directories)),
             "allow_mcp_security_edits" => Ok(json!(self.allow_mcp_security_edits)),
             "env_inherit" => Ok(json!(self.env_inherit)),
@@ -835,6 +950,21 @@ impl RuntimeConfig {
                     .filter(|s| !s.is_empty())
                     .collect();
                 Ok(json!(items))
+            }
+            "blocked_rules" => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed == "[]" {
+                    return Ok(json!([]));
+                }
+                let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
+                    ConfigError::Invalid(format!("invalid JSON array for '{key}': {e}"))
+                })?;
+                if !parsed.is_array() {
+                    return Err(ConfigError::Invalid(format!(
+                        "'{key}' expects a JSON array of rule objects"
+                    )));
+                }
+                Ok(parsed)
             }
             "env_set" => {
                 let trimmed = raw.trim();
@@ -920,6 +1050,9 @@ impl RuntimeConfig {
             "blocked_commands" => {
                 candidate.blocked_commands = parse_string_list_value(key, value)?;
             }
+            "blocked_rules" => {
+                candidate.blocked_rules = parse_blocked_rules_value(key, value)?;
+            }
             "allowed_directories" => {
                 candidate.allowed_directories = parse_string_list_value(key, value)?;
             }
@@ -971,6 +1104,44 @@ impl RuntimeConfig {
         }
         self.blocked_commands = seen;
 
+        for rule in &mut self.blocked_rules {
+            if let Some(first) = rule.pattern.first_mut() {
+                match first {
+                    PatternToken::Single(s) => *s = normalize_command_stem(s),
+                    PatternToken::Alts(alts) => {
+                        let mut deduped = Vec::with_capacity(alts.len());
+                        for alt in alts.drain(..) {
+                            let norm = normalize_command_stem(&alt);
+                            // Keep empty normalized stems so `validate()` rejects them explicitly.
+                            if norm.is_empty() || !deduped.contains(&norm) {
+                                deduped.push(norm);
+                            }
+                        }
+                        *alts = deduped;
+                    }
+                }
+            }
+            for tok in rule.pattern.iter_mut().skip(1) {
+                if let PatternToken::Alts(alts) = tok {
+                    let mut deduped = Vec::with_capacity(alts.len());
+                    for alt in alts.drain(..) {
+                        if alt.trim().is_empty() || !deduped.contains(&alt) {
+                            deduped.push(alt);
+                        }
+                    }
+                    *alts = deduped;
+                }
+            }
+            if let Some(j) = rule.justification.as_mut() {
+                let trimmed = j.trim().to_string();
+                if trimmed.is_empty() {
+                    rule.justification = None;
+                } else {
+                    *j = trimmed;
+                }
+            }
+        }
+
         let mut dirs = Vec::with_capacity(self.allowed_directories.len());
         for dir in &self.allowed_directories {
             let trimmed = dir.trim();
@@ -990,8 +1161,13 @@ impl RuntimeConfig {
         self.env_set = env_set;
     }
 
-    /// Returns the matched blocked command name if `program` (bare name or full path) is blocked.
-    pub fn find_blocked_program(&self, program: &str) -> Option<String> {
+    fn has_blocklist(&self) -> bool {
+        !self.blocked_commands.is_empty() || !self.blocked_rules.is_empty()
+    }
+
+    /// Returns the matched blocked command metadata if `program` (bare name or full path) is
+    /// blocked by `blocked_commands`.
+    pub fn find_blocked_program(&self, program: &str) -> Option<BlockedMatch> {
         if self.blocked_commands.is_empty() {
             return None;
         }
@@ -1002,14 +1178,41 @@ impl RuntimeConfig {
         self.blocked_commands
             .iter()
             .find(|b| normalize_command_stem(b) == stem)
-            .cloned()
+            .map(BlockedMatch::command)
+    }
+
+    /// Returns the first matching `blocked_rules` entry for `program` + `args`.
+    pub fn find_blocked_rule(&self, program: &str, args: &[String]) -> Option<BlockedMatch> {
+        if self.blocked_rules.is_empty() {
+            return None;
+        }
+        let stem = normalize_command_stem(program);
+        if stem.is_empty() {
+            return None;
+        }
+        self.blocked_rules
+            .iter()
+            .find(|rule| rule.matches(&stem, args))
+            .map(|rule| BlockedMatch::rule(rule.display_pattern(), rule.justification.clone()))
+    }
+
+    fn find_blocked_invocation_direct(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Option<BlockedMatch> {
+        if let Some(hit) = self.find_blocked_program(program) {
+            return Some(hit);
+        }
+        self.find_blocked_rule(program, args)
     }
 
     /// Inspects a raw POSIX-lite or PowerShell command line and returns the first blocked command
-    /// found in command position (including pipelines, boolean chains, subshells, and common
-    /// shell wrappers such as `cmd /c`, `pwsh -Command`, `powershell -Command`, `Start-Process`).
-    pub fn find_blocked_in_command_line(&self, command: &str) -> Option<String> {
-        if self.blocked_commands.is_empty() {
+    /// or subcommand rule found in command position (including pipelines, boolean chains,
+    /// subshells, and common shell wrappers such as `cmd /c`, `pwsh -Command`,
+    /// `powershell -Command`, `Start-Process`).
+    pub fn find_blocked_in_command_line(&self, command: &str) -> Option<BlockedMatch> {
+        if !self.has_blocklist() {
             return None;
         }
         self.scan_command_line_with_mode(&without_heredoc_bodies(command), 0, QuoteMode::Posix)
@@ -1017,8 +1220,8 @@ impl RuntimeConfig {
 
     /// Inspects a raw command line without POSIX `<<` heredoc stripping (used for PowerShell
     /// fallback, where `<<` is not a heredoc operator).
-    pub fn find_blocked_in_raw_command_line(&self, command: &str) -> Option<String> {
-        if self.blocked_commands.is_empty() {
+    pub fn find_blocked_in_raw_command_line(&self, command: &str) -> Option<BlockedMatch> {
+        if !self.has_blocklist() {
             return None;
         }
         self.scan_command_line_with_mode(command, 0, QuoteMode::PowerShell)
@@ -1027,17 +1230,35 @@ impl RuntimeConfig {
     /// Inspects a raw `cmd.exe` command line without POSIX `<<` heredoc stripping or single-quote
     /// delimiters (`cmd.exe` treats `'` as a literal character, honors `"` quotes without `\`
     /// escapes, and uses `^` as an escape character outside double quotes).
-    pub fn find_blocked_in_cmd_command_line(&self, command: &str) -> Option<String> {
-        if self.blocked_commands.is_empty() {
+    pub fn find_blocked_in_cmd_command_line(&self, command: &str) -> Option<BlockedMatch> {
+        if !self.has_blocklist() {
             return None;
         }
         self.scan_command_line_with_mode(command, 0, QuoteMode::Cmd)
     }
 
+    /// Inspects `command` using the quoting and heredoc rules appropriate for `shell`.
+    pub fn find_blocked_for_shell(&self, command: &str, shell: ShellKind) -> Option<BlockedMatch> {
+        match shell {
+            ShellKind::Auto | ShellKind::Bash => self.find_blocked_in_command_line(command),
+            ShellKind::Pwsh | ShellKind::PowerShell => {
+                self.find_blocked_in_raw_command_line(command)
+            }
+            ShellKind::Cmd => self.find_blocked_in_cmd_command_line(command),
+        }
+    }
+
     /// Checks a parsed simple command (`program` + `args`) after word expansion, including common
-    /// wrapper invocations such as `cmd /c "..."` or `pwsh -Command "..."`.
-    pub fn find_blocked_in_invocation(&self, program: &str, args: &[String]) -> Option<String> {
-        if let Some(hit) = self.find_blocked_program(program) {
+    /// wrapper invocations such as `cmd /c "..."`, `pwsh -Command "..."`, and `Start-Process`.
+    pub fn find_blocked_in_invocation(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Option<BlockedMatch> {
+        if !self.has_blocklist() {
+            return None;
+        }
+        if let Some(hit) = self.find_blocked_invocation_direct(program, args) {
             return Some(hit);
         }
         self.check_wrapper_args(program, args, 0)
@@ -1048,7 +1269,7 @@ impl RuntimeConfig {
         command: &str,
         depth: usize,
         mode: QuoteMode,
-    ) -> Option<String> {
+    ) -> Option<BlockedMatch> {
         if depth > 6 {
             return None;
         }
@@ -1080,13 +1301,13 @@ impl RuntimeConfig {
                 continue;
             }
             let cmd_tok = strip_outer_quotes(&tokens[idx]);
-            if let Some(hit) = self.find_blocked_program(cmd_tok) {
-                return Some(hit);
-            }
             let rest: Vec<String> = tokens[idx + 1..]
                 .iter()
                 .map(|t| strip_outer_quotes(t).to_string())
                 .collect();
+            if let Some(hit) = self.find_blocked_invocation_direct(cmd_tok, &rest) {
+                return Some(hit);
+            }
             if let Some(hit) = self.check_wrapper_args(cmd_tok, &rest, depth) {
                 return Some(hit);
             }
@@ -1094,7 +1315,12 @@ impl RuntimeConfig {
         None
     }
 
-    fn check_wrapper_args(&self, program: &str, args: &[String], depth: usize) -> Option<String> {
+    fn check_wrapper_args(
+        &self,
+        program: &str,
+        args: &[String],
+        depth: usize,
+    ) -> Option<BlockedMatch> {
         if depth > 6 {
             return None;
         }
@@ -1125,25 +1351,12 @@ impl RuntimeConfig {
                 None
             }
             "start-process" | "saps" | "start" => {
-                let mut i = 0;
-                while i < args.len() {
-                    let low = args[i].to_ascii_lowercase();
-                    if low == "-filepath" {
-                        if let Some(target) = args.get(i + 1) {
-                            return self.find_blocked_program(target);
-                        }
-                    }
-                    if low.starts_with('-') {
-                        // Skip flag and potential value if next arg isn't a flag
-                        i += 1;
-                        if i < args.len() && !args[i].starts_with('-') {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    return self.find_blocked_program(&args[i]);
+                let (file_path, arg_tokens) = parse_start_process_args(&stem, args);
+                let target = file_path?;
+                if let Some(hit) = self.find_blocked_invocation_direct(&target, &arg_tokens) {
+                    return Some(hit);
                 }
-                None
+                self.check_wrapper_args(&target, &arg_tokens, depth + 1)
             }
             _ => None,
         }
@@ -1168,10 +1381,36 @@ impl RuntimeConfig {
     }
 }
 
-pub fn format_blocked_command_error(matched: &str) -> String {
-    format!(
-        "[AXI: blocked_command] '{matched}' is blocked by axish safety config. To allow it, update blocked_commands locally via: axish config set blocked_commands <list>\n"
-    )
+pub fn format_blocked_command_error(matched: &BlockedMatch) -> String {
+    match matched.source {
+        BlockedMatchSource::BlockedCommands => format!(
+            "[AXI: blocked_command] '{}' is blocked by axish safety config. To allow it, update blocked_commands locally via: axish config set blocked_commands <list>\n",
+            matched.matched
+        ),
+        BlockedMatchSource::BlockedRules => {
+            if let Some(reason) = matched
+                .justification
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let sep = if reason.ends_with(['.', '!', '?']) {
+                    ""
+                } else {
+                    "."
+                };
+                format!(
+                    "[AXI: blocked_command] '{}' is blocked by axish safety config: {reason}{sep} To allow it, update blocked_rules locally via: axish config set blocked_rules <json>\n",
+                    matched.matched
+                )
+            } else {
+                format!(
+                    "[AXI: blocked_command] '{}' is blocked by axish safety config. To allow it, update blocked_rules locally via: axish config set blocked_rules <json>\n",
+                    matched.matched
+                )
+            }
+        }
+    }
 }
 
 pub fn format_blocked_directory_error(cwd: &Path) -> String {
@@ -1212,6 +1451,312 @@ fn parse_string_list_value(key: &str, value: &Value) -> Result<Vec<String>, Conf
         out.push(s.to_string());
     }
     Ok(out)
+}
+
+fn parse_blocked_rules_value(key: &str, value: &Value) -> Result<Vec<BlockedRule>, ConfigError> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| ConfigError::Invalid(format!("'{key}' expects an array of rule objects")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| ConfigError::Invalid(format!("'{key}[{idx}]' must be a JSON object")))?;
+        for field in obj.keys() {
+            if field != "pattern" && field != "justification" {
+                return Err(ConfigError::Invalid(format!(
+                    "'{key}[{idx}]' has unknown field '{field}'; expected 'pattern' and optional 'justification'"
+                )));
+            }
+        }
+        let pattern_val = obj.get("pattern").ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "'{key}[{idx}]' is missing required field 'pattern'"
+            ))
+        })?;
+        let pattern_arr = pattern_val.as_array().ok_or_else(|| {
+            ConfigError::Invalid(format!("'{key}[{idx}].pattern' must be an array"))
+        })?;
+        let mut pattern = Vec::with_capacity(pattern_arr.len());
+        for (pos, tok) in pattern_arr.iter().enumerate() {
+            if let Some(s) = tok.as_str() {
+                pattern.push(PatternToken::Single(s.to_string()));
+            } else if let Some(alts_arr) = tok.as_array() {
+                let mut alts = Vec::with_capacity(alts_arr.len());
+                for (alt_idx, alt) in alts_arr.iter().enumerate() {
+                    let s = alt.as_str().ok_or_else(|| {
+                        ConfigError::Invalid(format!(
+                            "'{key}[{idx}].pattern[{pos}][{alt_idx}]' must be a string"
+                        ))
+                    })?;
+                    alts.push(s.to_string());
+                }
+                pattern.push(PatternToken::Alts(alts));
+            } else {
+                return Err(ConfigError::Invalid(format!(
+                    "'{key}[{idx}].pattern[{pos}]' must be a string or array of strings"
+                )));
+            }
+        }
+        let justification = match obj.get("justification") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| {
+                        ConfigError::Invalid(format!(
+                            "'{key}[{idx}].justification' must be a string"
+                        ))
+                    })?
+                    .to_string(),
+            ),
+        };
+        out.push(BlockedRule {
+            pattern,
+            justification,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_blocked_rules(rules: &[BlockedRule]) -> Result<(), String> {
+    for (idx, rule) in rules.iter().enumerate() {
+        if rule.pattern.is_empty() {
+            return Err(format!("blocked_rules[{idx}].pattern must not be empty"));
+        }
+        for (pos, tok) in rule.pattern.iter().enumerate() {
+            match tok {
+                PatternToken::Single(s) => {
+                    validate_pattern_token_str(idx, pos, None, s)?;
+                }
+                PatternToken::Alts(alts) => {
+                    if alts.is_empty() {
+                        return Err(format!(
+                            "blocked_rules[{idx}].pattern[{pos}] must not be empty"
+                        ));
+                    }
+                    for (alt_idx, s) in alts.iter().enumerate() {
+                        validate_pattern_token_str(idx, pos, Some(alt_idx), s)?;
+                    }
+                }
+            }
+        }
+        if let Some(j) = &rule.justification {
+            if j.contains('\0') {
+                return Err(format!(
+                    "blocked_rules[{idx}].justification cannot contain NUL bytes"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_pattern_token_str(
+    rule_idx: usize,
+    pos: usize,
+    alt_idx: Option<usize>,
+    s: &str,
+) -> Result<(), String> {
+    let label = match alt_idx {
+        Some(a) => format!("blocked_rules[{rule_idx}].pattern[{pos}][{a}]"),
+        None => format!("blocked_rules[{rule_idx}].pattern[{pos}]"),
+    };
+    if s.contains('\0') {
+        return Err(format!("{label} cannot contain NUL bytes"));
+    }
+    if pos == 0 {
+        if normalize_command_stem(s).is_empty() {
+            return Err(format!("{label} must not be empty"));
+        }
+    } else if s.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    Ok(())
+}
+
+/// Extracts `(file_path, argument_tokens)` from `Start-Process`, `saps`, or `start` wrapper args.
+fn parse_start_process_args(stem: &str, args: &[String]) -> (Option<String>, Vec<String>) {
+    const PWSH_SWITCH_FLAGS: &[&str] = &[
+        "-wait",
+        "-nonewwindow",
+        "-passthru",
+        "-loaduserprofile",
+        "-usenewenvironment",
+    ];
+    let mut file_path: Option<String> = None;
+    let mut arg_tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let raw = &args[i];
+        let low = raw.to_ascii_lowercase();
+
+        if low == "-filepath" {
+            if let Some(target) = args.get(i + 1) {
+                file_path = Some(target.clone());
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = raw
+            .get(..10)
+            .filter(|p| p.eq_ignore_ascii_case("-filepath:"))
+            .and_then(|_| raw.get(10..))
+        {
+            file_path = Some(strip_outer_quotes(val).to_string());
+            i += 1;
+            continue;
+        }
+
+        if low == "-argumentlist" || low == "-args" {
+            i += 1;
+            if i >= args.len() {
+                break;
+            }
+            let mut expect_comma_continuation = true;
+            while i < args.len() {
+                let item = &args[i];
+                let item_low = item.to_ascii_lowercase();
+                if !expect_comma_continuation
+                    && item_low.starts_with('-')
+                    && is_start_process_param(&item_low)
+                {
+                    break;
+                }
+                if !expect_comma_continuation && item_low.starts_with('-') && file_path.is_none() {
+                    break;
+                }
+                let trimmed = item.trim();
+                let continues = trimmed.ends_with(',')
+                    || args
+                        .get(i + 1)
+                        .is_some_and(|next| next.trim().starts_with(','));
+                arg_tokens.extend(parse_argument_list_token(item));
+                i += 1;
+                expect_comma_continuation = continues;
+                if !continues {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(val) = strip_pwsh_named_arg_value(raw, &["-argumentlist:", "-args:"]) {
+            arg_tokens.extend(parse_argument_list_token(val));
+            i += 1;
+            continue;
+        }
+
+        if PWSH_SWITCH_FLAGS.contains(&low.as_str()) {
+            i += 1;
+            continue;
+        }
+
+        if stem == "start" && low.starts_with('/') {
+            i += 1;
+            if low == "/d" && i < args.len() {
+                i += 1;
+            }
+            continue;
+        }
+
+        if low.starts_with('-') && (file_path.is_none() || is_start_process_param(&low)) {
+            i += 1;
+            if !low.contains(':') && i < args.len() && !args[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+
+        if file_path.is_none() {
+            if stem == "start" && raw.trim().is_empty() {
+                // `cmd` `start "" <program> ...` passes an empty window title before the program.
+                i += 1;
+                continue;
+            }
+            file_path = Some(raw.clone());
+        } else {
+            arg_tokens.extend(parse_argument_list_token(raw));
+        }
+        i += 1;
+    }
+
+    (file_path, arg_tokens)
+}
+
+fn is_start_process_param(low: &str) -> bool {
+    let base = low.split(':').next().unwrap_or(low);
+    matches!(
+        base,
+        "-filepath"
+            | "-argumentlist"
+            | "-args"
+            | "-workingdirectory"
+            | "-verb"
+            | "-windowstyle"
+            | "-credential"
+            | "-redirectstandardinput"
+            | "-redirectstandardoutput"
+            | "-redirectstandarderror"
+            | "-wait"
+            | "-nonewwindow"
+            | "-passthru"
+            | "-loaduserprofile"
+            | "-usenewenvironment"
+    )
+}
+
+fn strip_pwsh_named_arg_value<'a>(raw: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    for prefix in prefixes {
+        if raw
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            return raw.get(prefix.len()..);
+        }
+    }
+    None
+}
+
+fn parse_argument_list_token(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "," {
+        return out;
+    }
+    if trimmed.contains(',') {
+        for piece in trimmed.split(',') {
+            let cleaned = piece.trim().trim_matches('"').trim_matches('\'').trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            if cleaned.chars().any(char::is_whitespace) {
+                for tok in tokenize_segment(cleaned, QuoteMode::PowerShell) {
+                    let s = strip_outer_quotes(&tok);
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                }
+            } else {
+                out.push(cleaned.to_string());
+            }
+        }
+        return out;
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        for tok in tokenize_segment(trimmed, QuoteMode::PowerShell) {
+            let s = strip_outer_quotes(&tok);
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
+        }
+        return out;
+    }
+    let cleaned = strip_outer_quotes(trimmed);
+    if !cleaned.is_empty() {
+        out.push(cleaned.to_string());
+    }
+    out
 }
 
 fn parse_env_map_value(key: &str, value: &Value) -> Result<BTreeMap<String, String>, ConfigError> {
@@ -1782,45 +2327,45 @@ mod tests {
         // Direct, case-insensitive, paths, extensions
         assert_eq!(
             cfg.find_blocked_in_command_line("diskpart"),
-            Some("diskpart".into())
+            Some(BlockedMatch::command("diskpart"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line(r"C:\Windows\System32\REG.EXE delete HKCU\Foo"),
-            Some("reg".into())
+            Some(BlockedMatch::command("reg"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line("echo ok && shutdown /s /t 0"),
-            Some("shutdown".into())
+            Some(BlockedMatch::command("shutdown"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line("echo hi | format C:"),
-            Some("format".into())
+            Some(BlockedMatch::command("format"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line("Get-Process | ForEach-Object { sc stop wuauserv }"),
-            Some("sc".into())
+            Some(BlockedMatch::command("sc"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line(r#"& "C:\Windows\System32\bcdedit.exe" /enum"#),
-            Some("bcdedit".into())
+            Some(BlockedMatch::command("bcdedit"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line(
                 r#"cmd /c "netsh advfirewall set allprofiles state off""#
             ),
-            Some("netsh".into())
+            Some(BlockedMatch::command("netsh"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line(r#"powershell -Command "takeown /f C:\Windows""#),
-            Some("takeown".into())
+            Some(BlockedMatch::command("takeown"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line("Start-Process -FilePath cipher.exe"),
-            Some("cipher".into())
+            Some(BlockedMatch::command("cipher"))
         );
         assert_eq!(
             cfg.find_blocked_in_command_line("echo $(reg query HKLM)"),
-            Some("reg".into())
+            Some(BlockedMatch::command("reg"))
         );
 
         // Non-blocked commands and arguments mentioning blocked names must pass
@@ -1864,7 +2409,7 @@ mod tests {
         ] {
             assert_eq!(
                 cfg.find_blocked_in_command_line(cmd),
-                Some("diskpart".into()),
+                Some(BlockedMatch::command("diskpart")),
                 "expected block for {cmd:?}"
             );
         }
@@ -1872,7 +2417,7 @@ mod tests {
         // PowerShell raw scanning must not strip POSIX `<<` heredocs
         assert_eq!(
             cfg.find_blocked_in_raw_command_line("Write-Output <<'EOF'\ndiskpart\nEOF"),
-            Some("diskpart".into())
+            Some(BlockedMatch::command("diskpart"))
         );
 
         // Legitimate quoted heredocs and unquoted heredocs with only literal/escaped data pass
@@ -1916,7 +2461,7 @@ mod tests {
         ] {
             assert_eq!(
                 cfg.find_blocked_in_command_line(cmd),
-                Some("diskpart".into()),
+                Some(BlockedMatch::command("diskpart")),
                 "expected block for Bash/POSIX {cmd:?}"
             );
         }
@@ -1947,7 +2492,7 @@ mod tests {
         ] {
             assert_eq!(
                 cfg.find_blocked_in_cmd_command_line(cmd),
-                Some("diskpart".into()),
+                Some(BlockedMatch::command("diskpart")),
                 "expected block for cmd.exe {cmd:?}"
             );
         }
@@ -2162,5 +2707,264 @@ mod tests {
             );
             assert_eq!(err.axi_prefix(), "[AXI: invalid_config]");
         }
+    }
+
+    #[test]
+    fn blocked_rules_match_ordered_prefixes_alternatives_paths_and_wrappers() {
+        let mut cfg = RuntimeConfig::default();
+        let rules_json = json!([
+            {
+                "pattern": ["C:\\Program Files\\Git\\cmd\\GIT.EXE", "push", ["--force", "-f"]],
+                "justification": "Use --force-with-lease instead of force-pushing"
+            },
+            {
+                "pattern": [["npm.cmd", "pnpm.exe"], "publish"],
+                "justification": "Publishing packages requires manual release review."
+            },
+            {
+                "pattern": ["git", "reset", "--hard"]
+            }
+        ]);
+        cfg.set_key("blocked_rules", &rules_json, CallerInterface::Cli)
+            .unwrap();
+
+        // Position-0 stems are normalized during set_key
+        assert_eq!(
+            cfg.blocked_rules[0].pattern[0],
+            PatternToken::Single("git".into())
+        );
+        assert_eq!(
+            cfg.blocked_rules[1].pattern[0],
+            PatternToken::Alts(vec!["npm".into(), "pnpm".into()])
+        );
+
+        let git_force = BlockedMatch::rule(
+            "git push [--force|-f]",
+            Some("Use --force-with-lease instead of force-pushing".into()),
+        );
+        let npm_pub = BlockedMatch::rule(
+            "[npm|pnpm] publish",
+            Some("Publishing packages requires manual release review.".into()),
+        );
+        let git_reset = BlockedMatch::rule("git reset --hard", None);
+
+        // Direct commands, path/extension normalization, alternatives, chains, and wrappers
+        for (cmd, expected) in [
+            ("git push --force", &git_force),
+            ("git push --force origin main", &git_force),
+            ("git.exe push -f", &git_force),
+            (
+                r#""C:\Program Files\Git\bin\GIT.EXE" push --force"#,
+                &git_force,
+            ),
+            (r"C:\Git\bin\GIT.EXE push --force", &git_force),
+            ("echo ok && git push -f", &git_force),
+            (r#"pwsh -Command "git push --force""#, &git_force),
+            (r#"powershell -Command "git.exe push -f""#, &git_force),
+            (r#"cmd /c "git push --force""#, &git_force),
+            (r#"bash -c "git push -f""#, &git_force),
+            (
+                r#"Start-Process -FilePath git.exe -ArgumentList "push", "--force""#,
+                &git_force,
+            ),
+            (
+                r#"Start-Process -FilePath git -ArgumentList "push --force""#,
+                &git_force,
+            ),
+            (
+                r#"Start-Process -ArgumentList "push","-f" -FilePath git.exe"#,
+                &git_force,
+            ),
+            (
+                r#"saps -NoNewWindow -Wait git.exe -Args "push", "-f""#,
+                &git_force,
+            ),
+            (r#"start "" git push --force"#, &git_force),
+            (
+                r#"Start-Process -FilePath pwsh.exe -ArgumentList "-Command", "npm publish""#,
+                &npm_pub,
+            ),
+            ("npm.cmd publish --access public", &npm_pub),
+            ("pnpm publish", &npm_pub),
+            ("git reset --hard HEAD~1", &git_reset),
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line(cmd),
+                Some(expected.clone()),
+                "expected block for {cmd:?}"
+            );
+        }
+
+        // Safe subcommands, out-of-order tokens, and shorter prefixes must be allowed
+        for cmd in [
+            "git status",
+            "git diff",
+            "git push origin main",
+            "git push --force-with-lease",
+            "git push origin --force",
+            "git --force push",
+            "git push -F",
+            "npm test",
+            "npm run publish",
+            "git reset --soft HEAD~1",
+            r#"Start-Process -FilePath git.exe -ArgumentList "push", "origin", "main""#,
+            r#"pwsh -Command "git status""#,
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line(cmd),
+                None,
+                "expected allow for {cmd:?}"
+            );
+        }
+
+        // Works even when legacy blocked_commands is cleared
+        cfg.set_key("blocked_commands", &json!([]), CallerInterface::Cli)
+            .unwrap();
+        assert_eq!(
+            cfg.find_blocked_in_command_line("git push --force"),
+            Some(git_force.clone())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_raw_command_line("git push -f"),
+            Some(git_force.clone())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_cmd_command_line("git push --force"),
+            Some(git_force.clone())
+        );
+        assert_eq!(
+            cfg.find_blocked_in_invocation(
+                "Start-Process",
+                &[
+                    "-FilePath".into(),
+                    "git.exe".into(),
+                    "-ArgumentList".into(),
+                    "push".into(),
+                    "--force".into(),
+                ]
+            ),
+            Some(git_force.clone())
+        );
+
+        // Error formatting includes matched pattern and justification (without double periods)
+        let err_with_reason = format_blocked_command_error(&git_force);
+        assert!(
+            err_with_reason.starts_with("[AXI: blocked_command] 'git push [--force|-f]'"),
+            "{err_with_reason}"
+        );
+        assert!(
+            err_with_reason.contains("Use --force-with-lease instead of force-pushing. To allow"),
+            "{err_with_reason}"
+        );
+        assert!(
+            err_with_reason.contains("axish config set blocked_rules"),
+            "{err_with_reason}"
+        );
+
+        let err_with_period = format_blocked_command_error(&npm_pub);
+        assert!(
+            err_with_period.contains("manual release review. To allow")
+                && !err_with_period.contains(".."),
+            "{err_with_period}"
+        );
+
+        let err_no_reason = format_blocked_command_error(&git_reset);
+        assert!(
+            err_no_reason
+                .contains("'git reset --hard' is blocked by axish safety config. To allow"),
+            "{err_no_reason}"
+        );
+
+        // Legacy blocked_commands formatting stays backward-compatible
+        let legacy_err = format_blocked_command_error(&BlockedMatch::command("diskpart"));
+        assert_eq!(
+            legacy_err,
+            "[AXI: blocked_command] 'diskpart' is blocked by axish safety config. To allow it, update blocked_commands locally via: axish config set blocked_commands <list>\n"
+        );
+    }
+
+    #[test]
+    fn blocked_rules_validation_cli_parsing_and_mcp_security_gate() {
+        assert!(RuntimeConfig::is_security_key("blocked_rules"));
+        assert!(ALL_CONFIG_KEYS.contains(&"blocked_rules"));
+
+        // Legacy config.json without blocked_rules deserializes cleanly with empty rules
+        let legacy: RuntimeConfig = serde_json::from_str(r#"{"max_lines": 200}"#).unwrap();
+        assert!(legacy.blocked_rules.is_empty());
+
+        // CLI parsing supports empty, [], and JSON arrays
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("blocked_rules", "").unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value("blocked_rules", "[]").unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            RuntimeConfig::parse_cli_value(
+                "blocked_rules",
+                r#"[{"pattern":["git","push",["--force","-f"]],"justification":"No force push"}]"#
+            )
+            .unwrap(),
+            json!([{"pattern": ["git", "push", ["--force", "-f"]], "justification": "No force push"}])
+        );
+        assert!(matches!(
+            RuntimeConfig::parse_cli_value("blocked_rules", "{}"),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        // MCP cannot edit blocked_rules while allow_mcp_security_edits is false
+        let mut cfg = RuntimeConfig::default();
+        let err = cfg
+            .set_key(
+                "blocked_rules",
+                &json!([{"pattern": ["npm", "publish"]}]),
+                CallerInterface::Mcp,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::PermissionDenied(_)), "{err:?}");
+
+        // Invalid rules are rejected by set_key and validate()
+        for bad in [
+            json!("not-an-array"),
+            json!(["not-an-object"]),
+            json!([{}]),
+            json!([{"pattern": []}]),
+            json!([{"pattern": [""]}]),
+            json!([{"pattern": ["   "]}]),
+            json!([{"pattern": ["git", ""]}]),
+            json!([{"pattern": ["git", []]}]),
+            json!([{"pattern": ["git", ["", "-f"]]}]),
+            json!([{"pattern": ["git", 123]}]),
+            json!([{"pattern": ["git", ["-f", 123]]}]),
+            json!([{"pattern": ["git"], "justification": 42}]),
+            json!([{"pattern": ["git"], "unknown": true}]),
+        ] {
+            let err = cfg
+                .set_key("blocked_rules", &bad, CallerInterface::Cli)
+                .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected Invalid for {bad:?}, got {err:?}"
+            );
+        }
+
+        // Direct RuntimeConfig::validate rejects invalid rules too
+        let mut invalid_cfg = RuntimeConfig::default();
+        invalid_cfg.blocked_rules.push(BlockedRule {
+            pattern: vec![],
+            justification: None,
+        });
+        assert!(invalid_cfg.validate().is_err());
+
+        invalid_cfg.blocked_rules = vec![BlockedRule {
+            pattern: vec![
+                PatternToken::Single("git".into()),
+                PatternToken::Alts(vec![]),
+            ],
+            justification: None,
+        }];
+        assert!(invalid_cfg.validate().is_err());
     }
 }
