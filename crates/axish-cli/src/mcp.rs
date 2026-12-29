@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 
-use axish_core::axi::{AxiPolicy, OutputBudget};
+use axish_core::axi::{
+    AxiPolicy, OutputBudget, MAX_PER_CALL_OUTPUT_BYTES, MAX_PER_CALL_OUTPUT_LINES,
+};
 use axish_core::config::{ShellKind, VALID_SHELLS};
 use axish_core::env_policy::{
     insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
@@ -27,7 +29,8 @@ const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"]
 const DEFAULT_READY_WAIT_MS: u64 = 30_000;
 
 const SERVER_INSTRUCTIONS: &str = "axish is a fast Windows shell for agents. \
-Use `exec` for commands (bash or PowerShell) and `search` for code search. \
+Use `exec` for commands (bash or PowerShell) and `search` for fast ripgrep code search, \
+file listing (`mode=\"files\"`), and matching-line counts (`mode=\"count\"`). \
 Independent calls run in parallel. Long output is truncated with a run_id: read more with \
 `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. \
 For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); \
@@ -349,8 +352,8 @@ fn tool_definitions() -> Value {
                     "yield_ms": { "type": "integer", "minimum": 1, "description": "Initial foreground wait window in ms. If still running at yield_ms, promote to a tracked background job and return partial output with job_id (defaults on_timeout to \"detach\")." },
                     "on_timeout": { "type": "string", "enum": ["kill", "detach"], "description": "Action when the foreground wait window expires: \"kill\" terminates the process tree (default when yield_ms is omitted); \"detach\" promotes the live process tree to a background job (default when yield_ms is provided)." },
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
-                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output lines before AXI truncation (keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
-                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output bytes before AXI truncation (keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
+                    "max_output_lines": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_LINES, "description": "Optional per-call maximum number of output lines before AXI truncation (1..=10000; keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_BYTES, "description": "Optional per-call maximum number of output bytes before AXI truncation (1..=4194304; keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
                     "interactive": { "type": "boolean", "description": "With background, yield_ms, or on_timeout=\"detach\": attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
                     "tty": { "type": "boolean", "description": "Allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so colorized CLIs, REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Works in foreground (including with yield_ms or on_timeout=\"detach\") and with background=true. Default: false." },
@@ -367,26 +370,37 @@ fn tool_definitions() -> Value {
         {
             "name": "search",
             "title": "Search code (ripgrep)",
-            "description": "In-process ripgrep: respects .gitignore, prints path:line:text. Large results are grouped by file with a run_id for read_log.",
+            "description": "In-process ripgrep: respects .gitignore. Supports mode=\"content\" (default, prints path:line:text), mode=\"files\" (list files without a pattern), and mode=\"count\" (matching lines per file, not occurrences). Large results are compacted with a run_id for read_log.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Regex (or literal text with fixed_strings)." },
+                    "mode": { "type": "string", "enum": ["content", "files", "count"], "description": "Search mode: \"content\" (default, matching lines), \"files\" (list files matching path/glob/type filters without a pattern), or \"count\" (matching lines per file, not occurrences)." },
+                    "pattern": { "type": "string", "description": "Regex (or literal text with fixed_strings). Required for mode=\"content\" and mode=\"count\"; disallowed for mode=\"files\"." },
                     "path": { "type": "string", "description": "File or directory to search. Default: cwd." },
                     "cwd": { "type": "string", "description": "Base directory for relative paths. Default: the MCP server's directory." },
-                    "glob": { "type": "string", "description": "Include glob, e.g. \"*.rs\" or \"!target/**\"." },
+                    "glob": {
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                        ],
+                        "description": "Include/exclude glob or array of globs, e.g. \"*.rs\" or [\"*.rs\", \"!target/**\"]."
+                    },
                     "type": { "type": "string", "description": "ripgrep file type, e.g. rust, ts, py." },
+                    "type_not": { "type": "string", "description": "Exclude ripgrep file type, e.g. rust, ts, py (-T)." },
                     "fixed_strings": { "type": "boolean", "description": "Treat pattern as literal text." },
+                    "word_regexp": { "type": "boolean", "description": "Match pattern only as whole words (-w)." },
                     "ignore_case": { "type": "boolean" },
                     "context": { "type": "integer", "minimum": 0, "description": "Lines of context around each match." },
+                    "context_before": { "type": "integer", "minimum": 0, "description": "Lines of context before each match (-B); overrides context for before-lines." },
+                    "context_after": { "type": "integer", "minimum": 0, "description": "Lines of context after each match (-A); overrides context for after-lines." },
                     "max_count": { "type": "integer", "minimum": 0, "description": "Max matches per file." },
                     "files_only": { "type": "boolean", "description": "Print only matching file paths." },
                     "hidden": { "type": "boolean", "description": "Search hidden files and directories." },
                     "no_ignore": { "type": "boolean", "description": "Do not respect .gitignore and .rgignore rules." },
-                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output lines before AXI grouping/truncation." },
-                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output bytes before AXI grouping/truncation." }
+                    "max_output_lines": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_LINES, "description": "Optional per-call maximum number of output lines before AXI grouping/truncation (1..=10000)." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_BYTES, "description": "Optional per-call maximum number of output bytes before AXI grouping/truncation (1..=4194304)." }
                 },
-                "required": ["pattern"]
+                "required": []
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         },
@@ -427,8 +441,8 @@ fn tool_definitions() -> Value {
                     "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning. For output, only lines that arrive after the call match; pass since_line=0 to also match existing lines." },
                     "wait_ms": { "type": "integer", "minimum": 0, "description": "For output or input: max milliseconds to wait for new output, wait_for, prompt detection, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." },
                     "wait_for_prompt": { "type": "boolean", "description": "For output or input: return early as soon as a shell or REPL prompt is detected instead of settling on the 150ms quiet window (ignored when wait_for is set). Default: true for interactive/tty jobs, else false." },
-                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "For output or input: optional per-call maximum number of lines returned." },
-                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "For output or input: optional per-call maximum number of bytes returned." }
+                    "max_output_lines": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_LINES, "description": "For output or input: optional per-call maximum number of lines returned (1..=10000)." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_BYTES, "description": "For output or input: optional per-call maximum number of bytes returned (1..=4194304)." }
                 },
                 "required": ["action"]
             }
@@ -513,6 +527,27 @@ fn optional_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, S
     }
 }
 
+fn optional_str_or_str_array_arg<'a>(args: &'a Value, key: &str) -> Result<Vec<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.as_str()]),
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err(format!("'{key}' array must not be empty"));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("'{key}' must be a string or an array of strings"))?;
+                out.push(s);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("'{key}' must be a string or an array of strings")),
+    }
+}
+
 fn optional_bool_arg(args: &Value, key: &str) -> Result<Option<bool>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -566,11 +601,34 @@ fn optional_positive_usize_arg(args: &Value, key: &str) -> Result<Option<usize>,
     }
 }
 
+fn optional_bounded_budget_arg(
+    args: &Value,
+    key: &str,
+    max: usize,
+) -> Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(format!(
+                    "[AXI: invalid_config] '{key}' must be an integer between 1 and {max}"
+                ));
+            };
+            if n == 0 || n > max as u64 {
+                return Err(format!(
+                    "[AXI: invalid_config] '{key}' must be between 1 and {max} (got {n})"
+                ));
+            }
+            Ok(Some(n as usize))
+        }
+    }
+}
+
 fn optional_output_budget_arg(args: &Value) -> Result<Option<OutputBudget>, String> {
-    let max_lines = optional_positive_usize_arg(args, "max_output_lines")
-        .map_err(|msg| format!("[AXI: invalid_config] {msg}"))?;
-    let max_bytes = optional_positive_usize_arg(args, "max_output_bytes")
-        .map_err(|msg| format!("[AXI: invalid_config] {msg}"))?;
+    let max_lines =
+        optional_bounded_budget_arg(args, "max_output_lines", MAX_PER_CALL_OUTPUT_LINES)?;
+    let max_bytes =
+        optional_bounded_budget_arg(args, "max_output_bytes", MAX_PER_CALL_OUTPUT_BYTES)?;
     let budget = OutputBudget {
         max_lines,
         max_bytes,
@@ -951,56 +1009,164 @@ fn render_exec_text(resp: &DaemonResponse) -> String {
     text
 }
 
-fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
-    let pattern = match required_str_arg(args, "pattern") {
-        Ok(v) => v,
-        Err(msg) => return tool_error(&msg),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Content,
+    Files,
+    Count,
+}
+
+fn build_search_rg_args(args: &Value) -> Result<Vec<String>, String> {
+    let mode = match optional_str_arg(args, "mode")? {
+        None | Some("content") => SearchMode::Content,
+        Some("files") => SearchMode::Files,
+        Some("count") => SearchMode::Count,
+        Some(other) => {
+            return Err(format!(
+                "invalid 'mode': {other:?} (expected \"content\", \"files\", or \"count\")"
+            ));
+        }
     };
-    let mut rg_args = vec!["-n".to_string()];
-    for (key, flag) in [
-        ("ignore_case", "-i"),
-        ("files_only", "-l"),
-        ("fixed_strings", "-F"),
-        ("hidden", "--hidden"),
-        ("no_ignore", "--no-ignore"),
-    ] {
-        match optional_bool_arg(args, key) {
-            Ok(Some(true)) => rg_args.push(flag.to_string()),
-            Ok(Some(false) | None) => {}
-            Err(msg) => return tool_error(&msg),
+
+    let pattern = optional_str_arg(args, "pattern")?;
+    let ignore_case = optional_bool_arg(args, "ignore_case")?;
+    let files_only = optional_bool_arg(args, "files_only")?;
+    let fixed_strings = optional_bool_arg(args, "fixed_strings")?;
+    let word_regexp = optional_bool_arg(args, "word_regexp")?;
+    let hidden = optional_bool_arg(args, "hidden")?;
+    let no_ignore = optional_bool_arg(args, "no_ignore")?;
+    let context = optional_u64_arg(args, "context")?;
+    let context_before = optional_u64_arg(args, "context_before")?;
+    let context_after = optional_u64_arg(args, "context_after")?;
+    let max_count = optional_u64_arg(args, "max_count")?;
+    let globs = optional_str_or_str_array_arg(args, "glob")?;
+    let file_type = optional_str_arg(args, "type")?;
+    let type_not = optional_str_arg(args, "type_not")?;
+    let path = optional_str_arg(args, "path")?;
+
+    match mode {
+        SearchMode::Content => {
+            if pattern.is_none() {
+                return Err("missing required argument: pattern".to_string());
+            }
+        }
+        SearchMode::Files => {
+            if pattern.is_some() {
+                return Err("'pattern' cannot be used with mode \"files\"".to_string());
+            }
+            for (name, active) in [
+                ("ignore_case", ignore_case == Some(true)),
+                ("files_only", files_only == Some(true)),
+                ("fixed_strings", fixed_strings == Some(true)),
+                ("word_regexp", word_regexp == Some(true)),
+                ("context", context.is_some()),
+                ("context_before", context_before.is_some()),
+                ("context_after", context_after.is_some()),
+                ("max_count", max_count.is_some()),
+            ] {
+                if active {
+                    return Err(format!("'{name}' cannot be used with mode \"files\""));
+                }
+            }
+        }
+        SearchMode::Count => {
+            if pattern.is_none() {
+                return Err(
+                    "missing required argument: pattern (required for mode \"count\")".to_string(),
+                );
+            }
+            for (name, active) in [
+                ("files_only", files_only == Some(true)),
+                ("context", context.is_some()),
+                ("context_before", context_before.is_some()),
+                ("context_after", context_after.is_some()),
+            ] {
+                if active {
+                    return Err(format!("'{name}' cannot be used with mode \"count\""));
+                }
+            }
         }
     }
-    for (key, flag) in [("context", "-C"), ("max_count", "-m")] {
-        match optional_u64_arg(args, key) {
-            Ok(Some(n)) => {
+
+    let mut rg_args = Vec::new();
+    match mode {
+        SearchMode::Content => rg_args.push("-n".to_string()),
+        SearchMode::Files => rg_args.push("--files".to_string()),
+        SearchMode::Count => rg_args.push("-c".to_string()),
+    }
+
+    if mode != SearchMode::Files {
+        if ignore_case == Some(true) {
+            rg_args.push("-i".to_string());
+        }
+        if mode == SearchMode::Content && files_only == Some(true) {
+            rg_args.push("-l".to_string());
+        }
+        if fixed_strings == Some(true) {
+            rg_args.push("-F".to_string());
+        }
+        if word_regexp == Some(true) {
+            rg_args.push("-w".to_string());
+        }
+    }
+    if hidden == Some(true) {
+        rg_args.push("--hidden".to_string());
+    }
+    if no_ignore == Some(true) {
+        rg_args.push("--no-ignore".to_string());
+    }
+
+    if mode == SearchMode::Content {
+        // Emit -B and -A after -C so asymmetric context overrides symmetric `context`.
+        for (flag, val) in [
+            ("-C", context),
+            ("-B", context_before),
+            ("-A", context_after),
+        ] {
+            if let Some(n) = val {
                 rg_args.push(flag.to_string());
                 rg_args.push(n.to_string());
             }
-            Ok(None) => {}
-            Err(msg) => return tool_error(&msg),
         }
     }
-    for (key, flag) in [("glob", "-g"), ("type", "-t")] {
-        match optional_str_arg(args, key) {
-            Ok(Some(v)) => {
-                rg_args.push(flag.to_string());
-                rg_args.push(v.to_string());
-            }
-            Ok(None) => {}
-            Err(msg) => return tool_error(&msg),
+    if mode != SearchMode::Files {
+        if let Some(n) = max_count {
+            rg_args.push("-m".to_string());
+            rg_args.push(n.to_string());
         }
     }
-    // `-e` keeps patterns that start with '-' from being read as flags.
-    rg_args.push("-e".to_string());
-    rg_args.push(pattern.to_string());
-    match optional_str_arg(args, "path") {
-        Ok(Some(path)) => {
-            rg_args.push("--".to_string());
-            rg_args.push(path.to_string());
-        }
-        Ok(None) => {}
+
+    for g in globs {
+        rg_args.push("-g".to_string());
+        rg_args.push(g.to_string());
+    }
+    if let Some(t) = file_type {
+        rg_args.push("-t".to_string());
+        rg_args.push(t.to_string());
+    }
+    if let Some(tn) = type_not {
+        rg_args.push("-T".to_string());
+        rg_args.push(tn.to_string());
+    }
+
+    if let Some(pat) = pattern {
+        // `-e` keeps patterns that start with '-' from being read as flags.
+        rg_args.push("-e".to_string());
+        rg_args.push(pat.to_string());
+    }
+    if let Some(p) = path {
+        rg_args.push("--".to_string());
+        rg_args.push(p.to_string());
+    }
+
+    Ok(rg_args)
+}
+
+fn search_tool(client: &PipeRpcClient, args: &Value) -> Value {
+    let rg_args = match build_search_rg_args(args) {
+        Ok(v) => v,
         Err(msg) => return tool_error(&msg),
-    }
+    };
     let cwd = match optional_str_arg(args, "cwd") {
         Ok(Some(v)) => v.to_string(),
         Ok(None) => current_cwd_string(),
@@ -2411,12 +2577,24 @@ mod tests {
     #[test]
     fn search_tool_rejects_missing_and_mistyped_arguments_before_ipc() {
         let defs = tool_definitions();
-        let search_props = &defs
+        let search_tool_def = defs
             .as_array()
             .unwrap()
             .iter()
             .find(|t| t["name"] == "search")
-            .unwrap()["inputSchema"]["properties"];
+            .unwrap();
+        assert_eq!(search_tool_def["annotations"]["readOnlyHint"], true);
+        assert_eq!(search_tool_def["inputSchema"]["required"], json!([]));
+        let search_props = &search_tool_def["inputSchema"]["properties"];
+        assert_eq!(
+            search_props["mode"]["enum"],
+            json!(["content", "files", "count"])
+        );
+        assert_eq!(search_props["word_regexp"]["type"], "boolean");
+        assert_eq!(search_props["context_before"]["type"], "integer");
+        assert_eq!(search_props["context_after"]["type"], "integer");
+        assert_eq!(search_props["type_not"]["type"], "string");
+        assert!(search_props["glob"]["oneOf"].is_array());
         assert_eq!(search_props["hidden"]["type"], "boolean");
         assert_eq!(search_props["no_ignore"]["type"], "boolean");
 
@@ -2430,6 +2608,15 @@ mod tests {
             "{missing_msg}"
         );
 
+        let missing_count = search_tool(&client, &json!({"mode": "count"}));
+        assert_eq!(missing_count["isError"], true);
+        let missing_count_msg = missing_count["content"][0]["text"].as_str().unwrap();
+        assert!(
+            missing_count_msg.contains("missing required argument")
+                && missing_count_msg.contains("pattern"),
+            "{missing_count_msg}"
+        );
+
         let bad_pattern = search_tool(&client, &json!({"pattern": 42}));
         assert_eq!(bad_pattern["isError"], true);
         let bad_pattern_msg = bad_pattern["content"][0]["text"].as_str().unwrap();
@@ -2439,13 +2626,22 @@ mod tests {
         );
 
         let cases = [
+            (json!({"pattern": "fn", "mode": "bogus"}), "mode"),
+            (json!({"pattern": "fn", "mode": 123}), "mode"),
             (json!({"pattern": "fn", "path": ["src"]}), "path"),
             (json!({"pattern": "fn", "cwd": 123}), "cwd"),
-            (json!({"pattern": "fn", "glob": ["*.rs"]}), "glob"),
+            (json!({"pattern": "fn", "glob": []}), "glob"),
+            (json!({"pattern": "fn", "glob": ["*.rs", 1]}), "glob"),
+            (json!({"pattern": "fn", "glob": 42}), "glob"),
             (json!({"pattern": "fn", "type": 1}), "type"),
+            (json!({"pattern": "fn", "type_not": 1}), "type_not"),
             (
                 json!({"pattern": "fn", "fixed_strings": "true"}),
                 "fixed_strings",
+            ),
+            (
+                json!({"pattern": "fn", "word_regexp": "true"}),
+                "word_regexp",
             ),
             (
                 json!({"pattern": "fn", "ignore_case": "yes"}),
@@ -2453,6 +2649,22 @@ mod tests {
             ),
             (json!({"pattern": "fn", "context": "2"}), "context"),
             (json!({"pattern": "fn", "context": -1}), "context"),
+            (
+                json!({"pattern": "fn", "context_before": "2"}),
+                "context_before",
+            ),
+            (
+                json!({"pattern": "fn", "context_before": -1}),
+                "context_before",
+            ),
+            (
+                json!({"pattern": "fn", "context_after": "2"}),
+                "context_after",
+            ),
+            (
+                json!({"pattern": "fn", "context_after": -1}),
+                "context_after",
+            ),
             (json!({"pattern": "fn", "max_count": "10"}), "max_count"),
             (json!({"pattern": "fn", "max_count": -5}), "max_count"),
             (json!({"pattern": "fn", "files_only": 1}), "files_only"),
@@ -2460,6 +2672,42 @@ mod tests {
             (json!({"pattern": "fn", "hidden": 1}), "hidden"),
             (json!({"pattern": "fn", "no_ignore": "true"}), "no_ignore"),
             (json!({"pattern": "fn", "no_ignore": 1}), "no_ignore"),
+            // Incompatible flag combinations for mode="files".
+            (json!({"mode": "files", "pattern": "fn"}), "pattern"),
+            (json!({"mode": "files", "ignore_case": true}), "ignore_case"),
+            (
+                json!({"mode": "files", "fixed_strings": true}),
+                "fixed_strings",
+            ),
+            (json!({"mode": "files", "word_regexp": true}), "word_regexp"),
+            (json!({"mode": "files", "files_only": true}), "files_only"),
+            (json!({"mode": "files", "context": 2}), "context"),
+            (
+                json!({"mode": "files", "context_before": 1}),
+                "context_before",
+            ),
+            (
+                json!({"mode": "files", "context_after": 1}),
+                "context_after",
+            ),
+            (json!({"mode": "files", "max_count": 5}), "max_count"),
+            // Incompatible flag combinations for mode="count".
+            (
+                json!({"mode": "count", "pattern": "fn", "files_only": true}),
+                "files_only",
+            ),
+            (
+                json!({"mode": "count", "pattern": "fn", "context": 2}),
+                "context",
+            ),
+            (
+                json!({"mode": "count", "pattern": "fn", "context_before": 1}),
+                "context_before",
+            ),
+            (
+                json!({"mode": "count", "pattern": "fn", "context_after": 1}),
+                "context_after",
+            ),
         ];
         for (args, field) in cases {
             let res = search_tool(&client, &args);
@@ -2467,6 +2715,90 @@ mod tests {
             let msg = res["content"][0]["text"].as_str().unwrap();
             assert!(msg.contains(field), "{args:?}: {msg}");
         }
+    }
+
+    #[test]
+    fn build_search_rg_args_supports_modes_filters_and_context_precedence() {
+        // Content mode (default): -n, -w, -C before -B/-A, repeated -g, -T, -e.
+        let content_args = build_search_rg_args(&json!({
+            "pattern": "foo",
+            "word_regexp": true,
+            "context": 2,
+            "context_before": 0,
+            "context_after": 4,
+            "glob": ["*.rs", "!target/**"],
+            "type_not": "md",
+            "path": "src"
+        }))
+        .unwrap();
+        assert_eq!(
+            content_args,
+            vec![
+                "-n",
+                "-w",
+                "-C",
+                "2",
+                "-B",
+                "0",
+                "-A",
+                "4",
+                "-g",
+                "*.rs",
+                "-g",
+                "!target/**",
+                "-T",
+                "md",
+                "-e",
+                "foo",
+                "--",
+                "src"
+            ]
+        );
+
+        // Files mode: --files without -n or -e, supports string or array glob, type, type_not, hidden, no_ignore.
+        let files_args = build_search_rg_args(&json!({
+            "mode": "files",
+            "glob": ["*.rs", "!target/**"],
+            "type": "rust",
+            "type_not": "txt",
+            "hidden": true,
+            "no_ignore": true,
+            "path": "crates"
+        }))
+        .unwrap();
+        assert_eq!(
+            files_args,
+            vec![
+                "--files",
+                "--hidden",
+                "--no-ignore",
+                "-g",
+                "*.rs",
+                "-g",
+                "!target/**",
+                "-t",
+                "rust",
+                "-T",
+                "txt",
+                "--",
+                "crates"
+            ]
+        );
+
+        // Count mode: -c and -e without -n, supports single-string glob and word_regexp.
+        let count_args = build_search_rg_args(&json!({
+            "mode": "count",
+            "pattern": "-flag",
+            "word_regexp": true,
+            "ignore_case": true,
+            "glob": "*.rs",
+            "max_count": 10
+        }))
+        .unwrap();
+        assert_eq!(
+            count_args,
+            vec!["-c", "-i", "-w", "-m", "10", "-g", "*.rs", "-e", "-flag"]
+        );
     }
 
     #[test]
@@ -2664,36 +2996,82 @@ mod tests {
             let props = &def["inputSchema"]["properties"];
             assert_eq!(props["max_output_lines"]["type"], "integer", "{tool_name}");
             assert_eq!(props["max_output_lines"]["minimum"], 1, "{tool_name}");
+            assert_eq!(
+                props["max_output_lines"]["maximum"], MAX_PER_CALL_OUTPUT_LINES,
+                "{tool_name}"
+            );
             assert_eq!(props["max_output_bytes"]["type"], "integer", "{tool_name}");
             assert_eq!(props["max_output_bytes"]["minimum"], 1, "{tool_name}");
+            assert_eq!(
+                props["max_output_bytes"]["maximum"], MAX_PER_CALL_OUTPUT_BYTES,
+                "{tool_name}"
+            );
         }
+
+        // Exact ceiling values are accepted.
+        assert_eq!(
+            optional_output_budget_arg(&json!({
+                "max_output_lines": MAX_PER_CALL_OUTPUT_LINES,
+                "max_output_bytes": MAX_PER_CALL_OUTPUT_BYTES,
+            }))
+            .unwrap(),
+            Some(OutputBudget {
+                max_lines: Some(MAX_PER_CALL_OUTPUT_LINES),
+                max_bytes: Some(MAX_PER_CALL_OUTPUT_BYTES),
+            })
+        );
 
         let client =
             PipeRpcClient::new(r"\\.\pipe\axish-nonexistent-budget-test".to_string(), false);
 
-        // Zero and negative values return [AXI: invalid_config] on exec, search, and job.
-        for bad in [json!(0), json!(-5), json!("10")] {
+        // Zero, negative, mistyped, and over-ceiling values return [AXI: invalid_config] on exec, search, and job.
+        for bad_lines in [
+            json!(0),
+            json!(-5),
+            json!("10"),
+            json!(MAX_PER_CALL_OUTPUT_LINES + 1),
+            json!(u64::MAX),
+        ] {
             let exec_err = exec_tool(
                 &client,
-                &json!({"command": "echo hi", "max_output_lines": bad}),
+                &json!({"command": "echo hi", "max_output_lines": bad_lines}),
                 "req-budget-1",
             );
             assert_eq!(exec_err["isError"], true);
             let msg = exec_err["content"][0]["text"].as_str().unwrap();
             assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
 
-            let search_err =
-                search_tool(&client, &json!({"pattern": "foo", "max_output_bytes": bad}));
+            let job_err = job_tool(
+                &client,
+                &json!({"action": "output", "id": "j1", "max_output_lines": bad_lines}),
+            );
+            assert_eq!(job_err["isError"], true);
+            let msg = job_err["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
+        }
+
+        for bad_bytes in [
+            json!(0),
+            json!(-5),
+            json!("10"),
+            json!(MAX_PER_CALL_OUTPUT_BYTES + 1),
+            json!(u64::MAX),
+        ] {
+            let search_err = search_tool(
+                &client,
+                &json!({"pattern": "foo", "max_output_bytes": bad_bytes}),
+            );
             assert_eq!(search_err["isError"], true);
             let msg = search_err["content"][0]["text"].as_str().unwrap();
             assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
 
-            let job_err = job_tool(
+            let exec_err = exec_tool(
                 &client,
-                &json!({"action": "output", "id": "j1", "max_output_lines": bad}),
+                &json!({"command": "echo hi", "max_output_bytes": bad_bytes}),
+                "req-budget-2",
             );
-            assert_eq!(job_err["isError"], true);
-            let msg = job_err["content"][0]["text"].as_str().unwrap();
+            assert_eq!(exec_err["isError"], true);
+            let msg = exec_err["content"][0]["text"].as_str().unwrap();
             assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
         }
 
