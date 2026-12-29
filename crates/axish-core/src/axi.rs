@@ -44,19 +44,21 @@ impl OutputBudget {
         self.max_lines.is_none() && self.max_bytes.is_none()
     }
 
-    /// Rejects zero values with `[AXI: invalid_config]` errors.
+    /// Rejects zero or out-of-range values with `[AXI: invalid_config]` errors.
     pub fn validate(self) -> Result<(), String> {
-        if self.max_lines == Some(0) {
-            return Err(
-                "[AXI: invalid_config] 'max_output_lines' must be a positive integer (>= 1)"
-                    .to_string(),
-            );
+        if let Some(n) = self.max_lines {
+            if n == 0 || n > MAX_PER_CALL_OUTPUT_LINES {
+                return Err(format!(
+                    "[AXI: invalid_config] 'max_output_lines' must be between 1 and {MAX_PER_CALL_OUTPUT_LINES} (got {n})"
+                ));
+            }
         }
-        if self.max_bytes == Some(0) {
-            return Err(
-                "[AXI: invalid_config] 'max_output_bytes' must be a positive integer (>= 1)"
-                    .to_string(),
-            );
+        if let Some(n) = self.max_bytes {
+            if n == 0 || n > MAX_PER_CALL_OUTPUT_BYTES {
+                return Err(format!(
+                    "[AXI: invalid_config] 'max_output_bytes' must be between 1 and {MAX_PER_CALL_OUTPUT_BYTES} (got {n})"
+                ));
+            }
         }
         Ok(())
     }
@@ -145,6 +147,13 @@ pub fn default_data_dir() -> PathBuf {
         .join("axish")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RgOutputMode {
+    Content,
+    Files,
+    Count,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxiFormatted {
     pub text: String,
@@ -159,7 +168,7 @@ struct Formatted {
     hash: u64,
     raw_len: usize,
     raw: Arc<[u8]>,
-    rg: bool,
+    rg_mode: Option<RgOutputMode>,
     caller: CallerInterface,
     /// `max_lines`, `head_lines`, `tail_lines` and `max_bytes`.
     limits: [usize; 4],
@@ -187,20 +196,20 @@ pub fn release_formatted() {
 }
 
 /// [`format_axi_output_reader`], or the one for `rg`, of `raw`. The same bytes under the same
-/// policy give the same result, so a truncated one is answered again with the log that it wrote,
-/// which costs far less than writing that log a second time.
+/// policy and mode give the same result, so a truncated one is answered again with the log that it
+/// wrote, which costs far less than writing that log a second time.
 pub fn format_axi_output_again<'a>(
     raw: impl Into<Cow<'a, [u8]>>,
-    rg: bool,
+    rg_mode: Option<RgOutputMode>,
     policy: &AxiPolicy,
     caller: CallerInterface,
 ) -> io::Result<AxiFormatted> {
-    format_axi_output_again_with_ttl(raw.into(), rg, policy, caller, FORMATTED_TTL)
+    format_axi_output_again_with_ttl(raw.into(), rg_mode, policy, caller, FORMATTED_TTL)
 }
 
 fn format_axi_output_again_with_ttl(
     raw: Cow<'_, [u8]>,
-    rg: bool,
+    rg_mode: Option<RgOutputMode>,
     policy: &AxiPolicy,
     caller: CallerInterface,
     ttl: Duration,
@@ -221,7 +230,7 @@ fn format_axi_output_again_with_ttl(
                 .filter(|k| {
                     k.hash == hash
                         && k.raw_len == raw_len
-                        && k.rg == rg
+                        && k.rg_mode == rg_mode
                         && k.caller == caller
                         && k.limits == limits
                         && k.log.parent() == Some(&policy.log_dir)
@@ -241,10 +250,9 @@ fn format_axi_output_again_with_ttl(
     };
 
     let mut reader = raw.as_ref();
-    let result = if rg {
-        format_rg_axi_output_reader(&mut reader, policy, caller)?
-    } else {
-        format_axi_output_reader(&mut reader, policy, caller)?
+    let result = match rg_mode {
+        Some(mode) => format_rg_axi_output_reader_with_mode(&mut reader, mode, policy, caller)?,
+        None => format_axi_output_reader(&mut reader, policy, caller)?,
     };
     if let (Some(hash), Some(run_id)) = (hash, result.run_id.as_ref()) {
         let raw_arc: Arc<[u8]> = match raw {
@@ -256,7 +264,7 @@ fn format_axi_output_again_with_ttl(
         let mut kept = FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
         // A log that was gone, or an old entry, gives way.
         kept.retain(|k| {
-            !(k.rg == rg && k.caller == caller && k.hash == hash && k.raw_len == raw_len)
+            !(k.rg_mode == rg_mode && k.caller == caller && k.hash == hash && k.raw_len == raw_len)
         });
         if kept.len() >= MAX_FORMATTED {
             kept.pop_front();
@@ -265,7 +273,7 @@ fn format_axi_output_again_with_ttl(
             hash,
             raw_len,
             raw: raw_arc,
-            rg,
+            rg_mode,
             caller,
             limits,
             log,
@@ -1476,27 +1484,32 @@ fn render_rg_grouped(
         )
     };
 
-    let mut emitted_lines = 1usize;
+    let mut body_lines = 0usize;
+    let mut body_bytes = 0usize;
     let mut shown_files = 0usize;
     for (file, (count, samples)) in grouped {
         let header_line = format!("{file} ({count} matches):\n");
-        let extra_lines = 1 + samples.len();
-        if emitted_lines + extra_lines + 2 > policy.max_lines
-            || out.len() + header_line.len() + 256 > policy.max_bytes
+        if shown_files > 0
+            && (body_lines + 1 > policy.max_lines
+                || body_bytes.saturating_add(header_line.len()) > policy.max_bytes)
         {
             break;
         }
         out.push_str(&header_line);
-        emitted_lines += 1;
+        body_lines += 1;
+        body_bytes = body_bytes.saturating_add(header_line.len());
+        shown_files += 1;
         for sample in samples {
             let sample_line = format!("  {sample}\n");
-            if out.len() + sample_line.len() + 128 > policy.max_bytes {
+            if body_lines + 1 > policy.max_lines
+                || body_bytes.saturating_add(sample_line.len()) > policy.max_bytes
+            {
                 break;
             }
             out.push_str(&sample_line);
-            emitted_lines += 1;
+            body_lines += 1;
+            body_bytes = body_bytes.saturating_add(sample_line.len());
         }
-        shown_files += 1;
     }
 
     if shown_files < total_files {
@@ -1509,9 +1522,250 @@ fn render_rg_grouped(
     out
 }
 
+enum RgSpillState {
+    Content {
+        grouped: BTreeMap<String, (usize, Vec<String>)>,
+    },
+    Files {
+        total_files: usize,
+        kept_bytes: usize,
+        entries: Vec<String>,
+    },
+    Count {
+        total_files: usize,
+        total_matches: u64,
+        kept_bytes: usize,
+        entries: Vec<String>,
+    },
+}
+
+impl RgSpillState {
+    fn new(mode: RgOutputMode) -> Self {
+        match mode {
+            RgOutputMode::Content => Self::Content {
+                grouped: BTreeMap::new(),
+            },
+            RgOutputMode::Files => Self::Files {
+                total_files: 0,
+                kept_bytes: 0,
+                entries: Vec::new(),
+            },
+            RgOutputMode::Count => Self::Count {
+                total_files: 0,
+                total_matches: 0,
+                kept_bytes: 0,
+                entries: Vec::new(),
+            },
+        }
+    }
+
+    fn push_line(&mut self, line: &str, policy: &AxiPolicy) {
+        match self {
+            Self::Content { grouped } => push_rg_line(grouped, line),
+            Self::Files {
+                total_files,
+                kept_bytes,
+                entries,
+            } => {
+                if line.is_empty() {
+                    return;
+                }
+                *total_files += 1;
+                if entries.len() < policy.max_lines && *kept_bytes < policy.max_bytes {
+                    *kept_bytes = kept_bytes.saturating_add(line.len() + 1);
+                    entries.push(line.to_string());
+                }
+            }
+            Self::Count {
+                total_files,
+                total_matches,
+                kept_bytes,
+                entries,
+            } => {
+                if line.is_empty() {
+                    return;
+                }
+                *total_files += 1;
+                let (count, display) = parse_rg_count_line(line);
+                *total_matches = total_matches.saturating_add(count);
+                if entries.len() < policy.max_lines && *kept_bytes < policy.max_bytes {
+                    *kept_bytes = kept_bytes.saturating_add(display.len() + 1);
+                    entries.push(display);
+                }
+            }
+        }
+    }
+
+    fn render(
+        &self,
+        non_empty_lines: usize,
+        physical_lines: usize,
+        raw_bytes: usize,
+        run_id: &str,
+        policy: &AxiPolicy,
+        caller: CallerInterface,
+    ) -> String {
+        match self {
+            Self::Content { grouped } => render_rg_grouped(
+                grouped,
+                non_empty_lines,
+                physical_lines,
+                raw_bytes,
+                run_id,
+                policy,
+                caller,
+            ),
+            Self::Files {
+                total_files,
+                entries,
+                ..
+            } => render_rg_files(
+                entries,
+                *total_files,
+                physical_lines,
+                raw_bytes,
+                run_id,
+                policy,
+                caller,
+            ),
+            Self::Count {
+                total_files,
+                total_matches,
+                entries,
+                ..
+            } => render_rg_counts(
+                entries,
+                *total_files,
+                *total_matches,
+                physical_lines,
+                raw_bytes,
+                run_id,
+                policy,
+                caller,
+            ),
+        }
+    }
+}
+
+/// Parses a single `rg -c` output line into `(match_count, compact_display)`.
+/// Splits on the last colon so Windows drive letters (`C:\...`) are preserved, and also handles
+/// single-file count-only output without a `path:` prefix.
+fn parse_rg_count_line(line: &str) -> (u64, String) {
+    if let Some(colon_idx) = line.rfind(':') {
+        if colon_idx > 0 {
+            if let Ok(count) = line[colon_idx + 1..].trim().parse::<u64>() {
+                return (count, format!("{}:{count}", &line[..colon_idx]));
+            }
+        }
+    }
+    if let Ok(count) = line.trim().parse::<u64>() {
+        return (count, count.to_string());
+    }
+    (0, line.to_string())
+}
+
+fn append_rg_compact_entries(
+    out: &mut String,
+    entries: &[String],
+    total_files: usize,
+    range_hint: &str,
+    pattern_hint: &str,
+    policy: &AxiPolicy,
+) {
+    let mut shown_files = 0usize;
+    for entry in entries {
+        let entry_line = format!("{entry}\n");
+        let emitted_lines = shown_files + 1;
+        if emitted_lines + 2 > policy.max_lines
+            || out.len() + entry_line.len() + 256 > policy.max_bytes
+        {
+            break;
+        }
+        out.push_str(&entry_line);
+        shown_files += 1;
+    }
+
+    if shown_files < total_files {
+        let omitted_files = total_files - shown_files;
+        out.push_str(&format!(
+            "[AXI: {omitted_files} more files omitted -> inspect: {range_hint} or {pattern_hint}]\n"
+        ));
+    }
+}
+
+fn render_rg_files(
+    entries: &[String],
+    total_files: usize,
+    physical_lines: usize,
+    raw_bytes: usize,
+    run_id: &str,
+    policy: &AxiPolicy,
+    caller: CallerInterface,
+) -> String {
+    let total_physical_lines = physical_lines.max(1);
+    let page_end = bounded_page_end(1, total_physical_lines);
+    let range_hint = format_log_range_hint(run_id, 1, page_end, caller);
+    let pattern_hint = format_log_pattern_hint(run_id, caller);
+    let mut out = if total_physical_lines == total_files {
+        format!(
+            "[AXI: rg listed {total_files} files ({raw_bytes} bytes) -> full output: {range_hint} or {pattern_hint}]\n"
+        )
+    } else {
+        format!(
+            "[AXI: rg listed {total_files} files ({total_physical_lines} log lines, {raw_bytes} bytes) -> full output: {range_hint} or {pattern_hint}]\n"
+        )
+    };
+
+    append_rg_compact_entries(
+        &mut out,
+        entries,
+        total_files,
+        &range_hint,
+        &pattern_hint,
+        policy,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_rg_counts(
+    entries: &[String],
+    total_files: usize,
+    total_matches: u64,
+    physical_lines: usize,
+    raw_bytes: usize,
+    run_id: &str,
+    policy: &AxiPolicy,
+    caller: CallerInterface,
+) -> String {
+    let total_physical_lines = physical_lines.max(1);
+    let page_end = bounded_page_end(1, total_physical_lines);
+    let range_hint = format_log_range_hint(run_id, 1, page_end, caller);
+    let pattern_hint = format_log_pattern_hint(run_id, caller);
+    let mut out = if total_physical_lines == total_files {
+        format!(
+            "[AXI: rg counted {total_matches} matches across {total_files} files ({raw_bytes} bytes) -> full output: {range_hint} or {pattern_hint}]\n"
+        )
+    } else {
+        format!(
+            "[AXI: rg counted {total_matches} matches across {total_files} files ({total_physical_lines} log lines, {raw_bytes} bytes) -> full output: {range_hint} or {pattern_hint}]\n"
+        )
+    };
+
+    append_rg_compact_entries(
+        &mut out,
+        entries,
+        total_files,
+        &range_hint,
+        &pattern_hint,
+        policy,
+    );
+    out
+}
+
 /// Line-oriented `Write` sink that cleans `rg` output incrementally, spills directly to
-/// `<run_id>.log` once `policy` limits are exceeded, and compacts large results by file
-/// (match counts and initial samples) without buffering the full payload in RAM.
+/// `<run_id>.log` once `policy` limits are exceeded, and compacts large results according
+/// to `RgOutputMode` without buffering the full payload in RAM.
 pub struct RgAxiStreamWriter {
     policy: AxiPolicy,
     caller: CallerInterface,
@@ -1519,7 +1773,7 @@ pub struct RgAxiStreamWriter {
     small_buf: String,
     preview: Vec<u8>,
     spill: Option<(String, BufWriter<File>)>,
-    grouped: BTreeMap<String, (usize, Vec<String>)>,
+    state: RgSpillState,
     physical_lines: usize,
     non_empty_lines: usize,
     raw_bytes: usize,
@@ -1529,6 +1783,10 @@ pub struct RgAxiStreamWriter {
 
 impl RgAxiStreamWriter {
     pub fn new(policy: AxiPolicy, caller: CallerInterface) -> Self {
+        Self::with_mode(RgOutputMode::Content, policy, caller)
+    }
+
+    pub fn with_mode(mode: RgOutputMode, policy: AxiPolicy, caller: CallerInterface) -> Self {
         Self {
             policy,
             caller,
@@ -1536,7 +1794,7 @@ impl RgAxiStreamWriter {
             small_buf: String::new(),
             preview: Vec::new(),
             spill: None,
-            grouped: BTreeMap::new(),
+            state: RgSpillState::new(mode),
             physical_lines: 0,
             non_empty_lines: 0,
             raw_bytes: 0,
@@ -1569,7 +1827,7 @@ impl RgAxiStreamWriter {
                             return;
                         }
                         for prev in self.small_buf.lines() {
-                            push_rg_line(&mut self.grouped, prev);
+                            self.state.push_line(prev, &self.policy);
                         }
                         self.small_buf = String::new();
                     }
@@ -1595,7 +1853,7 @@ impl RgAxiStreamWriter {
                     return;
                 }
             }
-            push_rg_line(&mut self.grouped, &cleaned);
+            self.state.push_line(&cleaned, &self.policy);
         } else {
             self.small_buf.push_str(&cleaned);
             if had_newline {
@@ -1634,8 +1892,7 @@ impl RgAxiStreamWriter {
         drop(writer);
         maybe_gc_spill_logs(&self.policy.log_dir);
 
-        let out = render_rg_grouped(
-            &self.grouped,
+        let out = self.state.render(
             self.non_empty_lines,
             self.physical_lines,
             self.raw_bytes,
@@ -1729,14 +1986,25 @@ impl io::Write for RgAxiStreamWriter {
     }
 }
 
-/// Streams `rg` output line by line from `reader`, writing directly to `<run_id>.log` once
+/// Streams `rg` content output line by line from `reader`, writing directly to `<run_id>.log` once
 /// `policy` is exceeded and compacting large results by file (match counts and initial samples).
 pub fn format_rg_axi_output_reader<R: BufRead>(
     reader: &mut R,
     policy: &AxiPolicy,
     caller: CallerInterface,
 ) -> io::Result<AxiFormatted> {
-    let mut writer = RgAxiStreamWriter::new(policy.clone(), caller);
+    format_rg_axi_output_reader_with_mode(reader, RgOutputMode::Content, policy, caller)
+}
+
+/// Streams `rg` output line by line from `reader`, writing directly to `<run_id>.log` once
+/// `policy` is exceeded and compacting large results according to `mode`.
+pub fn format_rg_axi_output_reader_with_mode<R: BufRead>(
+    reader: &mut R,
+    mode: RgOutputMode,
+    policy: &AxiPolicy,
+    caller: CallerInterface,
+) -> io::Result<AxiFormatted> {
+    let mut writer = RgAxiStreamWriter::with_mode(mode, policy.clone(), caller);
     loop {
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
@@ -3533,6 +3801,13 @@ mod tests {
         .validate()
         .is_ok());
 
+        assert!(OutputBudget {
+            max_lines: Some(MAX_PER_CALL_OUTPUT_LINES),
+            max_bytes: Some(MAX_PER_CALL_OUTPUT_BYTES),
+        }
+        .validate()
+        .is_ok());
+
         let zero_lines = OutputBudget {
             max_lines: Some(0),
             max_bytes: None,
@@ -3555,6 +3830,30 @@ mod tests {
             "unexpected error: {zero_bytes}"
         );
 
+        let over_lines = OutputBudget {
+            max_lines: Some(MAX_PER_CALL_OUTPUT_LINES + 1),
+            max_bytes: None,
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            over_lines.contains("[AXI: invalid_config]")
+                && over_lines.contains(&MAX_PER_CALL_OUTPUT_LINES.to_string()),
+            "unexpected error: {over_lines}"
+        );
+
+        let over_bytes = OutputBudget {
+            max_lines: None,
+            max_bytes: Some(MAX_PER_CALL_OUTPUT_BYTES + 1),
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            over_bytes.contains("[AXI: invalid_config]")
+                && over_bytes.contains(&MAX_PER_CALL_OUTPUT_BYTES.to_string()),
+            "unexpected error: {over_bytes}"
+        );
+
         let clamped = OutputBudget {
             max_lines: Some(usize::MAX),
             max_bytes: Some(usize::MAX),
@@ -3562,6 +3861,117 @@ mod tests {
         .clamped();
         assert_eq!(clamped.max_lines, Some(MAX_PER_CALL_OUTPUT_LINES));
         assert_eq!(clamped.max_bytes, Some(MAX_PER_CALL_OUTPUT_BYTES));
+    }
+
+    #[test]
+    fn rg_grouped_emits_at_least_one_file_header_under_tight_budgets() {
+        let dir =
+            std::env::temp_dir().join(format!("axish-rg-tight-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut raw = String::new();
+        for f in 1..=6 {
+            for line in 1..=4 {
+                raw.push_str(&format!(
+                    "src/module_{f}.rs:{line}:let value_{line} = compute_something_long({f}, {line});\n"
+                ));
+            }
+        }
+
+        // Tight byte budget (200 bytes): header is accounted separately so matching files still appear.
+        let tight_bytes = AxiPolicy {
+            max_lines: 180,
+            head_lines: 60,
+            tail_lines: 100,
+            max_bytes: 200,
+            log_dir: dir.clone(),
+        };
+        let res_bytes =
+            format_rg_axi_output_reader(&mut raw.as_bytes(), &tight_bytes, CallerInterface::Mcp)
+                .unwrap();
+        assert!(res_bytes.truncated);
+        assert!(res_bytes.run_id.is_some());
+        assert!(
+            res_bytes.text.contains("src/module_1.rs (4 matches):"),
+            "expected first file header under 200-byte budget:\n{}",
+            res_bytes.text
+        );
+        assert!(
+            res_bytes.text.contains("more files omitted -> inspect:")
+                && res_bytes.text.contains("read_log("),
+            "expected omitted-files footer and spill-log hint:\n{}",
+            res_bytes.text
+        );
+
+        // Tight line budget (4 lines): file headers are decoupled from sample lines.
+        let tight_lines = AxiPolicy {
+            max_lines: 4,
+            head_lines: 2,
+            tail_lines: 2,
+            max_bytes: 16 * 1024,
+            log_dir: dir.clone(),
+        };
+        let res_lines =
+            format_rg_axi_output_reader(&mut raw.as_bytes(), &tight_lines, CallerInterface::Mcp)
+                .unwrap();
+        assert!(res_lines.truncated);
+        assert!(
+            res_lines.text.contains("src/module_1.rs (4 matches):"),
+            "expected first file header under 4-line budget:\n{}",
+            res_lines.text
+        );
+        assert!(
+            res_lines.text.contains("src/module_2.rs (4 matches):"),
+            "expected second file header (with samples trimmed) under 4-line budget:\n{}",
+            res_lines.text
+        );
+        assert!(
+            res_lines.text.contains("4 more files omitted -> inspect:"),
+            "expected omitted-files footer:\n{}",
+            res_lines.text
+        );
+
+        // Extreme minimum budgets (1 line / 10 bytes): still emit first file header + omitted footer.
+        for extreme in [
+            AxiPolicy {
+                max_lines: 1,
+                head_lines: 1,
+                tail_lines: 0,
+                max_bytes: 16 * 1024,
+                log_dir: dir.clone(),
+            },
+            AxiPolicy {
+                max_lines: 180,
+                head_lines: 60,
+                tail_lines: 100,
+                max_bytes: 10,
+                log_dir: dir.clone(),
+            },
+        ] {
+            let res =
+                format_rg_axi_output_reader(&mut raw.as_bytes(), &extreme, CallerInterface::Mcp)
+                    .unwrap();
+            assert!(res.truncated);
+            assert!(
+                res.text.contains("src/module_1.rs (4 matches):"),
+                "expected first file header under extreme budget:\n{}",
+                res.text
+            );
+            assert!(
+                !res.text.contains("let value_1"),
+                "expected sample lines to be trimmed under extreme budget:\n{}",
+                res.text
+            );
+            assert!(
+                res.text.contains("5 more files omitted -> inspect:")
+                    && res.text.contains("read_log("),
+                "expected omitted-files footer and read_log hint:\n{}",
+                res.text
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3717,7 +4127,7 @@ mod tests {
         // First call is a miss and writes one log file.
         let first = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3729,7 +4139,7 @@ mod tests {
         // Second call with borrowed bytes hits the cache without creating a new log file.
         let second = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3740,7 +4150,7 @@ mod tests {
         // Calling with owned bytes also hits the same cached entry.
         let third = format_axi_output_again(
             Cow::Owned(payload.clone()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3752,7 +4162,7 @@ mod tests {
         let other_payload = make_truncating_output("bravo", 30);
         let diff_content = format_axi_output_again(
             Cow::Owned(other_payload),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3762,22 +4172,54 @@ mod tests {
         // Different caller misses.
         let diff_caller = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Cli,
         )
         .unwrap();
         assert_ne!(diff_caller.run_id, first.run_id);
 
-        // Different rg flag misses.
-        let diff_rg = format_axi_output_again(
+        // Different rg_mode misses across None, Content, Files, and Count.
+        let diff_rg_content = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            true,
+            Some(RgOutputMode::Content),
             &policy,
             CallerInterface::Mcp,
         )
         .unwrap();
-        assert_ne!(diff_rg.run_id, first.run_id);
+        assert_ne!(diff_rg_content.run_id, first.run_id);
+
+        let diff_rg_files = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            Some(RgOutputMode::Files),
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_ne!(diff_rg_files.run_id, diff_rg_content.run_id);
+        assert!(diff_rg_files.text.contains("rg listed "));
+        assert!(!diff_rg_files.text.contains("matches):"));
+
+        let diff_rg_count = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            Some(RgOutputMode::Count),
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_ne!(diff_rg_count.run_id, diff_rg_files.run_id);
+        assert_ne!(diff_rg_count.run_id, diff_rg_content.run_id);
+        assert!(diff_rg_count.text.contains("rg counted "));
+
+        // Repeating the same rg_mode hits the cache.
+        let hit_rg_files = format_axi_output_again(
+            Cow::Borrowed(payload.as_slice()),
+            Some(RgOutputMode::Files),
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        assert_eq!(hit_rg_files, diff_rg_files);
 
         // Different policy limits miss.
         let tighter = AxiPolicy {
@@ -3788,7 +4230,7 @@ mod tests {
         };
         let diff_limits = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &tighter,
             CallerInterface::Mcp,
         )
@@ -3802,7 +4244,7 @@ mod tests {
         };
         let diff_dir = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &other_dir_policy,
             CallerInterface::Mcp,
         )
@@ -3815,7 +4257,7 @@ mod tests {
         let small = b"short output\n".to_vec();
         let small_res = format_axi_output_again(
             Cow::Borrowed(small.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3854,7 +4296,7 @@ mod tests {
 
         let first = format_axi_output_again_with_ttl(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
             Duration::from_secs(60),
@@ -3865,7 +4307,7 @@ mod tests {
         // Zero TTL forces the existing entry to be treated as expired.
         let expired = format_axi_output_again_with_ttl(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
             Duration::ZERO,
@@ -3900,7 +4342,7 @@ mod tests {
 
         let first = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3914,7 +4356,7 @@ mod tests {
 
         let second = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3954,7 +4396,7 @@ mod tests {
         // Format input_a to get a valid log file and AxiFormatted result.
         let res_a = format_axi_output_again(
             Cow::Borrowed(input_a.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3972,7 +4414,7 @@ mod tests {
         // Lookup for input_b must reject the colliding entry and format input_b freshly.
         let res_b = format_axi_output_again(
             Cow::Borrowed(input_b.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -3989,7 +4431,7 @@ mod tests {
                 hash: hash_b,
                 raw_len: input_b.len(),
                 raw: Arc::from(input_a.as_slice()),
-                rg: false,
+                rg_mode: None,
                 caller: CallerInterface::Mcp,
                 limits: [
                     policy.max_lines,
@@ -4004,7 +4446,7 @@ mod tests {
         }
         let hit_b = format_axi_output_again(
             Cow::Borrowed(input_b.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -4037,7 +4479,7 @@ mod tests {
 
         let first = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -4058,7 +4500,7 @@ mod tests {
 
         let second = format_axi_output_again(
             Cow::Borrowed(payload.as_slice()),
-            false,
+            None,
             &policy,
             CallerInterface::Mcp,
         )
@@ -4391,6 +4833,121 @@ mod tests {
 
         assert!(payload_bytes >= 5 * 1024 * 1024);
         assert_eq!(base_disk_bytes, stream_disk_bytes * 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_rg_files_mode_truncates_as_bare_paths_with_read_log_hints() {
+        let dir = std::env::temp_dir().join(format!("axish-rg-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy = AxiPolicy {
+            max_lines: 6,
+            head_lines: 2,
+            tail_lines: 2,
+            max_bytes: 16 * 1024,
+            log_dir: dir.clone(),
+        };
+        let input: String = (1..=12)
+            .map(|i| format!(r"C:\repo\src\file_{i:02}.rs\n"))
+            .collect::<String>()
+            .replace(r"\n", "\n");
+        let mut cursor = std::io::Cursor::new(input.as_bytes());
+        let res = format_rg_axi_output_reader_with_mode(
+            &mut cursor,
+            RgOutputMode::Files,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+
+        assert!(res.truncated);
+        assert!(res.run_id.is_some());
+        assert!(
+            res.text.contains("[AXI: rg listed 12 files ("),
+            "{}",
+            res.text
+        );
+        assert!(res.text.contains("read_log(run_id="), "{}", res.text);
+        assert!(res.text.contains(r"C:\repo\src\file_01.rs"), "{}", res.text);
+        assert!(
+            !res.text.contains("matches):"),
+            "files mode should not emit match headers: {}",
+            res.text
+        );
+        assert!(res.text.contains("more files omitted"), "{}", res.text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_rg_count_mode_sums_matches_and_preserves_windows_drive_letters() {
+        let dir = std::env::temp_dir().join(format!("axish-rg-count-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy = AxiPolicy {
+            max_lines: 6,
+            head_lines: 2,
+            tail_lines: 2,
+            max_bytes: 16 * 1024,
+            log_dir: dir.clone(),
+        };
+        // Mix Windows drive-letter paths, relative paths, and a single-file count-only line.
+        let lines = [
+            r"C:\repo\src\alpha.rs:10",
+            r"C:\repo\src\beta.rs:5",
+            "src/gamma.rs:3",
+            "src/delta.rs:2",
+            "src/epsilon.rs:1",
+            "src/zeta.rs:4",
+            "7",
+        ];
+        let input = format!("{}\n", lines.join("\n"));
+        let mut cursor = std::io::Cursor::new(input.as_bytes());
+        let res = format_rg_axi_output_reader_with_mode(
+            &mut cursor,
+            RgOutputMode::Count,
+            &policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+
+        assert!(res.truncated);
+        assert!(res.run_id.is_some());
+        // Total matches = 10 + 5 + 3 + 2 + 1 + 4 + 7 = 32 across 7 entries.
+        assert!(
+            res.text
+                .contains("[AXI: rg counted 32 matches across 7 files ("),
+            "{}",
+            res.text
+        );
+        assert!(res.text.contains("read_log(run_id="), "{}", res.text);
+        assert!(
+            res.text.contains(r"C:\repo\src\alpha.rs:10"),
+            "{}",
+            res.text
+        );
+        assert!(res.text.contains(r"C:\repo\src\beta.rs:5"), "{}", res.text);
+        assert!(
+            !res.text.contains("(1 matches):"),
+            "count mode should not emit grouped content headers: {}",
+            res.text
+        );
+        assert!(res.text.contains("more files omitted"), "{}", res.text);
+
+        // Verify parse_rg_count_line handles drive-letter paths, count-only lines, and non-count lines.
+        assert_eq!(
+            parse_rg_count_line(r"C:\repo\src\main.rs:42"),
+            (42, r"C:\repo\src\main.rs:42".to_string())
+        );
+        assert_eq!(parse_rg_count_line("19"), (19, "19".to_string()));
+        assert_eq!(
+            parse_rg_count_line(r"C:\repo\no_count.rs"),
+            (0, r"C:\repo\no_count.rs".to_string())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
