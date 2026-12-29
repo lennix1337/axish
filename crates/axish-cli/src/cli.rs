@@ -1295,14 +1295,19 @@ fn parse_dir_arg(
     Ok(Some(step))
 }
 
-fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
-    if has_help_flag(args) {
-        return Ok(subcommand_help("install"));
-    }
-    let usage = subcommand_usage("install");
+struct CommonInstallArgs {
+    explicit_mcp: Option<McpTarget>,
+    dry_run: bool,
+    target_dir: Option<PathBuf>,
+}
+
+fn parse_install_like_args(
+    args: &[String],
+    usage: &str,
+    default_mcp: McpTarget,
+    mut handle_flag: impl FnMut(&str) -> bool,
+) -> Result<CommonInstallArgs, CliError> {
     let mut explicit_mcp: Option<McpTarget> = None;
-    let mut with_shims = false;
-    let mut with_all = false;
     let mut dry_run = false;
     let mut target_dir: Option<PathBuf> = None;
     let mut after_double_dash = false;
@@ -1325,7 +1330,7 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
             i += 1;
             continue;
         }
-        if let Some(step) = parse_mcp_arg(args, i, &mut explicit_mcp, McpTarget::Auto, usage)? {
+        if let Some(step) = parse_mcp_arg(args, i, &mut explicit_mcp, default_mcp.clone(), usage)? {
             i += step;
             continue;
         }
@@ -1333,39 +1338,62 @@ fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
             i += step;
             continue;
         }
-        match arg {
-            "--shims" => with_shims = true,
-            "--all" => {
-                with_all = true;
-                with_shims = true;
-            }
-            "--dry-run" => dry_run = true,
-            s if s.starts_with('-') => {
-                return Err(CliError::usage(format!(
-                    "unknown flag '{s}'; usage: {usage}"
-                )));
-            }
-            s if target_dir.is_none() => target_dir = Some(PathBuf::from(s)),
-            s => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{s}'; usage: {usage}"
-                )));
-            }
+        if arg == "--dry-run" {
+            dry_run = true;
+        } else if handle_flag(arg) {
+            // Handled by subcommand-specific flag callback.
+        } else if arg.starts_with('-') {
+            return Err(CliError::usage(format!(
+                "unknown flag '{arg}'; usage: {usage}"
+            )));
+        } else if target_dir.is_none() {
+            target_dir = Some(PathBuf::from(arg));
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}'; usage: {usage}"
+            )));
         }
         i += 1;
     }
 
-    let mcp = explicit_mcp.or(if with_all {
+    Ok(CommonInstallArgs {
+        explicit_mcp,
+        dry_run,
+        target_dir,
+    })
+}
+
+fn parse_install_cmd(args: &[String]) -> Result<CliAction, CliError> {
+    if has_help_flag(args) {
+        return Ok(subcommand_help("install"));
+    }
+    let usage = subcommand_usage("install");
+    let mut with_shims = false;
+    let mut with_all = false;
+    let common = parse_install_like_args(args, usage, McpTarget::Auto, |arg| match arg {
+        "--shims" => {
+            with_shims = true;
+            true
+        }
+        "--all" => {
+            with_all = true;
+            with_shims = true;
+            true
+        }
+        _ => false,
+    })?;
+
+    let mcp = common.explicit_mcp.or(if with_all {
         Some(McpTarget::Auto)
     } else {
         None
     });
 
     Ok(CliAction::Install(InstallCmd {
-        target_dir,
+        target_dir: common.target_dir,
         mcp,
         with_shims,
-        dry_run,
+        dry_run: common.dry_run,
     }))
 }
 
@@ -1374,74 +1402,43 @@ fn parse_uninstall_cmd(args: &[String]) -> Result<CliAction, CliError> {
         return Ok(subcommand_help("uninstall"));
     }
     let usage = subcommand_usage("uninstall");
-    let mut explicit_mcp: Option<McpTarget> = None;
     let mut remove_hooks = false;
     let mut remove_shims = false;
     let mut remove_binary = false;
     let mut remove_all = false;
-    let mut dry_run = false;
-    let mut target_dir: Option<PathBuf> = None;
-    let mut after_double_dash = false;
-    let mut i = 0;
+    let common = parse_install_like_args(args, usage, McpTarget::All, |arg| match arg {
+        "--hooks" => {
+            remove_hooks = true;
+            true
+        }
+        "--shims" => {
+            remove_shims = true;
+            true
+        }
+        "--binary" => {
+            remove_binary = true;
+            true
+        }
+        "--all" => {
+            remove_all = true;
+            remove_hooks = true;
+            remove_shims = true;
+            remove_binary = true;
+            true
+        }
+        _ => false,
+    })?;
 
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if after_double_dash {
-            if target_dir.is_none() {
-                target_dir = Some(PathBuf::from(arg));
-                i += 1;
-                continue;
-            }
-            return Err(CliError::usage(format!(
-                "unexpected argument '{arg}'; usage: {usage}"
-            )));
-        }
-        if arg == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-        if let Some(step) = parse_mcp_arg(args, i, &mut explicit_mcp, McpTarget::All, usage)? {
-            i += step;
-            continue;
-        }
-        if let Some(step) = parse_dir_arg(args, i, &mut target_dir, usage)? {
-            i += step;
-            continue;
-        }
-        match arg {
-            "--hooks" => remove_hooks = true,
-            "--shims" => remove_shims = true,
-            "--binary" => remove_binary = true,
-            "--all" => {
-                remove_all = true;
-                remove_hooks = true;
-                remove_shims = true;
-                remove_binary = true;
-            }
-            "--dry-run" => dry_run = true,
-            s if s.starts_with('-') => {
-                return Err(CliError::usage(format!(
-                    "unknown flag '{s}'; usage: {usage}"
-                )));
-            }
-            s if target_dir.is_none() => target_dir = Some(PathBuf::from(s)),
-            s => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{s}'; usage: {usage}"
-                )));
-            }
-        }
-        i += 1;
-    }
-
-    let any_scope =
-        explicit_mcp.is_some() || remove_hooks || remove_shims || remove_binary || remove_all;
+    let any_scope = common.explicit_mcp.is_some()
+        || remove_hooks
+        || remove_shims
+        || remove_binary
+        || remove_all;
     let mcp = if !any_scope {
         remove_hooks = true;
         Some(McpTarget::All)
     } else {
-        explicit_mcp.or(if remove_all {
+        common.explicit_mcp.or(if remove_all {
             Some(McpTarget::All)
         } else {
             None
@@ -1449,12 +1446,12 @@ fn parse_uninstall_cmd(args: &[String]) -> Result<CliAction, CliError> {
     };
 
     Ok(CliAction::Uninstall(UninstallCmd {
-        target_dir,
+        target_dir: common.target_dir,
         mcp,
         remove_hooks,
         remove_shims,
         remove_binary,
-        dry_run,
+        dry_run: common.dry_run,
     }))
 }
 
@@ -2428,6 +2425,46 @@ mod tests {
                 target_dir: Some(PathBuf::from("custom_bin")),
                 mcp: Some(McpTarget::All),
                 remove_hooks: false,
+                remove_shims: false,
+                remove_binary: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--", "-custom-dir"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: Some(PathBuf::from("-custom-dir")),
+                mcp: None,
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["install", "--", "--shims"])),
+            Ok(CliAction::Install(InstallCmd {
+                target_dir: Some(PathBuf::from("--shims")),
+                mcp: None,
+                with_shims: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["uninstall", "--", "-custom-dir"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: Some(PathBuf::from("-custom-dir")),
+                mcp: Some(McpTarget::All),
+                remove_hooks: true,
+                remove_shims: false,
+                remove_binary: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            parse(&s(&["uninstall", "--", "--shims"])),
+            Ok(CliAction::Uninstall(UninstallCmd {
+                target_dir: Some(PathBuf::from("--shims")),
+                mcp: Some(McpTarget::All),
+                remove_hooks: true,
                 remove_shims: false,
                 remove_binary: false,
                 dry_run: false,
