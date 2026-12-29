@@ -29,6 +29,10 @@ pub const DEFAULT_SHELL: &str = "auto";
 /// Valid values for `default_shell` and per-call `shell` selection.
 pub const VALID_SHELLS: &[&str] = &["auto", "bash", "pwsh", "powershell", "cmd"];
 
+/// Internal IPC shell selector used by CLI `-Command` invocations to prefer `pwsh` and fall back
+/// to `powershell` regardless of `config.default_shell`.
+pub const PWSH_AUTO_SHELL: &str = "pwsh-auto";
+
 /// Supported execution shell modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellKind {
@@ -37,6 +41,8 @@ pub enum ShellKind {
     Bash,
     Pwsh,
     PowerShell,
+    /// Prefer PowerShell 7 (`pwsh`) and fall back to Windows PowerShell (`powershell`).
+    PwshAuto,
     Cmd,
 }
 
@@ -55,14 +61,30 @@ impl ShellKind {
         }
     }
 
+    /// Parses a per-request IPC shell selector, accepting the internal [`PWSH_AUTO_SHELL`] mode
+    /// in addition to the public [`VALID_SHELLS`].
+    pub fn parse_request(raw: &str) -> Result<Self, ConfigError> {
+        if raw.trim().eq_ignore_ascii_case(PWSH_AUTO_SHELL) {
+            return Ok(Self::PwshAuto);
+        }
+        Self::parse(raw)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Bash => "bash",
             Self::Pwsh => "pwsh",
             Self::PowerShell => "powershell",
+            Self::PwshAuto => PWSH_AUTO_SHELL,
             Self::Cmd => "cmd",
         }
+    }
+
+    /// Returns true when this shell mode explicitly targets PowerShell (`pwsh`, `powershell`, or
+    /// `pwsh-auto`).
+    pub fn is_powershell(self) -> bool {
+        matches!(self, Self::Pwsh | Self::PowerShell | Self::PwshAuto)
     }
 }
 
@@ -2147,6 +2169,7 @@ mod tests {
         for bad in [
             json!("zsh"),
             json!("sh"),
+            json!("pwsh-auto"),
             json!(""),
             json!(r"C:\Windows\System32\cmd.exe"),
             json!("/usr/bin/bash"),
@@ -2162,5 +2185,22 @@ mod tests {
             );
             assert_eq!(err.axi_prefix(), "[AXI: invalid_config]");
         }
+    }
+
+    #[test]
+    fn shell_kind_parse_request_accepts_pwsh_auto_and_reports_is_powershell() {
+        assert!(ShellKind::parse(PWSH_AUTO_SHELL).is_err());
+        assert_eq!(
+            ShellKind::parse_request("  PWSH-AUTO ").unwrap(),
+            ShellKind::PwshAuto
+        );
+        assert_eq!(ShellKind::PwshAuto.as_str(), PWSH_AUTO_SHELL);
+
+        assert!(ShellKind::Pwsh.is_powershell());
+        assert!(ShellKind::PowerShell.is_powershell());
+        assert!(ShellKind::PwshAuto.is_powershell());
+        assert!(!ShellKind::Auto.is_powershell());
+        assert!(!ShellKind::Bash.is_powershell());
+        assert!(!ShellKind::Cmd.is_powershell());
     }
 }
