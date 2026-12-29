@@ -19,11 +19,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use axish_builtins::{try_run_builtin, BuiltinOutcome};
+use axish_builtins::{try_run_builtin_stream, StreamBuiltinOutcome};
 use axish_core::axi::{
     default_data_dir, format_axi_output_again, format_axi_output_reader,
-    format_rg_axi_output_reader, format_spill_error_fallback, maybe_gc_spill_logs, AxiPolicy,
-    OutputBudget, MAX_FORMATTED_INPUT,
+    format_rg_axi_output_reader, format_spill_error_fallback, maybe_gc_spill_logs, AxiFormatted,
+    AxiPolicy, OutputBudget, RgAxiStreamWriter, MAX_FORMATTED_INPUT,
 };
 use axish_core::config::{
     format_blocked_command_error, format_config_load_error, ConfigError, ConfigSnapshot,
@@ -841,58 +841,78 @@ impl DaemonCore {
                     );
                 }
                 let env_empty = BTreeMap::new();
-                match try_run_builtin("rg", &args, &cwd_path, &env_empty, None) {
-                    BuiltinOutcome::Handled {
-                        exit_code,
-                        stdout,
-                        stderr,
-                        route,
-                    } => {
-                        let mut out_buf = SpillBuffer::from_vec(stdout);
-                        let mut err_buf = SpillBuffer::from_vec(stderr);
-                        self.finalize_response(
-                            exit_code,
-                            &mut out_buf,
-                            &mut err_buf,
-                            false,
-                            route,
-                            raw_output,
-                            start.elapsed().as_millis() as u64,
-                            output_budget,
-                            caller,
-                        )
-                    }
-                    BuiltinOutcome::Fallback => {
-                        match run_command(
-                            "rg",
-                            &args,
-                            Some(&cwd_path),
-                            None,
-                            None,
-                            Duration::from_secs(120),
-                        ) {
-                            Ok(mut r) => self.finalize_response(
-                                r.exit_code,
-                                &mut r.stdout,
-                                &mut r.stderr,
-                                r.timed_out,
-                                "fallback",
-                                raw_output,
+                let never_stop = || false;
+                let mut err_buf = SpillBuffer::new();
+                if raw_output {
+                    let mut out_buf = SpillBuffer::new();
+                    match try_run_builtin_stream(
+                        "rg",
+                        &args,
+                        &cwd_path,
+                        &env_empty,
+                        None,
+                        &mut out_buf,
+                        &mut err_buf,
+                        &never_stop,
+                    ) {
+                        StreamBuiltinOutcome::Handled { exit_code, route } => self
+                            .finalize_response(
+                                exit_code,
+                                &mut out_buf,
+                                &mut err_buf,
+                                false,
+                                route,
+                                true,
                                 start.elapsed().as_millis() as u64,
                                 output_budget,
                                 caller,
                             ),
-                            Err(e) => DaemonResponse {
-                                exit_code: 2,
-                                stdout: String::new(),
-                                stderr: format!("[AXI: rg_fallback_error] {e}\n"),
-                                timed_out: false,
-                                cancelled: false,
-                                route: "fallback".to_string(),
-                                duration_ms: start.elapsed().as_millis() as u64,
-                                bytes_saved: 0,
-                                build_id: self.build_id.clone(),
-                            },
+                        StreamBuiltinOutcome::Fallback => self.run_rg_fallback(
+                            &args,
+                            &cwd_path,
+                            raw_output,
+                            start,
+                            output_budget,
+                            caller,
+                        ),
+                    }
+                } else {
+                    let policy = self.active_policy().with_budget_overrides(output_budget);
+                    let mut out_writer = RgAxiStreamWriter::new(policy.clone(), caller);
+                    match try_run_builtin_stream(
+                        "rg",
+                        &args,
+                        &cwd_path,
+                        &env_empty,
+                        None,
+                        &mut out_writer,
+                        &mut err_buf,
+                        &never_stop,
+                    ) {
+                        StreamBuiltinOutcome::Handled { exit_code, route } => {
+                            let formatted_out = out_writer.finish_or_fallback();
+                            self.finalize_formatted_stdout_response(
+                                exit_code,
+                                formatted_out,
+                                &mut err_buf,
+                                false,
+                                route,
+                                false,
+                                start.elapsed().as_millis() as u64,
+                                &policy,
+                                caller,
+                            )
+                        }
+                        StreamBuiltinOutcome::Fallback => {
+                            drop(out_writer);
+                            self.run_rg_fallback(
+                                &args,
+                                &cwd_path,
+                                raw_output,
+                                start,
+                                output_budget,
+                                caller,
+                            )
                         }
                     }
                 }
@@ -1058,6 +1078,48 @@ impl DaemonCore {
         ))
     }
 
+    fn run_rg_fallback(
+        &self,
+        args: &[String],
+        cwd_path: &Path,
+        raw_output: bool,
+        start: Instant,
+        output_budget: Option<OutputBudget>,
+        caller: CallerInterface,
+    ) -> DaemonResponse {
+        match run_command(
+            "rg",
+            args,
+            Some(cwd_path),
+            None,
+            None,
+            Duration::from_secs(120),
+        ) {
+            Ok(mut r) => self.finalize_response(
+                r.exit_code,
+                &mut r.stdout,
+                &mut r.stderr,
+                r.timed_out,
+                "fallback",
+                raw_output,
+                start.elapsed().as_millis() as u64,
+                output_budget,
+                caller,
+            ),
+            Err(e) => DaemonResponse {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!("[AXI: rg_fallback_error] {e}\n"),
+                timed_out: false,
+                cancelled: false,
+                route: "fallback".to_string(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                bytes_saved: 0,
+                build_id: self.build_id.clone(),
+            },
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finalize_response(
         &self,
@@ -1076,10 +1138,16 @@ impl DaemonCore {
         } else {
             self.active_policy().with_budget_overrides(output_budget)
         };
-        let (stdout, out_raw_b, out_emit_b, out_trunc) = if raw_output {
+        let formatted_out = if raw_output {
             let s = raw_out.to_string_lossy();
             let len = s.len();
-            (s, len, len, false)
+            AxiFormatted {
+                text: s,
+                truncated: false,
+                run_id: None,
+                raw_bytes: len,
+                emitted_bytes: len,
+            }
         } else {
             let rg = route == "rg-inproc";
             // An output that is small enough to compare may have been formatted before.
@@ -1099,15 +1167,48 @@ impl DaemonCore {
                 })
             };
             match fmt_res {
-                Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
+                Ok(f) => f,
                 Err(err) => {
                     let preview = raw_out.to_vec_capped(policy.max_bytes);
                     let raw_bytes = usize::try_from(raw_out.len()).unwrap_or(usize::MAX);
-                    let f = format_spill_error_fallback(&preview, raw_bytes, &err, &policy);
-                    (f.text, f.raw_bytes, f.emitted_bytes, f.truncated)
+                    format_spill_error_fallback(&preview, raw_bytes, &err, &policy)
                 }
             }
         };
+
+        self.finalize_formatted_stdout_response(
+            exit_code,
+            formatted_out,
+            raw_err,
+            timed_out,
+            route,
+            raw_output,
+            duration_ms,
+            &policy,
+            caller,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_formatted_stdout_response(
+        &self,
+        exit_code: i32,
+        formatted_out: AxiFormatted,
+        raw_err: &mut SpillBuffer,
+        timed_out: bool,
+        route: &str,
+        raw_output: bool,
+        duration_ms: u64,
+        policy: &AxiPolicy,
+        caller: CallerInterface,
+    ) -> DaemonResponse {
+        let AxiFormatted {
+            text: stdout,
+            truncated: out_trunc,
+            raw_bytes: out_raw_b,
+            emitted_bytes: out_emit_b,
+            ..
+        } = formatted_out;
 
         let (stderr, err_raw_b, err_emit_b, err_trunc) = if raw_output {
             let s = raw_err.to_string_lossy();
@@ -1116,13 +1217,13 @@ impl DaemonCore {
         } else {
             let fmt_res = raw_err
                 .reader()
-                .and_then(|mut reader| format_axi_output_reader(&mut reader, &policy, caller));
+                .and_then(|mut reader| format_axi_output_reader(&mut reader, policy, caller));
             match fmt_res {
                 Ok(f) => (f.text, f.raw_bytes, f.emitted_bytes, f.truncated),
                 Err(err) => {
                     let preview = raw_err.to_vec_capped(policy.max_bytes);
                     let raw_bytes = usize::try_from(raw_err.len()).unwrap_or(usize::MAX);
-                    let f = format_spill_error_fallback(&preview, raw_bytes, &err, &policy);
+                    let f = format_spill_error_fallback(&preview, raw_bytes, &err, policy);
                     (f.text, f.raw_bytes, f.emitted_bytes, f.truncated)
                 }
             }
@@ -2527,6 +2628,127 @@ mod tests {
             "{}",
             raw_conflict.stderr
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_rg_streams_directly_to_axi_without_temp_spill_and_preserves_raw_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("axish-execrg-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fixture_dir = dir.join("fixture");
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+
+        // Generate > 256 KiB of rg match output (> DEFAULT_SPILL_RAM_THRESHOLD = 64 KiB) across 4 files.
+        let mut expected_lines = 0usize;
+        for f in 1..=4 {
+            let mut content = String::with_capacity(80 * 1024);
+            for line in 1..=1000 {
+                content.push_str(&format!(
+                    "const NEEDLE_MATCH_{f}_{line:04}: &str = \"payload_padding_0123456789abcdef_0123456789abcdef\";\n"
+                ));
+                expected_lines += 1;
+            }
+            std::fs::write(fixture_dir.join(format!("file_{f}.rs")), content).unwrap();
+        }
+
+        let cfg_path = dir.join("config.json");
+        let log_dir = dir.join("logs");
+        let core =
+            DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir.clone());
+
+        // 1. Formatted ExecRg (raw_output: false) streams directly to RgAxiStreamWriter without temp spill.
+        let spills_before = axish_win32::spill::thread_spill_files_created();
+        let resp = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec!["-n".into(), "NEEDLE_MATCH_".into(), ".".into()],
+                cwd: fixture_dir.to_string_lossy().into_owned(),
+                raw_output: false,
+                output_budget: None,
+            },
+            CallerInterface::Mcp,
+        );
+        let spills_after = axish_win32::spill::thread_spill_files_created();
+
+        assert_eq!(resp.exit_code, 0, "stderr={}", resp.stderr);
+        assert_eq!(resp.route, "rg-inproc");
+        assert_eq!(
+            spills_after, spills_before,
+            "formatted ExecRg must not create axish-spill-* temp files"
+        );
+        assert!(
+            resp.stdout.contains(&format!(
+                "[AXI: rg matched {expected_lines} lines across 4 files"
+            )),
+            "{}",
+            resp.stdout
+        );
+        assert!(
+            resp.bytes_saved > 200 * 1024,
+            "bytes_saved={}",
+            resp.bytes_saved
+        );
+
+        // Extract run_id from read_log(run_id="<id>", ...) and verify <run_id>.log on disk.
+        let run_id_prefix = "read_log(run_id=\"";
+        let start = resp
+            .stdout
+            .find(run_id_prefix)
+            .expect("MCP read_log hint present")
+            + run_id_prefix.len();
+        let end = resp.stdout[start..].find('"').expect("closing quote") + start;
+        let run_id = &resp.stdout[start..end];
+        let log_path = log_dir.join(format!("{run_id}.log"));
+        let log_contents = std::fs::read_to_string(&log_path).expect("spill log exists");
+        assert!(log_contents.len() > 256 * 1024);
+        assert_eq!(log_contents.lines().count(), expected_lines);
+
+        // Verify no axish-spill-* temp files exist for this process.
+        let pid_prefix = format!("axish-spill-{}-", std::process::id());
+        let leaked_spills: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&pid_prefix))
+            .collect();
+        assert!(
+            leaked_spills.is_empty(),
+            "unexpected axish-spill temp files: {leaked_spills:?}"
+        );
+
+        // 2. raw_output: true remains intact and returns the full unformatted output.
+        let raw_resp = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec!["-n".into(), "NEEDLE_MATCH_".into(), ".".into()],
+                cwd: fixture_dir.to_string_lossy().into_owned(),
+                raw_output: true,
+                output_budget: None,
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(raw_resp.exit_code, 0, "stderr={}", raw_resp.stderr);
+        assert_eq!(raw_resp.route, "rg-inproc");
+        assert!(raw_resp.stdout.len() > 256 * 1024);
+        assert!(!raw_resp.stdout.contains("[AXI: rg matched"));
+        assert_eq!(raw_resp.stdout.lines().count(), expected_lines);
+
+        // 3. Fallback path remains intact and creates no spurious <run_id>.log before fallback runs.
+        let logs_before_fallback = std::fs::read_dir(&log_dir).unwrap().count();
+        let fallback_resp = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec![
+                    "--vimgrep".into(),
+                    "NO_SUCH_MATCH_PATTERN_99999".into(),
+                    ".".into(),
+                ],
+                cwd: fixture_dir.to_string_lossy().into_owned(),
+                raw_output: false,
+                output_budget: None,
+            },
+            CallerInterface::Mcp,
+        );
+        let logs_after_fallback = std::fs::read_dir(&log_dir).unwrap().count();
+        assert_eq!(fallback_resp.route, "fallback");
+        assert_eq!(logs_after_fallback, logs_before_fallback);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

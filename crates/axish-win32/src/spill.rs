@@ -16,6 +16,15 @@ pub const DEFAULT_SPILL_MAX_BYTES: u64 = u64::MAX;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+thread_local! {
+    static THREAD_SPILL_FILES_CREATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of temporary `axish-spill-*` files created on the current thread.
+pub fn thread_spill_files_created() -> u64 {
+    THREAD_SPILL_FILES_CREATED.with(std::cell::Cell::get)
+}
+
 /// RAII temporary file that closes its handle before deleting itself from disk,
 /// ensuring cleanup succeeds on Windows as well as Unix on completion, yield,
 /// timeout, cancellation, or panic.
@@ -45,6 +54,7 @@ impl TempSpillFile {
                 .open(&path)
             {
                 Ok(file) => {
+                    THREAD_SPILL_FILES_CREATED.with(|c| c.set(c.get().saturating_add(1)));
                     return Ok(Self {
                         writer: Some(BufWriter::with_capacity(SPILL_WRITE_BUF_CAPACITY, file)),
                         path,

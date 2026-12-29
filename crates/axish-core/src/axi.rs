@@ -1509,6 +1509,226 @@ fn render_rg_grouped(
     out
 }
 
+/// Line-oriented `Write` sink that cleans `rg` output incrementally, spills directly to
+/// `<run_id>.log` once `policy` limits are exceeded, and compacts large results by file
+/// (match counts and initial samples) without buffering the full payload in RAM.
+pub struct RgAxiStreamWriter {
+    policy: AxiPolicy,
+    caller: CallerInterface,
+    pending_line: Vec<u8>,
+    small_buf: String,
+    preview: Vec<u8>,
+    spill: Option<(String, BufWriter<File>)>,
+    grouped: BTreeMap<String, (usize, Vec<String>)>,
+    physical_lines: usize,
+    non_empty_lines: usize,
+    raw_bytes: usize,
+    raw_input_bytes: usize,
+    spill_err: Option<io::Error>,
+}
+
+impl RgAxiStreamWriter {
+    pub fn new(policy: AxiPolicy, caller: CallerInterface) -> Self {
+        Self {
+            policy,
+            caller,
+            pending_line: Vec::with_capacity(256),
+            small_buf: String::new(),
+            preview: Vec::new(),
+            spill: None,
+            grouped: BTreeMap::new(),
+            physical_lines: 0,
+            non_empty_lines: 0,
+            raw_bytes: 0,
+            raw_input_bytes: 0,
+            spill_err: None,
+        }
+    }
+
+    fn has_spill_error(&self) -> bool {
+        self.spill_err.is_some()
+    }
+
+    fn process_line(&mut self, line_bytes: &[u8], had_newline: bool) {
+        let cleaned = collapse_cr_and_strip(line_bytes);
+        self.physical_lines += 1;
+        self.raw_bytes += cleaned.len() + usize::from(had_newline);
+        if !cleaned.is_empty() {
+            self.non_empty_lines += 1;
+        }
+
+        if self.spill.is_none()
+            && (self.non_empty_lines > self.policy.max_lines
+                || self.raw_bytes > self.policy.max_bytes)
+        {
+            match open_spill_log(&self.policy.log_dir) {
+                Ok((run_id, mut writer)) => {
+                    if !self.small_buf.is_empty() {
+                        if let Err(err) = writer.write_all(self.small_buf.as_bytes()) {
+                            self.spill_err = Some(err);
+                            return;
+                        }
+                        for prev in self.small_buf.lines() {
+                            push_rg_line(&mut self.grouped, prev);
+                        }
+                        self.small_buf = String::new();
+                    }
+                    self.spill = Some((run_id, writer));
+                }
+                Err(err) => {
+                    self.spill_err = Some(err);
+                    return;
+                }
+            }
+        }
+
+        if let Some((_, ref mut writer)) = self.spill {
+            if let Err(err) = writer.write_all(cleaned.as_bytes()) {
+                self.spill = None;
+                self.spill_err = Some(err);
+                return;
+            }
+            if had_newline {
+                if let Err(err) = writer.write_all(b"\n") {
+                    self.spill = None;
+                    self.spill_err = Some(err);
+                    return;
+                }
+            }
+            push_rg_line(&mut self.grouped, &cleaned);
+        } else {
+            self.small_buf.push_str(&cleaned);
+            if had_newline {
+                self.small_buf.push('\n');
+            }
+        }
+    }
+
+    fn finish_inner(&mut self) -> io::Result<AxiFormatted> {
+        if let Some(err) = self.spill_err.take() {
+            self.spill = None;
+            return Err(err);
+        }
+
+        if !self.pending_line.is_empty() {
+            let line = std::mem::take(&mut self.pending_line);
+            self.process_line(&line, false);
+            if let Some(err) = self.spill_err.take() {
+                self.spill = None;
+                return Err(err);
+            }
+        }
+
+        let Some((run_id, mut writer)) = self.spill.take() else {
+            let text = std::mem::take(&mut self.small_buf);
+            return Ok(AxiFormatted {
+                emitted_bytes: text.len(),
+                text,
+                truncated: false,
+                run_id: None,
+                raw_bytes: self.raw_bytes,
+            });
+        };
+
+        writer.flush()?;
+        drop(writer);
+        maybe_gc_spill_logs(&self.policy.log_dir);
+
+        let out = render_rg_grouped(
+            &self.grouped,
+            self.non_empty_lines,
+            self.physical_lines,
+            self.raw_bytes,
+            &run_id,
+            &self.policy,
+            self.caller,
+        );
+
+        let emitted_bytes = out.len();
+        Ok(AxiFormatted {
+            text: out,
+            truncated: true,
+            run_id: Some(run_id),
+            raw_bytes: self.raw_bytes,
+            emitted_bytes,
+        })
+    }
+
+    /// Flushes any trailing unterminated line and finalizes the AXI-formatted output,
+    /// returning the first spill-log I/O error if one occurred.
+    pub fn finish(mut self) -> io::Result<AxiFormatted> {
+        self.finish_inner()
+    }
+
+    /// Finalizes the AXI-formatted output, falling back to `format_spill_error_fallback`
+    /// with the bounded `policy.max_bytes` preview and total `raw_bytes` if a spill-log
+    /// I/O error occurred.
+    pub fn finish_or_fallback(mut self) -> AxiFormatted {
+        match self.finish_inner() {
+            Ok(formatted) => formatted,
+            Err(err) => {
+                let raw_bytes = self.raw_input_bytes.max(self.raw_bytes);
+                format_spill_error_fallback(&self.preview, raw_bytes, &err, &self.policy)
+            }
+        }
+    }
+}
+
+impl io::Write for RgAxiStreamWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.raw_input_bytes = self.raw_input_bytes.saturating_add(buf.len());
+        if self.preview.len() < self.policy.max_bytes {
+            let remaining = self.policy.max_bytes - self.preview.len();
+            self.preview
+                .extend_from_slice(&buf[..buf.len().min(remaining)]);
+        }
+        if self.spill_err.is_some() {
+            return Ok(buf.len());
+        }
+
+        let mut rest = buf;
+        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            if self.pending_line.is_empty() {
+                let line = rest[..nl].strip_suffix(b"\r").unwrap_or(&rest[..nl]);
+                self.process_line(line, true);
+            } else {
+                self.pending_line.extend_from_slice(&rest[..nl]);
+                if self.pending_line.last() == Some(&b'\r') {
+                    self.pending_line.pop();
+                }
+                let mut line = std::mem::take(&mut self.pending_line);
+                self.process_line(&line, true);
+                line.clear();
+                self.pending_line = line;
+            }
+            rest = &rest[nl + 1..];
+            if self.spill_err.is_some() {
+                return Ok(buf.len());
+            }
+        }
+        if !rest.is_empty() {
+            self.pending_line.extend_from_slice(rest);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.spill_err.is_some() {
+            return Ok(());
+        }
+        if let Some((_, ref mut writer)) = self.spill {
+            if let Err(err) = writer.flush() {
+                self.spill = None;
+                self.spill_err = Some(err);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Streams `rg` output line by line from `reader`, writing directly to `<run_id>.log` once
 /// `policy` is exceeded and compacting large results by file (match counts and initial samples).
 pub fn format_rg_axi_output_reader<R: BufRead>(
@@ -1516,80 +1736,20 @@ pub fn format_rg_axi_output_reader<R: BufRead>(
     policy: &AxiPolicy,
     caller: CallerInterface,
 ) -> io::Result<AxiFormatted> {
-    let mut raw_line = Vec::with_capacity(256);
-    let mut small_buf = String::new();
-    let mut spill: Option<(String, BufWriter<File>)> = None;
-    let mut grouped: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
-
-    let mut physical_lines = 0usize;
-    let mut non_empty_lines = 0usize;
-    let mut raw_bytes = 0usize;
-
-    while let Some((cleaned, had_newline)) = read_cleaned_line(reader, &mut raw_line)? {
-        physical_lines += 1;
-        raw_bytes += cleaned.len() + usize::from(had_newline);
-        if !cleaned.is_empty() {
-            non_empty_lines += 1;
+    let mut writer = RgAxiStreamWriter::new(policy.clone(), caller);
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
         }
-
-        if spill.is_none() && (non_empty_lines > policy.max_lines || raw_bytes > policy.max_bytes) {
-            let (run_id, mut writer) = open_spill_log(&policy.log_dir)?;
-            if !small_buf.is_empty() {
-                writer.write_all(small_buf.as_bytes())?;
-                for prev in small_buf.lines() {
-                    push_rg_line(&mut grouped, prev);
-                }
-                small_buf = String::new();
-            }
-            spill = Some((run_id, writer));
-        }
-
-        if let Some((_, ref mut writer)) = spill {
-            writer.write_all(cleaned.as_bytes())?;
-            if had_newline {
-                writer.write_all(b"\n")?;
-            }
-            push_rg_line(&mut grouped, &cleaned);
-        } else {
-            small_buf.push_str(&cleaned);
-            if had_newline {
-                small_buf.push('\n');
-            }
+        let len = chunk.len();
+        writer.write_all(chunk)?;
+        reader.consume(len);
+        if writer.has_spill_error() {
+            break;
         }
     }
-
-    let Some((run_id, mut writer)) = spill else {
-        return Ok(AxiFormatted {
-            emitted_bytes: small_buf.len(),
-            text: small_buf,
-            truncated: false,
-            run_id: None,
-            raw_bytes,
-        });
-    };
-
-    writer.flush()?;
-    drop(writer);
-    maybe_gc_spill_logs(&policy.log_dir);
-
-    let out = render_rg_grouped(
-        &grouped,
-        non_empty_lines,
-        physical_lines,
-        raw_bytes,
-        &run_id,
-        policy,
-        caller,
-    );
-
-    let emitted_bytes = out.len();
-    Ok(AxiFormatted {
-        text: out,
-        truncated: true,
-        run_id: Some(run_id),
-        raw_bytes,
-        emitted_bytes,
-    })
+    writer.finish()
 }
 
 pub fn is_valid_run_id(run_id: &str) -> bool {
@@ -3906,6 +4066,332 @@ mod tests {
         assert_ne!(second.run_id, first.run_id);
 
         release_formatted();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rg_axi_stream_writer_matches_reader_across_chunk_splits_utf8_crlf_ansi_and_no_trailing_nl() {
+        let dir = std::env::temp_dir().join(format!("axish-rg-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let normalize = |res: &AxiFormatted| -> String {
+            match &res.run_id {
+                Some(id) => res.text.replace(id, "<RUN_ID>"),
+                None => res.text.clone(),
+            }
+        };
+
+        // 1. Empty input
+        let small_policy = AxiPolicy {
+            max_lines: 10,
+            head_lines: 4,
+            tail_lines: 4,
+            max_bytes: 2048,
+            log_dir: dir.clone(),
+        };
+        let empty_expected = format_rg_axi_output_reader(
+            &mut io::Cursor::new(b""),
+            &small_policy,
+            CallerInterface::Mcp,
+        )
+        .unwrap();
+        let empty_writer = RgAxiStreamWriter::new(small_policy.clone(), CallerInterface::Mcp);
+        let empty_actual = empty_writer.finish().unwrap();
+        assert_eq!(empty_actual, empty_expected);
+
+        // 2. Below-limit payload with UTF-8, ANSI, CRLF, standalone CR overwrite, and no trailing newline
+        let small_payload = concat!(
+            "\x1b[32msrc/café.rs\x1b[0m:1:let msg = \"日本語 🦀\";\r\n",
+            "progress 50%\rsrc/café.rs:2:final_line_after_cr\r\n",
+            "src/no_nl.rs:3:unterminated_line_é"
+        )
+        .as_bytes()
+        .to_vec();
+
+        // 3. Above-limit payload triggering spill log + grouping, also with UTF-8, ANSI, CRLF, no trailing NL
+        let mut large_payload = Vec::new();
+        for f in 1..=4 {
+            for line in 1..=8 {
+                let row = format!(
+                    "\x1b[35msrc/mod_{f}.rs\x1b[0m:{line}:let café_{line} = \"🦀_{f}\";\r\n"
+                );
+                large_payload.extend_from_slice(row.as_bytes());
+            }
+        }
+        large_payload.extend_from_slice(b"junk\rsrc/tail.rs:99:last_unterminated_\xc3\xa9");
+
+        for (payload, caller) in [
+            (&small_payload, CallerInterface::Cli),
+            (&small_payload, CallerInterface::Mcp),
+            (&large_payload, CallerInterface::Cli),
+            (&large_payload, CallerInterface::Mcp),
+        ] {
+            let expected = format_rg_axi_output_reader(
+                &mut io::Cursor::new(payload.as_slice()),
+                &small_policy,
+                caller,
+            )
+            .unwrap();
+            let expected_log = expected
+                .run_id
+                .as_ref()
+                .map(|id| fs::read_to_string(dir.join(format!("{id}.log"))).unwrap());
+
+            for chunk_size in [1usize, 2, 3, 5, 7, 13, 64, payload.len()] {
+                let mut writer = RgAxiStreamWriter::new(small_policy.clone(), caller);
+                for chunk in payload.chunks(chunk_size) {
+                    let written = writer.write(chunk).unwrap();
+                    assert_eq!(written, chunk.len());
+                }
+                let actual = writer.finish().unwrap();
+
+                assert_eq!(
+                    actual.truncated, expected.truncated,
+                    "chunk_size={chunk_size}"
+                );
+                assert_eq!(
+                    actual.raw_bytes, expected.raw_bytes,
+                    "chunk_size={chunk_size}"
+                );
+                assert_eq!(
+                    normalize(&actual),
+                    normalize(&expected),
+                    "chunk_size={chunk_size}"
+                );
+                let actual_log = actual
+                    .run_id
+                    .as_ref()
+                    .map(|id| fs::read_to_string(dir.join(format!("{id}.log"))).unwrap());
+                assert_eq!(actual_log, expected_log, "chunk_size={chunk_size}");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rg_axi_stream_writer_preserves_preview_and_raw_bytes_on_spill_errors() {
+        let dir = std::env::temp_dir().join(format!("axish-rg-spill-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: log_dir points to an existing regular file so open_spill_log fails.
+        let blocking_file = dir.join("not-a-dir");
+        fs::write(&blocking_file, b"blocker").unwrap();
+        let bad_policy = AxiPolicy {
+            max_lines: 3,
+            head_lines: 1,
+            tail_lines: 1,
+            max_bytes: 120,
+            log_dir: blocking_file.clone(),
+        };
+
+        let mut payload = String::new();
+        for i in 1..=20 {
+            payload.push_str(&format!("src/file.rs:{i}:match_content_{i:02}\n"));
+        }
+
+        let mut w_err = RgAxiStreamWriter::new(bad_policy.clone(), CallerInterface::Mcp);
+        for chunk in payload.as_bytes().chunks(17) {
+            // Must return Ok(chunk.len()) even after spill error so rg exits with its real code.
+            assert_eq!(w_err.write(chunk).unwrap(), chunk.len());
+        }
+        assert!(w_err.finish().is_err());
+
+        let mut w_fallback = RgAxiStreamWriter::new(bad_policy.clone(), CallerInterface::Mcp);
+        for chunk in payload.as_bytes().chunks(17) {
+            assert_eq!(w_fallback.write(chunk).unwrap(), chunk.len());
+        }
+        let fallback = w_fallback.finish_or_fallback();
+        assert!(fallback.truncated);
+        assert!(fallback.run_id.is_none());
+        assert_eq!(fallback.raw_bytes, payload.len());
+        assert!(
+            fallback.text.contains("[AXI: spill_format_error"),
+            "{}",
+            fallback.text
+        );
+        assert!(
+            fallback.text.contains("src/file.rs:1:match_content_01"),
+            "{}",
+            fallback.text
+        );
+        assert!(
+            fallback.text.contains(&format!(
+                "({} bytes total; output capped at 120 bytes)",
+                payload.len()
+            )),
+            "{}",
+            fallback.text
+        );
+
+        // Case 2: mid-stream write failure after spill opened and small_buf was cleared.
+        let ro_path = dir.join("readonly.log");
+        fs::write(&ro_path, b"").unwrap();
+        let ro_file = File::open(&ro_path).unwrap();
+        let mut w_mid = RgAxiStreamWriter::new(
+            AxiPolicy {
+                max_lines: 3,
+                head_lines: 1,
+                tail_lines: 1,
+                max_bytes: 120,
+                log_dir: dir.join("logs"),
+            },
+            CallerInterface::Mcp,
+        );
+        let first_line = b"src/first.rs:1:preview_preserved_across_midstream_error\n";
+        assert_eq!(w_mid.write(first_line).unwrap(), first_line.len());
+        // Simulate spill already open with a failing underlying File handle.
+        w_mid.small_buf.clear();
+        w_mid.spill = Some(("ro-run".to_string(), BufWriter::new(ro_file)));
+
+        let extra_line =
+            b"src/more.rs:2:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+        let mut total = first_line.len();
+        for _ in 0..400 {
+            assert_eq!(w_mid.write(extra_line).unwrap(), extra_line.len());
+            total += extra_line.len();
+        }
+        let mid_fallback = w_mid.finish_or_fallback();
+        assert!(mid_fallback.truncated);
+        assert!(mid_fallback.run_id.is_none());
+        assert_eq!(mid_fallback.raw_bytes, total);
+        assert!(
+            mid_fallback.text.contains("[AXI: spill_format_error"),
+            "{}",
+            mid_fallback.text
+        );
+        assert!(
+            mid_fallback
+                .text
+                .contains("src/first.rs:1:preview_preserved_across_midstream_error"),
+            "{}",
+            mid_fallback.text
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "Release benchmark comparing buffered+temp-spill vs direct RgAxiStreamWriter on ~8 MiB fixture; run with cargo test -p axish-core --release -- --ignored --exact axi::tests::bench_8mib_rg_axi_streaming_vs_buffered_spill --nocapture"]
+    fn bench_8mib_rg_axi_streaming_vs_buffered_spill() {
+        let dir =
+            std::env::temp_dir().join(format!("axish-bench-rg-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy = AxiPolicy {
+            log_dir: dir.join("logs"),
+            ..AxiPolicy::default()
+        };
+
+        // ~8.2 MiB of synthetic rg matches across 100 files (100,000 lines).
+        let files = 100usize;
+        let lines_per_file = 1_000usize;
+        let runs = 15usize;
+
+        let write_fixture_to = |sink: &mut dyn io::Write| -> usize {
+            let mut total = 0usize;
+            let mut buf = Vec::with_capacity(8 * 1024);
+            for f in 0..files {
+                for line in 1..=lines_per_file {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        buf,
+                        "crates/mod_{f:03}/src/lib.rs:{line}:pub fn matched_symbol_{f:03}(x: usize) -> usize {{ x + 1 }}"
+                    );
+                    if buf.len() >= 8 * 1024 {
+                        sink.write_all(&buf).unwrap();
+                        total += buf.len();
+                        buf.clear();
+                    }
+                }
+            }
+            if !buf.is_empty() {
+                sink.write_all(&buf).unwrap();
+                total += buf.len();
+            }
+            total
+        };
+
+        let percentile = |samples: &mut [f64], p: f64| -> f64 {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((samples.len() as f64 * p).ceil() as usize)
+                .saturating_sub(1)
+                .min(samples.len() - 1);
+            samples[idx]
+        };
+
+        // 1. Streaming path (post-fix): stream directly into RgAxiStreamWriter.
+        let hwm_before_stream = linux_vm_hwm_kib();
+        let mut stream_ms = Vec::with_capacity(runs);
+        let mut stream_disk_bytes = 0u64;
+        let mut payload_bytes = 0usize;
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let mut writer = RgAxiStreamWriter::new(policy.clone(), CallerInterface::Mcp);
+            payload_bytes = write_fixture_to(&mut writer);
+            let res = writer.finish().unwrap();
+            stream_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let run_id = res.run_id.expect("spilled");
+            let log_path = policy.log_dir.join(format!("{run_id}.log"));
+            stream_disk_bytes = fs::metadata(&log_path).unwrap().len();
+            let _ = fs::remove_file(&log_path);
+        }
+        let hwm_after_stream = linux_vm_hwm_kib();
+
+        // 2. Baseline path (pre-fix): collect Vec<u8> -> write axish-spill temp file -> read back -> format_rg_axi_output_reader.
+        let hwm_before_base = linux_vm_hwm_kib();
+        let mut base_ms = Vec::with_capacity(runs);
+        let mut base_disk_bytes = 0u64;
+        let spill_tmp_path = dir.join("axish-spill-sim.tmp");
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let mut raw = Vec::new();
+            write_fixture_to(&mut raw);
+            // Simulate SpillBuffer::from_vec writing > 64 KiB to temp file
+            {
+                let f = File::create(&spill_tmp_path).unwrap();
+                let mut bw = BufWriter::with_capacity(64 * 1024, f);
+                bw.write_all(&raw).unwrap();
+                bw.flush().unwrap();
+            }
+            let spill_len = fs::metadata(&spill_tmp_path).unwrap().len();
+            drop(raw);
+            let f = File::open(&spill_tmp_path).unwrap();
+            let mut reader = io::BufReader::new(f);
+            let res =
+                format_rg_axi_output_reader(&mut reader, &policy, CallerInterface::Mcp).unwrap();
+            base_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let run_id = res.run_id.expect("spilled");
+            let log_path = policy.log_dir.join(format!("{run_id}.log"));
+            let log_len = fs::metadata(&log_path).unwrap().len();
+            base_disk_bytes = spill_len + log_len;
+            let _ = fs::remove_file(&log_path);
+            let _ = fs::remove_file(&spill_tmp_path);
+        }
+        let hwm_after_base = linux_vm_hwm_kib();
+
+        let stream_p50 = percentile(&mut stream_ms, 0.50);
+        let stream_p95 = percentile(&mut stream_ms, 0.95);
+        let base_p50 = percentile(&mut base_ms, 0.50);
+        let base_p95 = percentile(&mut base_ms, 0.95);
+
+        eprintln!(
+            "[bench_8mib_rg_axi] payload={} bytes (~{:.2} MiB) runs={runs}",
+            payload_bytes,
+            payload_bytes as f64 / (1024.0 * 1024.0)
+        );
+        eprintln!(
+            "  baseline (Vec + temp spill + readback + format): p50={base_p50:.2} ms p95={base_p95:.2} ms disk_writes={base_disk_bytes} B VmHWM={hwm_before_base:?}->{hwm_after_base:?} KiB"
+        );
+        eprintln!(
+            "  streaming (RgAxiStreamWriter):                   p50={stream_p50:.2} ms p95={stream_p95:.2} ms disk_writes={stream_disk_bytes} B VmHWM={hwm_before_stream:?}->{hwm_after_stream:?} KiB"
+        );
+
+        assert!(payload_bytes >= 5 * 1024 * 1024);
+        assert_eq!(base_disk_bytes, stream_disk_bytes * 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
