@@ -201,12 +201,21 @@ fn config_cli_persists_and_blocklist_rejects_before_spawn() {
     let key_after = sb.run(&["config", "get", "max_lines"]);
     assert_eq!(String::from_utf8_lossy(&key_after.stdout).trim(), "180");
 
-    // 3b. Subcommand prefix blocked_rules persist, dry-run via check-command, and block with rationale
+    // 3b. Default blocked_rules apply out of the box (including flags after positional args),
+    // custom rules persist, dry-run via check-command, and block with rationale.
+    let check_default = sb.run(&["config", "check-command", "git push origin main --force"]);
+    assert_eq!(check_default.status.code(), Some(0));
+    let check_default_json: serde_json::Value =
+        serde_json::from_slice(&check_default.stdout).expect("valid default check-command json");
+    assert_eq!(check_default_json["allowed"], false);
+    assert_eq!(check_default_json["source"], "blocked_rules");
+    assert_eq!(check_default_json["matched"], "git push [--force|-f]");
+
     let rules_arg = r#"[{"pattern":["git","push",["--force","-f"]],"justification":"Use --force-with-lease instead"}]"#;
     let set_rules = sb.run(&["config", "set", "blocked_rules", rules_arg]);
     assert_eq!(set_rules.status.code(), Some(0));
 
-    let check_blocked = sb.run(&["config", "check-command", "git push --force"]);
+    let check_blocked = sb.run(&["config", "check-command", "git push origin main --force"]);
     assert_eq!(check_blocked.status.code(), Some(0));
     let check_blocked_json: serde_json::Value =
         serde_json::from_slice(&check_blocked.stdout).expect("valid check-command json");
@@ -225,8 +234,8 @@ fn config_cli_persists_and_blocklist_rejects_before_spawn() {
     assert_eq!(check_allowed_json["allowed"], true);
 
     for args in [
-        &["--no-daemon", "-c", "git.exe push -f"][..],
-        &["-Command", "git push --force"][..],
+        &["--no-daemon", "-c", "git.exe push origin main -f"][..],
+        &["-Command", "git push origin main --force"][..],
     ] {
         let out = sb.run(args);
         assert_ne!(out.status.code(), Some(0), "args={args:?}");

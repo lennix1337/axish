@@ -170,6 +170,43 @@ fn default_blocked_commands() -> Vec<String> {
         .collect()
 }
 
+/// Default destructive subcommand rules active out of the box alongside [`DEFAULT_BLOCKED_COMMANDS`].
+pub fn default_blocked_rules() -> Vec<BlockedRule> {
+    vec![
+        BlockedRule {
+            pattern: vec![
+                PatternToken::Single("git".to_string()),
+                PatternToken::Single("push".to_string()),
+                PatternToken::Alts(vec!["--force".to_string(), "-f".to_string()]),
+            ],
+            justification: Some(
+                "Force-pushing rewrites remote history; use --force-with-lease instead".to_string(),
+            ),
+        },
+        BlockedRule {
+            pattern: vec![
+                PatternToken::Single("git".to_string()),
+                PatternToken::Single("reset".to_string()),
+                PatternToken::Single("--hard".to_string()),
+            ],
+            justification: Some(
+                "Hard reset discards uncommitted working tree and index changes".to_string(),
+            ),
+        },
+        BlockedRule {
+            pattern: vec![
+                PatternToken::Single("git".to_string()),
+                PatternToken::Single("clean".to_string()),
+                PatternToken::Alts(vec!["--force".to_string(), "-f".to_string()]),
+            ],
+            justification: Some(
+                "git clean -f permanently deletes untracked files; preview with git clean -n first"
+                    .to_string(),
+            ),
+        },
+    ]
+}
+
 fn default_env_ignore_default_excludes() -> bool {
     true
 }
@@ -178,8 +215,10 @@ fn default_env_inherit() -> String {
     DEFAULT_ENV_INHERIT.to_string()
 }
 
-/// One positional matcher in a [`BlockedRule`] prefix pattern: either a single token or a list of
-/// alternative tokens (matching the ordered token-prefix model in Codex `execpolicy` `prefix_rule`).
+/// One matcher token in a [`BlockedRule`] pattern: either a single token or a list of
+/// alternative tokens. Position 0 matches the normalized command stem; non-flag tokens match
+/// subcommand/positional arguments in order; flag tokens (`-...`) match in any order (including
+/// POSIX bundled short flags such as `-fd` for `-f`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PatternToken {
@@ -197,10 +236,45 @@ impl PatternToken {
         }
     }
 
+    fn is_flag(&self) -> bool {
+        fn is_flag_str(s: &str) -> bool {
+            s.starts_with('-') && s != "-" && s != "--"
+        }
+        match self {
+            PatternToken::Single(s) => is_flag_str(s),
+            PatternToken::Alts(alts) => !alts.is_empty() && alts.iter().all(|s| is_flag_str(s)),
+        }
+    }
+
     fn matches_arg(&self, arg: &str) -> bool {
         match self {
             PatternToken::Single(s) => s == arg,
             PatternToken::Alts(alts) => alts.iter().any(|s| s == arg),
+        }
+    }
+
+    fn matches_flag(&self, arg: &str) -> bool {
+        fn single_matches_flag(pat: &str, arg: &str) -> bool {
+            if pat == arg {
+                return true;
+            }
+            // Match POSIX bundled short flags, e.g. `-f` matches `-fd`, `-df`, `-fdx`, `-uf`.
+            let bytes = pat.as_bytes();
+            if bytes.len() == 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphabetic() {
+                let arg_bytes = arg.as_bytes();
+                if arg_bytes.len() > 2
+                    && arg_bytes[0] == b'-'
+                    && arg_bytes[1] != b'-'
+                    && arg_bytes[1..].iter().all(u8::is_ascii_alphabetic)
+                {
+                    return arg_bytes[1..].contains(&bytes[1]);
+                }
+            }
+            false
+        }
+        match self {
+            PatternToken::Single(s) => single_matches_flag(s, arg),
+            PatternToken::Alts(alts) => alts.iter().any(|s| single_matches_flag(s, arg)),
         }
     }
 
@@ -218,7 +292,7 @@ impl PatternToken {
     }
 }
 
-/// Ordered token-prefix blocklist rule with optional human-readable rationale.
+/// Subcommand/flag blocklist rule with optional human-readable rationale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockedRule {
@@ -228,7 +302,7 @@ pub struct BlockedRule {
 }
 
 impl BlockedRule {
-    /// Formats the rule's ordered prefix pattern for display in error messages and dry-run output.
+    /// Formats the rule's pattern for display in error messages and dry-run output.
     pub fn display_pattern(&self) -> String {
         self.pattern
             .iter()
@@ -238,16 +312,86 @@ impl BlockedRule {
     }
 
     fn matches(&self, normalized_stem: &str, args: &[String]) -> bool {
-        if self.pattern.is_empty() || 1 + args.len() < self.pattern.len() {
+        if self.pattern.is_empty() {
             return false;
         }
         if !self.pattern[0].matches_program(normalized_stem) {
             return false;
         }
-        self.pattern[1..]
-            .iter()
-            .zip(args.iter())
-            .all(|(pat, arg)| pat.matches_arg(arg))
+        if self.pattern.len() == 1 {
+            return true;
+        }
+
+        let mut positionals: Vec<&PatternToken> = Vec::new();
+        let mut flags: Vec<&PatternToken> = Vec::new();
+        for tok in &self.pattern[1..] {
+            if tok.is_flag() {
+                flags.push(tok);
+            } else {
+                positionals.push(tok);
+            }
+        }
+
+        // 1. Anchor the first positional token (subcommand) after any leading global flags
+        //    (e.g. `git -C repo push ...`, `git --no-pager push ...`, `npm --prefix dir publish`),
+        //    while refusing to skip a different subcommand (e.g. `npm run publish` does not match
+        //    `npm publish`, and `git commit -m push` does not match `git push`).
+        let mut arg_idx = 0usize;
+        if let Some((first_pos, rest_pos)) = positionals.split_first() {
+            let mut matched_first = false;
+            while arg_idx < args.len() {
+                let arg = &args[arg_idx];
+                if first_pos.matches_arg(arg) {
+                    arg_idx += 1;
+                    matched_first = true;
+                    break;
+                }
+                if arg == "--" {
+                    return false;
+                }
+                if arg.starts_with('-') && arg != "-" {
+                    arg_idx += 1;
+                    // Skip a single option-value argument (e.g. `-C repo`) when the flag did not
+                    // embed `=` and the next token is neither another flag nor the subcommand.
+                    if !arg.contains('=')
+                        && arg_idx < args.len()
+                        && !args[arg_idx].starts_with('-')
+                        && !first_pos.matches_arg(&args[arg_idx])
+                    {
+                        arg_idx += 1;
+                    }
+                    continue;
+                }
+                return false;
+            }
+            if !matched_first {
+                return false;
+            }
+
+            // 2. Match any additional positional tokens in order as a subsequence of `args[arg_idx..]`.
+            let mut pos_search = arg_idx;
+            for pat in rest_pos {
+                let Some(rel) = args[pos_search..].iter().position(|a| pat.matches_arg(a)) else {
+                    return false;
+                };
+                pos_search += rel + 1;
+            }
+        }
+
+        // 3. Match all flag tokens in any order among `args[arg_idx..]` before `--`.
+        if !flags.is_empty() {
+            let flag_slice = match args[arg_idx..].iter().position(|a| a == "--") {
+                Some(end) => &args[arg_idx..arg_idx + end],
+                None => &args[arg_idx..],
+            };
+            for flag_pat in flags {
+                if !flag_slice.iter().any(|a| flag_pat.matches_flag(a)) {
+                    return false;
+                }
+            }
+        }
+
+        true
     }
 }
 
@@ -305,7 +449,7 @@ pub struct RuntimeConfig {
     pub default_shell: String,
     #[serde(default = "default_blocked_commands")]
     pub blocked_commands: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_blocked_rules")]
     pub blocked_rules: Vec<BlockedRule>,
     #[serde(default)]
     pub allowed_directories: Vec<String>,
@@ -335,7 +479,7 @@ impl Default for RuntimeConfig {
             idle_secs: DEFAULT_IDLE_SECS,
             default_shell: default_shell(),
             blocked_commands: default_blocked_commands(),
-            blocked_rules: Vec::new(),
+            blocked_rules: default_blocked_rules(),
             allowed_directories: Vec::new(),
             allow_mcp_security_edits: false,
             env_inherit: default_env_inherit(),
@@ -2733,7 +2877,76 @@ mod tests {
     }
 
     #[test]
-    fn blocked_rules_match_ordered_prefixes_alternatives_paths_and_wrappers() {
+    fn default_blocked_rules_protect_destructive_git_subcommands_out_of_the_box() {
+        let cfg = RuntimeConfig::default();
+        assert_eq!(cfg.blocked_rules, default_blocked_rules());
+        assert_eq!(cfg.blocked_rules.len(), 3);
+
+        // Out-of-the-box defaults catch destructive git invocations regardless of argument order,
+        // global flags, or short-flag bundling.
+        for (cmd, expected_pattern) in [
+            ("git push --force", "git push [--force|-f]"),
+            ("git push origin main --force", "git push [--force|-f]"),
+            ("git push -u origin main -f", "git push [--force|-f]"),
+            ("git push -uf origin main", "git push [--force|-f]"),
+            (
+                "git -C repo push origin main --force",
+                "git push [--force|-f]",
+            ),
+            (
+                "git --no-pager push origin main -f",
+                "git push [--force|-f]",
+            ),
+            ("git reset --hard", "git reset --hard"),
+            ("git reset --hard HEAD~1", "git reset --hard"),
+            ("git reset HEAD~1 --hard", "git reset --hard"),
+            ("git -C repo reset HEAD~1 --hard", "git reset --hard"),
+            ("git clean -f", "git clean [--force|-f]"),
+            ("git clean -fd", "git clean [--force|-f]"),
+            ("git clean -fdx", "git clean [--force|-f]"),
+            ("git clean -df", "git clean [--force|-f]"),
+            ("git clean -d --force", "git clean [--force|-f]"),
+        ] {
+            let hit = cfg
+                .find_blocked_in_command_line(cmd)
+                .unwrap_or_else(|| panic!("expected default rule to block {cmd:?}"));
+            assert_eq!(hit.source, BlockedMatchSource::BlockedRules, "cmd={cmd:?}");
+            assert_eq!(hit.matched, expected_pattern, "cmd={cmd:?}");
+            assert!(
+                hit.justification
+                    .as_deref()
+                    .is_some_and(|j| !j.trim().is_empty()),
+                "expected rationale for {cmd:?}"
+            );
+        }
+
+        // Safe git commands remain allowed out of the box.
+        for cmd in [
+            "git status",
+            "git diff",
+            "git log --oneline -n 5",
+            "git push origin main",
+            "git push --force-with-lease",
+            "git push origin main --force-with-lease",
+            "git push origin main -- --force",
+            "git push -F",
+            "git commit -m push --force",
+            "git tag -f push",
+            "git reset --soft HEAD~1",
+            "git reset HEAD file.txt",
+            "git clean -n",
+            "git clean -nd",
+        ] {
+            assert_eq!(
+                cfg.find_blocked_in_command_line(cmd),
+                None,
+                "expected default rules to allow {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_rules_match_subcommands_unordered_flags_paths_and_wrappers() {
         let mut cfg = RuntimeConfig::default();
         let rules_json = json!([
             {
@@ -2746,6 +2959,10 @@ mod tests {
             },
             {
                 "pattern": ["git", "reset", "--hard"]
+            },
+            {
+                "pattern": ["rm", "-r", "-f"],
+                "justification": "Recursive force delete is disabled"
             }
         ]);
         cfg.set_key("blocked_rules", &rules_json, CallerInterface::Cli)
@@ -2770,28 +2987,40 @@ mod tests {
             Some("Publishing packages requires manual release review.".into()),
         );
         let git_reset = BlockedMatch::rule("git reset --hard", None);
+        let rm_rf = BlockedMatch::rule(
+            "rm -r -f",
+            Some("Recursive force delete is disabled".into()),
+        );
 
-        // Direct commands, path/extension normalization, alternatives, chains, and wrappers
+        // Direct commands, unordered flags, bundled short flags, global options, paths, and wrappers
         for (cmd, expected) in [
             ("git push --force", &git_force),
             ("git push --force origin main", &git_force),
+            ("git push origin main --force", &git_force),
+            ("git push origin --force", &git_force),
+            ("git push -u origin main -f", &git_force),
+            ("git push -uf origin main", &git_force),
+            ("git -C repo push origin main --force", &git_force),
             ("git.exe push -f", &git_force),
             (
-                r#""C:\Program Files\Git\bin\GIT.EXE" push --force"#,
+                r#""C:\Program Files\Git\bin\GIT.EXE" push origin main --force"#,
                 &git_force,
             ),
             (r"C:\Git\bin\GIT.EXE push --force", &git_force),
-            ("echo ok && git push -f", &git_force),
-            (r#"pwsh -Command "git push --force""#, &git_force),
-            (r#"powershell -Command "git.exe push -f""#, &git_force),
-            (r#"cmd /c "git push --force""#, &git_force),
-            (r#"bash -c "git push -f""#, &git_force),
+            ("echo ok && git push origin main -f", &git_force),
             (
-                r#"Start-Process -FilePath git.exe -ArgumentList "push", "--force""#,
+                r#"pwsh -Command "git push origin main --force""#,
+                &git_force,
+            ),
+            (r#"powershell -Command "git.exe push -f""#, &git_force),
+            (r#"cmd /c "git push origin main --force""#, &git_force),
+            (r#"bash -c "git push origin main -f""#, &git_force),
+            (
+                r#"Start-Process -FilePath git.exe -ArgumentList "push", "origin", "main", "--force""#,
                 &git_force,
             ),
             (
-                r#"Start-Process -FilePath git -ArgumentList "push --force""#,
+                r#"Start-Process -FilePath git -ArgumentList "push origin main --force""#,
                 &git_force,
             ),
             (
@@ -2802,14 +3031,22 @@ mod tests {
                 r#"saps -NoNewWindow -Wait git.exe -Args "push", "-f""#,
                 &git_force,
             ),
-            (r#"start "" git push --force"#, &git_force),
+            (r#"start "" git push origin main --force"#, &git_force),
             (
                 r#"Start-Process -FilePath pwsh.exe -ArgumentList "-Command", "npm publish""#,
                 &npm_pub,
             ),
             ("npm.cmd publish --access public", &npm_pub),
+            (
+                "npm --registry https://registry.npmjs.org publish",
+                &npm_pub,
+            ),
             ("pnpm publish", &npm_pub),
             ("git reset --hard HEAD~1", &git_reset),
+            ("git reset HEAD~1 --hard", &git_reset),
+            ("rm -rf /tmp/demo", &rm_rf),
+            ("rm -fr /tmp/demo", &rm_rf),
+            ("rm /tmp/demo -f -r", &rm_rf),
         ] {
             assert_eq!(
                 cfg.find_blocked_in_command_line(cmd),
@@ -2818,18 +3055,23 @@ mod tests {
             );
         }
 
-        // Safe subcommands, out-of-order tokens, and shorter prefixes must be allowed
+        // Safe subcommands, different subcommands, post-`--` args, and wrong case must be allowed
         for cmd in [
             "git status",
             "git diff",
             "git push origin main",
             "git push --force-with-lease",
-            "git push origin --force",
+            "git push origin main --force-with-lease",
+            "git push origin main -- --force",
             "git --force push",
             "git push -F",
+            "git commit -m push --force",
+            "git tag -f push",
             "npm test",
             "npm run publish",
             "git reset --soft HEAD~1",
+            "rm -r /tmp/demo",
+            "rm -f /tmp/demo",
             r#"Start-Process -FilePath git.exe -ArgumentList "push", "origin", "main""#,
             r#"pwsh -Command "git status""#,
         ] {
@@ -2844,15 +3086,15 @@ mod tests {
         cfg.set_key("blocked_commands", &json!([]), CallerInterface::Cli)
             .unwrap();
         assert_eq!(
-            cfg.find_blocked_in_command_line("git push --force"),
+            cfg.find_blocked_in_command_line("git push origin main --force"),
             Some(git_force.clone())
         );
         assert_eq!(
-            cfg.find_blocked_in_raw_command_line("git push -f"),
+            cfg.find_blocked_in_raw_command_line("git push origin main -f"),
             Some(git_force.clone())
         );
         assert_eq!(
-            cfg.find_blocked_in_cmd_command_line("git push --force"),
+            cfg.find_blocked_in_cmd_command_line("git push origin main --force"),
             Some(git_force.clone())
         );
         assert_eq!(
@@ -2863,6 +3105,8 @@ mod tests {
                     "git.exe".into(),
                     "-ArgumentList".into(),
                     "push".into(),
+                    "origin".into(),
+                    "main".into(),
                     "--force".into(),
                 ]
             ),
@@ -2911,9 +3155,13 @@ mod tests {
         assert!(RuntimeConfig::is_security_key("blocked_rules"));
         assert!(ALL_CONFIG_KEYS.contains(&"blocked_rules"));
 
-        // Legacy config.json without blocked_rules deserializes cleanly with empty rules
+        // Legacy config.json without blocked_rules deserializes cleanly with default rules,
+        // while an explicit empty array disables them.
         let legacy: RuntimeConfig = serde_json::from_str(r#"{"max_lines": 200}"#).unwrap();
-        assert!(legacy.blocked_rules.is_empty());
+        assert_eq!(legacy.blocked_rules, default_blocked_rules());
+        let cleared: RuntimeConfig =
+            serde_json::from_str(r#"{"max_lines": 200, "blocked_rules": []}"#).unwrap();
+        assert!(cleared.blocked_rules.is_empty());
 
         // CLI parsing supports empty, [], and JSON arrays
         assert_eq!(

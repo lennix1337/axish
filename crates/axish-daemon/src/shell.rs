@@ -3275,20 +3275,9 @@ mod tests {
                 .contains("[AXI: blocked_directory]"));
         }
 
-        // Subcommand prefix blocked_rules apply across all shell modes and emit rationale.
-        let mut rule_cfg = RuntimeConfig::default();
-        rule_cfg
-            .set_key(
-                "blocked_rules",
-                &serde_json::json!([
-                    {
-                        "pattern": ["git", "push", ["--force", "-f"]],
-                        "justification": "Use --force-with-lease instead"
-                    }
-                ]),
-                axish_core::ipc::CallerInterface::Cli,
-            )
-            .unwrap();
+        // Default blocked_rules apply across all shell modes, handle flags after positional args
+        // (e.g. `git push origin main --force`), and emit rationale out of the box.
+        let rule_cfg = RuntimeConfig::default();
         for shell in [
             ShellKind::Auto,
             ShellKind::Bash,
@@ -3297,7 +3286,7 @@ mod tests {
             ShellKind::Cmd,
         ] {
             let mut out = eval_posix_command(
-                "git push --force",
+                "git push origin main --force",
                 &tmp,
                 BTreeMap::new(),
                 Duration::from_secs(5),
@@ -3312,7 +3301,7 @@ mod tests {
             assert!(
                 stderr.contains("[AXI: blocked_command]")
                     && stderr.contains("git push [--force|-f]")
-                    && stderr.contains("Use --force-with-lease instead"),
+                    && stderr.contains("--force-with-lease"),
                 "shell={shell:?} stderr={stderr}"
             );
         }
