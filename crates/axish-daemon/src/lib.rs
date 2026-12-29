@@ -40,7 +40,9 @@ use axish_win32::pipe::{
     connect_pipe_client, create_pipe_server, try_connect_pipe_once, verify_pipe_client_identity,
     wait_for_client,
 };
-use axish_win32::runner::{resolve_real_binary, run_command, spawn_detached_no_inherit};
+use axish_win32::runner::{
+    resolve_real_binary, run_command, running_exe, spawn_detached_no_inherit,
+};
 use axish_win32::SpillBuffer;
 use jobs::{JobOutputOptions, JobRegistry};
 pub use jobs::{DEFAULT_JOB_INPUT_WAIT_MS, DEFAULT_JOB_OUTPUT_WAIT_FOR_MS};
@@ -97,7 +99,7 @@ fn resolve_effective_shell(
     config: &RuntimeConfig,
 ) -> Result<ShellKind, ConfigError> {
     match requested {
-        Some(raw) => ShellKind::parse(raw),
+        Some(raw) => ShellKind::parse_request(raw),
         None => ShellKind::parse(&config.default_shell),
     }
 }
@@ -504,51 +506,64 @@ impl DaemonCore {
                         "[AXI: invalid_config] 'cols' and 'rows' require tty=true\n".to_string(),
                     );
                 }
-                // `cmd &` asks for a background process: start a job instead of blocking.
-                if let Some(bg) = shell::strip_single_async(&command) {
-                    if yield_ms.is_some()
-                        || on_timeout.is_some()
-                        || output_budget.is_some_and(|b| !b.is_empty())
-                    {
-                        let mut conflicts = Vec::new();
-                        if yield_ms.is_some() {
-                            conflicts.push("yield_ms");
-                        }
-                        if on_timeout.is_some() {
-                            conflicts.push("on_timeout");
-                        }
-                        if let Some(budget) = output_budget {
-                            if budget.max_lines.is_some() {
-                                conflicts.push("max_output_lines");
-                            }
-                            if budget.max_bytes.is_some() {
-                                conflicts.push("max_output_bytes");
-                            }
-                        }
+                let cfg = self.config.read().unwrap().clone();
+                let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
+                    Ok(s) => s,
+                    Err(err) => {
                         return DaemonResponse::error_msg(
                             "config",
-                            format!(
-                                "[AXI: invalid_config] {} cannot be used with a trailing '&' background command\n",
-                                conflicts.join(", ")
-                            ),
+                            format!("{}\n", err.format_axi()),
                         );
                     }
-                    return self.start_job(
-                        &bg,
-                        &cwd,
-                        env,
-                        env_overrides,
-                        shell.as_deref(),
-                        None,
-                        DEFAULT_JOB_WAIT_MS,
-                        None,
-                        owner_pid,
-                        interactive,
-                        tty,
-                        cols,
-                        rows,
-                        caller,
-                    );
+                };
+                // `cmd &` asks for a background process: start a job instead of blocking.
+                // `pwsh-auto` (CLI `-Command`) hands the whole script to PowerShell.
+                if effective_shell != ShellKind::PwshAuto {
+                    if let Some(bg) = shell::strip_single_async(&command) {
+                        if yield_ms.is_some()
+                            || on_timeout.is_some()
+                            || output_budget.is_some_and(|b| !b.is_empty())
+                        {
+                            let mut conflicts = Vec::new();
+                            if yield_ms.is_some() {
+                                conflicts.push("yield_ms");
+                            }
+                            if on_timeout.is_some() {
+                                conflicts.push("on_timeout");
+                            }
+                            if let Some(budget) = output_budget {
+                                if budget.max_lines.is_some() {
+                                    conflicts.push("max_output_lines");
+                                }
+                                if budget.max_bytes.is_some() {
+                                    conflicts.push("max_output_bytes");
+                                }
+                            }
+                            return DaemonResponse::error_msg(
+                                "config",
+                                format!(
+                                    "[AXI: invalid_config] {} cannot be used with a trailing '&' background command\n",
+                                    conflicts.join(", ")
+                                ),
+                            );
+                        }
+                        return self.start_job(
+                            &bg,
+                            &cwd,
+                            env,
+                            env_overrides,
+                            shell.as_deref(),
+                            None,
+                            DEFAULT_JOB_WAIT_MS,
+                            None,
+                            owner_pid,
+                            interactive,
+                            tty,
+                            cols,
+                            rows,
+                            caller,
+                        );
+                    }
                 }
                 if let Err(err) = validate_env_overrides(&env_overrides) {
                     return DaemonResponse::error_msg("config", format!("{}\n", err.format_axi()));
@@ -572,17 +587,7 @@ impl DaemonCore {
                 } else {
                     (None, None)
                 };
-                let cfg = self.config.read().unwrap().clone();
                 let effective_env = cfg.to_env_policy().apply(&env, Some(&env_overrides));
-                let effective_shell = match resolve_effective_shell(shell.as_deref(), &cfg) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        return DaemonResponse::error_msg(
-                            "config",
-                            format!("{}\n", err.format_axi()),
-                        );
-                    }
-                };
                 if let Some(0) = yield_ms {
                     return DaemonResponse::error_msg(
                         "config",
@@ -670,6 +675,7 @@ impl DaemonCore {
                             effective_rows,
                             elapsed_ms,
                             hard_timeout,
+                            output_budget,
                             caller,
                         ));
                         resp.duration_ms = elapsed_ms;
@@ -1554,7 +1560,12 @@ pub fn send_or_autostart_as(
             Err(_) => break,
         }
     }
-    spawn_daemon_detached().map_err(RpcError::NotStarted)?;
+    spawn_daemon_detached().map_err(|e| {
+        RpcError::NotStarted(io::Error::new(
+            e.kind(),
+            format!("axishd {BUILD_ID} cannot start ({e}); restart this session"),
+        ))
+    })?;
     let mut conn = connect_pipe_client(&pipe, 1500).map_err(|e| {
         RpcError::NotStarted(io::Error::new(
             e.kind(),
@@ -1567,8 +1578,7 @@ pub fn send_or_autostart_as(
 }
 
 fn spawn_daemon_detached() -> io::Result<()> {
-    let exe = env::current_exe()?;
-    spawn_detached_no_inherit(&exe, &["--daemon"])
+    spawn_detached_no_inherit(&running_exe()?, &["--daemon"])
 }
 
 pub fn current_env_map() -> BTreeMap<String, String> {
@@ -2630,7 +2640,167 @@ mod tests {
             raw_conflict.stderr
         );
 
+        // Over-ceiling output budget values are rejected with [AXI: invalid_config].
+        let over_lines = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "echo hi".into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(axish_core::axi::MAX_PER_CALL_OUTPUT_LINES + 1),
+                    max_bytes: None,
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(over_lines.exit_code, 0);
+        assert!(
+            over_lines.stderr.contains("[AXI: invalid_config]"),
+            "{}",
+            over_lines.stderr
+        );
+
+        let over_bytes = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec!["-n".into(), "foo".into()],
+                cwd: current_cwd_string(),
+                raw_output: false,
+                output_budget: Some(OutputBudget {
+                    max_lines: None,
+                    max_bytes: Some(axish_core::axi::MAX_PER_CALL_OUTPUT_BYTES + 1),
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(over_bytes.exit_code, 0);
+        assert!(
+            over_bytes.stderr.contains("[AXI: invalid_config]"),
+            "{}",
+            over_bytes.stderr
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yielded_exec_applies_output_budget_on_running_and_early_exit_paths() {
+        let core = DaemonCore::new();
+        let noisy_cmd =
+            "(for /L %i in (1,1,20) do @echo promoted-line-%i-0123456789) & ping -n 30 127.0.0.1 >NUL";
+
+        // Running promotion path: honors max_output_lines on initial promoted preview.
+        let running = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: noisy_cmd.into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 0,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: Some("cmd".into()),
+                yield_ms: Some(1_000),
+                on_timeout: Some(TimeoutPolicy::Detach),
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(3),
+                    max_bytes: None,
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(running.exit_code, 0, "{running:?}");
+        assert_eq!(running.route, "job", "{running:?}");
+        let running_payload_lines: Vec<&str> = running
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("promoted-line-"))
+            .collect();
+        assert_eq!(
+            running_payload_lines.len(),
+            3,
+            "expected 3 payload lines on running promote, got:\n{}",
+            running.stdout
+        );
+        assert!(
+            running.stdout.contains("promoted-line-20-0123456789"),
+            "expected newest line in running promote preview:\n{}",
+            running.stdout
+        );
+
+        // Early-exit promotion path (dead owner_pid): honors max_output_bytes on killed preview.
+        let early_exit = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: noisy_cmd.into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 0,
+                raw_output: false,
+                request_key: None,
+                owner_pid: Some(u32::MAX - 4),
+                shell: Some("cmd".into()),
+                yield_ms: Some(1_000),
+                on_timeout: Some(TimeoutPolicy::Detach),
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: Some(OutputBudget {
+                    max_lines: None,
+                    max_bytes: Some(80),
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(early_exit.exit_code, 0, "{early_exit:?}");
+        assert_eq!(early_exit.route, "job", "{early_exit:?}");
+        let early_payload_lines: Vec<&str> = early_exit
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("promoted-line-"))
+            .collect();
+        assert_eq!(
+            early_payload_lines.len(),
+            2,
+            "expected 2 payload lines under 80-byte budget on early-exit promote, got:\n{}",
+            early_exit.stdout
+        );
+        assert!(
+            early_exit.stdout.contains("promoted-line-20-0123456789"),
+            "expected newest line in early-exit promote preview:\n{}",
+            early_exit.stdout
+        );
+        assert!(
+            early_exit
+                .stdout
+                .contains("[AXI: output capped at 80 bytes"),
+            "expected byte-cap footer on early-exit promote preview:\n{}",
+            early_exit.stdout
+        );
+        assert!(
+            early_exit.stdout.contains("killed (session ended)"),
+            "expected early-exit session ended status:\n{}",
+            early_exit.stdout
+        );
+
+        let _ = core.handle(DaemonRequest::Shutdown { force: true });
     }
 
     #[test]
@@ -2872,6 +3042,71 @@ mod tests {
             !spill_count.stdout.contains("(1 matches):"),
             "{}",
             spill_count.stdout
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_shell_pwsh_auto_overrides_default_shell_skips_posix_async_and_returns_127_when_missing()
+    {
+        let mut cfg = RuntimeConfig::default();
+        for default_shell in ["bash", "cmd"] {
+            cfg.default_shell = default_shell.to_string();
+            assert_eq!(
+                resolve_effective_shell(Some(axish_core::config::PWSH_AUTO_SHELL), &cfg).unwrap(),
+                ShellKind::PwshAuto
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("axish-pwsh-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = DaemonCore::with_config_and_log_dir(
+            "test-build".to_string(),
+            dir.join("config.json"),
+            dir.join("logs"),
+        );
+
+        // Even with a trailing '&' and default_shell=cmd, pwsh-auto skips POSIX async stripping
+        // and reports [AXI: shell_not_found] with exit code 127 when PATH has no PowerShell.
+        let set_resp = core.handle_for(
+            DaemonRequest::SetConfig {
+                key: "default_shell".to_string(),
+                value: serde_json::json!("cmd"),
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(set_resp.exit_code, 0, "{}", set_resp.stderr);
+
+        let empty_path: BTreeMap<String, String> = [("PATH".to_string(), String::new())].into();
+        let resp = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "Get-Date &".to_string(),
+                cwd: dir.to_string_lossy().into_owned(),
+                env: empty_path,
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: Some(axish_core::config::PWSH_AUTO_SHELL.to_string()),
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: None,
+            },
+            CallerInterface::Cli,
+        );
+        assert_eq!(resp.exit_code, SHELL_NOT_FOUND_EXIT_CODE);
+        assert_eq!(resp.route, "shell-not-found");
+        assert!(
+            resp.stderr.contains("[AXI: shell_not_found]"),
+            "{}",
+            resp.stderr
         );
 
         let _ = std::fs::remove_dir_all(&dir);

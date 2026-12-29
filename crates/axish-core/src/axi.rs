@@ -44,19 +44,21 @@ impl OutputBudget {
         self.max_lines.is_none() && self.max_bytes.is_none()
     }
 
-    /// Rejects zero values with `[AXI: invalid_config]` errors.
+    /// Rejects zero or out-of-range values with `[AXI: invalid_config]` errors.
     pub fn validate(self) -> Result<(), String> {
-        if self.max_lines == Some(0) {
-            return Err(
-                "[AXI: invalid_config] 'max_output_lines' must be a positive integer (>= 1)"
-                    .to_string(),
-            );
+        if let Some(n) = self.max_lines {
+            if n == 0 || n > MAX_PER_CALL_OUTPUT_LINES {
+                return Err(format!(
+                    "[AXI: invalid_config] 'max_output_lines' must be between 1 and {MAX_PER_CALL_OUTPUT_LINES} (got {n})"
+                ));
+            }
         }
-        if self.max_bytes == Some(0) {
-            return Err(
-                "[AXI: invalid_config] 'max_output_bytes' must be a positive integer (>= 1)"
-                    .to_string(),
-            );
+        if let Some(n) = self.max_bytes {
+            if n == 0 || n > MAX_PER_CALL_OUTPUT_BYTES {
+                return Err(format!(
+                    "[AXI: invalid_config] 'max_output_bytes' must be between 1 and {MAX_PER_CALL_OUTPUT_BYTES} (got {n})"
+                ));
+            }
         }
         Ok(())
     }
@@ -1482,27 +1484,32 @@ fn render_rg_grouped(
         )
     };
 
-    let mut emitted_lines = 1usize;
+    let mut body_lines = 0usize;
+    let mut body_bytes = 0usize;
     let mut shown_files = 0usize;
     for (file, (count, samples)) in grouped {
         let header_line = format!("{file} ({count} matches):\n");
-        let extra_lines = 1 + samples.len();
-        if emitted_lines + extra_lines + 2 > policy.max_lines
-            || out.len() + header_line.len() + 256 > policy.max_bytes
+        if shown_files > 0
+            && (body_lines + 1 > policy.max_lines
+                || body_bytes.saturating_add(header_line.len()) > policy.max_bytes)
         {
             break;
         }
         out.push_str(&header_line);
-        emitted_lines += 1;
+        body_lines += 1;
+        body_bytes = body_bytes.saturating_add(header_line.len());
+        shown_files += 1;
         for sample in samples {
             let sample_line = format!("  {sample}\n");
-            if out.len() + sample_line.len() + 128 > policy.max_bytes {
+            if body_lines + 1 > policy.max_lines
+                || body_bytes.saturating_add(sample_line.len()) > policy.max_bytes
+            {
                 break;
             }
             out.push_str(&sample_line);
-            emitted_lines += 1;
+            body_lines += 1;
+            body_bytes = body_bytes.saturating_add(sample_line.len());
         }
-        shown_files += 1;
     }
 
     if shown_files < total_files {
@@ -3630,6 +3637,13 @@ mod tests {
         .validate()
         .is_ok());
 
+        assert!(OutputBudget {
+            max_lines: Some(MAX_PER_CALL_OUTPUT_LINES),
+            max_bytes: Some(MAX_PER_CALL_OUTPUT_BYTES),
+        }
+        .validate()
+        .is_ok());
+
         let zero_lines = OutputBudget {
             max_lines: Some(0),
             max_bytes: None,
@@ -3652,6 +3666,30 @@ mod tests {
             "unexpected error: {zero_bytes}"
         );
 
+        let over_lines = OutputBudget {
+            max_lines: Some(MAX_PER_CALL_OUTPUT_LINES + 1),
+            max_bytes: None,
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            over_lines.contains("[AXI: invalid_config]")
+                && over_lines.contains(&MAX_PER_CALL_OUTPUT_LINES.to_string()),
+            "unexpected error: {over_lines}"
+        );
+
+        let over_bytes = OutputBudget {
+            max_lines: None,
+            max_bytes: Some(MAX_PER_CALL_OUTPUT_BYTES + 1),
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            over_bytes.contains("[AXI: invalid_config]")
+                && over_bytes.contains(&MAX_PER_CALL_OUTPUT_BYTES.to_string()),
+            "unexpected error: {over_bytes}"
+        );
+
         let clamped = OutputBudget {
             max_lines: Some(usize::MAX),
             max_bytes: Some(usize::MAX),
@@ -3659,6 +3697,117 @@ mod tests {
         .clamped();
         assert_eq!(clamped.max_lines, Some(MAX_PER_CALL_OUTPUT_LINES));
         assert_eq!(clamped.max_bytes, Some(MAX_PER_CALL_OUTPUT_BYTES));
+    }
+
+    #[test]
+    fn rg_grouped_emits_at_least_one_file_header_under_tight_budgets() {
+        let dir =
+            std::env::temp_dir().join(format!("axish-rg-tight-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut raw = String::new();
+        for f in 1..=6 {
+            for line in 1..=4 {
+                raw.push_str(&format!(
+                    "src/module_{f}.rs:{line}:let value_{line} = compute_something_long({f}, {line});\n"
+                ));
+            }
+        }
+
+        // Tight byte budget (200 bytes): header is accounted separately so matching files still appear.
+        let tight_bytes = AxiPolicy {
+            max_lines: 180,
+            head_lines: 60,
+            tail_lines: 100,
+            max_bytes: 200,
+            log_dir: dir.clone(),
+        };
+        let res_bytes =
+            format_rg_axi_output_reader(&mut raw.as_bytes(), &tight_bytes, CallerInterface::Mcp)
+                .unwrap();
+        assert!(res_bytes.truncated);
+        assert!(res_bytes.run_id.is_some());
+        assert!(
+            res_bytes.text.contains("src/module_1.rs (4 matches):"),
+            "expected first file header under 200-byte budget:\n{}",
+            res_bytes.text
+        );
+        assert!(
+            res_bytes.text.contains("more files omitted -> inspect:")
+                && res_bytes.text.contains("read_log("),
+            "expected omitted-files footer and spill-log hint:\n{}",
+            res_bytes.text
+        );
+
+        // Tight line budget (4 lines): file headers are decoupled from sample lines.
+        let tight_lines = AxiPolicy {
+            max_lines: 4,
+            head_lines: 2,
+            tail_lines: 2,
+            max_bytes: 16 * 1024,
+            log_dir: dir.clone(),
+        };
+        let res_lines =
+            format_rg_axi_output_reader(&mut raw.as_bytes(), &tight_lines, CallerInterface::Mcp)
+                .unwrap();
+        assert!(res_lines.truncated);
+        assert!(
+            res_lines.text.contains("src/module_1.rs (4 matches):"),
+            "expected first file header under 4-line budget:\n{}",
+            res_lines.text
+        );
+        assert!(
+            res_lines.text.contains("src/module_2.rs (4 matches):"),
+            "expected second file header (with samples trimmed) under 4-line budget:\n{}",
+            res_lines.text
+        );
+        assert!(
+            res_lines.text.contains("4 more files omitted -> inspect:"),
+            "expected omitted-files footer:\n{}",
+            res_lines.text
+        );
+
+        // Extreme minimum budgets (1 line / 10 bytes): still emit first file header + omitted footer.
+        for extreme in [
+            AxiPolicy {
+                max_lines: 1,
+                head_lines: 1,
+                tail_lines: 0,
+                max_bytes: 16 * 1024,
+                log_dir: dir.clone(),
+            },
+            AxiPolicy {
+                max_lines: 180,
+                head_lines: 60,
+                tail_lines: 100,
+                max_bytes: 10,
+                log_dir: dir.clone(),
+            },
+        ] {
+            let res =
+                format_rg_axi_output_reader(&mut raw.as_bytes(), &extreme, CallerInterface::Mcp)
+                    .unwrap();
+            assert!(res.truncated);
+            assert!(
+                res.text.contains("src/module_1.rs (4 matches):"),
+                "expected first file header under extreme budget:\n{}",
+                res.text
+            );
+            assert!(
+                !res.text.contains("let value_1"),
+                "expected sample lines to be trimmed under extreme budget:\n{}",
+                res.text
+            );
+            assert!(
+                res.text.contains("5 more files omitted -> inspect:")
+                    && res.text.contains("read_log("),
+                "expected omitted-files footer and read_log hint:\n{}",
+                res.text
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

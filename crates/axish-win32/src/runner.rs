@@ -3,7 +3,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -22,13 +22,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
-    InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB,
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+    GetProcessId, InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
+    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW,
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
 
@@ -39,6 +40,28 @@ use crate::spill::{
     SpillBuffer, TempSpillFile, DEFAULT_SPILL_MAX_BYTES, DEFAULT_SPILL_RAM_THRESHOLD,
     SPILL_WRITE_BUF_CAPACITY,
 };
+
+/// Where the file of the running program is now, to start another process of this same build.
+/// `env::current_exe` keeps the path the program started from, which holds another build after an
+/// upgrade renames it. Windows lets a running image be renamed, but not deleted.
+pub fn running_exe() -> io::Result<PathBuf> {
+    let mut wide = vec![0u16; 32_768];
+    let mut len = wide.len() as u32;
+    // SAFETY: the pseudo handle is always valid and `len` is the capacity of `wide`.
+    if unsafe { QueryFullProcessImageNameW(GetCurrentProcess(), 0, wide.as_mut_ptr(), &mut len) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let exe = PathBuf::from(OsString::from_wide(&wide[..len as usize]));
+    if !exe.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("its binary {} is gone", exe.display()),
+        ));
+    }
+    Ok(exe)
+}
 
 /// Spawns a detached background process with `bInheritHandles = FALSE` so it never holds the
 /// caller's stdout/stderr pipes open, attempting `CREATE_BREAKAWAY_FROM_JOB` when permitted.

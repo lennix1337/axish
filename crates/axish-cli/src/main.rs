@@ -24,8 +24,7 @@ use axish_core::axi::{
     AxiPolicy,
 };
 use axish_core::config::{
-    format_blocked_command_error, format_config_load_error, ConfigSnapshot, DaemonDiagnostics,
-    RuntimeConfig, ShellKind,
+    format_config_load_error, ConfigSnapshot, DaemonDiagnostics, RuntimeConfig, ShellKind,
 };
 use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
 use axish_core::stats::TelemetryStats;
@@ -121,15 +120,22 @@ fn main() -> ExitCode {
                         &translated,
                         shell_inv.raw_output,
                         shell_inv.no_daemon,
+                        None,
                     );
                 }
-                return execute_pwsh_fallback(&shell_inv.command, shell_inv.raw_output);
+                return execute_via_daemon_or_local(
+                    &shell_inv.command,
+                    shell_inv.raw_output,
+                    shell_inv.no_daemon,
+                    Some(ShellKind::PwshAuto),
+                );
             }
 
             execute_via_daemon_or_local(
                 &shell_inv.command,
                 shell_inv.raw_output,
                 shell_inv.no_daemon,
+                None,
             )
         }
     }
@@ -170,7 +176,12 @@ fn run_in_daemon(req: &DaemonRequest) -> Option<ExitCode> {
     }
 }
 
-fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool) -> ExitCode {
+fn execute_via_daemon_or_local(
+    cmd_line: &str,
+    raw_output: bool,
+    no_daemon: bool,
+    shell_override: Option<ShellKind>,
+) -> ExitCode {
     let env_timeout_ms = env::var("AXISH_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -189,7 +200,7 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
             request_key: None,
             // CLI jobs (`axish -c "cmd &"`) behave like `nohup`: no owning session.
             owner_pid: None,
-            shell: None,
+            shell: shell_override.map(|s| s.as_str().to_string()),
             yield_ms: None,
             on_timeout: None,
             interactive: false,
@@ -207,7 +218,8 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
     let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
     let filtered_env = cfg.to_env_policy().apply(&env_map, None);
     let timeout_ms = env_timeout_ms.unwrap_or(cfg.default_timeout_ms);
-    let effective_shell = ShellKind::parse(&cfg.default_shell).unwrap_or(ShellKind::Auto);
+    let effective_shell = shell_override
+        .unwrap_or_else(|| ShellKind::parse(&cfg.default_shell).unwrap_or(ShellKind::Auto));
     let mut out = shell::eval_posix_command(
         cmd_line,
         Path::new(&cwd),
@@ -226,53 +238,6 @@ fn execute_via_daemon_or_local(cmd_line: &str, raw_output: bool, no_daemon: bool
         raw_output,
         &cfg.to_axi_policy(),
     )
-}
-
-fn execute_pwsh_fallback(cmd_line: &str, raw_output: bool) -> ExitCode {
-    let cfg = RuntimeConfig::load_with_env(&RuntimeConfig::default_path());
-    let cwd = current_cwd_string();
-    if let Err(msg) = cfg.check_allowed_directory(Path::new(&cwd)) {
-        eprint!("{msg}");
-        return ExitCode::from(shell::BLOCKED_EXIT_CODE as u8);
-    }
-    if let Some(matched) = cfg.find_blocked_in_raw_command_line(cmd_line) {
-        eprint!("{}", format_blocked_command_error(&matched));
-        return ExitCode::from(shell::BLOCKED_EXIT_CODE as u8);
-    }
-
-    let filtered_env = cfg.to_env_policy().apply(&current_env_map(), None);
-    let Some((program, _)) = shell::resolve_powershell_program(Some(&filtered_env)) else {
-        eprintln!("[AXI: pwsh_spawn_error] neither pwsh nor powershell found on PATH");
-        return ExitCode::from(1);
-    };
-    let timeout_ms = cfg.default_timeout_ms;
-    let args = vec![
-        "-NoProfile".to_string(),
-        "-NonInteractive".to_string(),
-        "-Command".to_string(),
-        shell::pwsh_script(cmd_line),
-    ];
-    match run_command(
-        program,
-        &args,
-        Some(Path::new(&cwd)),
-        Some(&filtered_env),
-        None,
-        Duration::from_millis(timeout_ms),
-    ) {
-        Ok(mut r) => emit_raw_buffers(
-            r.exit_code,
-            &mut r.stdout,
-            &mut r.stderr,
-            r.timed_out,
-            raw_output,
-            &cfg.to_axi_policy(),
-        ),
-        Err(e) => {
-            eprintln!("[AXI: pwsh_spawn_error] {e}");
-            ExitCode::from(1)
-        }
-    }
 }
 
 fn dispatch_rg_shim(args: &[String]) -> ExitCode {
