@@ -290,7 +290,9 @@ pub(crate) fn check_shell_guardrails(
 ) -> Result<(), String> {
     let matched = match shell {
         ShellKind::Auto | ShellKind::Bash => config.find_blocked_in_command_line(command),
-        ShellKind::Pwsh | ShellKind::PowerShell => config.find_blocked_in_raw_command_line(command),
+        ShellKind::Pwsh | ShellKind::PowerShell | ShellKind::PwshAuto => {
+            config.find_blocked_in_raw_command_line(command)
+        }
         ShellKind::Cmd => config.find_blocked_in_cmd_command_line(command),
     };
     if let Some(matched) = matched {
@@ -397,6 +399,23 @@ pub fn eval_posix_command_with_options(
             return run_explicit_powershell(
                 &exe,
                 "powershell",
+                command,
+                cwd,
+                &vars,
+                timeout,
+                cancel.as_deref(),
+                options,
+            );
+        }
+        ShellKind::PwshAuto => {
+            let Some((program, exe)) = resolve_powershell_program(Some(&vars)) else {
+                return ShellExecOutcome::Finished(shell_not_found_output(
+                    "neither pwsh nor powershell found on PATH",
+                ));
+            };
+            return run_explicit_powershell(
+                &exe,
+                program,
                 command,
                 cwd,
                 &vars,
@@ -602,6 +621,37 @@ fn shell_not_found_output(detail: &str) -> ShellExecOutput {
     }
 }
 
+fn map_process_outcome(
+    outcome: std::io::Result<ProcessOutcome>,
+    route: &str,
+    program: impl std::fmt::Display,
+) -> ShellExecOutcome {
+    match outcome {
+        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            timed_out: res.timed_out,
+            cancelled: res.cancelled,
+            route: route.to_string(),
+        }),
+        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
+            yielded,
+            prefix_stdout: SpillBuffer::new(),
+            prefix_stderr: SpillBuffer::new(),
+            route: route.to_string(),
+        },
+        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
+            exit_code: SHELL_NOT_FOUND_EXIT_CODE,
+            stdout: SpillBuffer::new(),
+            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {program}: {e}\n")),
+            timed_out: false,
+            cancelled: false,
+            route: "spawn-error".to_string(),
+        }),
+    }
+}
+
 /// Runs a whole line in `ShellKind::Auto` mode inside a single native Windows ConPTY process tree.
 #[allow(clippy::too_many_arguments)]
 fn run_auto_conpty(
@@ -639,41 +689,22 @@ fn run_auto_conpty(
             &matched,
         )));
     }
-    match run_command_or_yield(
+    map_process_outcome(
+        run_command_or_yield(
+            &plan.program,
+            &plan.args,
+            Some(&plan.cwd),
+            Some(&plan.env),
+            None,
+            timeout,
+            cancel,
+            !options.detach_on_timeout,
+            options.detach_on_timeout && (options.interactive || options.tty),
+            options.tty_size(),
+        ),
+        "conpty",
         &plan.program,
-        &plan.args,
-        Some(&plan.cwd),
-        Some(&plan.env),
-        None,
-        timeout,
-        cancel,
-        !options.detach_on_timeout,
-        options.detach_on_timeout && (options.interactive || options.tty),
-        options.tty_size(),
-    ) {
-        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
-            exit_code: res.exit_code,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            timed_out: res.timed_out,
-            cancelled: res.cancelled,
-            route: "conpty".to_string(),
-        }),
-        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
-            yielded,
-            prefix_stdout: SpillBuffer::new(),
-            prefix_stderr: SpillBuffer::new(),
-            route: "conpty".to_string(),
-        },
-        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
-            exit_code: SHELL_NOT_FOUND_EXIT_CODE,
-            stdout: SpillBuffer::new(),
-            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {}: {e}\n", plan.program)),
-            timed_out: false,
-            cancelled: false,
-            route: "spawn-error".to_string(),
-        }),
-    }
+    )
 }
 
 /// Runs a whole line in an explicitly selected PowerShell (`pwsh` or `powershell`) binary.
@@ -695,31 +726,11 @@ fn run_explicit_powershell(
     }
     args.push("-Command".into());
     args.push(script);
-    let program = exe.to_string_lossy();
-    match run_powershell(exe, &args, cwd, vars, timeout, cancel, options) {
-        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
-            exit_code: res.exit_code,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            timed_out: res.timed_out,
-            cancelled: res.cancelled,
-            route: route.to_string(),
-        }),
-        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
-            yielded,
-            prefix_stdout: SpillBuffer::new(),
-            prefix_stderr: SpillBuffer::new(),
-            route: route.to_string(),
-        },
-        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
-            exit_code: SHELL_NOT_FOUND_EXIT_CODE,
-            stdout: SpillBuffer::new(),
-            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {program}: {e}\n")),
-            timed_out: false,
-            cancelled: false,
-            route: "spawn-error".to_string(),
-        }),
-    }
+    map_process_outcome(
+        run_powershell(exe, &args, cwd, vars, timeout, cancel, options),
+        route,
+        exe.to_string_lossy(),
+    )
 }
 
 /// Starts PowerShell with `args`, the script last, or hands the script to a waiting process.
@@ -780,40 +791,21 @@ fn run_cmd_explicit(
     cancel: Option<&AtomicBool>,
     options: EvalOptions,
 ) -> ShellExecOutcome {
-    match run_cmd_verbatim_or_yield(
-        exe,
-        command,
-        Some(cwd),
-        Some(vars),
-        timeout,
-        cancel,
-        !options.detach_on_timeout,
-        options.detach_on_timeout && (options.interactive || options.tty),
-        options.tty_size(),
-    ) {
-        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
-            exit_code: res.exit_code,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            timed_out: res.timed_out,
-            cancelled: res.cancelled,
-            route: "cmd".to_string(),
-        }),
-        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
-            yielded,
-            prefix_stdout: SpillBuffer::new(),
-            prefix_stderr: SpillBuffer::new(),
-            route: "cmd".to_string(),
-        },
-        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
-            exit_code: SHELL_NOT_FOUND_EXIT_CODE,
-            stdout: SpillBuffer::new(),
-            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {}: {e}\n", exe.display())),
-            timed_out: false,
-            cancelled: false,
-            route: "spawn-error".to_string(),
-        }),
-    }
+    map_process_outcome(
+        run_cmd_verbatim_or_yield(
+            exe,
+            command,
+            Some(cwd),
+            Some(vars),
+            timeout,
+            cancel,
+            !options.detach_on_timeout,
+            options.detach_on_timeout && (options.interactive || options.tty),
+            options.tty_size(),
+        ),
+        "cmd",
+        exe.display(),
+    )
 }
 
 /// Runs a whole line in Git Bash. The caller has already applied the safety checks.
@@ -869,30 +861,7 @@ fn run_git_bash(
             options.tty_size(),
         ),
     };
-    match run {
-        Ok(ProcessOutcome::Finished(res)) => ShellExecOutcome::Finished(ShellExecOutput {
-            exit_code: res.exit_code,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            timed_out: res.timed_out,
-            cancelled: res.cancelled,
-            route: "git-bash".to_string(),
-        }),
-        Ok(ProcessOutcome::Yielded(yielded)) => ShellExecOutcome::Yielded {
-            yielded,
-            prefix_stdout: SpillBuffer::new(),
-            prefix_stderr: SpillBuffer::new(),
-            route: "git-bash".to_string(),
-        },
-        Err(e) => ShellExecOutcome::Finished(ShellExecOutput {
-            exit_code: 127,
-            stdout: SpillBuffer::new(),
-            stderr: SpillBuffer::from(format!("[AXI: spawn_error] {}: {e}\n", call.program)),
-            timed_out: false,
-            cancelled: false,
-            route: "spawn-error".to_string(),
-        }),
-    }
+    map_process_outcome(run, "git-bash", &call.program)
 }
 
 /// `command` for `pwsh -Command`. Redirected pwsh writes in the OEM code page, which breaks accents, unless told UTF-8.
@@ -2619,6 +2588,21 @@ fn plan_command(
                 raw_cmdline: None,
             });
         }
+        ShellKind::PwshAuto => {
+            let Some((_, exe)) = resolve_powershell_program(Some(&vars)) else {
+                return Err(
+                    "[AXI: shell_not_found] neither pwsh nor powershell found on PATH\n"
+                        .to_string(),
+                );
+            };
+            return Ok(BackgroundPlan {
+                program: exe.to_string_lossy().into_owned(),
+                args: pwsh_args(command),
+                cwd: cwd.to_path_buf(),
+                env: vars,
+                raw_cmdline: None,
+            });
+        }
         ShellKind::Cmd => {
             let Some(exe) = resolve_program("cmd", None, Some(&vars)) else {
                 return Err("[AXI: shell_not_found] cmd.exe not found on PATH\n".to_string());
@@ -3196,6 +3180,7 @@ mod tests {
             ShellKind::Bash,
             ShellKind::Pwsh,
             ShellKind::PowerShell,
+            ShellKind::PwshAuto,
             ShellKind::Cmd,
         ] {
             let mut out = eval_posix_command(
@@ -3219,7 +3204,12 @@ mod tests {
         }
 
         // Non-POSIX shells must inspect the raw line, not strip heredoc-shaped text.
-        for shell in [ShellKind::Pwsh, ShellKind::PowerShell, ShellKind::Cmd] {
+        for shell in [
+            ShellKind::Pwsh,
+            ShellKind::PowerShell,
+            ShellKind::PwshAuto,
+            ShellKind::Cmd,
+        ] {
             let mut out = eval_posix_command(
                 "echo <<'EOF'\ndiskpart\nEOF",
                 &tmp,
@@ -3272,6 +3262,7 @@ mod tests {
             ShellKind::Bash,
             ShellKind::Pwsh,
             ShellKind::PowerShell,
+            ShellKind::PwshAuto,
             ShellKind::Cmd,
         ] {
             let mut out = eval_posix_command(
@@ -3325,7 +3316,12 @@ mod tests {
         // Missing binary on PATH fails fast with [AXI: shell_not_found] and never falls back
         let clean_cfg = RuntimeConfig::default();
         let empty_path: BTreeMap<String, String> = [("PATH".to_string(), String::new())].into();
-        for shell in [ShellKind::Pwsh, ShellKind::PowerShell, ShellKind::Cmd] {
+        for shell in [
+            ShellKind::Pwsh,
+            ShellKind::PowerShell,
+            ShellKind::PwshAuto,
+            ShellKind::Cmd,
+        ] {
             let mut out = eval_posix_command(
                 "echo hi",
                 &tmp,
@@ -3904,6 +3900,113 @@ mod tests {
         let empty_vars = vars_with_path(&empty_dir);
         assert_eq!(resolve_powershell_program(Some(&empty_vars)), None);
 
+        // ShellKind::PwshAuto plans with the resolved PathBuf and includes -NoLogo.
+        let both_plan = plan_background("Get-Date", &base, both_vars, ShellKind::PwshAuto).unwrap();
+        assert!(
+            Path::new(&both_plan.program).starts_with(&both_dir),
+            "unexpected program: {}",
+            both_plan.program
+        );
+        assert!(both_plan.program.to_ascii_lowercase().ends_with("pwsh.exe"));
+        assert_eq!(
+            &both_plan.args[..4],
+            &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+        );
+
+        let ps_plan =
+            plan_background("Get-Date", &base, ps_only_vars, ShellKind::PwshAuto).unwrap();
+        assert!(
+            Path::new(&ps_plan.program).starts_with(&ps_only_dir),
+            "unexpected program: {}",
+            ps_plan.program
+        );
+        assert!(ps_plan
+            .program
+            .to_ascii_lowercase()
+            .ends_with("powershell.exe"));
+        assert_eq!(
+            &ps_plan.args[..4],
+            &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+        );
+
+        let err = plan_background("Get-Date", &base, empty_vars, ShellKind::PwshAuto).unwrap_err();
+        assert!(err.contains("[AXI: shell_not_found]"), "{err}");
+
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn map_process_outcome_forwards_finished_result_and_route() {
+        use axish_win32::runner::ExecResult;
+
+        let finished = map_process_outcome(
+            Ok(ProcessOutcome::Finished(ExecResult {
+                exit_code: 42,
+                stdout: SpillBuffer::from("out\n".to_string()),
+                stderr: SpillBuffer::from("err\n".to_string()),
+                timed_out: true,
+                cancelled: false,
+            })),
+            "git-bash",
+            "bash.exe",
+        );
+        match finished {
+            ShellExecOutcome::Finished(mut out) => {
+                assert_eq!(out.exit_code, 42);
+                assert_eq!(out.stdout.to_string_lossy(), "out\n");
+                assert_eq!(out.stderr.to_string_lossy(), "err\n");
+                assert!(out.timed_out);
+                assert!(!out.cancelled);
+                assert_eq!(out.route, "git-bash");
+            }
+            ShellExecOutcome::Yielded { .. } => panic!("expected Finished outcome"),
+        }
+
+        let cancelled = map_process_outcome(
+            Ok(ProcessOutcome::Finished(ExecResult {
+                exit_code: CANCELLED_EXIT_CODE,
+                stdout: SpillBuffer::new(),
+                stderr: SpillBuffer::new(),
+                timed_out: false,
+                cancelled: true,
+            })),
+            "conpty",
+            "pwsh.exe",
+        );
+        match cancelled {
+            ShellExecOutcome::Finished(mut out) => {
+                assert_eq!(out.exit_code, CANCELLED_EXIT_CODE);
+                assert!(out.stdout.to_vec().is_empty());
+                assert!(out.stderr.to_vec().is_empty());
+                assert!(!out.timed_out);
+                assert!(out.cancelled);
+                assert_eq!(out.route, "conpty");
+            }
+            ShellExecOutcome::Yielded { .. } => panic!("expected Finished outcome"),
+        }
+    }
+
+    #[test]
+    fn map_process_outcome_formats_spawn_error_with_shell_not_found_exit_code() {
+        let err = io::Error::new(io::ErrorKind::NotFound, "missing binary");
+        let outcome = map_process_outcome(
+            Err(err),
+            "cmd",
+            Path::new("C:\\Windows\\System32\\cmd.exe").display(),
+        );
+        match outcome {
+            ShellExecOutcome::Finished(mut out) => {
+                assert_eq!(out.exit_code, SHELL_NOT_FOUND_EXIT_CODE);
+                assert!(out.stdout.to_vec().is_empty());
+                assert_eq!(
+                    out.stderr.to_string_lossy(),
+                    "[AXI: spawn_error] C:\\Windows\\System32\\cmd.exe: missing binary\n"
+                );
+                assert!(!out.timed_out);
+                assert!(!out.cancelled);
+                assert_eq!(out.route, "spawn-error");
+            }
+            ShellExecOutcome::Yielded { .. } => panic!("expected Finished outcome on spawn error"),
+        }
     }
 }
