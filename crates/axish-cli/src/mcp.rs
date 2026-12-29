@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 
-use axish_core::axi::{AxiPolicy, OutputBudget};
+use axish_core::axi::{
+    AxiPolicy, OutputBudget, MAX_PER_CALL_OUTPUT_BYTES, MAX_PER_CALL_OUTPUT_LINES,
+};
 use axish_core::config::{ShellKind, VALID_SHELLS};
 use axish_core::env_policy::{
     insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
@@ -349,8 +351,8 @@ fn tool_definitions() -> Value {
                     "yield_ms": { "type": "integer", "minimum": 1, "description": "Initial foreground wait window in ms. If still running at yield_ms, promote to a tracked background job and return partial output with job_id (defaults on_timeout to \"detach\")." },
                     "on_timeout": { "type": "string", "enum": ["kill", "detach"], "description": "Action when the foreground wait window expires: \"kill\" terminates the process tree (default when yield_ms is omitted); \"detach\" promotes the live process tree to a background job (default when yield_ms is provided)." },
                     "raw": { "type": "boolean", "description": "Skip ANSI stripping and truncation." },
-                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output lines before AXI truncation (keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
-                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output bytes before AXI truncation (keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
+                    "max_output_lines": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_LINES, "description": "Optional per-call maximum number of output lines before AXI truncation (1..=10000; keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_BYTES, "description": "Optional per-call maximum number of output bytes before AXI truncation (1..=4194304; keeps ANSI cleaning and spill-log run_id). Cannot be combined with raw=true or background=true." },
                     "background": { "type": "boolean", "description": "Start as a background job and return a job id instead of waiting for exit." },
                     "interactive": { "type": "boolean", "description": "With background, yield_ms, or on_timeout=\"detach\": attach a writable stdin pipe so job(action=\"input\") can send input and EOF. Default: false (stdin is NUL)." },
                     "tty": { "type": "boolean", "description": "Allocate a native Windows ConPTY pseudoconsole instead of anonymous pipes so colorized CLIs, REPLs, prompts, resize, and Ctrl+C (\\u0003) work natively. Works in foreground (including with yield_ms or on_timeout=\"detach\") and with background=true. Default: false." },
@@ -383,8 +385,8 @@ fn tool_definitions() -> Value {
                     "files_only": { "type": "boolean", "description": "Print only matching file paths." },
                     "hidden": { "type": "boolean", "description": "Search hidden files and directories." },
                     "no_ignore": { "type": "boolean", "description": "Do not respect .gitignore and .rgignore rules." },
-                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output lines before AXI grouping/truncation." },
-                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Optional per-call maximum number of output bytes before AXI grouping/truncation." }
+                    "max_output_lines": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_LINES, "description": "Optional per-call maximum number of output lines before AXI grouping/truncation (1..=10000)." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_BYTES, "description": "Optional per-call maximum number of output bytes before AXI grouping/truncation (1..=4194304)." }
                 },
                 "required": ["pattern"]
             },
@@ -427,8 +429,8 @@ fn tool_definitions() -> Value {
                     "wait_for": { "type": "string", "description": "For output or input: regex to wait for in new output before returning. For output, only lines that arrive after the call match; pass since_line=0 to also match existing lines." },
                     "wait_ms": { "type": "integer", "minimum": 0, "description": "For output or input: max milliseconds to wait for new output, wait_for, prompt detection, or exit. Default: 0 for output (30000 when wait_for is set), 1000 for input." },
                     "wait_for_prompt": { "type": "boolean", "description": "For output or input: return early as soon as a shell or REPL prompt is detected instead of settling on the 150ms quiet window (ignored when wait_for is set). Default: true for interactive/tty jobs, else false." },
-                    "max_output_lines": { "type": "integer", "minimum": 1, "description": "For output or input: optional per-call maximum number of lines returned." },
-                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "For output or input: optional per-call maximum number of bytes returned." }
+                    "max_output_lines": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_LINES, "description": "For output or input: optional per-call maximum number of lines returned (1..=10000)." },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_PER_CALL_OUTPUT_BYTES, "description": "For output or input: optional per-call maximum number of bytes returned (1..=4194304)." }
                 },
                 "required": ["action"]
             }
@@ -565,11 +567,34 @@ fn optional_positive_usize_arg(args: &Value, key: &str) -> Result<Option<usize>,
     }
 }
 
+fn optional_bounded_budget_arg(
+    args: &Value,
+    key: &str,
+    max: usize,
+) -> Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(format!(
+                    "[AXI: invalid_config] '{key}' must be an integer between 1 and {max}"
+                ));
+            };
+            if n == 0 || n > max as u64 {
+                return Err(format!(
+                    "[AXI: invalid_config] '{key}' must be between 1 and {max} (got {n})"
+                ));
+            }
+            Ok(Some(n as usize))
+        }
+    }
+}
+
 fn optional_output_budget_arg(args: &Value) -> Result<Option<OutputBudget>, String> {
-    let max_lines = optional_positive_usize_arg(args, "max_output_lines")
-        .map_err(|msg| format!("[AXI: invalid_config] {msg}"))?;
-    let max_bytes = optional_positive_usize_arg(args, "max_output_bytes")
-        .map_err(|msg| format!("[AXI: invalid_config] {msg}"))?;
+    let max_lines =
+        optional_bounded_budget_arg(args, "max_output_lines", MAX_PER_CALL_OUTPUT_LINES)?;
+    let max_bytes =
+        optional_bounded_budget_arg(args, "max_output_bytes", MAX_PER_CALL_OUTPUT_BYTES)?;
     let budget = OutputBudget {
         max_lines,
         max_bytes,
@@ -577,6 +602,7 @@ fn optional_output_budget_arg(args: &Value) -> Result<Option<OutputBudget>, Stri
     if budget.is_empty() {
         Ok(None)
     } else {
+        budget.validate()?;
         Ok(Some(budget))
     }
 }
@@ -2648,36 +2674,82 @@ mod tests {
             let props = &def["inputSchema"]["properties"];
             assert_eq!(props["max_output_lines"]["type"], "integer", "{tool_name}");
             assert_eq!(props["max_output_lines"]["minimum"], 1, "{tool_name}");
+            assert_eq!(
+                props["max_output_lines"]["maximum"], MAX_PER_CALL_OUTPUT_LINES,
+                "{tool_name}"
+            );
             assert_eq!(props["max_output_bytes"]["type"], "integer", "{tool_name}");
             assert_eq!(props["max_output_bytes"]["minimum"], 1, "{tool_name}");
+            assert_eq!(
+                props["max_output_bytes"]["maximum"], MAX_PER_CALL_OUTPUT_BYTES,
+                "{tool_name}"
+            );
         }
+
+        // Exact ceiling values are accepted.
+        assert_eq!(
+            optional_output_budget_arg(&json!({
+                "max_output_lines": MAX_PER_CALL_OUTPUT_LINES,
+                "max_output_bytes": MAX_PER_CALL_OUTPUT_BYTES,
+            }))
+            .unwrap(),
+            Some(OutputBudget {
+                max_lines: Some(MAX_PER_CALL_OUTPUT_LINES),
+                max_bytes: Some(MAX_PER_CALL_OUTPUT_BYTES),
+            })
+        );
 
         let client =
             PipeRpcClient::new(r"\\.\pipe\axish-nonexistent-budget-test".to_string(), false);
 
-        // Zero and negative values return [AXI: invalid_config] on exec, search, and job.
-        for bad in [json!(0), json!(-5), json!("10")] {
+        // Zero, negative, mistyped, and over-ceiling values return [AXI: invalid_config] on exec, search, and job.
+        for bad_lines in [
+            json!(0),
+            json!(-5),
+            json!("10"),
+            json!(MAX_PER_CALL_OUTPUT_LINES + 1),
+            json!(u64::MAX),
+        ] {
             let exec_err = exec_tool(
                 &client,
-                &json!({"command": "echo hi", "max_output_lines": bad}),
+                &json!({"command": "echo hi", "max_output_lines": bad_lines}),
                 "req-budget-1",
             );
             assert_eq!(exec_err["isError"], true);
             let msg = exec_err["content"][0]["text"].as_str().unwrap();
             assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
 
-            let search_err =
-                search_tool(&client, &json!({"pattern": "foo", "max_output_bytes": bad}));
+            let job_err = job_tool(
+                &client,
+                &json!({"action": "output", "id": "j1", "max_output_lines": bad_lines}),
+            );
+            assert_eq!(job_err["isError"], true);
+            let msg = job_err["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
+        }
+
+        for bad_bytes in [
+            json!(0),
+            json!(-5),
+            json!("10"),
+            json!(MAX_PER_CALL_OUTPUT_BYTES + 1),
+            json!(u64::MAX),
+        ] {
+            let search_err = search_tool(
+                &client,
+                &json!({"pattern": "foo", "max_output_bytes": bad_bytes}),
+            );
             assert_eq!(search_err["isError"], true);
             let msg = search_err["content"][0]["text"].as_str().unwrap();
             assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
 
-            let job_err = job_tool(
+            let exec_err = exec_tool(
                 &client,
-                &json!({"action": "output", "id": "j1", "max_output_lines": bad}),
+                &json!({"command": "echo hi", "max_output_bytes": bad_bytes}),
+                "req-budget-2",
             );
-            assert_eq!(job_err["isError"], true);
-            let msg = job_err["content"][0]["text"].as_str().unwrap();
+            assert_eq!(exec_err["isError"], true);
+            let msg = exec_err["content"][0]["text"].as_str().unwrap();
             assert!(msg.contains("[AXI: invalid_config]"), "{msg}");
         }
 

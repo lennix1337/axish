@@ -670,6 +670,7 @@ impl DaemonCore {
                             effective_rows,
                             elapsed_ms,
                             hard_timeout,
+                            output_budget,
                             caller,
                         ));
                         resp.duration_ms = elapsed_ms;
@@ -2528,6 +2529,166 @@ mod tests {
             raw_conflict.stderr
         );
 
+        // Over-ceiling output budget values are rejected with [AXI: invalid_config].
+        let over_lines = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: "echo hi".into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 5_000,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: None,
+                yield_ms: None,
+                on_timeout: None,
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(axish_core::axi::MAX_PER_CALL_OUTPUT_LINES + 1),
+                    max_bytes: None,
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(over_lines.exit_code, 0);
+        assert!(
+            over_lines.stderr.contains("[AXI: invalid_config]"),
+            "{}",
+            over_lines.stderr
+        );
+
+        let over_bytes = core.handle_for(
+            DaemonRequest::ExecRg {
+                args: vec!["-n".into(), "foo".into()],
+                cwd: current_cwd_string(),
+                raw_output: false,
+                output_budget: Some(OutputBudget {
+                    max_lines: None,
+                    max_bytes: Some(axish_core::axi::MAX_PER_CALL_OUTPUT_BYTES + 1),
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_ne!(over_bytes.exit_code, 0);
+        assert!(
+            over_bytes.stderr.contains("[AXI: invalid_config]"),
+            "{}",
+            over_bytes.stderr
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yielded_exec_applies_output_budget_on_running_and_early_exit_paths() {
+        let core = DaemonCore::new();
+        let noisy_cmd =
+            "(for /L %i in (1,1,20) do @echo promoted-line-%i-0123456789) & ping -n 30 127.0.0.1 >NUL";
+
+        // Running promotion path: honors max_output_lines on initial promoted preview.
+        let running = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: noisy_cmd.into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 0,
+                raw_output: false,
+                request_key: None,
+                owner_pid: None,
+                shell: Some("cmd".into()),
+                yield_ms: Some(1_000),
+                on_timeout: Some(TimeoutPolicy::Detach),
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: Some(OutputBudget {
+                    max_lines: Some(3),
+                    max_bytes: None,
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(running.exit_code, 0, "{running:?}");
+        assert_eq!(running.route, "job", "{running:?}");
+        let running_payload_lines: Vec<&str> = running
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("promoted-line-"))
+            .collect();
+        assert_eq!(
+            running_payload_lines.len(),
+            3,
+            "expected 3 payload lines on running promote, got:\n{}",
+            running.stdout
+        );
+        assert!(
+            running.stdout.contains("promoted-line-20-0123456789"),
+            "expected newest line in running promote preview:\n{}",
+            running.stdout
+        );
+
+        // Early-exit promotion path (dead owner_pid): honors max_output_bytes on killed preview.
+        let early_exit = core.handle_for(
+            DaemonRequest::ExecShell {
+                command: noisy_cmd.into(),
+                cwd: current_cwd_string(),
+                env: current_env_map(),
+                env_overrides: BTreeMap::new(),
+                timeout_ms: 0,
+                raw_output: false,
+                request_key: None,
+                owner_pid: Some(u32::MAX - 4),
+                shell: Some("cmd".into()),
+                yield_ms: Some(1_000),
+                on_timeout: Some(TimeoutPolicy::Detach),
+                interactive: false,
+                tty: false,
+                cols: None,
+                rows: None,
+                output_budget: Some(OutputBudget {
+                    max_lines: None,
+                    max_bytes: Some(80),
+                }),
+            },
+            CallerInterface::Mcp,
+        );
+        assert_eq!(early_exit.exit_code, 0, "{early_exit:?}");
+        assert_eq!(early_exit.route, "job", "{early_exit:?}");
+        let early_payload_lines: Vec<&str> = early_exit
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("promoted-line-"))
+            .collect();
+        assert_eq!(
+            early_payload_lines.len(),
+            2,
+            "expected 2 payload lines under 80-byte budget on early-exit promote, got:\n{}",
+            early_exit.stdout
+        );
+        assert!(
+            early_exit.stdout.contains("promoted-line-20-0123456789"),
+            "expected newest line in early-exit promote preview:\n{}",
+            early_exit.stdout
+        );
+        assert!(
+            early_exit
+                .stdout
+                .contains("[AXI: output capped at 80 bytes"),
+            "expected byte-cap footer on early-exit promote preview:\n{}",
+            early_exit.stdout
+        );
+        assert!(
+            early_exit.stdout.contains("killed (session ended)"),
+            "expected early-exit session ended status:\n{}",
+            early_exit.stdout
+        );
+
+        let _ = core.handle(DaemonRequest::Shutdown { force: true });
     }
 }

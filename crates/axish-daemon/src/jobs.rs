@@ -1680,6 +1680,7 @@ impl JobRegistry {
         rows: Option<u16>,
         yielded_after_ms: u64,
         hard_timeout: Option<(Instant, u64)>,
+        output_budget: Option<OutputBudget>,
         caller: CallerInterface,
     ) -> Result<String, String> {
         let abort_yielded = |mut yielded: YieldedProcess| {
@@ -1826,7 +1827,13 @@ impl JobRegistry {
                     rec.log_bytes = Some(bytes);
                     let _ = write_record(&self.dir, &rec);
                     self.cache_finished_record(rec);
-                    return self.render(&id, None, DEFAULT_TAIL_LINES, caller);
+                    return self.render_with_budget(
+                        &id,
+                        None,
+                        DEFAULT_TAIL_LINES,
+                        output_budget,
+                        caller,
+                    );
                 }
             },
             None => None,
@@ -1959,7 +1966,8 @@ impl JobRegistry {
             let _ = fs::remove_file(kill_path);
         });
 
-        let mut text = self.render(&id, None, DEFAULT_TAIL_LINES, caller)?;
+        let mut text =
+            self.render_with_budget(&id, None, DEFAULT_TAIL_LINES, output_budget, caller)?;
         match hard_timeout {
             Some((_, total_ms)) => text.push_str(&format!(
                 "[AXI: yielded after {yielded_after_ms}ms — continuing as background job {id} (timeout ceiling {total_ms}ms)]\n"
@@ -2794,59 +2802,119 @@ impl JobRegistry {
         let cleaned = clean_output(&raw);
         let mut body_out = String::new();
         let mut body_bytes = 0usize;
+        let mut emitted_start = start + 1;
         let mut emitted_end = start;
         let mut byte_capped = false;
         let mut clipped_line_no: Option<usize> = None;
-        for (idx, line) in cleaned.lines().enumerate() {
-            let line_no = start + idx + 1;
-            let needed = line.len() + 1;
-            if body_bytes.saturating_add(needed) <= max_bytes {
-                body_out.push_str(line);
+        if since_line.is_none() {
+            let lines: Vec<&str> = cleaned.lines().collect();
+            let mut selected: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+            let mut shown_start = 0usize;
+            let mut shown_end = 0usize;
+            for (idx, line) in lines.iter().enumerate().rev() {
+                let line_no = start + idx + 1;
+                let needed = line.len() + 1;
+                if body_bytes.saturating_add(needed) <= max_bytes {
+                    selected.push(std::borrow::Cow::Borrowed(*line));
+                    body_bytes += needed;
+                    if shown_end == 0 {
+                        shown_end = line_no;
+                    }
+                    shown_start = line_no;
+                } else if body_bytes == 0 {
+                    let avail = max_bytes.saturating_sub(1);
+                    let clipped = clip_line_to_bytes(line, avail);
+                    selected.push(std::borrow::Cow::Owned(clipped));
+                    shown_start = line_no;
+                    shown_end = line_no;
+                    clipped_line_no = Some(line_no);
+                    byte_capped = true;
+                    break;
+                } else {
+                    byte_capped = true;
+                    break;
+                }
+            }
+            selected.reverse();
+            for line in selected {
+                body_out.push_str(&line);
                 body_out.push('\n');
-                body_bytes += needed;
-                emitted_end = line_no;
-            } else if body_bytes == 0 {
-                let avail = max_bytes.saturating_sub(1);
-                let clipped = clip_line_to_bytes(line, avail);
-                body_out.push_str(&clipped);
-                body_out.push('\n');
-                emitted_end = line_no;
-                clipped_line_no = Some(line_no);
-                byte_capped = true;
-                break;
-            } else {
-                byte_capped = true;
-                break;
+            }
+            emitted_start = shown_start;
+            emitted_end = shown_end;
+        } else {
+            for (idx, line) in cleaned.lines().enumerate() {
+                let line_no = start + idx + 1;
+                let needed = line.len() + 1;
+                if body_bytes.saturating_add(needed) <= max_bytes {
+                    body_out.push_str(line);
+                    body_out.push('\n');
+                    body_bytes += needed;
+                    emitted_end = line_no;
+                } else if body_bytes == 0 {
+                    let avail = max_bytes.saturating_sub(1);
+                    let clipped = clip_line_to_bytes(line, avail);
+                    body_out.push_str(&clipped);
+                    body_out.push('\n');
+                    emitted_end = line_no;
+                    clipped_line_no = Some(line_no);
+                    byte_capped = true;
+                    break;
+                } else {
+                    byte_capped = true;
+                    break;
+                }
             }
         }
         let mut out = self.header_with_status(&rec, status, total, detected_prompt.as_deref());
         out.push('\n');
-        if start > 0 && since_line.is_none() {
-            let shown_end = if byte_capped { emitted_end } else { total };
+        if since_line.is_none() && emitted_start > 1 {
             out.push_str(&format!(
-                "[AXI: showing lines {}..{shown_end}]\n",
-                start + 1
+                "[AXI: showing lines {emitted_start}..{emitted_end}]\n"
             ));
         }
         out.push_str(&body_out);
         if byte_capped {
-            let range_hint = match caller {
-                CallerInterface::Cli => format!("axish job output {id} --since-line {emitted_end}"),
-                CallerInterface::Mcp => {
-                    format!("job(action=\"output\", id=\"{id}\", since_line={emitted_end})")
+            if since_line.is_none() {
+                let range_hint = match caller {
+                    CallerInterface::Cli => format!("axish job output {id} --since-line 0"),
+                    CallerInterface::Mcp => {
+                        format!("job(action=\"output\", id=\"{id}\", since_line=0)")
+                    }
+                };
+                if let Some(clipped_no) = clipped_line_no {
+                    let _ = writeln!(
+                        out,
+                        "[AXI: output capped at {max_bytes} bytes (line {clipped_no} clipped) -> {range_hint}]"
+                    );
+                } else {
+                    let earlier = emitted_start.saturating_sub(1);
+                    let _ = writeln!(
+                        out,
+                        "[AXI: output capped at {max_bytes} bytes ({earlier} earlier lines) -> {range_hint}]"
+                    );
                 }
-            };
-            if let Some(clipped_no) = clipped_line_no {
-                let _ = writeln!(
-                    out,
-                    "[AXI: output capped at {max_bytes} bytes (line {clipped_no} clipped) -> {range_hint}]"
-                );
             } else {
-                let remaining = total.saturating_sub(emitted_end);
-                let _ = writeln!(
-                    out,
-                    "[AXI: output capped at {max_bytes} bytes ({remaining} more lines) -> {range_hint}]"
-                );
+                let range_hint = match caller {
+                    CallerInterface::Cli => {
+                        format!("axish job output {id} --since-line {emitted_end}")
+                    }
+                    CallerInterface::Mcp => {
+                        format!("job(action=\"output\", id=\"{id}\", since_line={emitted_end})")
+                    }
+                };
+                if let Some(clipped_no) = clipped_line_no {
+                    let _ = writeln!(
+                        out,
+                        "[AXI: output capped at {max_bytes} bytes (line {clipped_no} clipped) -> {range_hint}]"
+                    );
+                } else {
+                    let remaining = total.saturating_sub(emitted_end);
+                    let _ = writeln!(
+                        out,
+                        "[AXI: output capped at {max_bytes} bytes ({remaining} more lines) -> {range_hint}]"
+                    );
+                }
             }
         } else if end < total {
             out.push_str(&format_job_more_lines_hint(id, total - end, end, caller));
@@ -6554,7 +6622,7 @@ mod tests {
             filtered_bytes.text
         );
 
-        // Zero budget is rejected with [AXI: invalid_config].
+        // Zero and over-ceiling budgets are rejected with [AXI: invalid_config].
         let zero_err = reg
             .output_with_options(
                 "j1",
@@ -6569,6 +6637,146 @@ mod tests {
             )
             .unwrap_err();
         assert!(zero_err.contains("[AXI: invalid_config]"), "{zero_err}");
+
+        let over_err = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    output_budget: Some(OutputBudget {
+                        max_lines: None,
+                        max_bytes: Some(axish_core::axi::MAX_PER_CALL_OUTPUT_BYTES + 1),
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap_err();
+        assert!(over_err.contains("[AXI: invalid_config]"), "{over_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_mode_byte_budget_retains_newest_lines_in_chronological_order() {
+        let dir = temp_job_dir("tail-byte-budget");
+        let reg = JobRegistry::with_dir(dir.clone());
+        let mut log = String::new();
+        for i in 1..=250 {
+            let _ = writeln!(log, "entry-{i:03}: payload-data-0123456789");
+        }
+        seed_job(&dir, "j1", log.as_bytes());
+
+        // Tail mode (since_line=None) with tight max_bytes keeps the newest lines in chronological order.
+        let tail_capped = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: None,
+                    output_budget: Some(OutputBudget {
+                        max_lines: None,
+                        max_bytes: Some(100),
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        let body = render_body_lines(&tail_capped.text);
+        assert_eq!(body.len(), 2, "{}", tail_capped.text);
+        assert!(body[0].starts_with("entry-249:"), "{}", tail_capped.text);
+        assert!(body[1].starts_with("entry-250:"), "{}", tail_capped.text);
+        assert!(
+            tail_capped.text.contains("[AXI: showing lines 249..250]"),
+            "{}",
+            tail_capped.text
+        );
+        assert!(
+            tail_capped.text.contains(
+                "[AXI: output capped at 100 bytes (248 earlier lines) -> job(action=\"output\", id=\"j1\", since_line=0)]"
+            ),
+            "{}",
+            tail_capped.text
+        );
+
+        // When the single newest line alone exceeds max_bytes, clip that newest line and report its line number.
+        let clipped_tail = reg
+            .output_with_options(
+                "j1",
+                JobOutputOptions {
+                    since_line: None,
+                    output_budget: Some(OutputBudget {
+                        max_lines: None,
+                        max_bytes: Some(25),
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Cli,
+            )
+            .unwrap();
+        let clipped_body = render_body_lines(&clipped_tail.text);
+        assert_eq!(clipped_body.len(), 1, "{}", clipped_tail.text);
+        assert!(
+            clipped_body[0].starts_with("entry-250:"),
+            "{}",
+            clipped_tail.text
+        );
+        assert!(
+            clipped_tail.text.contains("[AXI: showing lines 250..250]"),
+            "{}",
+            clipped_tail.text
+        );
+        assert!(
+            clipped_tail.text.contains(
+                "[AXI: output capped at 25 bytes (line 250 clipped) -> axish job output j1 --since-line 0]"
+            ),
+            "{}",
+            clipped_tail.text
+        );
+
+        // Even when total <= tail, byte capping still reports the exact retained tail range.
+        let mut short_log = String::new();
+        for i in 1..=10 {
+            let _ = writeln!(short_log, "short-{i:02}: payload-data-0123456789");
+        }
+        seed_job(&dir, "j2", short_log.as_bytes());
+        let short_capped = reg
+            .output_with_options(
+                "j2",
+                JobOutputOptions {
+                    since_line: None,
+                    output_budget: Some(OutputBudget {
+                        max_lines: None,
+                        max_bytes: Some(100),
+                    }),
+                    ..JobOutputOptions::default()
+                },
+                CallerInterface::Mcp,
+            )
+            .unwrap();
+        let short_body = render_body_lines(&short_capped.text);
+        assert_eq!(short_body.len(), 2, "{}", short_capped.text);
+        assert!(
+            short_body[0].starts_with("short-09:"),
+            "{}",
+            short_capped.text
+        );
+        assert!(
+            short_body[1].starts_with("short-10:"),
+            "{}",
+            short_capped.text
+        );
+        assert!(
+            short_capped.text.contains("[AXI: showing lines 9..10]"),
+            "{}",
+            short_capped.text
+        );
+        assert!(
+            short_capped.text.contains(
+                "[AXI: output capped at 100 bytes (8 earlier lines) -> job(action=\"output\", id=\"j2\", since_line=0)]"
+            ),
+            "{}",
+            short_capped.text
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
