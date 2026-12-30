@@ -1,0 +1,716 @@
+/// Reads one command line into a tree. It knows simple commands, pipelines, `&&`, `||`, `;`, `&`, subshells, quotes, variables, `$(..)`, braces and one redirect for each command. It refuses everything else: which lines it refuses decides where a line runs.
+namespace shell
+
+/// The items of a line, separated by `;`, `&` or a new line.
+pub struct SequentialList { pub items: Vec<SequentialListItem> }
+/// `first && next || next`. Each operator looks at the exit code of the last command that ran, from left to right.
+pub struct SequentialListItem {
+    pub first: Sequence
+    pub rest: Vec<Linked>
+    /// Ended with `&`.
+    pub is_async: bool
+    /// A new line stands between this item and the next.
+    pub ends_line: bool
+}
+pub struct Linked { pub op: BooleanOp, pub sequence: Sequence }
+@derive(Copy, Eq) pub enum BooleanOp { And, Or }
+/// True when the command after the operator runs.
+pub fn BooleanOp.runs(op: BooleanOp, code: i32) -> bool { (op == .And) == (code == 0) }
+
+pub enum Sequence {
+    /// `NAME=value` alone.
+    ShellVar(EnvVar)
+    Pipeline(Pipeline)
+}
+/// `! a | b |& c`. It has one stage or more.
+pub struct Pipeline { pub negated: bool, pub stages: Vec<Stage> }
+/// `with_stderr`: `|&` follows, so the next stage also reads the errors of this one.
+pub struct Stage { pub command: Command, pub with_stderr: bool }
+pub struct Command { pub inner: CommandInner, pub redirect: Option<Redirect> }
+pub enum CommandInner { Simple(SimpleCommand), Subshell(SequentialList) }
+/// It has one argument or more; the first is the name.
+pub struct SimpleCommand { pub env_vars: Vec<EnvVar>, pub args: Vec<Word> }
+pub struct EnvVar { pub name: str, pub value: Word }
+
+pub struct Word { pub parts: Vec<WordPart> }
+pub enum WordPart {
+    Text(str)
+    /// `$NAME`, without the dollar; `?` is the last exit code.
+    Variable(str)
+    /// `~` at the start of a word.
+    Tilde
+    /// `$(..)` or backticks.
+    Command(SequentialList)
+    Quoted(Vec<WordPart>)
+    /// `{a,b}` or `{1..3}`: the word stands once for each of these.
+    Brace(Vec<Word>)
+}
+
+pub struct Redirect { pub fd: Option<RedirectFd>, pub op: RedirectOp, pub target: IoFile }
+@derive(Copy, Eq) pub enum RedirectFd {
+    Fd(u32)
+    /// `&>`
+    StdoutStderr
+}
+@derive(Copy, Eq) pub enum RedirectOp { Input, Overwrite, Append }
+pub enum IoFile { Word(Word), Fd(u32) }
+
+/// Why a line is refused.
+pub struct ParseError { pub message: str, pub snippet: Option<str> }
+pub fn ParseError.text(e: ParseError) -> str { if e.snippet is .Some(s) { "${e.message}\n  $s\n  ~" } else { e.message.clone() } }
+
+/// `left`: how many bytes of the text stand after the place, for the line number.
+struct Refusal { message: str, snippet: str, left: u64 }
+
+/// Lists inside lists. Nobody writes so many, and each level takes stack: the line goes to bash.
+const MAX_DEPTH: u64 = 48
+
+/// Reads `s[at..end]`. `literal` has the `{` with its `}` that were tried and are plain text, so that no text is tried twice for each brace around it.
+struct Reader { s: [u8], at: u64, end: u64, depth: u64, literal: Vec<(u64, u64)> }
+
+pub fn parse(line: str) -> SequentialList fails { ParseError } {
+    let r = Reader { s: line, at: 0, end: line.len(), depth: 0, literal: [] }
+    let list = try {
+        let list = read_list(mut r)?
+        let from = r.at
+        skip_whitespace(mut r)
+        if r.at < r.end { fail refusal(r, from, "Unexpected character.") }
+        list
+    } catch { Refusal { message, snippet, left } => {
+        let whole: [u8] = line
+        let said = if whole.find_byte(0, whole.len(), '\n') < whole.len() {
+            "$message (line ${whole[..whole.len().saturating_sub(left)].count_byte('\n') + 1})"
+        } else { message.clone() }
+        fail ParseError { message: said, snippet: .Some(snippet.clone()) }
+    } }
+    if list.items.is_empty() { fail ParseError { message: "Empty command.", snippet: .None } }
+    list
+}
+
+/// The refusal at `from`, with up to 60 characters of its line.
+fn refusal(r: Reader, from: u64, message: str) -> Refusal {
+    let (i, seen): (u64, u64) = (from, 0)
+    while i < r.end && r.s[i] != '\n' && r.s[i] != '\r' {
+        // Not a continuation byte: a character starts here.
+        if r.s[i] & 0xC0 != 0x80 {
+            if seen == 60 { break }
+            seen += 1
+        }
+        i += 1
+    }
+    Refusal { message: message.clone(), snippet: text(r.s[from..i]), left: r.end - from }
+}
+/// The refusal of a part, told with what was read around it.
+fn within(move e: Refusal, context: str) -> Refusal {
+    Refusal { message: "$context\n\n${e.message}", snippet: e.snippet.clone(), left: e.left }
+}
+fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+fn Reader.is(r: Reader, b: u8) -> bool { r.at < r.end && r.s[r.at] == b }
+/// The byte `k` places ahead is `b`.
+fn Reader.ahead(r: Reader, k: u64, b: u8) -> bool { r.at + k < r.end && r.s[r.at + k] == b }
+fn Reader.take(mut r: Reader, b: u8) -> bool {
+    if !r.is(b) { return false }
+    r.at += 1
+    true
+}
+/// Length of the white space at `at`, of any alphabet; zero for anything else.
+fn blank_len(r: Reader, at: u64) -> u64 {
+    if at >= r.end { return 0 }
+    let b = r.s[at]
+    if b < 0x80 { return if b == ' ' || (b >= 9 && b <= 13) { 1 } else { 0 } }
+    let d = std.bytes.decode_utf8_at(r.s, at) catch { _ => return 0 }
+    if std.text.is_whitespace(d.c) { d.len } else { 0 }
+}
+/// Length of `\` and the new line after it, which bash erases.
+fn continuation_len(r: Reader) -> u64 {
+    if !r.is('\\') { return 0 }
+    if r.ahead(1, '\n') { return 2 }
+    if r.ahead(1, '\r') && r.ahead(2, '\n') { 3 } else { 0 }
+}
+/// `#` and the rest of its line. Only where a word can start.
+fn skip_comment(mut r: Reader) { if r.is('#') { while r.at < r.end && r.s[r.at] != '\n' && r.s[r.at] != '\r' { r.at += 1 } } }
+fn skip_whitespace(mut r: Reader) {
+    while true {
+        let n = blank_len(r, r.at)
+        if n == 0 { return }
+        r.at += n
+    }
+}
+/// White space, new lines and comments.
+fn skip_all(mut r: Reader) {
+    while true {
+        let from = r.at
+        skip_whitespace(mut r)
+        skip_comment(mut r)
+        if r.at == from { return }
+    }
+}
+/// White space up to the end of the line, and a comment after it.
+fn skip_inline(mut r: Reader) {
+    while r.at < r.end {
+        let b = r.s[r.at]
+        let n = if b == ' ' || b == '\t' { 1 } else if b == '\\' { continuation_len(r) } else if b >= 0x80 { blank_len(r, r.at) } else { 0u64 }
+        if n == 0 { break }
+        r.at += n
+    }
+    skip_comment(mut r)
+}
+/// After a word: white space, the end or an operator that bash reads there.
+fn end_of_word(r: Reader) fails { Refusal } {
+    if r.at >= r.end || blank_len(r, r.at) > 0 { return }
+    match r.s[r.at] {
+        ';' | '&' | '|' | '(' | ')' => ()
+        _ => fail refusal(r, r.at, "Unexpected character.")
+    }
+}
+
+fn read_list(mut r: Reader) -> SequentialList fails { Refusal } {
+    let items: Vec<SequentialListItem> = []
+    skip_all(mut r)
+    while r.at < r.end {
+        let from = r.at
+        let .Some(first) = read_sequence(mut r)? else {
+            r.at = from
+            break
+        }
+        let rest = read_linked(mut r)?
+        skip_inline(mut r)
+        let (is_async, ends_line) = (false, false)
+        if r.is('&') && !r.ahead(1, '&') && !r.ahead(1, '|') {
+            is_async = true
+            r.at += 1
+            skip_inline(mut r)
+        } else if r.take(';') { skip_inline(mut r) }
+        if r.is('\n') || (r.is('\r') && r.ahead(1, '\n')) {
+            ends_line = true
+            skip_all(mut r)
+        }
+        items.push(SequentialListItem { first: move first, rest: move rest, is_async, ends_line })
+    }
+    SequentialList { items: move items }
+}
+
+const NO_OPERAND: str = "Expected command following boolean operator."
+const NO_STAGE: str = "Expected command following pipeline operator."
+
+/// Each operator of a chain tells its own message around the ones after it.
+fn repeated(move e: Refusal, times: u64, message: str) -> Refusal {
+    if times == 0 { return e }
+    within(move e, "$message${"\n\n$message".repeat(times - 1)}")
+}
+
+/// The parts that follow an item with `&&` and `||`.
+fn read_linked(mut r: Reader) -> Vec<Linked> fails { Refusal } {
+    let out: Vec<Linked> = []
+    while true {
+        skip_inline(mut r)
+        let op: BooleanOp = if at_boolean(r, '&') { .And } else if at_boolean(r, '|') { .Or } else { break }
+        r.at += 2
+        skip_all(mut r)
+        let from = r.at
+        let found = read_sequence(mut r) catch { e => fail repeated(move e, out.len() + 1, NO_OPERAND) }
+        let .Some(sequence) = found else { fail repeated(refusal(r, from, NO_OPERAND), out.len(), NO_OPERAND) }
+        out.push(Linked { op, sequence: move sequence })
+    }
+    out
+}
+/// `&&` or `||`, but not `&&&` or `&&|`.
+fn at_boolean(r: Reader, b: u8) -> bool { r.is(b) && r.ahead(1, b) && !r.ahead(2, '&') && !r.ahead(2, '|') }
+
+
+/// `NAME=value` alone, or a pipeline. Nothing when no command starts here.
+fn read_sequence(mut r: Reader) -> Option<Sequence> fails { Refusal } {
+    let from = r.at
+    let env_vars = read_env_vars(mut r)?
+    if env_vars.is_empty() {
+        r.at = from
+        let negated = r.is('!') && blank_len(r, r.at + 1) > 0
+        if negated {
+            r.at += 1
+            skip_whitespace(mut r)
+        }
+        let .Some(first) = read_command(mut r)? else { return .None }
+        return .Some(.Pipeline(read_stages(mut r, negated, move first)?))
+    }
+    let arguments = read_arguments(mut r)?
+    if arguments.words.is_empty() {
+        if env_vars.len() > 1 { fail refusal(r, from, "Cannot set multiple environment variables when there is no following command.") }
+        let one = env_vars.pop() catch { _ => return .None }
+        return .Some(.ShellVar(move one))
+    }
+    let first = finish_simple(mut r, move env_vars, move arguments)?
+    .Some(.Pipeline(read_stages(mut r, false, move first)?))
+}
+
+fn read_stages(mut r: Reader, negated: bool, move first: Command) -> Pipeline fails { Refusal } {
+    let stages: Vec<Stage> = []
+    let command = move first
+    while true {
+        let n = pipe_len(r)
+        stages.push(Stage { command: move command, with_stderr: n == 2 })
+        if n == 0 { break }
+        r.at += n
+        skip_all(mut r)
+        let from = r.at
+        let found = read_command(mut r) catch { e => fail repeated(move e, stages.len(), NO_STAGE) }
+        let .Some(next) = found else { fail repeated(refusal(r, from, NO_STAGE), stages.len() - 1, NO_STAGE) }
+        command = move next
+    }
+    Pipeline { negated, stages: move stages }
+}
+/// Length of `|` or `|&`; zero for `||`, `|&&` and anything else.
+fn pipe_len(r: Reader) -> u64 {
+    if !r.is('|') { return 0 }
+    let n: u64 = if r.ahead(1, '&') { 2 } else { 1 }
+    if r.ahead(n, '|') || r.ahead(n, '&') { 0 } else { n }
+}
+
+fn read_command(mut r: Reader) -> Option<Command> fails { Refusal } {
+    let from = r.at
+    if r.take('(') {
+        deeper(mut r, from)?
+        skip_all(mut r)
+        let list = read_list(mut r)?
+        if !r.take(')') { fail refusal(r, from, "Expected closing parenthesis on subshell.") }
+        r.depth -= 1
+        return .Some(finish_command(mut r, .Subshell(move list), .None)?)
+    }
+    let env_vars = read_env_vars(mut r)?
+    let arguments = read_arguments(mut r)?
+    if arguments.words.is_empty() {
+        r.at = from
+        return .None
+    }
+    .Some(finish_simple(mut r, move env_vars, move arguments)?)
+}
+fn deeper(mut r: Reader, from: u64) fails { Refusal } {
+    if r.depth >= MAX_DEPTH { fail refusal(r, from, "Too many levels.") }
+    r.depth += 1
+}
+
+fn finish_simple(mut r: Reader, move env_vars: Vec<EnvVar>, move arguments: Arguments) -> Command fails { Refusal } {
+    let Arguments { words, redirect } = move arguments
+    finish_command(mut r, .Simple(SimpleCommand { env_vars: move env_vars, args: move words }), move redirect)?
+}
+/// Reads the redirect after a command. `known` is the one at `at`, when it was read already, and where it ends.
+fn finish_command(mut r: Reader, move inner: CommandInner, move known: Option<(Redirect, u64)>) -> Command fails { Refusal } {
+    skip_inline(mut r)
+    let from = r.at
+    let found: Option<Redirect> = .None
+    let n: u64 = 0
+    if move known is .Some((redirect, end)) {
+        found = .Some(redirect)
+        n = 1
+        r.at = end
+        skip_inline(mut r)
+    }
+    while read_redirect(mut r)? is .Some(redirect) {
+        found = .Some(redirect)
+        n += 1
+        skip_inline(mut r)
+    }
+    if n > 1 { fail refusal(r, from, "Multiple redirects are currently not supported.") }
+    Command { inner: move inner, redirect: move found }
+}
+
+/// The words of a command, and the redirect that ended them.
+struct Arguments { words: Vec<Word>, redirect: Option<(Redirect, u64)> }
+
+fn read_arguments(mut r: Reader) -> Arguments fails { Refusal } {
+    let words: Vec<Word> = []
+    while r.at < r.end {
+        let from = r.at
+        if !words.is_empty() {
+            if at_operator(r) { break }
+            if read_redirect(mut r)? is .Some(redirect) {
+                let end = r.at
+                r.at = from
+                return Arguments { words: move words, redirect: .Some((redirect, end)) }
+            }
+        }
+        let parts = read_word(mut r)?
+        if parts.is_empty() {
+            r.at = from
+            break
+        }
+        // Only a bare first word: a reserved word is an argument like any other.
+        if words.is_empty() && parts.len() == 1 && parts[0] is .Text(name) && is_reserved(name) { fail refusal(r, from, "Unsupported reserved word.") }
+        end_of_word(r)?
+        skip_inline(mut r)
+        words.push(Word { parts: move parts })
+    }
+    Arguments { words: move words, redirect: .None }
+}
+/// What ends the words of a command, redirects aside.
+fn at_operator(r: Reader) -> bool {
+    match r.s[r.at] {
+        ';' | '\n' | ')' => true
+        '\r' => r.ahead(1, '\n')
+        '&' => at_boolean(r, '&') || !(r.ahead(1, '&') || r.ahead(1, '|'))
+        '|' => at_boolean(r, '|') || pipe_len(r) > 0
+        _ => false
+    }
+}
+fn is_reserved(name: str) -> bool {
+    match name {
+        "if" | "then" | "else" | "elif" | "fi" | "do" | "done" | "case" | "esac" | "while" | "until" | "for" | "in" => true
+        _ => false
+    }
+}
+
+/// `>f`, `2>>f`, `&>f`, `<f`, `2>&1`.
+fn read_redirect(mut r: Reader) -> Option<Redirect> fails { Refusal } {
+    let from = r.at
+    let fd: Option<RedirectFd> = if read_u32(mut r) is .Some(n) { .Some(.Fd(n)) } else if r.take('&') { .Some(.StdoutStderr) } else { .None }
+    let at = r.at
+    let op: RedirectOp = .Overwrite
+    if r.take('>') {
+        // `>|` is `>`: there is no `noclobber` here.
+        if r.take('>') { op = .Append } else { let _ = r.take('|') }
+    } else if r.take('<') { op = .Input } else {
+        r.at = from
+        return .None
+    }
+    let after = r.at
+    if r.take('&') { if read_u32(mut r) is .Some(n) { return .Some(Redirect { fd, op, target: .Fd(n) }) } }
+    r.at = after
+    skip_inline(mut r)
+    let parts = read_word(mut r)?
+    if parts.is_empty() { fail refusal(r, at, "Expected redirect path.") }
+    .Some(Redirect { fd, op, target: .Word(Word { parts: move parts }) })
+}
+/// Zero at the end of the text: `cmd >&` alone reads as `>&0`.
+fn read_u32(mut r: Reader) -> Option<u32> {
+    if r.at >= r.end { return .Some(0) }
+    let (i, n): (u64, u64) = (r.at, 0)
+    while i < r.end && std.text.is_ascii_digit(r.s[i]) {
+        n = n * 10 + (r.s[i] - '0').to_u64()
+        if n > std.u32.MAX.to_u64() { return .None }
+        i += 1
+    }
+    if i == r.at { return .None }
+    r.at = i
+    .Some(n.to_u32())
+}
+
+/// `A=1 B=2 ` before a command.
+fn read_env_vars(mut r: Reader) -> Vec<EnvVar> fails { Refusal } {
+    let out: Vec<EnvVar> = []
+    while r.at < r.end {
+        let end = name_end(r, r.at)
+        if end == r.at || end >= r.end || r.s[end] != '=' { break }
+        let name = text(r.s[r.at..end])
+        r.at = end + 1
+        let value = try {
+            let parts = read_word(mut r)?
+            end_of_word(r)?
+            Word { parts: move parts }
+        } catch { e => fail within(move e, "Invalid environment variable value.") }
+        out.push(EnvVar { name, value: move value })
+        skip_inline(mut r)
+    }
+    out
+}
+/// Where the letters, digits and `_` from `from` end.
+fn name_end(r: Reader, from: u64) -> u64 {
+    let i = from
+    while i < r.end && (std.text.is_ascii_alnum(r.s[i]) || r.s[i] == '_') { i += 1 }
+    i
+}
+
+/// A whole word, quoted parts included. Empty when no word is here.
+fn read_word(mut r: Reader) -> Vec<WordPart> fails { Refusal } {
+    let parts: Vec<WordPart> = []
+    while r.at < r.end {
+        let from = r.at
+        let more: Vec<WordPart> = []
+        if r.is('\'') || r.is('"') { more.push(.Quoted(read_quotes(mut r)?)) } else { more = read_parts(mut r, false)? }
+        if more.is_empty() {
+            if !parts.is_empty() { r.at = from }
+            break
+        }
+        parts.append_move(move more)
+    }
+    parts
+}
+
+/// Quoted strings that touch each other are one part.
+fn read_quotes(mut r: Reader) -> Vec<WordPart> fails { Refusal } {
+    let out: Vec<WordPart> = []
+    while true {
+        let from = r.at
+        if r.take('\'') {
+            let end = r.s.find_byte(r.at, r.end, '\'')
+            if end == r.end { fail refusal(r, from, "Expected closing single quote.") }
+            out.push(.Text(text(r.s[r.at..end])))
+            r.at = end + 1
+        } else if r.is('"') { read_double_quotes(mut r, mut out)? } else { return out }
+    }
+    out
+}
+
+fn read_double_quotes(mut r: Reader, mut out: Vec<WordPart>) fails { Refusal } {
+    let open = r.at
+    let (from, i, escaped) = (open + 1, open + 1, false)
+    while i < r.end {
+        let b = r.s[i]
+        if !escaped && (b == '"' || b == '`' || (b == '$' && i + 1 < r.end && r.s[i + 1] == '(')) {
+            read_inside_quotes(mut r, from, i, mut out)?
+            r.at = i
+            if b == '"' {
+                r.at += 1
+                return
+            }
+            let list = if b == '$' {
+                read_substitution(mut r) catch { e => fail within(move e, "Failed parsing command substitution in double quoted string.") }
+            } else {
+                read_backticks(mut r) catch { e => fail within(move e, "Failed parsing backticks in double quoted string.") }
+            }
+            out.push(.Command(move list))
+            from = r.at
+            i = r.at
+            continue
+        }
+        // Not the rule of bash for `\\`, which `with_bash_quotes` rewrites before.
+        escaped = b == '\\'
+        i += 1
+    }
+    fail refusal(r, open, "Expected closing double quote.")
+}
+/// The text `s[from..to]` of a double-quoted string, without its substitutions.
+fn read_inside_quotes(mut r: Reader, from: u64, to: u64, mut out: Vec<WordPart>) fails { Refusal } {
+    let end = r.end
+    r.at = from
+    r.end = to
+    let parts = read_parts(mut r, true) catch { e => fail refusal(r, from, "Failed parsing within double quotes. ${e.message}") }
+    if r.at < to { fail refusal(r, from, "Failed parsing within double quotes. Unexpected character: ${text(r.s[r.at..to])}") }
+    r.end = end
+    out.append_move(move parts)
+}
+
+/// `$(..)`; `at` is on the dollar.
+fn read_substitution(mut r: Reader) -> SequentialList fails { Refusal } {
+    let from = r.at
+    deeper(mut r, from)?
+    r.at += 2
+    let list = read_list(mut r)?
+    if !r.take(')') { fail refusal(r, from, "Expected closing parenthesis for command substitution.") }
+    r.depth -= 1
+    list
+}
+
+fn read_backticks(mut r: Reader) -> SequentialList fails { Refusal } {
+    let open = r.at
+    let (i, escaped) = (open + 1, false)
+    while i < r.end {
+        let b = r.s[i]
+        if b == '`' && !escaped {
+            deeper(mut r, open)?
+            let inner = text(r.s[open + 1..i]).replace("\\`", "`")
+            let q = Reader { s: inner, at: 0, end: inner.len(), depth: r.depth, literal: [] }
+            let list = read_list(mut q) catch { e => fail refusal(r, open + 1, "Failed parsing within backticks. ${e.message}") }
+            if q.at < q.end { fail refusal(r, open + 1, "Failed parsing within backticks. Unexpected character: ${text(q.s[q.at..])}") }
+            r.depth -= 1
+            r.at = i + 1
+            return list
+        }
+        escaped = b == '\\'
+        i += 1
+    }
+    fail refusal(r, open, "Expected closing backtick.")
+}
+
+fn is_operator(b: u8) -> bool { b == ';' || b == '&' || b == '|' || b == '<' || b == '>' }
+/// Bytes that are always only themselves.
+fn is_plain(b: u8) -> bool { std.text.is_ascii_alnum(b) || (b >= '%' && b != '&' && b != '\'' && b != '(' && b != ')' && b <= ':') || b == '_' || b == '=' || b == '@' }
+
+/// The text and the expansions up to what ends an unquoted word or, `quoted`, up to `end`.
+fn read_parts(mut r: Reader, quoted: bool) -> Vec<WordPart> fails { Refusal } {
+    let from = r.at
+    let out: Vec<WordPart> = []
+    let run: Vec<u8> = []
+    while r.at < r.end {
+        let at = r.at
+        let b = r.s[at]
+        if is_plain(b) {
+            let i = at + 1
+            while i < r.end && is_plain(r.s[i]) { i += 1 }
+            run.push_bytes(r.s[at..i])
+            r.at = i
+            continue
+        }
+        let next: u8 = if at + 1 < r.end { r.s[at + 1] } else { 0 }
+        if b == '\\' {
+            let skipped = continuation_len(r)
+            if skipped > 0 {
+                r.at += skipped
+                continue
+            }
+            if !quoted && next == '\\' && at + 2 < r.end && is_operator(r.s[at + 2]) {
+                run.push_bytes("\\\\")
+                r.at += 2
+                continue
+            }
+            let escapes = match next {
+                '$' | '~' | '`' | '"' | '(' | ')' => true
+                '\'' => quoted
+                ' ' | ';' | '&' | '|' | '<' | '>' => !quoted
+                _ => false
+            }
+            run.push(if escapes { next } else { b })
+            r.at += if escapes { 2 } else { 1 }
+            continue
+        }
+        if b == '$' && next != '?' && next != '(' {
+            if next == '$' || next == '#' || next == '*' {
+                r.at += 1
+                let c = std.text.from_scalar(next.to_u32())
+                fail refusal(r, at + 1, "$$${c} is currently not supported.")
+            }
+            let end = name_end(r, at + 1)
+            r.at = end
+            if end == at + 1 { run.push(b) } else {
+                flush(mut run, mut out)
+                out.push(.Variable(text(r.s[at + 1..end])))
+            }
+            continue
+        }
+        if b == '$' {
+            flush(mut run, mut out)
+            if next == '?' {
+                r.at += 2
+                out.push(.Variable("?"))
+            } else { out.push(.Command(read_substitution(mut r)?)) }
+            continue
+        }
+        if b == '`' {
+            flush(mut run, mut out)
+            out.push(.Command(read_backticks(mut r)?))
+            continue
+        }
+        if b == '~' {
+            r.at += 1
+            if at > from { run.push(b) } else { out.push(.Tilde) }
+            continue
+        }
+        if quoted {
+            if b == '"' { break }
+            run.push(b)
+            r.at += 1
+            continue
+        }
+        if b == '\'' || b == '"' {
+            flush(mut run, mut out)
+            out.push(.Quoted(read_quotes(mut r)?))
+            continue
+        }
+        if b == '{' {
+            if read_brace(mut r)? is .Some(words) {
+                flush(mut run, mut out)
+                out.push(.Brace(words))
+                continue
+            }
+            r.at = at
+        }
+        if is_operator(b) || b == '(' || b == ')' || blank_len(r, at) > 0 { break }
+        run.push(b)
+        r.at += 1
+    }
+    // Only `/` or the end may follow a `~`.
+    if r.at > from + 1 && r.s[from] == '~' && r.s[from + 1] != '/' { fail refusal(r, from, "Unsupported tilde expansion.") }
+    flush(mut run, mut out)
+    out
+}
+fn flush(mut run: Vec<u8>, mut out: Vec<WordPart>) {
+    if run.is_empty() { return }
+    out.push(.Text(text(run)))
+    run.clear()
+}
+
+/// `{a,b}`, `{1..5}`, `{1..9..2}` or `{a..e}`; nothing when the brace is plain text.
+fn read_brace(mut r: Reader) -> Option<Vec<Word>> fails { Refusal } {
+    let open = r.at
+    let commas: Vec<u64> = []
+    let .Some(close) = brace_end(r, mut commas) else { return .None }
+    if commas.is_empty() {
+        let words = brace_range(text(r.s[open + 1..close]))
+        if words.is_some() { r.at = close + 1 }
+        return words
+    }
+    for seen in r.literal { if seen.0 == open && seen.1 == close { return .None } }
+    deeper(mut r, open)?
+    let (end, from) = (r.end, open + 1)
+    let words: Vec<Word> = Vec.with_capacity(commas.len() + 1)
+    commas.push(close)
+    for to in commas {
+        r.at = from
+        r.end = to
+        let parts = read_parts(mut r, false)?
+        if r.at < to {
+            r.literal.push((open, close))
+            words = []
+            break
+        }
+        words.push(Word { parts: move parts })
+        from = to + 1
+    }
+    r.depth -= 1
+    r.end = end
+    r.at = close + 1
+    if words.is_empty() { .None } else { .Some(move words) }
+}
+
+/// The `}` of the `{` at `at`, and the commas between them outside quotes and inner braces.
+fn brace_end(r: Reader, mut commas: Vec<u64>) -> Option<u64> {
+    let (i, depth): (u64, u64) = (r.at + 1, 0)
+    while i < r.end {
+        let b = r.s[i]
+        i += 1
+        if b == '\\' { i += 1 } else if b == '\'' || b == '"' {
+            while i < r.end && r.s[i] != b { i += if b == '"' && r.s[i] == '\\' { 2 } else { 1 } }
+            i += 1
+        } else if b == '{' { depth += 1 } else if b == '}' {
+            if depth == 0 { return .Some(i - 1) }
+            depth -= 1
+        } else if b == ',' && depth == 0 { commas.push(i - 1) }
+    }
+    .None
+}
+
+fn brace_range(body: str) -> Option<Vec<Word>> {
+    let parts = body.splitn("..", 3)
+    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    let words: Vec<Word> = []
+    let from: Option<i64> = try std.num.parse_i64(parts[0])
+    let to: Option<i64> = try std.num.parse_i64(parts[1])
+    match (from, to) {
+        (.Some(a), .Some(b)) => {
+            let step: u64 = 1
+            if parts.len() == 3 {
+                let n = std.num.parse_i64(parts[2]) catch { _ => return .None }
+                if n == 0 { return .None }
+                step = magnitude(n)
+            }
+            let span = if a <= b { b.to_u64().wrapping_sub(a.to_u64()) } else { a.to_u64().wrapping_sub(b.to_u64()) }
+            let count = span / step
+            if count > 1_000_000 { return .None }
+            for k in 0..=count {
+                let n = if a <= b { a.to_u64().wrapping_add(k * step) } else { a.to_u64().wrapping_sub(k * step) }
+                words.push(Word { parts: [.Text("${n.to_i64()}")] })
+            }
+            return .Some(move words)
+        }
+        _ => ()
+    }
+    // One ASCII character on each side.
+    if parts.len() == 3 || parts[0].len() != 1 || parts[1].len() != 1 { return .None }
+    let (a, b) = (parts[0].byte(0), parts[1].byte(0))
+    let count = if a <= b { b - a } else { a - b }
+    for k in 0..=count {
+        let c = if a <= b { a + k } else { a - k }
+        words.push(Word { parts: [.Text(std.text.from_scalar(c.to_u32()))] })
+    }
+    .Some(move words)
+}
+fn magnitude(n: i64) -> u64 { if n < 0 { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() } }
