@@ -253,11 +253,11 @@ pub fn Jobs.promote(j: Jobs, p: Promotion, move live: win.Running, move out: win
         if failed is .Some(e) { if !e.why.is_empty() { fail JobError { why: e.why.clone() } } }
     }
     j.sweep()
-    let (text, live) = j.render(id, .None, TAIL_LINES, p.budget, caller)?
+    let (text, runs) = j.render(id, .None, TAIL_LINES, p.budget, caller)?
     if failed.is_some() { return text }
     let limit = if p.ceiling is .Some(c) { " (timeout ceiling ${c.total_ms}ms)" } else { "" }
     text.push("[AXI: yielded after ${p.after_ms}ms — continuing as background job $id$limit]\n")
-    if live { text.push(start_hint(id, caller, interactive)) }
+    if runs { text.push(start_hint(id, caller, interactive)) }
     text
 }
 /// Gives the files and the owner of the job to its supervisor, up to the record that says that it runs. Fails with the end state in the record; an empty text says that the owner is gone.
@@ -446,7 +446,7 @@ pub fn Jobs.input(j: Jobs, call: core.JobInput, stop: win.Stop, caller: core.Cal
     if data.is_empty() && !call.eof { fail JobError { why: "job input requires non-empty input or eof=true" } }
     // From before the write, so that a prompt stays with the answer on its line.
     let x = j.index(r.id)
-    j.ask(r, JobFrame { data: move data, eof: call.eof }, "stdin", "input to", "input", "stdin input")?
+    j.ask(r, JobFrame { data: move data, eof: call.eof })?
     let mode: WaitMode = if matcher.is_some() || call.eof { .End } else if wants_prompt(call.wait_for_prompt, false, true) { .Prompt } else { .Quiet }
     let (note, _) = j.wait(JobWait {
         id: r.id.clone(), matcher: move matcher, pattern: call.wait_for.clone(), matched: x.lines, matched_size: x.size, size: x.size, ms: call.wait_ms ?? INPUT_WAIT_MS, mode, cancel: stop.cancel
@@ -464,11 +464,12 @@ pub fn Jobs.resize(j: Jobs, id: str, cols: u16, rows: u16, caller: core.Caller) 
         fail JobError { why: "job ${r.id} was not started with tty=true; $hint" }
     }
     if !r.status.is_live() { fail JobError { why: "job ${r.id} is not running (${r.state_text()})" } }
-    j.ask(r, JobFrame { resize: .Some([cols, rows]) }, "control", "resize to", "resize", "resize request")?
+    j.ask(r, JobFrame { resize: .Some([cols, rows]) })?
     "[AXI: job ${r.id} · resized to ${cols}x$rows]\n"
 }
-/// Sends one frame to the supervisor and waits for its answer. The last four are words for the errors.
-fn Jobs.ask(j: Jobs, r: Record, f: JobFrame, pipe: str, sent: str, acked: str, refused: str) needs { win.Sys } fails { JobError } {
+/// Sends one frame to the supervisor and waits for its answer.
+fn Jobs.ask(j: Jobs, r: Record, f: JobFrame) needs { win.Sys } fails { JobError } {
+    let (pipe, sent, acked, refused) = if f.resize.is_some() { ("control", "resize to", "resize", "resize request") } else { ("stdin", "input to", "input", "stdin input") }
     let h = win.connect(core.job_pipe_name(r.id, r.started_ms), 2000) catch { e => {
         let state = if j.record(r.id) is .Some(now) { now.state_text() } else { "unavailable" }
         fail JobError { why: "connect to job ${r.id} $pipe pipe ($state): ${e.text()}" }
