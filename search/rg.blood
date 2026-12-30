@@ -28,6 +28,8 @@ fn rg_plan(args: Vec<str>) -> Option<Result<RgPlan, str>> {
     let p = RgPlan {}
     let words: Vec<str> = []
     let only_words = false
+    // `-u`: no ignore files, `-uu`: hidden files too, `-uuu`: binary files too.
+    let less: u64 = 0
     let i: u64 = 0
     while i < args.len() {
         let a: view str = args[i]
@@ -100,7 +102,7 @@ fn rg_plan(args: Vec<str>) -> Option<Result<RgPlan, str>> {
                 'q' => p.quiet = true
                 'o' => p.rules.spans = true
                 '.' => p.hidden = true
-                'u' => p.no_ignore = true
+                'u' => less += 1
                 'C' | 'A' | 'B' | 'm' | 'g' | 't' | 'T' | 'e' => {
                     let value: str = a[j + 1..].clone()
                     if value.is_empty() {
@@ -127,6 +129,9 @@ fn rg_plan(args: Vec<str>) -> Option<Result<RgPlan, str>> {
             j += 1
         }
     }
+    if less > 2 { return .None }
+    p.no_ignore = p.no_ignore || less > 0
+    p.hidden = p.hidden || less == 2
     let from: u64 = 0
     if !p.files && p.patterns.is_empty() {
         if words.is_empty() { return .None }

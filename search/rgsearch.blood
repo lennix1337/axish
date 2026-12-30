@@ -178,8 +178,6 @@ fn Search.sink(mut s: Search, d: [u8], from: u64, to: u64, hit: bool) -> bool {
     match s.plan.shows {
         .Count | .First => {
             if hit {
-                // The counters of axish end at a line that is not UTF-8.
-                if !line.is_valid_utf8() { return false }
                 s.shown += 1
                 if s.plan.shows == .First || s.shown >= s.plan.max { return false }
             }
