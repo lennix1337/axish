@@ -43,7 +43,9 @@ pub fn In.read_all(mut i: In) -> Vec<u8> needs { Sys } {
 }
 
 /// Where a command writes: a handle that its owner closes or, when it is zero, what is kept. `error` is the first failure; nothing is written after it, so a loop can stop when `push` says false. `checked`: a file whose failures the user is told, so a program writes to it through us. `joins`: what is kept here belongs after what the other output of the command has, and a program gets one pipe for both.
-pub struct Out { pub handle: u64 = 0, priv kept: Spill = Spill {}, priv waiting: Vec<u8> = [], pub error: Option<Error> = .None, pub checked: bool = false, pub joins: bool = false }
+pub struct Out { pub handle: u64 = 0, priv kept: Spill = Spill {}, priv waiting: Vec<u8> = [], pub error: Option<Error> = .None, pub checked: bool = false, pub joins: bool = false, priv sends: u64 = 0, priv most: u64 = OUT_ROOM }
+/// A point in the output, to go back to while nothing has left.
+@derive(Copy) pub struct Place { priv sends: u64, priv waiting: u64 }
 
 const OUT_ROOM: u64 = 32_768
 
@@ -57,13 +59,25 @@ pub fn Out.to_file(handle: u64) -> Out { Out { handle, checked: true } }
 pub fn Out.beside(other: Out) -> Out { if other.handle != 0 && !other.checked { Out { handle: other.handle } } else { Out { joins: true } } }
 /// False when the reader is gone or the disk is full.
 pub fn Out.push(mut o: Out, data: [u8]) -> bool needs { Sys } {
-    if o.waiting.len() + data.len() > OUT_ROOM && !o.flush() { return false }
-    if data.len() >= OUT_ROOM { return o.send(data) }
+    if o.waiting.len() + data.len() > o.most {
+        if !o.flush() { return false }
+        if data.len() >= OUT_ROOM { return o.send(data) }
+    }
     o.waiting.push_bytes(data)
     o.error.is_none()
 }
 pub fn Out.text(mut o: Out, s: str) -> bool needs { Sys } { o.push(s) }
+/// Lets up to `n` bytes wait before they leave; a small `n` means the usual size.
+pub fn Out.hold(mut o: Out, n: u64) { o.most = std.num.max(n, OUT_ROOM) }
+pub fn Out.place(o: Out) -> Place { Place { sends: o.sends, waiting: o.waiting.len() } }
+/// Forgets what came after `p`; false when some of it has left.
+pub fn Out.go_back(mut o: Out, p: Place) -> bool {
+    if o.sends != p.sends { return false }
+    o.waiting.truncate(p.waiting)
+    true
+}
 fn Out.send(mut o: Out, data: [u8]) -> bool needs { Sys } {
+    o.sends += 1
     if o.error.is_some() { return false }
     if o.handle == 0 { o.kept.push(data) } else if (try write_all(o.handle, data)).err() is .Some(e) { o.error = .Some(e) }
     o.error.is_none()
@@ -79,6 +93,7 @@ pub fn Out.flush(mut o: Out) -> bool needs { Sys } {
 /// Adds what another command left.
 pub fn Out.take_in(mut o: Out, move more: Spill) needs { Sys } {
     let _ = o.flush()
+    o.sends += 1
     if o.handle == 0 { return o.kept.take_in(move more) }
     let room: Vec<u8> = Vec.filled(std.num.min(65_536, more.len()), 0)
     let at: u64 = 0

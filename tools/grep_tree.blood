@@ -17,7 +17,7 @@ struct Folding { g: Grep, stop: win.Stop, folders: Mutex<Folders>, ready: std.sy
 /// Which files are next, and what each batch gave.
 struct Turns { next: u64 = 0, done: Vec<Option<Batch>> = [] }
 struct Batch { found: Vec<Found> = [], stopped: bool = false }
-struct Found { at: u64, seen: Seen, selected: bool, out: win.Spill }
+struct Found { at: u64, seen: Seen, selected: bool, binary: bool, out: win.Spill }
 /// `cut` is where a path goes on after the root. `errors`: the entries of the list that are folders without a list.
 struct Hunt {
     g: Grep, f: Finder, shown: str, cut: u64, show_name: bool, stop: win.Stop
@@ -131,11 +131,11 @@ fn walk_folders(g: Grep, root: str, stop: win.Stop, mut errors: Vec<(u64, win.Er
 /// Searches file `i` of the list: what is in memory, or what the disk has.
 fn Hunt.look(h: Hunt, l: search.List, kept: win.Gathered, i: u64, mut s: Search, separate: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, mut alive: bool) -> Seen needs { win.Sys } {
     let from_memory = kept.with(i) { c =>
-        if !c.has_cr { return s.look_at(h.g, h.f, c.bytes, separate, mut work, mut out, mut alive) }
+        if !c.has_cr && !c.has_nul { return s.look_at(h.g, h.f, c.bytes, separate, mut work, mut out, mut alive) }
         let n = c.bytes.len()
         if room.len() < n { room.resize_u8(n, 0) }
         let _ = std.slice.copy_bytes(mut room.slice_mut(0, n), c.bytes)
-        if unix_text(mut room, n) is .Some(end) { s.look_at(h.g, h.f, room.view_of()[0..end], separate, mut work, mut out, mut alive) } else { Seen.TooLarge }
+        s.look_in(h.g, h.f, mut room, n, separate, mut work, mut out, mut alive)
     }
     from_memory ?? look(h.g, h.f, mut s, l.walked.files.at(i), separate, mut room, mut work, mut out, mut alive)
 }
@@ -162,7 +162,7 @@ fn Hunt.search_one(h: Hunt, l: search.List, kept: win.Gathered, mut room: Vec<u8
             batch.stopped = true
             break
         }
-        let s = Search { name: h.label(l.walked.files.at(i)), show_name: h.show_name, whole: true }
+        let s = Search { name: h.label(l.walked.files.at(i)), show_name: h.show_name }
         let out = win.Out.memory()
         let alive = true
         let seen = h.look(l, kept, i, mut s, false, mut room, mut work, mut out, mut alive)
@@ -171,7 +171,7 @@ fn Hunt.search_one(h: Hunt, l: search.List, kept: win.Gathered, mut room: Vec<u8
             h.quit.store(true, .SeqCst)
         }
         if seen is .Fine && s.selected == 0 && !s.printed_any(h.g) { continue }
-        batch.found.push(Found { at: i, seen, selected: s.selected > 0, out: out.finish() })
+        batch.found.push(Found { at: i, seen, selected: s.selected > 0, binary: s.binary, out: out.finish() })
     }
     h.turns.with { mut t => t.done[from / BATCH] = .Some(move batch) }
     h.news.release(1)
@@ -204,7 +204,7 @@ fn Total.leaves(mut total: Total, h: Hunt, l: search.List, kept: win.Gathered, m
         let path = l.walked.files.at(i).to_owned()
         let name = h.label(path)
         let next = if h.error_at(i) is .Some(e) { total.fail_with(h.g, name, e) } else {
-            let s = Search { name: name.clone(), show_name: h.show_name, whole: true }
+            let s = Search { name: name.clone(), show_name: h.show_name }
             let alive = true
             let seen = h.look(l, kept, i, mut s, h.g.has_context() && total.wrote, mut room, mut work, mut out, mut alive)
             total.wrote = total.wrote || (seen is .Fine && s.printed_any(h.g))
@@ -269,8 +269,8 @@ fn Total.print_batch(mut total: Total, h: Hunt, l: search.List, b: u64, mut work
         if next != Next.Continue { return next }
         at = r.at + 1
         if !r.out.is_empty() {
-            if h.g.has_context() && total.wrote && !out.push("--\n") { return .End }
-            out.take_in(move r.out)
+            if h.g.has_context() && total.wrote && !r.binary && !out.push("--\n") { return .End }
+            if r.out.in_memory() is .Some(found) { let _ = out.push(found) }
             total.wrote = true
         }
         let path = l.walked.files.at(r.at).to_owned()
