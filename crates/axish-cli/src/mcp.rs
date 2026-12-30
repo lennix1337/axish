@@ -13,8 +13,8 @@ use axish_core::env_policy::{
     insert_env_case_insensitive, validate_env_var_name, validate_env_var_value,
 };
 use axish_core::ipc::{
-    pipe_name, CallerInterface, DaemonRequest, DaemonResponse, IpcEnvelope, TimeoutPolicy,
-    BUILD_ID, MAX_TTY_DIM,
+    build_id, pipe_name, CallerInterface, DaemonRequest, DaemonResponse, IpcEnvelope,
+    TimeoutPolicy, MAX_TTY_DIM,
 };
 use axish_daemon::{
     current_cwd_string, current_env_map, send_envelope, send_or_autostart_as, RpcError,
@@ -71,7 +71,7 @@ impl Conn {
     /// Like `send_rpc_on_conn_as`, but an environment that the daemon already has stays here.
     fn send(&mut self, req: &mut DaemonRequest) -> Result<DaemonResponse, RpcError> {
         let mut envelope = IpcEnvelope {
-            build_id: BUILD_ID.to_string(),
+            build_id: build_id().to_string(),
             caller: CallerInterface::Mcp,
             same_env: false,
             request: std::mem::replace(req, DaemonRequest::Ping),

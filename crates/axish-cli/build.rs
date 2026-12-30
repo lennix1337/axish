@@ -8,7 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../axish-pypool/src");
     println!("cargo:rerun-if-changed=../axish-pypool/worker.py");
     println!("cargo:rerun-if-changed=../axish-daemon/src");
-    println!("cargo:rerun-if-changed=../axish-cli/src");
+    println!("cargo:rerun-if-changed=../axish-core/src");
 
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

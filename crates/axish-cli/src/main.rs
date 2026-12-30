@@ -26,7 +26,7 @@ use axish_core::axi::{
 use axish_core::config::{
     format_config_load_error, ConfigSnapshot, DaemonDiagnostics, RuntimeConfig, ShellKind,
 };
-use axish_core::ipc::{pipe_name, CallerInterface, DaemonRequest, DaemonResponse, BUILD_ID};
+use axish_core::ipc::{build_id, pipe_name, CallerInterface, DaemonRequest, DaemonResponse};
 use axish_core::stats::TelemetryStats;
 use axish_daemon::{
     current_cwd_string, current_env_map, run_daemon_server, send_or_autostart, send_rpc_on_conn,
@@ -37,6 +37,7 @@ use axish_win32::runner::run_command;
 use axish_win32::SpillBuffer;
 
 fn main() -> ExitCode {
+    axish_core::ipc::set_build_id(env!("AXISH_BUILD_ID"));
     let args: Vec<String> = env::args().collect();
     let exe_stem = Path::new(&args[0])
         .file_stem()
@@ -530,7 +531,8 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
     match cmd {
         DaemonCmd::Status => match try_connect_pipe_once(&pipe_name(), 50) {
             Ok(mut conn) => {
-                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Diagnostics)
+                if let Ok(resp) =
+                    send_rpc_on_conn(&mut conn, build_id(), &DaemonRequest::Diagnostics)
                 {
                     if resp.exit_code == 0 {
                         if let Ok(diag) = serde_json::from_str::<DaemonDiagnostics>(&resp.stdout) {
@@ -563,7 +565,7 @@ fn handle_daemon_cmd(cmd: DaemonCmd) -> ExitCode {
                         }
                     }
                 }
-                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping) {
+                if let Ok(resp) = send_rpc_on_conn(&mut conn, build_id(), &DaemonRequest::Ping) {
                     println!("axishd running ({}, build {})", resp.stdout, resp.build_id);
                     return ExitCode::SUCCESS;
                 }
@@ -617,7 +619,7 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
             let snapshot = try_connect_pipe_once(&pipe_name(), 50)
                 .ok()
                 .and_then(|mut conn| {
-                    send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::GetConfig).ok()
+                    send_rpc_on_conn(&mut conn, build_id(), &DaemonRequest::GetConfig).ok()
                 })
                 .filter(|resp| resp.exit_code == 0)
                 .and_then(|resp| serde_json::from_str::<ConfigSnapshot>(&resp.stdout).ok());
@@ -661,7 +663,7 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
                     key: key.clone(),
                     value: parsed.clone(),
                 };
-                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &req) {
+                if let Ok(resp) = send_rpc_on_conn(&mut conn, build_id(), &req) {
                     return emit_daemon_response(resp);
                 }
             }
@@ -685,7 +687,8 @@ fn handle_config_cmd(cmd: ConfigCmd) -> ExitCode {
         }
         ConfigCmd::Reset => {
             if let Ok(mut conn) = try_connect_pipe_once(&pipe_name(), 50) {
-                if let Ok(resp) = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::ResetConfig)
+                if let Ok(resp) =
+                    send_rpc_on_conn(&mut conn, build_id(), &DaemonRequest::ResetConfig)
                 {
                     return emit_daemon_response(resp);
                 }

@@ -7,9 +7,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use axish_core::ipc::BUILD_ID;
 use serde_json::{json, Value};
 
+const BUILD_ID: &str = env!("AXISH_BUILD_ID");
 const AXISH: &str = env!("CARGO_BIN_EXE_axish");
 
 /// Records each execution in `runs.txt`, then keeps running for about 5 s.

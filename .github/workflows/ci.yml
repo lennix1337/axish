@@ -43,6 +43,11 @@ jobs:
         run: cargo audit --file Cargo.lock
 
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Together with the documentation tests these are all the targets of `cargo test --workspace`.
+        targets: ["--lib", "--bins --test=*"]
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -63,7 +68,11 @@ jobs:
         uses: ./.github/actions/install-ripgrep
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked ${{ matrix.targets }}
+
+      - name: Run documentation tests
+        if: matrix.targets == '--lib'
+        run: cargo test --workspace --locked --doc
 
   parity:
     env:

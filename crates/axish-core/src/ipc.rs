@@ -1,10 +1,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::sync::OnceLock;
 
 use crate::axi::OutputBudget;
 
-pub const BUILD_ID: &str = env!("AXISH_BUILD_ID");
+static BUILD_ID: OnceLock<String> = OnceLock::new();
+
+/// Names the build of this process. `main` calls it first with the stamp of the binary, which is the
+/// only crate that a new stamp compiles again.
+pub fn set_build_id(id: &str) {
+    let _ = BUILD_ID.set(id.to_string());
+}
+
+/// The build of this process. Without a stamp, as in unit tests, it matches no other process.
+pub fn build_id() -> &'static str {
+    BUILD_ID.get_or_init(|| format!("{}-pid{}", env!("CARGO_PKG_VERSION"), std::process::id()))
+}
 
 /// Byte the daemon sends right before it executes a request. A client that never received it knows
 /// that the request did not run, so only then may it send the request again.
@@ -67,7 +79,7 @@ pub fn pipe_name() -> String {
     format_pipe_name(
         sid_and_il.as_ref().map(|(sid, il)| (sid.as_str(), *il)),
         &user,
-        BUILD_ID,
+        build_id(),
     )
 }
 
@@ -351,7 +363,7 @@ impl DaemonResponse {
             route: route.to_string(),
             duration_ms: 0,
             bytes_saved: 0,
-            build_id: BUILD_ID.to_string(),
+            build_id: build_id().to_string(),
         }
     }
 

@@ -31,8 +31,8 @@ use axish_core::config::{
 };
 use axish_core::env_policy::validate_env_overrides;
 use axish_core::ipc::{
-    pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
-    IpcEnvelope, TimeoutPolicy, BUILD_ID, REQUEST_STARTED,
+    build_id, pipe_name, read_frame, write_frame, CallerInterface, DaemonRequest, DaemonResponse,
+    IpcEnvelope, TimeoutPolicy, REQUEST_STARTED,
 };
 use axish_core::stats::TelemetryStats;
 use axish_pypool::{parse_python_fastpath, PythonPool};
@@ -153,7 +153,7 @@ pub const DEFAULT_JOB_WAIT_MS: u64 = 2_000;
 
 impl DaemonCore {
     pub fn new() -> Self {
-        Self::with_build_id(BUILD_ID.to_string())
+        Self::with_build_id(build_id().to_string())
     }
 
     pub fn with_build_id(build_id: String) -> Self {
@@ -1291,7 +1291,7 @@ impl Default for DaemonCore {
 }
 
 pub fn run_daemon_server(idle_timeout: Duration) -> io::Result<()> {
-    run_daemon_server_with_build_id(&pipe_name(), idle_timeout, BUILD_ID.to_string(), None)
+    run_daemon_server_with_build_id(&pipe_name(), idle_timeout, build_id().to_string(), None)
 }
 
 pub fn run_daemon_server_on(
@@ -1299,7 +1299,7 @@ pub fn run_daemon_server_on(
     idle_timeout: Duration,
     ready_tx: Option<std::sync::mpsc::Sender<()>>,
 ) -> io::Result<()> {
-    run_daemon_server_with_build_id(pipe, idle_timeout, BUILD_ID.to_string(), ready_tx)
+    run_daemon_server_with_build_id(pipe, idle_timeout, build_id().to_string(), ready_tx)
 }
 
 pub fn run_daemon_server_with_build_id(
@@ -1544,7 +1544,7 @@ pub fn send_or_autostart_as(
     let deadline = Instant::now() + Duration::from_millis(1500);
     loop {
         match try_connect_pipe_once(&pipe, 50) {
-            Ok(mut conn) => match send_rpc_on_conn_as(&mut conn, BUILD_ID, caller, req) {
+            Ok(mut conn) => match send_rpc_on_conn_as(&mut conn, build_id(), caller, req) {
                 // The daemon is exiting: its pipe disappears within a few milliseconds.
                 Err(RpcError::NotStarted(_)) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(5));
@@ -1563,18 +1563,22 @@ pub fn send_or_autostart_as(
     spawn_daemon_detached().map_err(|e| {
         RpcError::NotStarted(io::Error::new(
             e.kind(),
-            format!("axishd {BUILD_ID} cannot start ({e}); restart this session"),
+            format!(
+                "axishd {} cannot start ({e}); restart this session",
+                build_id()
+            ),
         ))
     })?;
     let mut conn = connect_pipe_client(&pipe, 1500).map_err(|e| {
         RpcError::NotStarted(io::Error::new(
             e.kind(),
             format!(
-                "axishd {BUILD_ID} is not available ({e}); if axish was upgraded, restart this session"
+                "axishd {} is not available ({e}); if axish was upgraded, restart this session",
+                build_id()
             ),
         ))
     })?;
-    send_rpc_on_conn_as(&mut conn, BUILD_ID, caller, req)
+    send_rpc_on_conn_as(&mut conn, build_id(), caller, req)
 }
 
 fn spawn_daemon_detached() -> io::Result<()> {
@@ -1630,7 +1634,7 @@ mod tests {
                     rows: None,
                     output_budget: None,
                 };
-                let resp = send_rpc_on_conn(&mut conn, BUILD_ID, &req).unwrap();
+                let resp = send_rpc_on_conn(&mut conn, build_id(), &req).unwrap();
                 assert_eq!(resp.exit_code, 0);
                 assert_eq!(resp.stdout.trim(), format!("worker-{i}"));
             }));
@@ -1643,7 +1647,7 @@ mod tests {
         let mut shutdown_conn = connect_pipe_client(&test_pipe, 1000).unwrap();
         let _ = send_rpc_on_conn(
             &mut shutdown_conn,
-            BUILD_ID,
+            build_id(),
             &DaemonRequest::Shutdown { force: false },
         )
         .unwrap();
@@ -1764,7 +1768,7 @@ mod tests {
             .expect("server ready");
 
         let mut conn = connect_pipe_client(&test_pipe, 1000).unwrap();
-        match send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping) {
+        match send_rpc_on_conn(&mut conn, build_id(), &DaemonRequest::Ping) {
             Err(RpcError::NotStarted(e)) => assert!(e.to_string().contains("0.0.0-stale"), "{e}"),
             other => panic!("a mismatched daemon must refuse the request: {other:?}"),
         }
@@ -1787,7 +1791,7 @@ mod tests {
                 }
             });
             let mut conn = connect_pipe_client(&pipe, 1000).unwrap();
-            let err = send_rpc_on_conn(&mut conn, BUILD_ID, &DaemonRequest::Ping).unwrap_err();
+            let err = send_rpc_on_conn(&mut conn, build_id(), &DaemonRequest::Ping).unwrap_err();
             assert_eq!(matches!(err, RpcError::MaybeStarted(_)), started, "{err:?}");
             srv.join().unwrap();
         }
@@ -1815,7 +1819,7 @@ mod tests {
             let _ = run_daemon_server_with_build_id(
                 &pipe_srv,
                 Duration::from_millis(120),
-                BUILD_ID.to_string(),
+                build_id().to_string(),
                 Some(tx),
             );
         });
@@ -1831,13 +1835,13 @@ mod tests {
         let cfg_path = dir.join("config.json");
         let log_dir = dir.join("logs");
         let core =
-            DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path.clone(), log_dir);
+            DaemonCore::with_config_and_log_dir(build_id().to_string(), cfg_path.clone(), log_dir);
 
         // Diagnostics reports build_id, config_path, pypool, and probed shells
         let diag_resp = core.handle(DaemonRequest::Diagnostics);
         assert_eq!(diag_resp.exit_code, 0);
         let diag: DaemonDiagnostics = serde_json::from_str(&diag_resp.stdout).unwrap();
-        assert_eq!(diag.build_id, BUILD_ID);
+        assert_eq!(diag.build_id, build_id());
         assert_eq!(diag.config_path, cfg_path.display().to_string());
         for bin in PROBED_BINARIES {
             assert!(diag.shells.contains_key(*bin), "missing shell probe: {bin}");
@@ -2002,7 +2006,7 @@ mod tests {
         let broken = r#"{"allowed_directories": ["C:\\work"],}"#;
         std::fs::write(&cfg_path, broken).unwrap();
         let core = DaemonCore::with_config_and_log_dir(
-            BUILD_ID.to_string(),
+            build_id().to_string(),
             cfg_path.clone(),
             dir.join("logs"),
         );
@@ -2040,7 +2044,7 @@ mod tests {
         let cfg_path = dir.join("config.json");
         let start = || {
             DaemonCore::with_config_and_log_dir(
-                BUILD_ID.to_string(),
+                build_id().to_string(),
                 cfg_path.clone(),
                 dir.join("logs"),
             )
@@ -2384,7 +2388,7 @@ mod tests {
         let blocker = dir.join("logs-blocker");
         std::fs::write(&blocker, b"not-a-dir").unwrap();
 
-        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, blocker);
+        let core = DaemonCore::with_config_and_log_dir(build_id().to_string(), cfg_path, blocker);
         let payload = "stdout-line\n".repeat(5_000);
         let mut raw_out = SpillBuffer::from_vec(payload.as_bytes().to_vec());
         let mut raw_err = SpillBuffer::new();
@@ -2430,7 +2434,7 @@ mod tests {
         let log_dir = dir.join("logs");
         std::fs::write(&cfg_path, r#"{"env_ignore_default_excludes": false}"#).unwrap();
 
-        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
+        let core = DaemonCore::with_config_and_log_dir(build_id().to_string(), cfg_path, log_dir);
         let mut host_env = current_env_map();
         host_env.insert("OPENAI_API_KEY".to_string(), "sk-leaked".to_string());
         host_env.insert("GITHUB_TOKEN".to_string(), "ghp-leaked".to_string());
@@ -2518,7 +2522,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         let log_dir = dir.join("logs");
-        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
+        let core = DaemonCore::with_config_and_log_dir(build_id().to_string(), cfg_path, log_dir);
 
         // 220 lines (> default 180): default policy truncates, expanded per-call budget does not.
         let payload: String = (1..=220).map(|i| format!("row-{i:03}\n")).collect();
@@ -2865,7 +2869,7 @@ mod tests {
 
         let cfg_path = dir.join("config.json");
         let log_dir = dir.join("logs");
-        let core = DaemonCore::with_config_and_log_dir(BUILD_ID.to_string(), cfg_path, log_dir);
+        let core = DaemonCore::with_config_and_log_dir(build_id().to_string(), cfg_path, log_dir);
         let cwd = repo.to_string_lossy().to_string();
 
         // 1. --files with repeated -g globs and -T type-not.

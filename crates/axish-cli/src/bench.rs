@@ -4,7 +4,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use axish_core::ipc::{pipe_name, DaemonRequest, BUILD_ID};
+use axish_core::ipc::{build_id, pipe_name, DaemonRequest};
 use axish_daemon::{
     current_cwd_string, current_env_map, send_rpc_on_conn, shell, shutdown_pipe_daemon,
 };
@@ -120,7 +120,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
     // Trigger lazy Python pool warmup once and give background workers ~200ms to become ready
     let _ = send_rpc_on_conn(
         &mut ipc_conn,
-        BUILD_ID,
+        build_id(),
         &DaemonRequest::ExecPython {
             args: vec!["-c".into(), py_code.into()],
             cwd: cwd.clone(),
@@ -167,7 +167,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 output_budget: None,
             };
             let resp =
-                send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
+                send_rpc_on_conn(&mut ipc_conn, build_id(), &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
         measure(&format!("{pwsh_name} -Command rg -n"), runs, || {
@@ -184,7 +184,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 output_budget: None,
             };
             let resp =
-                send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
+                send_rpc_on_conn(&mut ipc_conn, build_id(), &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
         measure(&format!("{pwsh_name} -Command python -c"), runs, || {
@@ -203,7 +203,7 @@ pub fn run_bench(runs: usize) -> ExitCode {
                 raw_output: false,
             };
             let resp =
-                send_rpc_on_conn(&mut ipc_conn, BUILD_ID, &req).map_err(|e| e.to_string())?;
+                send_rpc_on_conn(&mut ipc_conn, build_id(), &req).map_err(|e| e.to_string())?;
             Ok(resp.route)
         }),
     ];
