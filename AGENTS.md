@@ -11,7 +11,7 @@
   - `rg -uu` shows hidden files, as the real one; stdin without input is a terminal for Python, as in a normal start;
   - settings of the agents keep their line ends and layout.
 - **Known costs against 0.7.0:** the very same search repeated takes 0.05 ms more, and an idle daemon reserves about 18 MB instead of 13 (0.1 MB in RAM in both).
-- **Release:** set the version in `app/package.blood`, `BUILD` in `core/messages.blood`, `VERSION` in `app/cli_help.blood` and `npm/package.json`, merge, then push the tag `vX.Y.Z`. The Release workflow builds, tests, publishes the zip and npm. Nothing is published by hand.
+- **Release:** set the version in `app/package.blood`, `BUILD` in `core/messages.blood`, `VERSION` in `app/cli_help.blood` and both places in `npm/package.json`, merge, then push the tag `vX.Y.Z`. The Release workflow builds, tests, publishes the zip and npm. Nothing is published by hand.
 
 ## Map
 
