@@ -48,6 +48,8 @@ pub struct Out { pub handle: u64 = 0, priv kept: Spill = Spill {}, priv waiting:
 const OUT_ROOM: u64 = 32_768
 
 pub fn Out.kept() -> Out { Out {} }
+/// Keeps all of it in memory, so it writes nothing on the disk.
+pub fn Out.memory() -> Out { Out { kept: Spill { room: std.u64.MAX } } }
 pub fn Out.to(handle: u64) -> Out { Out { handle } }
 /// False when the reader is gone or the disk is full.
 pub fn Out.push(mut o: Out, data: [u8]) -> bool needs { Sys } {

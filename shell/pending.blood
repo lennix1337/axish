@@ -4,9 +4,3 @@ namespace shell
 // pools
 pub struct Pools {}
 pub fn Pools.new(resident: bool) -> Pools { Pools {} }
-
-// parser: gitbash.blood and fastline.blood
-pub struct Git {}
-pub fn Git.new() -> Git { Git {} }
-pub struct FastCaches {}
-pub fn FastCaches.new() -> FastCaches { FastCaches {} }

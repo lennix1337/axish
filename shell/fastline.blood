@@ -1,0 +1,891 @@
+/// Answers a whole line without any process, when every command of it only reads and prints exactly what Git Bash prints. Anything else, any error and any message on stderr declines: nothing was written, so the line then runs from its start on its normal route.
+namespace shell
+
+enum Piece {
+    Text(str)
+    /// The variable of a loop.
+    Var(str)
+}
+enum Token {
+    Word { pieces: Vec<Piece>, quoted: bool }
+    Pipe
+    And
+    Or
+    Semi
+}
+enum Step {
+    /// Pipelines joined by `&&` (true) or `||` (false), from left to right.
+    Chain { first: Stages, rest: Vec<(bool, Stages)> }
+    For { name: str, values: Vec<str>, body: Vec<Step> }
+}
+/// The words of each command of a pipeline.
+struct Stages { commands: Vec<Vec<Vec<Piece>>> }
+
+/// The text of a line while it is cut into tokens.
+struct Scan { s: [u8], at: u64 = 0 }
+fn Scan.peek(c: Scan) -> Option<u8> { if c.at < c.s.len() { .Some(c.s[c.at]) } else { .None } }
+fn Scan.next_is(c: Scan, set: str) -> bool { c.at < c.s.len() && is_one_of(c.s[c.at], set) }
+fn Scan.skip(mut c: Scan, b: u8) -> bool {
+    if c.peek() != .Some(b) { return false }
+    c.at += 1
+    true
+}
+
+/// The word that is being read. `text` is its last piece while that is text.
+struct Making { pieces: Vec<Piece> = [], text: str = "", in_text: bool = false, open: bool = false, quoted: bool = false }
+fn Making.push(mut m: Making, more: str) {
+    m.open = true
+    m.in_text = true
+    m.text.push(more)
+}
+fn Making.end_text(mut m: Making) {
+    if m.in_text { m.pieces.push(.Text(std.mem.take(mut m.text))) }
+    m.in_text = false
+}
+fn Making.variable(mut m: Making, name: str) {
+    m.open = true
+    m.end_text()
+    m.pieces.push(.Var(name.clone()))
+}
+fn Making.end(mut m: Making, mut out: Vec<Token>) {
+    if !m.open { return }
+    m.end_text()
+    let done = std.mem.replace(mut m, Making {})
+    let Making { pieces, quoted, .. } = move done
+    out.push(.Word { pieces: move pieces, quoted })
+}
+
+/// Length of what bash takes as it is in a word without quotes.
+fn plain_len(s: [u8], at: u64) -> u64 {
+    let b = s[at]
+    if b < 0x80 { return if std.text.is_ascii_alnum(b) || is_one_of(b, "-_./=,:+@%^") { 1 } else { 0 } }
+    if is_name_at(s, at) { core.char_len(s, at) } else { 0 }
+}
+
+fn tokens_of(line: str) -> Option<Vec<Token>> {
+    let out: Vec<Token> = []
+    let c = Scan { s: line }
+    let word = Making {}
+    while c.at < c.s.len() {
+        let from = c.at
+        let b = c.s[from]
+        c.at += 1
+        if is_one_of(b, " \t|&;") { word.end(mut out) }
+        match b {
+            ' ' | '\t' => ()
+            '|' => out.push(if c.skip('|') { .Or } else { .Pipe })
+            '&' => {
+                if !c.skip('&') { return .None }
+                out.push(.And)
+            }
+            ';' => out.push(.Semi)
+            '\'' => {
+                word.quoted = true
+                let end = c.s.find_byte(c.at, c.s.len(), '\'')
+                if end == c.s.len() { return .None }
+                let inner = c.s[c.at..end]
+                if inner.find_byte2(0, inner.len(), 0, '\r') < inner.len() { return .None }
+                word.push(text(inner))
+                c.at = end + 1
+            }
+            '"' => {
+                word.quoted = true
+                word.push("")
+                while true {
+                    let start = c.at
+                    while c.at < c.s.len() && !is_one_of(c.s[c.at], "\"$\\`!\0\r") { c.at += 1 }
+                    if c.at > start { word.push(text(c.s[start..c.at])) }
+                    if c.skip('"') { break }
+                    if !c.skip('$') { return .None }
+                    let .Some(name) = variable_of(mut c) else { return .None }
+                    word.variable(name)
+                }
+            }
+            '$' => {
+                if c.skip('(') {
+                    if !c.skip('(') { return .None }
+                    let .Some(value) = arithmetic(mut c) else { return .None }
+                    word.push("$value")
+                } else {
+                    let .Some(name) = variable_of(mut c) else { return .None }
+                    word.variable(name)
+                }
+            }
+            _ => {
+                let end = c.peek().is_none()
+                let alone = !word.open && (((b == '[' || b == ']') && (end || c.next_is(" \t;&|"))) || (b == '!' && c.next_is(" =")))
+                let n = if alone { 1 } else { plain_len(c.s, from) }
+                if n == 0 { return .None }
+                c.at = from + n
+                while !alone && c.at < c.s.len() {
+                    let more = plain_len(c.s, c.at)
+                    if more == 0 { break }
+                    c.at += more
+                }
+                word.push(text(c.s[from..c.at]))
+            }
+        }
+    }
+    word.end(mut out)
+    .Some(move out)
+}
+
+/// `$name`. Only the variable of a loop may be read; `steps_of` checks that.
+fn variable_of(mut c: Scan) -> Option<str> {
+    let from = c.at
+    while c.at < c.s.len() && (std.text.is_ascii_alnum(c.s[c.at]) || c.s[c.at] == '_') { c.at += 1 }
+    if c.at == from { .None } else { .Some(text(c.s[from..c.at])) }
+}
+
+/// The inside of `$((..))` with decimal numbers, `+ - * / %` and parentheses, as bash computes it.
+fn arithmetic(mut c: Scan) -> Option<i64> {
+    let (from, depth): (u64, u64) = (c.at, 0)
+    while true {
+        let .Some(b) = c.peek() else { return .None }
+        if b == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if b == '(' { depth += 1 }
+        // `++`, `--` and `**` are other operators.
+        if c.at > from && b == c.s[c.at - 1] && is_one_of(b, "+-*") { return .None }
+        c.at += 1
+    }
+    let end = c.at
+    c.at += 1
+    if !c.skip(')') || end - from > 200 { return .None }
+    let e = Scan { s: c.s[from..end] }
+    let value = sum_of(mut e)
+    if e.at < e.s.len() && skip_spaces(e.s, e.at) < e.s.len() { .None } else { value }
+}
+fn operator_of(mut e: Scan, set: str) -> Option<u8> {
+    let at = skip_spaces(e.s, e.at)
+    if at >= e.s.len() || !is_one_of(e.s[at], set) { return .None }
+    e.at = at + 1
+    .Some(e.s[at])
+}
+fn sum_of(mut e: Scan) -> Option<i64> {
+    let .Some(value) = product_of(mut e) else { return .None }
+    while operator_of(mut e, "+-") is .Some(op) {
+        let .Some(right) = product_of(mut e) else { return .None }
+        value = if op == '+' { value.wrapping_add(right) } else { value.wrapping_sub(right) }
+    }
+    .Some(value)
+}
+fn product_of(mut e: Scan) -> Option<i64> {
+    let .Some(value) = unary_of(mut e) else { return .None }
+    while operator_of(mut e, "*/%") is .Some(op) {
+        let .Some(right) = unary_of(mut e) else { return .None }
+        if op == '*' {
+            value = value.wrapping_mul(right)
+            continue
+        }
+        if right == 0 || (right == -1 && value == std.i64.MIN) { return .None }
+        value = if op == '/' { value / right } else { value % right }
+    }
+    .Some(value)
+}
+fn unary_of(mut e: Scan) -> Option<i64> {
+    if operator_of(mut e, "+-(") is .Some(op) {
+        if op == '(' {
+            let value = sum_of(mut e)
+            return if operator_of(mut e, ")").is_none() { .None } else { value }
+        }
+        let .Some(value) = unary_of(mut e) else { return .None }
+        return .Some(if op == '-' { 0i64.wrapping_sub(value) } else { value })
+    }
+    let from = skip_spaces(e.s, e.at)
+    let end = from
+    while end < e.s.len() && (std.text.is_ascii_alnum(e.s[end]) || e.s[end] == '_' || e.s[end] == '#') { end += 1 }
+    e.at = end
+    // A leading zero means octal; letters are a variable or another base.
+    if end == from || (end - from > 1 && e.s[from] == '0') { return .None }
+    for i in from..end { if !std.text.is_ascii_digit(e.s[i]) { return .None } }
+    let number: Option<i64> = try std.num.parse_i64_bytes(e.s[from..end])
+    number
+}
+
+/// The tokens, and how many were read.
+struct Tokens { all: Vec<Token>, at: u64 = 0 }
+fn Tokens.is_semi(t: Tokens) -> bool { t.at < t.all.len() && t.all[t.at] is .Semi }
+/// The word at `at + k` as a keyword: one piece of text without quotes.
+fn Tokens.keyword(t: Tokens, k: u64) -> Option<str> {
+    if t.at + k >= t.all.len() { return .None }
+    match t.all[t.at + k] {
+        .Word { pieces, quoted } => if !quoted && pieces.len() == 1 && pieces[0] is .Text(s) { .Some(s.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Steps up to the end of the line, or up to `done` inside a loop.
+fn steps_of(mut t: Tokens, loop_var: Option<str>) -> Option<Vec<Step>> {
+    let steps: Vec<Step> = []
+    while true {
+        if t.at >= t.all.len() { return if loop_var.is_none() { .Some(move steps) } else { .None } }
+        let word = t.keyword(0) ?? ""
+        if word == "done" && loop_var.is_some() && !steps.is_empty() {
+            t.at += 1
+            return .Some(move steps)
+        }
+        if word == "for" && loop_var.is_none() {
+            let .Some(name) = t.keyword(1) else { return .None }
+            // Upper case names are those of the shell itself.
+            let b: [u8] = name
+            for x in b { if !std.text.is_ascii_lower(x) { return .None } }
+            if t.keyword(2) != .Some("in") { return .None }
+            t.at += 3
+            let values: Vec<str> = []
+            while t.keyword(0) is .Some(value) {
+                values.push(value.clone())
+                t.at += 1
+            }
+            if !t.is_semi() || t.keyword(1) != .Some("do") { return .None }
+            t.at += 2
+            let .Some(body) = steps_of(mut t, .Some(name.clone())) else { return .None }
+            steps.push(.For { name: name.clone(), values: move values, body })
+        } else {
+            let .Some(first) = stages_of(mut t, loop_var) else { return .None }
+            let rest: Vec<(bool, Stages)> = []
+            while t.at < t.all.len() && t.all[t.at] is .And | .Or {
+                let and = t.all[t.at] is .And
+                t.at += 1
+                let .Some(next) = stages_of(mut t, loop_var) else { return .None }
+                rest.push((and, next))
+            }
+            steps.push(.Chain { first, rest: move rest })
+        }
+        if t.is_semi() { t.at += 1 } else if t.at < t.all.len() { return .None }
+    }
+    .None
+}
+
+fn stages_of(mut t: Tokens, loop_var: Option<str>) -> Option<Stages> {
+    let commands: Vec<Vec<Vec<Piece>>> = []
+    while true {
+        let words: Vec<Vec<Piece>> = []
+        while t.at < t.all.len() && t.all[t.at] is .Word { pieces, quoted } {
+            for p in pieces { if p is .Var(name) { if loop_var is .Some(known) && known == name { continue } else { return .None } } }
+            // A `=` in the first word sets a variable.
+            if words.is_empty() && !quoted && pieces.len() == 1 && pieces[0] is .Text(s) { if s.contains("=") { return .None } }
+            words.push(pieces.clone())
+            t.at += 1
+        }
+        if words.is_empty() { return .None }
+        // A reserved word there is other syntax, or an error that bash reports for the whole line, also after `true ||`.
+        if words[0].len() == 1 && words[0][0] is .Text(first) {
+            match first {
+                "!" | "case" | "coproc" | "do" | "done" | "elif" | "else" | "esac" | "fi" | "for" | "function" | "if" | "in" | "select" | "then" | "time" | "until" | "while" => return .None
+                _ => ()
+            }
+        }
+        commands.push(move words)
+        if t.at >= t.all.len() || !(t.all[t.at] is .Pipe) { return .Some(Stages { commands: move commands }) }
+        t.at += 1
+    }
+    .None
+}
+
+/// What the real `jq` and `xargs` said about themselves, by the hash of what it depends on.
+pub struct FastCaches { priv seen: Mutex<Vec<([u8; 32], u64)>> }
+const MOST_SEEN: u64 = 64
+pub fn FastCaches.new() -> FastCaches { FastCaches { seen: Mutex.new([]) } }
+/// The last one used stands at the end.
+fn FastCaches.get(p: FastCaches, key: [u8; 32]) -> Option<u64> {
+    p.seen.with { mut seen =>
+        let .Some(i) = seen.find_index({ e => e.0 == key }) else { return .None }
+        let hit = seen[i]
+        let _ = try seen.remove(i)
+        seen.push(hit)
+        .Some(hit.1)
+    }
+}
+fn FastCaches.keep(p: FastCaches, key: [u8; 32], value: u64) {
+    p.seen.with { mut seen =>
+        if seen.len() >= MOST_SEEN { let _ = try seen.remove(0) }
+        seen.push((key, value))
+    }
+}
+
+pub struct Answer { pub out: Vec<u8>, pub code: i32 }
+
+/// A slower line runs on its normal route.
+const FAST_LIMIT_MS: u64 = 1000
+const MOST_OUT: u64 = 4_194_304
+
+/// None: not a line of this kind, and nothing happened.
+pub fn fast_line(command: str, cwd: str, vars: win.Env, config: core.Config, stop: win.Stop, w: World) -> Option<Answer> needs { win.Sys } {
+    if command.len() > 4096 { return .None }
+    let end = command.len()
+    while end > 0 && command.byte(end - 1) == '\n' { end -= 1 }
+    let line: str = command[0..end].clone()
+    if line.contains("\n") { return .None }
+    let .Some(all) = tokens_of(line) else { return .None }
+    let t = Tokens { all }
+    let .Some(steps) = steps_of(mut t, .None) else { return .None }
+    // Without Git Bash these lines have other results.
+    if steps.is_empty() || !shell_is_plain(vars) || w.git.root(w.programs).is_none() { return .None }
+    let soon = win.Stop { deadline_ns: std.num.min(stop.deadline_ns, win.now_ns() + FAST_LIMIT_MS * 1_000_000), cancel: stop.cancel }
+    let l = Run { cwd: cwd.clone(), vars, config, w, stop: soon, out: [], count: 0 }
+    let .Some(code) = l.steps(steps, "") else { return .None }
+    if l.stop.hit() { return .None }
+    .Some(Answer { out: std.mem.take(mut l.out), code })
+}
+
+/// False when the environment changes what bash or the tools do.
+fn shell_is_plain(vars: win.Env) -> bool {
+    for i in 0..vars.len() {
+        let name = std.text.ascii_upper_str(vars.name_at(i).to_owned())
+        if name.starts_with("BASH_FUNC_") { return false }
+        match name {
+            "BASH_ENV" | "SHELLOPTS" | "BASHOPTS" | "POSIXLY_CORRECT" => return false
+            _ => ()
+        }
+        if name.starts_with("LC_") || name == "LANG" {
+            match vars.value_at(i) {
+                "" | "C" | "POSIX" | "C.UTF-8" => ()
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+fn has_control(s: [u8]) -> bool {
+    for i in 0..s.len() { if s[i] < ' ' || s[i] == 0x7F || (s[i] == 0xC2 && i + 1 < s.len() && s[i + 1] < 0xA0) { return true } }
+    false
+}
+/// A relative path that Windows and Git Bash read as the same file.
+fn plain_path(word: str) -> bool {
+    let s: [u8] = word
+    if s.is_empty() || is_one_of(s[0], "/~-") || s[s.len() - 1] == '/' || has_control(s) { return false }
+    for b in s { if is_one_of(b, "\\:*?\"<>|") { return false } }
+    for part in word.split("/") {
+        if part == "." || part == ".." { continue }
+        if part.ends_with(".") || part.ends_with(" ") { return false }
+        let end = part.find(".") ?? part.len()
+        while end > 0 && std.text.is_ascii_digit(part.byte(end - 1)) { end -= 1 }
+        match std.text.ascii_lower_str(part[0..end].clone()) {
+            "con" | "prn" | "aux" | "nul" | "com" | "lpt" => return false
+            _ => ()
+        }
+    }
+    true
+}
+/// A word that Git Bash passes unchanged to a Windows program.
+fn not_converted(word: str) -> bool { !word.starts_with("/") && !word.contains("=/") && !word.contains(":/") && !word.contains("//") }
+
+struct Run { cwd: str, vars: view win.Env, config: view core.Config, w: view World, stop: win.Stop, out: Vec<u8>, count: u64 }
+
+/// `value`: what the variable of the loop is now.
+fn Run.steps(mut l: Run, steps: Vec<Step>, value: str) -> Option<i32> needs { win.Sys } {
+    let code: i32 = 0
+    for step in steps {
+        match step {
+            .Chain { first, rest } => {
+                let .Some(c) = l.pipeline(first, value) else { return .None }
+                code = c
+                for (and, next) in rest {
+                    if (code == 0) != and { continue }
+                    let .Some(c) = l.pipeline(next, value) else { return .None }
+                    code = c
+                }
+            }
+            .For { values, body, .. } => {
+                code = 0
+                for v in values {
+                    let .Some(c) = l.steps(body, v) else { return .None }
+                    code = c
+                }
+            }
+        }
+    }
+    .Some(code)
+}
+
+fn Run.pipeline(mut l: Run, p: Stages, value: str) -> Option<i32> needs { win.Sys } {
+    l.count += 1
+    if l.count > 1000 || l.out.len() > MOST_OUT || l.stop.hit() { return .None }
+    let data: Vec<u8> = []
+    let code: i32 = 0
+    for i in 0..p.commands.len() {
+        let args: Vec<str> = []
+        let name = ""
+        for k in 0..p.commands[i].len() {
+            let word = ""
+            for piece in p.commands[i][k] { match piece { .Text(t) => word.push(t), .Var(_) => word.push(value) } }
+            if k == 0 { name = move word } else { args.push(move word) }
+        }
+        if l.config.blocked_in(name, args).is_some() { return .None }
+        if i > 0 {
+            let .Some(made) = l.filter(name, args, data) else { return .None }
+            data = made
+            code = 0
+            continue
+        }
+        // The search is here only where the order of its lines does not show.
+        let sorted_next = p.commands.len() > 1 && p.commands[1][0].len() == 1 && p.commands[1][0][0] is .Text(t) && t == "sort"
+        let answer: Option<(Vec<u8>, i32)> = if name == "rg" { if sorted_next { l.rg(args) } else { .None } } else { l.source(name, args) }
+        let .Some((made, c)) = answer else { return .None }
+        data = made
+        code = c
+    }
+    l.out.push_bytes(data)
+    .Some(code)
+}
+
+fn done(move s: str) -> Option<(Vec<u8>, i32)> { .Some((std.bytes.of_str("$s\n"), 0)) }
+fn code_of(holds: Option<bool>) -> Option<(Vec<u8>, i32)> { if holds is .Some(yes) { .Some(([], if yes { 0 } else { 1 })) } else { .None } }
+
+/// A command that reads no standard input.
+fn Run.source(l: Run, name: str, args: Vec<str>) -> Option<(Vec<u8>, i32)> needs { win.Sys } {
+    let n = args.len()
+    match name {
+        "echo" => {
+            for a in args { if a.contains("\\") { return .None } }
+            if n > 0 && args[0].len() > 1 && args[0].starts_with("-") {
+                let option = true
+                for i in 1..args[0].len() { option = option && is_one_of(args[0].byte(i), "neE") }
+                if option { return .None }
+            }
+            done(std.text.join(args, " "))
+        }
+        "true" if n == 0 => .Some(([], 0))
+        "false" if n == 0 => .Some(([], 1))
+        "basename" | "dirname" if n == 1 => if path_part(name == "basename", args[0]) is .Some(part) { done(part.clone()) } else { .None }
+        "test" => code_of(l.test_holds(args))
+        "[" => if n > 0 && args[n - 1] == "]" { code_of(l.test_holds(args.view_of()[..n - 1])) } else { .None }
+        "find" => {
+            let (out, err) = (win.Out.memory(), win.Out.memory())
+            let code = search.find(args, l.cwd, mut out, mut err, l.stop, l.w.caches)
+            let (made, said) = (out.finish(), err.finish())
+            if code != .Some(0) || !said.is_empty() { return .None }
+            .Some((made.bytes(std.u64.MAX), 0))
+        }
+        "awk" if n == 2 => if l.awk(args[0], args[1]) is .Some(made) { .Some((made, 0)) } else { .None }
+        "jq" => if l.jq(args) is .Some(made) { .Some((made, 0)) } else { .None }
+        _ => .None
+    }
+}
+
+fn Run.test_holds(l: Run, words: [str]) -> Option<bool> needs { win.Sys } {
+    if words.len() == 2 {
+        let word = words[1]
+        match words[0] {
+            "-n" => return .Some(!word.is_empty())
+            "-z" => return .Some(word.is_empty())
+            "-f" | "-d" | "-e" => ()
+            _ => return .None
+        }
+        let .Some(kind) = l.kind(word) else { return .None }
+        return .Some(match words[0] { "-f" => kind == .File, "-d" => kind == .Folder, _ => kind != .Missing })
+    }
+    if words.len() != 3 || (!words[0].is_empty() && is_one_of(words[0].byte(0), "-!(")) { return .None }
+    match words[1] {
+        "=" => .Some(words[0] == words[2])
+        "!=" => .Some(words[0] != words[2])
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq) enum PathKind { Missing, File, Folder }
+fn Run.kind(l: Run, word: str) -> Option<PathKind> needs { win.Sys } {
+    if !plain_path(word) { return .None }
+    let path = win.join(l.cwd, word)
+    match try win.meta(path) {
+        .Ok(m) => .Some(if m.is_dir() { .Folder } else { .File })
+        // Cygwin also finds `name.exe` and the shortcut `name.lnk`.
+        .Err(e) => if !e.is_missing() || win.exists("$path.exe") || win.exists("$path.lnk") { .None } else { .Some(.Missing) }
+    }
+}
+fn Run.read(l: Run, word: str) -> Option<Vec<u8>> needs { win.Sys } {
+    if l.kind(word) != .Some(.File) { return .None }
+    let path = win.join(l.cwd, word)
+    if (try win.meta(path)).ok() is .Some(m) { if m.size > 33_554_432 { return .None } }
+    (try win.read_file(path)).ok()
+}
+
+fn Run.rg(l: Run, args: Vec<str>) -> Option<(Vec<u8>, i32)> needs { win.Sys } {
+    for a in args { if !not_converted(a) { return .None } }
+    // A configuration file changes the flags of rg, so only rg.exe reads it.
+    if l.vars.find("RIPGREP_CONFIG_PATH").is_some() { return .None }
+    let (input, out, err) = (win.In.empty(), win.Out.memory(), win.Out.memory())
+    let code = search.rg(args, l.cwd, mut input, mut out, mut err, l.stop, l.w.caches)
+    let (made, said) = (out.finish(), err.finish())
+    if !said.is_empty() || (code != .Some(0) && code != .Some(1)) { return .None }
+    .Some((made.bytes(std.u64.MAX), code ?? 1))
+}
+
+/// Only `/literal text/{n++} END{print n}` on one file.
+fn Run.awk(l: Run, program: str, file: str) -> Option<Vec<u8>> needs { win.Sys } {
+    let whole = core.trimmed(program).to_owned()
+    if !whole.starts_with("/") || file.contains("=") { return .None }
+    let close = whole.find_from("/", 1) catch { _ => return .None }
+    if close == 1 { return .None }
+    let literal: str = whole[1..close].clone()
+    for i in 0..literal.len() { if !std.text.is_ascii_alnum(literal.byte(i)) && !is_one_of(literal.byte(i), " _:;,<>@#%&-") { return .None } }
+    let squeezed = squeeze(whole[close + 1..].clone())
+    let known = false
+    for v in ["n", "c", "count", "cnt", "i", "k", "m", "x"] {
+        known = known || squeezed == "{$v++} END{print $v}" || squeezed == "{$v++} END {print $v}" || squeezed == "{ $v++ } END { print $v }" || squeezed == "{$v++}END{print $v}"
+    }
+    if !known { return .None }
+    let .Some(data) = l.read(file) else { return .None }
+    let s: [u8] = data
+    // gawk warns about bytes that are no UTF-8.
+    if !s.is_valid_utf8() || s.find_byte(0, s.len(), 0) < s.len() { return .None }
+    let (at, found): (u64, u64) = (s.find(0, s.len(), literal), 0)
+    while at < s.len() {
+        found += 1
+        let next = s.find_byte(at, s.len(), '\n')
+        if next == s.len() { break }
+        at = s.find(next + 1, s.len(), literal)
+    }
+    .Some(std.bytes.of_str(if found == 0 { "\n" } else { "$found\n" }))
+}
+/// One space between the words, and none around them.
+fn squeeze(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i = skip_spaces(b, 0)
+    while i < b.len() {
+        if core.space_at(b, i) > 0 {
+            i = skip_spaces(b, i)
+            if i < b.len() { out.push(' ') }
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    text(out)
+}
+
+/// True when `\ud8xx` stands without `\udcxx` after it, or the second without the first.
+fn has_half_pair(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '\\' {
+            i += 1
+            continue
+        }
+        let first = surrogate_at(s, i)
+        if first == 0 {
+            i += 2
+            continue
+        }
+        if first == 2 || surrogate_at(s, i + 6) != 2 { return true }
+        i += 12
+    }
+    false
+}
+/// 1 for `\ud8xx` to `\udbxx` at `i`, 2 for `\udcxx` to `\udfxx`, 0 for anything else.
+fn surrogate_at(s: [u8], i: u64) -> u8 {
+    if i + 3 >= s.len() || s[i] != '\\' || s[i + 1] != 'u' || (s[i + 2] | 32) != 'd' { return 0 }
+    if is_one_of(s[i + 3], "89abAB") { 1 } else if is_one_of(s[i + 3], "cdefCDEF") { 2 } else { 0 }
+}
+
+/// Only `jq [-r] [-c] .a.b file` with a text (under `-r`), a boolean or null as the result.
+fn Run.jq(l: Run, words: Vec<str>) -> Option<Vec<u8>> needs { win.Sys } {
+    let (raw, i): (bool, u64) = (false, 0)
+    while i < words.len() && (words[i] == "-r" || words[i] == "-c") {
+        raw = raw || words[i] == "-r"
+        i += 1
+    }
+    if words.len() - i != 2 || !words[i].starts_with(".") || !not_converted(words[i + 1]) { return .None }
+    let keys = words[i][1..].clone().split(".")
+    for k in keys {
+        if k.is_empty() || std.text.is_ascii_digit(k.byte(0)) { return .None }
+        for j in 0..k.len() { if !std.text.is_ascii_alnum(k.byte(j)) && k.byte(j) != '_' { return .None } }
+    }
+    let .Some(data) = l.read(words[i + 1]) else { return .None }
+    // jq refuses half of a surrogate pair, and the reader below does not.
+    if has_half_pair(data) { return .None }
+    let value = std.json.decode_value_bytes(data, 100) catch { _ => return .None }
+    for k in keys {
+        if value.is_null() { break }
+        if !value.is_object() { return .None }
+        value = if value.get_view(k) is .Some(inner) { inner.to_owned() } else { .Null }
+    }
+    let said = ""
+    if value.is_null() { said = "null" } else if value.as_bool() is .Some(b) { said = "$b" } else if raw && value.as_str() is .Some(s) {
+        if s.contains("\0") || s.contains("\r") { return .None }
+        said = s.clone()
+    } else { return .None }
+    let .Some(crlf) = l.jq_writes_crlf() else { return .None }
+    said.push("\n")
+    .Some(std.bytes.of_str(if crlf { said.replace("\n", "\r\n") } else { said }))
+}
+
+fn Run.filter(l: Run, name: str, args: Vec<str>, input: [u8]) -> Option<Vec<u8>> needs { win.Sys } {
+    let n = args.len()
+    match name {
+        "sort" => sort_lines(args, input)
+        "uniq" if n == 1 && args[0] == "-c" => uniq_count(input)
+        "head" => head_lines(args, input)
+        "wc" if n == 1 && args[0] == "-l" => .Some(std.bytes.of_str("${input.count_byte('\n')}\n"))
+        "xargs" if n == 2 && args[0] == "wc" && args[1] == "-l" => l.xargs_wc(input)
+        _ => .None
+    }
+}
+
+/// `xargs wc -l`: GNU wc runs once for each command line that xargs fills, with its own total and number width.
+fn Run.xargs_wc(l: Run, input: [u8]) -> Option<Vec<u8>> needs { win.Sys } {
+    if !input.is_valid_utf8() { return .None }
+    let names: Vec<str> = []
+    for name in text(input).split("\n") {
+        if name.is_empty() { continue }
+        // Blanks, quotes and backslashes split or change the names.
+        if names.len() >= 20_000 || name.contains(" ") || name.contains("'") || !plain_path(name) { return .None }
+        names.push(name.clone())
+    }
+    if names.is_empty() { return .None }
+    let .Some(limit) = l.xargs_limit() else { return .None }
+    let .Some(counts) = count_lines(l.cwd, names, l.stop) else { return .None }
+    let out = ""
+    let start: u64 = 0
+    while start < names.len() {
+        // `wc` and `-l` with their zeros. It also stops at a count of arguments, these two included.
+        let (used, end): (u64, u64) = (6, start)
+        let (lines, size): (u64, u64) = (0, 0)
+        while end < names.len() && used + names[end].len() < limit && end - start + 4 < limit / 8 {
+            used += names[end].len() + 1
+            lines += counts[end].0
+            size += counts[end].1
+            end += 1
+        }
+        if end == start { return .None }
+        let width = if end - start == 1 { 1 } else { std.text.decimal_len(std.num.max(size, 1)) }
+        for i in start..end {
+            std.text.push_u64_pad_start(mut out, counts[i].0, width, std.text.Char(' '))
+            out.push(" ${names[i]}\n")
+        }
+        if end - start > 1 {
+            std.text.push_u64_pad_start(mut out, lines, width, std.text.Char(' '))
+            out.push(" total\n")
+        }
+        start = end
+    }
+    .Some(std.bytes.of_str(out))
+}
+
+/// Threads that read files, and how many files are worth one.
+const READERS: u64 = 8
+const FILES_EACH: u64 = 32
+
+struct Counting { cwd: str, names: Vec<str>, stop: win.Stop }
+
+/// Lines and bytes of each file. Opening them is what takes time, so several threads do it.
+fn count_lines(cwd: str, names: Vec<str>, stop: win.Stop) -> Option<Vec<(u64, u64)>> needs { win.Sys } {
+    let part = std.num.max((names.len() + READERS - 1) / READERS, FILES_EACH)
+    let threads: Vec<std.sys.Thread<Option<Vec<(u64, u64)>>>> = Vec.new_linear<std.sys.Thread<Option<Vec<(u64, u64)>>>>()
+    let (from, failed): (u64, bool) = (part, false)
+    while from < names.len() {
+        let end = std.num.min(from + part, names.len())
+        match move win.thread(Counting { cwd: cwd.clone(), names: names.slice(from, end), stop }, { move c => count_each(c.cwd, c.names, c.stop) }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(_) => failed = true
+        }
+        from = end
+    }
+    let all = count_each(cwd, names.view_of()[..std.num.min(part, names.len())], stop)
+    threads.drain_with { move t =>
+        let more = std.sys.Thread.join(move t)
+        if all is .Some(_) && more is .Some(_) {
+            let sum = all ?? []
+            sum.append_move(more ?? [])
+            all = .Some(move sum)
+        } else { all = .None }
+    }
+    if failed { .None } else { all }
+}
+fn count_each(cwd: str, names: [str], stop: win.Stop) -> Option<Vec<(u64, u64)>> needs { win.Sys } {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(names.len())
+    let room: Vec<u8> = Vec.filled(32_768, 0)
+    for name in names {
+        if stop.hit() { return .None }
+        let h = win.open(win.join(cwd, name), win.READ, win.SHARE_ALL, win.OPEN_EXISTING, win.FLAG_SEQUENTIAL) catch { _ => return .None }
+        defer win.close(h)
+        let (lines, size): (u64, u64) = (0, 0)
+        while true {
+            let n = win.read(h, mut room) catch { _ => return .None }
+            if n == 0 { break }
+            lines += room.view_of()[..n].count_byte('\n')
+            size += n
+        }
+        out.push((lines, size))
+    }
+    .Some(move out)
+}
+
+fn path_part(base: bool, path: str) -> Option<str> {
+    let s: [u8] = path
+    if s.is_empty() || is_one_of(s[0], "/-~") || path.contains("\\") || path.contains(":") || has_control(s) { return .None }
+    let end = without_slashes(s, s.len())
+    let slash = s[..end].rfind_byte('/')
+    let .Some(i) = slash else { return .Some(if base { text(s[..end]) } else { "." }) }
+    .Some(text(if base { s[i + 1..end] } else { s[..without_slashes(s, i)] }))
+}
+fn without_slashes(s: [u8], to: u64) -> u64 {
+    let end = to
+    while end > 0 && s[end - 1] == '/' { end -= 1 }
+    end
+}
+
+/// Where the lines of `input` are, when the C.UTF-8 order of Git Bash is the byte order for them.
+fn lines_of(input: [u8]) -> Option<Vec<(u64, u64)>> {
+    if !input.is_valid_utf8() { return .None }
+    // Cygwin compares UTF-16 units, which differ from the byte order from U+E000 on.
+    for b in input { if b == 0 || b >= 0xEE { return .None } }
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let end = input.find_byte(at, input.len(), '\n')
+        out.push((at, end))
+        at = end + 1
+    }
+    .Some(move out)
+}
+
+/// Sign, whole digits and digits after the point of the number at the start of a line, as `sort -n` reads it.
+struct Number { sign: i8, whole: [u8], fraction: [u8] }
+fn number_of(line: [u8]) -> Number {
+    let i: u64 = 0
+    while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    let negative = i < line.len() && line[i] == '-'
+    if negative { i += 1 }
+    let end = digits_end(line, i)
+    while i < end && line[i] == '0' { i += 1 }
+    let from = if end < line.len() && line[end] == '.' { end + 1 } else { end }
+    let to = if from > end { digits_end(line, from) } else { from }
+    while to > from && line[to - 1] == '0' { to -= 1 }
+    Number { sign: if i == end && from == to { 0 } else if negative { -1 } else { 1 }, whole: line[i..end], fraction: line[from..to] }
+}
+fn digits_end(line: [u8], from: u64) -> u64 {
+    let i = from
+    while i < line.len() && std.text.is_ascii_digit(line[i]) { i += 1 }
+    i
+}
+fn by_number(a: [u8], b: [u8]) -> Ordering {
+    let (x, y) = (number_of(a), number_of(b))
+    if x.sign != y.sign { return if x.sign < y.sign { .Less } else { .Greater } }
+    let order: Ordering = if x.whole.len() != y.whole.len() { if x.whole.len() < y.whole.len() { .Less } else { .Greater } } else { std.bytes.cmp(x.whole, y.whole) }
+    if order is .Equal { order = std.bytes.cmp(x.fraction, y.fraction) }
+    if x.sign < 0 { opposite(order) } else { order }
+}
+fn opposite(o: Ordering) -> Ordering { match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal } }
+
+fn sort_lines(options: Vec<str>, input: [u8]) -> Option<Vec<u8>> {
+    let (numbers, reverse): (bool, bool) = (false, false)
+    for o in options {
+        if o.len() < 2 || !o.starts_with("-") { return .None }
+        for i in 1..o.len() {
+            match o.byte(i) {
+                'n' => numbers = true
+                'r' => reverse = true
+                _ => return .None
+            }
+        }
+    }
+    let .Some(found) = lines_of(input) else { return .None }
+    let lines = found.clone()
+    lines.sort_unstable_by { p, q =>
+        let (a, b) = (input[p.0..p.1], input[q.0..q.1])
+        let order: Ordering = if numbers { by_number(a, b) } else { .Equal }
+        if order is .Equal { order = std.bytes.cmp(a, b) }
+        if reverse { opposite(order) } else { order }
+    }
+    let out: Vec<u8> = Vec.with_capacity(input.len() + 1)
+    for l in lines {
+        out.push_bytes(input[l.0..l.1])
+        out.push('\n')
+    }
+    .Some(move out)
+}
+
+fn uniq_count(input: [u8]) -> Option<Vec<u8>> {
+    let .Some(lines) = lines_of(input) else { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = input[lines[i].0..lines[i].1]
+        let end = i + 1
+        while end < lines.len() && input[lines[end].0..lines[end].1].eq(line) { end += 1 }
+        let count = ""
+        std.text.push_u64_pad_start(mut count, end - i, 7, std.text.Char(' '))
+        out.push_bytes(count)
+        out.push(' ')
+        out.push_bytes(line)
+        out.push('\n')
+        i = end
+    }
+    .Some(move out)
+}
+
+/// `head`, `head -5` and `head -n 5`.
+fn head_lines(options: Vec<str>, input: [u8]) -> Option<Vec<u8>> {
+    let digits = "10"
+    if options.len() == 2 && options[0] == "-n" { digits = options[1].clone() } else if options.len() == 1 && options[0].starts_with("-") {
+        digits = options[0][if options[0].starts_with("-n") { 2 } else { 1 }..].clone()
+    } else if !options.is_empty() { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    let count: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(most) = count else { return .None }
+    let (at, seen): (u64, u64) = (0, 0)
+    while seen < most && at < input.len() {
+        at = std.num.min(input.find_byte(at, input.len(), '\n') + 1, input.len())
+        seen += 1
+    }
+    .Some(input[..at].to_vec())
+}
+
+/// Whether the `jq` of the caller ends its lines with CR LF: its Windows builds differ.
+fn Run.jq_writes_crlf(l: Run) -> Option<bool> needs { win.Sys } {
+    let .Some(program) = win.resolve("jq", l.cwd, l.vars, l.w.programs) else { return .None }
+    if !std.text.eq_ignore_ascii_case(win.extension(program), "exe") { return .None }
+    let .Ok(m) = try win.meta(program) else { return .None }
+    let key = std.hash.blake3(std.bytes.of_str("jq\0$program\0${m.size}\0${m.written}"))
+    if l.w.fast.get(key) is .Some(crlf) { return .Some(crlf == 1) }
+    let launch = win.Launch { program: program.clone(), args: ["-rn", "\"a\""] }
+    let .Some((out, _)) = l.probe(launch, win.process_env()) else { return .None }
+    if out != "a\n" && out != "a\r\n" { return .None }
+    l.w.fast.keep(key, if out == "a\r\n" { 1 } else { 0 })
+    .Some(out == "a\r\n")
+}
+
+/// The command buffer of `xargs`. It depends on the size of the environment as Git Bash builds it, so the real `xargs` tells it once for each folder and environment.
+fn Run.xargs_limit(l: Run) -> Option<u64> needs { win.Sys } {
+    let all: Vec<u8> = Vec.with_capacity(8192)
+    all.push_bytes("xargs\0${l.cwd}\0")
+    for i in 0..l.vars.len() {
+        all.push_bytes(l.vars.name_at(i))
+        all.push(0)
+        all.push_bytes(l.vars.value_at(i))
+        all.push(0)
+    }
+    let key = std.hash.blake3(all)
+    let known = l.w.fast.get(key)
+    if known.is_some() { return known }
+    let .Some(root) = l.w.git.root(l.w.programs) else { return .None }
+    let call = bash_call(root, "true | xargs --show-limits -r", l.vars)
+    let .Some((_, err)) = l.probe(win.Launch { program: call.program.clone(), args: call.args.clone(), cwd: l.cwd.clone() }, call.env) else { return .None }
+    for line in err.lines() {
+        if !line.starts_with("Size of command buffer we are actually using: ") { continue }
+        let limit: Option<u64> = try std.num.parse_u64(line[46..].clone().trim())
+        if limit is .Some(n) { l.w.fast.keep(key, n) }
+        return limit
+    }
+    .None
+}
+
+/// Runs a short program for what it says; nothing when the time is over.
+fn Run.probe(l: Run, launch: win.Launch, env: win.Env) -> Option<(str, str)> needs { win.Sys } {
+    let ran = try win.run(launch, env, .None, l.stop, win.Modes {}, l.w.programs)
+    match move ran {
+        .Ok(.Finished(f)) => {
+            let said = (f.out.text(), f.err.text())
+            f.out.close()
+            f.err.close()
+            if f.timed_out || f.cancelled { .None } else { .Some(said) }
+        }
+        _ => .None
+    }
+}
