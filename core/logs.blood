@@ -120,7 +120,7 @@ pub fn LogError.text(e: LogError) -> str needs { win.Sys } {
     match e {
         .BadRunId(id) => "invalid run_id: $id"
         .NotText => "stream did not contain valid UTF-8"
-        .Os(e) => e.text()
+        .Os(why) => why.text()
     }
 }
 
@@ -141,16 +141,17 @@ fn each_log_line(dir: str, run_id: str, first: u64, last: u64, take: (u64, [u8])
     let line: u64 = 0
     each_piece<LogError>({ mut into => win.read(h, mut into) catch { e => fail LogError.Os(e) } }, { text, open =>
         let n = text.len()
-        let bad = if (try std.bytes.validate_utf8(text)).err() is .Some(e) { e.at } else { n }
+        // `at` of a character that the end cuts is the end.
+        let bad = if (try std.bytes.validate_utf8(text)).err() is .Some(e) { e.at } else { n + 1 }
         let lines = std.bytes.count_byte(text, '\n') + if open { 1 } else { 0 }
-        if bad == n && line + lines < first {
+        if bad > n && line + lines < first {
             line += lines
             return true
         }
         let at: u64 = 0
         while at < n {
             let end = std.bytes.find_byte(text, at, n, '\n')
-            if bad <= end && bad < n { fail LogError.NotText }
+            if bad <= end { fail LogError.NotText }
             line += 1
             if line >= first {
                 let stop = if end < n && end > at && text[end - 1] == '\r' { end - 1 } else { end }

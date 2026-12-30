@@ -102,7 +102,13 @@ fn Reading.take(mut r: Reading, text: [u8], open: bool, f: Formatted) needs { wi
 }
 
 fn Reading.keep(mut r: Reading, text: [u8], lines: u64, open: bool) needs { win.Sys } fails { win.Error } {
-    win.write_all(r.log, text)?
+    // One huge write is several times slower than many of this size.
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + PIECE, text.len())
+        win.write_all(r.log, text[at..end])?
+        at = end
+    }
     if r.mode is .Some(m) { return Found.take(mut r.found, text, m, r.policy) }
     // One byte more shows whether the cut falls inside a character.
     let room = r.policy.max_bytes.saturating_add(1).saturating_sub(r.first.len())
