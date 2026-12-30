@@ -31,10 +31,11 @@ shareable extern service Procs {
 /// What to start. `verbatim` is the text after `cmd /D /S /C`, which cmd gets as it is; then `program` is the cmd.exe to use and `args` has no part.
 pub struct Launch { pub program: str, pub args: Vec<str> = [], pub verbatim: Option<str> = .None, pub cwd: str = "" }
 
-/// `detach`: at the deadline the tree lives on and `run` gives it back. `keep_stdin`: the program gets an input pipe that stays open; else its input is empty. `tty`: a pseudoconsole of that many columns and rows. `request`: the name of a pipe that the program opens by itself to get what we `give`, while its stdin stays empty. A handle in `stdin`, `stdout` or `stderr` goes to the program in the place of a pipe; the caller keeps it and closes it.
-pub struct Modes { pub detach: bool = false, pub keep_stdin: bool = false, pub tty: Option<(u16, u16)> = .None, pub stdin: u64 = 0, pub stdout: u64 = 0, pub stderr: u64 = 0, pub request: str = "" }
+/// `detach`: at the deadline the tree lives on and `run` gives it back. `keep_stdin`: the program gets an input pipe that stays open; else its input is empty. `tty`: a pseudoconsole of that many columns and rows. `request`: the name of a pipe that the program opens by itself to get what we `give`, while its stdin stays empty. A handle in `stdin`, `stdout` or `stderr` goes to the program in the place of a pipe; the caller keeps it and closes it. `joined`: stderr goes where stdout goes.
+pub struct Modes { pub detach: bool = false, pub keep_stdin: bool = false, pub tty: Option<(u16, u16)> = .None, pub stdin: u64 = 0, pub stdout: u64 = 0, pub stderr: u64 = 0, pub request: str = "", pub joined: bool = false }
 
-pub struct Finished { pub code: i32, pub out: Spill = Spill {}, pub err: Spill = Spill {}, pub timed_out: bool = false, pub cancelled: bool = false }
+/// `failed`: why a file of `send_to` took no more.
+pub struct Finished { pub code: i32, pub out: Spill = Spill {}, pub err: Spill = Spill {}, pub timed_out: bool = false, pub cancelled: bool = false, pub failed: Option<Error> = .None }
 pub enum Ran { Finished(Finished), Running(Running) }
 
 /// The exit code of a tree that its deadline ended, and of one that was cancelled (128 + SIGINT).
@@ -109,7 +110,7 @@ fn Running.open(mut r: Running, l: Launch, env: Env, modes: Modes, p: Programs) 
             std[1] = r.out.pipe(false)?
             lent.push(std[1])
         }
-        if std[2] == 0 {
+        if modes.joined { std[2] = std[1] } else if std[2] == 0 {
             std[2] = r.err.pipe(false)?
             lent.push(std[2])
         }
@@ -291,13 +292,23 @@ pub fn Running.pump(mut r: Running, ms: u32, also: [u64]) -> Woke needs { Sys } 
         if on[i] == r.process { return .Exited }
         for k in 0..also.len() { if also[k] == on[i] { return .Other(k) } }
     }
+    r.take_moved()
+    .Moved
+}
+fn Running.take_moved(mut r: Running) needs { Sys } {
     r.input_moved()
     if r.feeder.done != 0 && wait(r.feeder.done, 0) { r.feeder.stop() }
     // Both on each turn: a stream that never rests must not starve the other.
     if r.out.moved() is .Some(n) { r.take(n, false) }
     if r.err.moved() is .Some(n) { r.take(n, true) }
-    .Moved
 }
+/// From here stdout and stderr go to files of the caller, which it closes after the tree; zero keeps one here. After a failure the program finds its pipe closed.
+pub fn Running.send_to(mut r: Running, out: u64, err: u64) {
+    r.caught.out_file = out
+    r.caught.err_file = err
+}
+/// What the program writes to stderr counts as stdout: for one that started without `Modes.joined`.
+pub fn Running.join_outputs(mut r: Running) { r.caught.joined = true }
 
 fn Running.need_room(mut r: Running) { if r.room.is_empty() { r.room = Vec.filled(PIECE.to_u64(), 0) } }
 fn Running.take(mut r: Running, n: u32, is_err: bool) needs { Sys } {
@@ -305,6 +316,7 @@ fn Running.take(mut r: Running, n: u32, is_err: bool) needs { Sys } {
     r.need_room()
     Kernel.copy_out(mut r.room, if is_err { r.err.block } else { r.out.block } + HEAD, n.to_u64())
     r.caught.push(is_err, r.room.view_of()[0..n.to_u64()])
+    if r.caught.failed.is_some() { if is_err { r.err.end() } else { r.out.end() } }
 }
 /// Starts the next write, or closes the input after the last one.
 fn Running.write_more(mut r: Running) needs { Sys } {
@@ -381,9 +393,9 @@ fn Running.settle(move r: Running, code: i32) -> Finished needs { Sys } {
         r.drain()
         r.free()
     } else { r.end_console() }
-    let Caught { out, err, order, .. } = move caught
+    let Caught { out, err, order, failed, .. } = move caught
     order.close()
-    Finished { code, out: move out, err: move err }
+    Finished { code, out: move out, err: move err, failed }
 }
 
 /// Reads until the outputs end. What a dead tree wrote is all there: the limit is for a handle that escaped from the job, which would hold us for ever.
@@ -425,9 +437,15 @@ fn Running.free(move r: Running) -> Caught needs { Sys } {
 }
 
 /// What a tree wrote: each stream alone and, in `order`, the lengths of their turns, first stdout. After `log_to`, a file.
-struct Caught { out: Spill = Spill {}, err: Spill = Spill {}, order: Spill = Spill {}, on_err: bool = false, turn: u32 = 0, log: u64 = 0, written: u64 = 0, most: u64 = 0 }
+struct Caught { out: Spill = Spill {}, err: Spill = Spill {}, order: Spill = Spill {}, on_err: bool = false, turn: u32 = 0, log: u64 = 0, written: u64 = 0, most: u64 = 0, out_file: u64 = 0, err_file: u64 = 0, failed: Option<Error> = .None, joined: bool = false }
 
-fn Caught.push(mut c: Caught, is_err: bool, data: [u8]) needs { Sys } {
+fn Caught.push(mut c: Caught, from_err: bool, data: [u8]) needs { Sys } {
+    let is_err = from_err && !c.joined
+    let file = if is_err { c.err_file } else { c.out_file }
+    if file != 0 {
+        if (try write_all(file, data)).err() is .Some(e) { c.failed = .Some(e) }
+        return
+    }
     if c.log != 0 {
         let n = std.num.min(data.len(), c.most.saturating_sub(c.written))
         write_all(c.log, data[0..n]) ?? ()

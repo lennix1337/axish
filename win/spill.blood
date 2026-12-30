@@ -129,6 +129,13 @@ pub fn Spill.take_in(mut s: Spill, move more: Spill) needs { Sys } {
     more.close()
 }
 
+/// Empties it and keeps its memory for what comes.
+fn Spill.rewind(mut s: Spill) needs { Sys } {
+    if s.file != 0 { return s.close() }
+    s.memory.clear()
+    s.len = 0
+    s.start = 0
+}
 /// Empties it and deletes its file.
 pub fn Spill.close(mut s: Spill) needs { Sys } {
     close(s.file)

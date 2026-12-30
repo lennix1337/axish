@@ -1,11 +1,12 @@
 namespace win
 
-/// Where a command reads from: nothing, bytes in memory, or a handle that its owner closes. `error` is why a read failed; it looks like the end.
-pub struct In { priv data: Vec<u8> = [], priv at: u64 = 0, pub handle: u64 = 0, pub given: bool = false, pub error: Option<Error> = .None }
+/// Where a command reads from: nothing, bytes in memory, a handle that its owner closes, or the last of `trees`, the programs before it in a pipeline. `error` is why a read failed; it looks like the end.
+pub struct In { priv data: Vec<u8> = [], priv at: u64 = 0, pub handle: u64 = 0, pub given: bool = false, pub error: Option<Error> = .None, pub trees: Trees = Trees {} }
 
 pub fn In.empty() -> In { In {} }
 pub fn In.of(move data: Vec<u8>) -> In { In { data: move data, given: true } }
 pub fn In.from(handle: u64) -> In { In { handle, given: true } }
+pub fn In.from_trees(move trees: Trees) -> In { In { trees: move trees, given: true } }
 /// Zero at the end.
 pub fn In.read(mut i: In, mut into: [u8]) -> u64 needs { Sys } {
     if i.handle != 0 {
@@ -14,6 +15,7 @@ pub fn In.read(mut i: In, mut into: [u8]) -> u64 needs { Sys } {
             0
         } }
     }
+    if i.trees.len() > 0 { return i.trees.read(mut into) }
     let n = std.num.min(into.len(), i.data.len() - i.at)
     if n > 0 { let _ = std.slice.copy_bytes(mut into[0..n], i.data.view_of()[i.at..i.at + n]) }
     i.at += n
@@ -26,14 +28,22 @@ pub fn In.read_all(mut i: In) -> Vec<u8> needs { Sys } {
         read_to_end(i.handle, mut out) ?? ()
         return out
     }
+    if i.trees.len() > 0 {
+        let (out, room): (Vec<u8>, Vec<u8>) = ([], Vec.filled(65_536, 0))
+        while true {
+            let n = i.trees.read(mut room)
+            if n == 0 { return out }
+            out.push_bytes(room.view_of()[0..n])
+        }
+    }
     let all = std.mem.take(mut i.data)
     if i.at > 0 { all.consume(i.at) }
     i.at = 0
     all
 }
 
-/// Where a command writes: a handle that its owner closes or, when it is zero, what is kept. `error` is the first failure; nothing is written after it, so a loop can stop when `push` says false.
-pub struct Out { pub handle: u64 = 0, priv kept: Spill = Spill {}, priv waiting: Vec<u8> = [], pub error: Option<Error> = .None }
+/// Where a command writes: a handle that its owner closes or, when it is zero, what is kept. `error` is the first failure; nothing is written after it, so a loop can stop when `push` says false. `checked`: a file whose failures the user is told, so a program writes to it through us. `joins`: what is kept here belongs after what the other output of the command has, and a program gets one pipe for both.
+pub struct Out { pub handle: u64 = 0, priv kept: Spill = Spill {}, priv waiting: Vec<u8> = [], pub error: Option<Error> = .None, pub checked: bool = false, pub joins: bool = false }
 
 const OUT_ROOM: u64 = 32_768
 
