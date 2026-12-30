@@ -195,15 +195,18 @@ fn substitution_at(b: [u8], at: u64) -> Option<(str, u64)> {
 }
 
 /// The command without the bodies of its heredocs, which are data. The `$(..)` and backticks that bash runs in a body without quotes stay, each on a line. A heredoc without its end keeps all its lines.
-pub fn without_heredoc_bodies(command: str) -> str { strip_heredocs(command, { _ => false }) }
+pub fn without_heredoc_bodies(command: str) -> str { strip_heredocs(command, false) }
 
-/// The bodies also stay when `keep` says yes to the line that opens them.
-fn strip_heredocs(b: [u8], keep: [u8] -> bool) -> str {
+/// `guard` is for a reader that looks for commands: the bodies that a shell of the line reads stay, and so do the substitutions after an operator that has no end or an unusual delimiter, each on a line of their own before the rest.
+fn strip_heredocs(b: [u8], guard: bool) -> str {
     if b.find(0, b.len(), "<<") == b.len() { return lossy(b) }
     let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
     let pending: Vec<HeredocSpec> = []
     let i: u64 = 0
     let line: u64 = 0
+    let unusual = false
+    // What bash runs of the bodies. Before the rest, a quote that never closes cannot hide it.
+    let first: Vec<u8> = []
     while i < b.len() {
         let c = b[i]
         let end = i + 1
@@ -232,23 +235,22 @@ fn strip_heredocs(b: [u8], keep: [u8] -> bool) -> str {
             if heredoc_delimiter(b, i) is .Some(found) {
                 end = found.1
                 pending.push(found.0.clone())
-            }
+            } else { unusual = true }
         } else if c == '\n' {
             let opened = b[line..i]
             line = i + 1
-            if !pending.is_empty() && keep(opened) { pending.clear() }
+            if guard && !pending.is_empty() && feeds_shell(opened) { pending.clear() }
             if !pending.is_empty() {
                 out.push('\n')
                 i += 1
                 for doc in pending {
                     let .Some((body, after)) = heredoc_body(b, i, doc) else {
                         out.push_bytes(b[i..])
-                        return lossy(out)
+                        if guard && !doc.quoted { push_lines(mut first, body_substitutions(b[i..])) }
+                        first.push_bytes(out)
+                        return lossy(first)
                     }
-                    if !doc.quoted { for sub in body_substitutions(body) {
-                        out.push_bytes(sub)
-                        out.push('\n')
-                    } }
+                    if !doc.quoted && guard { push_lines(mut first, body_substitutions(body)) } else if !doc.quoted { push_lines(mut out, body_substitutions(body)) }
                     i = after
                 }
                 pending.clear()
@@ -259,7 +261,17 @@ fn strip_heredocs(b: [u8], keep: [u8] -> bool) -> str {
         out.push_bytes(b[i..end])
         i = end
     }
-    lossy(out)
+    if guard && unusual { push_lines(mut first, body_substitutions(b)) }
+    if first.is_empty() { return lossy(out) }
+    first.push_bytes(out)
+    lossy(first)
+}
+fn push_lines(mut out: Vec<u8>, lines: Vec<str>) {
+    for l in lines {
+        if !out.is_empty() && out[out.len() - 1] != '\n' { out.push('\n') }
+        out.push_bytes(l)
+        out.push('\n')
+    }
 }
 fn starts_comment(before: u8) -> bool {
     match before { ' ' | '\t' | '\n' | '\r' | ';' | '(' | ')' | '&' | '|' | '{' | '}' | '`' | '<' | '>' => true, _ => false }
