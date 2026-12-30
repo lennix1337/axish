@@ -331,7 +331,7 @@ pub fn FileCache.release(c: FileCache) needs { Sys } {
 pub struct Wanted { pub path: str, pub name: str, pub rule: bool = false }
 
 /// A file that `load` opened. The guardian closes the handle of the slot when it wants, so `mine` is another one to the same open file. A rename by others waits for both.
-struct Opened { file: u64, serial: u64, slot: u64, mine: u64 }
+@derive(Copy) struct Opened { file: u64, serial: u64, slot: u64, mine: u64 }
 
 /// Reads up to `LOAD_STEP` files and keeps them, one caller at a time. `place` is the name of the watched folder, from `name_on_drive`. A file that is gone, locked, a link or too large is left out. False when no more can be kept now.
 pub fn FileCache.load(c: FileCache, root: u64, place: str, files: [Wanted]) -> bool needs { Sys } {
@@ -369,8 +369,8 @@ pub fn FileCache.load(c: FileCache, root: u64, place: str, files: [Wanted]) -> b
     let _ = wait(c.answer, FOREVER)
     let room = Async.alloc(0, HEAD + READ_PIECE)
     for o in opened {
-        let live = c.held.with { mut h => still(h, o.slot, o.serial) }
-        let data = if live && room != 0 { read_held(o.mine, "$place\\${files[o.file].name}", room) } else { Option<Content>.None }
+        let (live, fits) = c.held.with { mut h => (still(h, o.slot, o.serial), h.bytes < MOST_BYTES) }
+        let data = if live && fits && room != 0 { read_held(o.mine, "$place\\${files[o.file].name}", room) } else { Option<Content>.None }
         close(o.mine)
         match move data {
             .Some(d) => fill_slot(c, o, move d)

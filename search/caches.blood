@@ -26,6 +26,8 @@ struct Store {
     /// Set when the loader has something to do.
     wake: u64
     answering: Atomic<u64>
+    /// Since when the loader has seen no pause between commands; zero after one.
+    busy_since: Atomic<u64>
     next_root: Atomic<u64>
     crew: win.Crew
 }
@@ -84,7 +86,7 @@ pub fn Caches.start() -> Caches needs { win.Sys } {
         .Some(f) => {
             let s = Shared.new(Store {
                 roots: Mutex.new(Vec.new_linear<Watched>()), files: move f, jobs: Mutex.new(Vec.new_linear<Later>()), wake: win.auto_event()
-                answering: Atomic.new(0), next_root: Atomic.new(1), crew: win.Crew.new()
+                answering: Atomic.new(0), busy_since: Atomic.new(0), next_root: Atomic.new(1), crew: win.Crew.new()
             })
             let _ = s.with { x => match move x.crew.go(s.share(), { move mine =>
                 mine.with { y => while true { loader_turn(y) } }
@@ -129,8 +131,8 @@ pub fn Caches.size(c: Caches) -> (u64, u64, u64) { if c.store is .Some(s) { s.wi
 
 /// The list of a walk and the contents that are in memory. Each thread takes a `share` of it.
 pub struct Tree { priv list: Shared<List>, priv kept: Shared<win.Gathered>, pub from_memory: bool = false }
-/// `cut` is where a path goes on after the root. `below` is the root below its repository, with a final `\`; empty for the repository itself.
-pub struct List { pub walked: Walked, priv cut: u64 = 0, priv below: str = "" }
+/// `cut` is where a path goes on after the root. `below` is the root below its repository, with a final `\`; empty for the repository itself. `id` is never used twice.
+pub struct List { pub walked: Walked, priv id: u64 = 0, priv cut: u64 = 0, priv below: str = "" }
 /// The path of file `i` below the repository.
 fn List.name(l: List, i: u64) -> str {
     let part: str = l.walked.files.at(i)[l.cut..].clone()
@@ -151,11 +153,11 @@ fn free_kept(move k: Shared<win.Gathered>) { k.release_with { move g => g.close(
 /// The list from memory when nothing changed since it was made, else from `walk`.
 pub fn Caches.tree(c: Caches, a: Asked, walk: () -> Walked) -> Tree needs { win.Sys } {
     if c.store is .Some(s) { return s.with { x => remembered(x, a, walk) } }
-    fresh(walk(), "", "")
+    fresh(walk(), "", "", 0)
 }
-fn fresh(move w: Walked, root: str, below: str) -> Tree {
+fn fresh(move w: Walked, root: str, below: str, id: u64) -> Tree {
     let cut = if root.ends_with("\\") || root.ends_with("/") { root.len() } else { root.len() + 1 }
-    Tree { list: Shared.new(List { walked: move w, cut, below: below.clone() }), kept: Shared.new(win.Gathered.none()) }
+    Tree { list: Shared.new(List { walked: move w, id, cut, below: below.clone() }), kept: Shared.new(win.Gathered.none()) }
 }
 
 /// What the watch of a repository says at the start of a command.
@@ -165,14 +167,14 @@ struct Hit { rules: Vec<(str, u64)>, far: Vec<Rule>, list: Shared<List>, kept: S
 fn remembered(s: Store, a: Asked, walk: () -> Walked) -> Tree needs { win.Sys } {
     let place = place_of(win.normalize(a.root))
     let visit: Option<Visit> = if place is .Some(p) { look(s, a, p.0, p.1) } else { .None }
-    let .Some(v) = visit else { return fresh(walk(), "", "") }
+    let .Some(v) = visit else { return fresh(walk(), "", "", 0) }
     let Visit { root, base, place, below, ticket, hit } = move v
     let synced = s.files.with { f => f.sync() }
     let known = still_right(s, a, root, base, place, synced, move hit)
     if move known is .Some(t) { return t }
     let w = walk()
     let whole = w.complete && synced
-    let Tree { list, kept, .. } = fresh(move w, a.root, below)
+    let Tree { list, kept, .. } = fresh(move w, a.root, below, s.next_root.fetch_add(1, .Relaxed))
     // A new name ends the list, not the contents.
     let now = if a.contents && synced && s.files.with({ f => f.size().0 > 0 }) { kept_now(s, root, list, move kept) } else { move kept }
     if whole { later(s, Later { name: "$root|${a.key}", root, base: move base, place: move place, list: list.share(), ticket: .Some(move ticket), contents: a.contents }) }
@@ -190,15 +192,24 @@ fn still_right(s: Store, a: Asked, root: u64, base: str, place: str, synced: boo
     if a.contents && !now.with({ g => g.complete }) { later(s, Later { name: "$root|${a.key}", root, base: base.clone(), place: place.clone(), list: list.share(), ticket: .None, contents: true }) }
     .Some(Tree { list: move list, kept: move now, from_memory: true })
 }
+/// The contents of a list as they are now. New ones stay with the list for the next command.
 fn kept_now(s: Store, root: u64, list: Shared<List>, move old: Shared<win.Gathered>) -> Shared<win.Gathered> {
     let new = list.with { l => old.with { o => s.files.with { f => f.gather(root, l.walked.files.len(), o, { i => l.name(i) }) } } }
-    match move new {
-        .None => move old
-        .Some(g) => {
-            free_kept(move old)
-            Shared.new(move g)
-        }
+    let .Some(g) = new else { return old }
+    free_kept(move old)
+    let now = Shared.new(move g)
+    let id = list.with { l => l.id }
+    let spare = s.roots.with { mut all =>
+        for r in 0..all.len_linear() { for k in 0..all[r].lists.len_linear() {
+            if all[r].lists[k].list.with({ l => l.id == id }) { return Option.Some(std.mem.replace(mut all[r].lists[k].kept, now.share())) }
+        } }
+        Option<Shared<win.Gathered>>.None
     }
+    match move spare {
+        .Some(x) => free_kept(move x)
+        .None => ()
+    }
+    now
 }
 
 /// The repository of a folder and the path below it, when both can be trusted: a plain path on a drive, with no link on the way.
@@ -404,8 +415,11 @@ fn close_unused(s: Store) needs { win.Sys } {
         }
     }
 }
+/// Waits while a command is answered: the same disk and processors serve both. Commands without a pause stop the loader only once.
 fn give_way(s: Store) needs { win.Sys } {
-    let end = win.now_ms() + YIELD_MS
+    if s.answering.load(.SeqCst) == 0 { return s.busy_since.store(0, .Relaxed) }
+    if s.busy_since.load(.Relaxed) == 0 { s.busy_since.store(win.now_ms(), .Relaxed) }
+    let end = s.busy_since.load(.Relaxed) + YIELD_MS
     while s.answering.load(.SeqCst) > 0 && win.now_ms() < end { win.sleep_ms(1) }
 }
 
@@ -427,7 +441,8 @@ fn work(s: Store, j: Later) needs { win.Sys } {
             }
         }
     } }
-    free_kept(move had)
+    // The next command finds them collected.
+    free_kept(kept_now(s, j.root, j.list, move had))
 }
 
 /// Keeps a list once every ignore file that it rests on is held and has the bytes that the walk read. The names must be those from before the walk.

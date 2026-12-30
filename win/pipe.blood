@@ -66,7 +66,7 @@ pub fn accept_client(pipe: u64, stop: u64) -> bool needs { Sys } fails { Error }
 }
 
 /// An OVERLAPPED in memory that does not move: Windows writes there after the call returned.
-struct PipeBlock { at: u64, event: u64 }
+@derive(Copy) struct PipeBlock { at: u64, event: u64 }
 fn PipeBlock.new() -> PipeBlock needs { Sys } fails { Error } {
     let at = Async.alloc(0, HEAD)
     if at == 0 { fail last() }
