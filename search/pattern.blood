@@ -1,0 +1,853 @@
+/// Reads a pattern by the rules of rg and writes it again, with one meaning only, for the engine `regex`.
+/// What the two could read in different ways is declined: rg.exe answers it.
+namespace search
+
+pub enum PatternError {
+    /// The text of rg for a pattern that is wrong.
+    Bad(str)
+    /// Only rg itself can answer.
+    Declined
+}
+
+@derive(Copy) pub struct PatternRules {
+    pub ignore_case: bool = false
+    pub smart_case: bool = false
+    pub fixed: bool = false
+    pub word: bool = false
+    /// `-o`: a pattern with a literal line feed is an error.
+    pub spans: bool = false
+    /// The text to search is one line that the caller cut: `^` and `$` are its ends, and nothing is left out of the classes.
+    pub single: bool = false
+}
+
+pub struct Pattern {
+    /// For `regex.Matcher.compile`. A match in a buffer of many lines stays inside one of them.
+    pub text: str
+    /// All of the pattern, when it is plain text.
+    pub literal: Option<str>
+    pub fold: bool
+    pub word: bool
+    /// It holds a line feed, so a match in the buffer must be tried again on its line alone.
+    pub crosses: bool
+    /// rg reads such a pattern line by line, which shows in the lines after the last match of `-m`.
+    pub slow: bool
+}
+
+const RX_NONE: u64 = std.u64.MAX
+/// Copies of an atom that counted repetitions may ask for. rg refuses a program above 100 MiB, far from here.
+const RX_MOST: u64 = 20_000
+
+@derive(Copy) struct RxFlags { i: bool = false, m: bool = false, s: bool = false, swap: bool = false, x: bool = false }
+/// An open group: what was before it.
+@derive(Copy) struct RxGroup { from: u64, to: u64, out: u64, cost: u64, flags: RxFlags }
+
+struct Rx {
+    pat: str
+    rules: PatternRules
+    at: u64 = 0
+    out: Vec<u8> = []
+    flags: RxFlags = RxFlags {}
+    groups: Vec<RxGroup> = []
+    names: Vec<(str, u64, u64)> = []
+    /// Where the last atom starts in `out`; RX_NONE when a repetition has nothing to repeat.
+    atom: u64 = RX_NONE
+    /// The last atom has a repetition, so another one needs a group around it.
+    repeated: bool = false
+    atom_cost: u64 = 0
+    cost: u64 = 0
+    lit: str = ""
+    plain: bool = true
+    any_literal: bool = false
+    any_upper: bool = false
+    anchored: bool = false
+    /// A class or a literal that can match a line feed.
+    feeds: bool = false
+    literal_feed: bool = false
+}
+
+/// A part of a class, or an atom, as the reader of escapes finds it.
+enum RxItem {
+    Char(u32)
+    /// What to write inside brackets, whether it can match a line feed, and its cost.
+    Set { text: str, feed: bool, cost: u64 }
+    /// Zero wide.
+    Look(str)
+}
+
+pub fn read_pattern(patterns: Vec<str>, rules: PatternRules) -> Pattern fails { PatternError } {
+    let any_meta = false
+    let any_feed = false
+    for p in patterns {
+        let b: [u8] = p
+        for c in b {
+            if rx_is_meta(c.to_u32()) { any_meta = true }
+            if c == '\n' { any_feed = true }
+        }
+    }
+    let pat = ""
+    let cased = !rules.ignore_case && !rules.smart_case
+    let direct = cased && (rules.fixed || !any_meta) && !(rules.spans && any_feed)
+    for i in 0..patterns.len() {
+        if i > 0 { pat.push("|") }
+        pat.push("(?:")
+        if rules.fixed || direct { rx_escape(mut pat, patterns[i]) } else { pat.push(patterns[i]) }
+        pat.push(")")
+    }
+    let p = Rx { pat: move pat, rules }
+    p.read()?
+    p.finish()?
+}
+
+fn Rx.finish(mut p: Rx) -> Pattern fails { PatternError } {
+    if p.literal_feed && p.rules.spans { fail .Bad("the literal \"\\n\" is not allowed in a regex") }
+    let fold = p.rules.ignore_case || (p.rules.smart_case && p.any_literal && !p.any_upper)
+    let body = p.out.to_str() catch { _ => fail .Declined }
+    let text = ""
+    if fold { text.push("(?i)") }
+    if p.rules.word { text.push("\\b{start-half}(?:") }
+    text.push(body)
+    if p.rules.word { text.push(")\\b{end-half}") }
+    Pattern {
+        text: move text, literal: if p.plain { .Some(std.mem.take(mut p.lit)) } else { .None }, fold, word: p.rules.word
+        crosses: p.literal_feed, slow: p.anchored || p.feeds
+    }
+}
+
+// Reading.
+
+fn Rx.eof(p: Rx) -> bool { p.at >= p.pat.len() }
+fn Rx.char(p: Rx) -> u32 { std.text.scalar_at(p.pat, p.at) }
+fn Rx.width(p: Rx) -> u64 { std.text.scalar_len(p.pat.byte(p.at)) }
+/// One character on. True while there is another one.
+fn Rx.bump(mut p: Rx) -> bool {
+    if p.eof() { return false }
+    p.at += p.width()
+    !p.eof()
+}
+fn Rx.bump_if(mut p: Rx, prefix: str) -> bool {
+    let b: [u8] = p.pat
+    if !b[p.at..].starts_with(prefix) { return false }
+    p.at += prefix.len()
+    true
+}
+fn rx_space(c: u32) -> bool { (c >= 9 && c <= 13) || c == ' ' || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 }
+fn Rx.bump_space(mut p: Rx) {
+    if !p.flags.x { return }
+    while !p.eof() {
+        if rx_space(p.char()) { let _ = p.bump() } else if p.char() == '#' {
+            while !p.eof() {
+                let c = p.char()
+                let _ = p.bump()
+                if c == '\n' { break }
+            }
+        } else { return }
+    }
+}
+fn Rx.bump_both(mut p: Rx) -> bool {
+    if !p.bump() { return false }
+    p.bump_space()
+    !p.eof()
+}
+/// The character after this one, without the spaces that `x` leaves out; zero at the end.
+fn Rx.peek(p: Rx, spaces: bool) -> u32 {
+    if p.eof() { return 0 }
+    let i = p.at + p.width()
+    let comment = false
+    while i < p.pat.len() {
+        let c = std.text.scalar_at(p.pat, i)
+        if !spaces || !p.flags.x { return c }
+        if rx_space(c) && !(comment && c == '\n') {} else if !comment && c == '#' { comment = true } else if comment && c == '\n' { comment = false } else { return c }
+        i += std.text.scalar_len(p.pat.byte(i))
+    }
+    0
+}
+
+fn Rx.read(mut p: Rx) fails { PatternError } {
+    while true {
+        p.bump_space()
+        if p.eof() { break }
+        let c = p.char()
+        match c {
+            '(' => p.open_group()?
+            ')' => p.close_group()?
+            '|' => {
+                p.out.push('|')
+                p.plain = false
+                p.atom = RX_NONE
+                let _ = p.bump()
+            }
+            '[' => {
+                let from = p.out.len()
+                let (text, negated, feed, cost) = p.class()?
+                p.put_class(from, text, negated, feed, cost)
+            }
+            '?' | '*' | '+' => p.repeat(c)?
+            '{' => p.repeat_counted()?
+            '.' => {
+                let from = p.out.len()
+                // Without `s` a dot never matches a line feed, and with it nothing here can need one.
+                if p.flags.s && p.rules.single { p.out.push_str("(?s:.)") } else { p.out.push('.') }
+                if p.flags.s { p.feeds = true }
+                p.set_atom(from, 1)
+                let _ = p.bump()
+            }
+            '^' | '$' => {
+                let from = p.out.len()
+                if !p.rules.single || p.flags.m { p.out.push_str(if c == '^' { "(?m:^)" } else { "(?m:$$)" }) } else { p.out.push_str(if c == '^' { "\\A" } else { "\\z" }) }
+                // `(?-m)` cannot come here: rg starts with `m` on for `-o` only.
+                p.anchored = true
+                p.set_atom(from, 1)
+                let _ = p.bump()
+            }
+            '\\' => {
+                let from = p.out.len()
+                match p.escape()? {
+                    .Char(x) => p.put_char(from, x)
+                    .Set { text, feed, cost } => p.put_class(from, text, false, feed, cost)
+                    .Look(text) => {
+                        p.out.push_str(text)
+                        p.set_atom(from, 1)
+                    }
+                }
+            }
+            _ => {
+                let from = p.out.len()
+                let _ = p.bump()
+                p.put_char(from, c)
+            }
+        }
+    }
+    if p.groups.len() > 0 {
+        // The innermost one is told.
+        let g = p.groups[p.groups.len() - 1]
+        fail p.bad(g.from, g.to, "unclosed group")
+    }
+}
+
+/// After each atom that is not plain text.
+fn Rx.set_atom(mut p: Rx, from: u64, cost: u64) {
+    p.plain = false
+    p.atom = from
+    p.repeated = false
+    p.atom_cost = cost
+    p.cost = p.cost.saturating_add(cost)
+}
+
+fn Rx.put_char(mut p: Rx, from: u64, c: u32) {
+    p.saw_literal(c)
+    p.lit.push_scalar(c)
+    if c == '\n' {
+        p.literal_feed = true
+        p.feeds = true
+        p.out.push_str("\\n")
+    } else if c < 128 && rx_is_meta(c) {
+        p.out.push('\\')
+        p.out.push(c.to_u8())
+    } else { let _ = p.out.push_scalar(c) }
+    let plain = p.plain
+    p.set_atom(from, 1)
+    p.plain = plain
+}
+fn Rx.saw_literal(mut p: Rx, c: u32) {
+    p.any_literal = true
+    if c >= 'A' && c <= 'Z' { p.any_upper = true } else if c >= 128 && p.rules.smart_case && rx_is_upper(c) { p.any_upper = true }
+}
+fn rx_is_upper(c: u32) -> bool {
+    let m = regex.Matcher.compile("\\p{Uppercase}", regex.CompileOptions {}) catch { _ => return false }
+    regex.is_match(m, std.text.from_scalar(c))
+}
+
+fn Rx.put_class(mut p: Rx, from: u64, text: str, negated: bool, feed: bool, cost: u64) {
+    let strip = !p.rules.single
+    if feed != negated { p.feeds = true }
+    if text.is_empty() {
+        // Only a line feed was in it.
+        p.literal_feed = true
+        p.out.push_str("\\n")
+    } else {
+        p.out.push('[')
+        if negated { p.out.push('^') }
+        p.out.push_str(text)
+        if negated && strip { p.out.push_str("\\n") }
+        p.out.push(']')
+    }
+    p.set_atom(from, cost)
+}
+
+fn rx_is_meta(c: u32) -> bool {
+    match c {
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~' => true
+        _ => false
+    }
+}
+fn rx_escape(mut into: str, text: str) {
+    let b: [u8] = text
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if rx_is_meta(b[i].to_u32()) {
+            into.push(text[from..i])
+            into.push("\\")
+            from = i
+        }
+    }
+    into.push(text[from..])
+}
+
+// Groups and flags.
+
+fn Rx.open_group(mut p: Rx) fails { PatternError } {
+    let from = p.at
+    let to = from + 1
+    let _ = p.bump()
+    p.bump_space()
+    if p.bump_if("?=") || p.bump_if("?!") || p.bump_if("?<=") || p.bump_if("?<!") { fail p.bad(from, p.at, "look-around, including look-ahead and look-behind, is not supported") }
+    let inner = p.at
+    let before = p.flags
+    let start = p.out.len()
+    if p.bump_if("?P<") || p.bump_if("?<") {
+        p.group_name()?
+        p.out.push_str("(?:")
+    } else if p.bump_if("?") {
+        if p.eof() { fail p.bad(from, to, "unclosed group") }
+        let flags = p.flags
+        let any = p.read_flags(mut flags)?
+        let end = p.char()
+        let _ = p.bump()
+        if end == ')' {
+            if !any { fail p.bad(inner, inner, "repetition operator missing expression") }
+            if flags.i != before.i {
+                p.out.push_str(if flags.i { "(?i)" } else { "(?-i)" })
+                p.plain = false
+            }
+            p.flags = flags
+            p.atom = RX_NONE
+            return
+        }
+        p.flags = flags
+        if flags.i != before.i { p.plain = false }
+        p.out.push_str(if flags.i == before.i { "(?:" } else if flags.i { "(?i:" } else { "(?-i:" })
+    } else { p.out.push_str("(?:") }
+    p.groups.push(RxGroup { from, to, out: start, cost: p.cost, flags: before })
+    p.atom = RX_NONE
+    // The engine keeps 32 levels.
+    if p.groups.len() > 28 { fail .Declined }
+}
+
+fn Rx.close_group(mut p: Rx) fails { PatternError } {
+    let .Some(g) = p.groups.try_pop() else { fail p.bad(p.at, p.at + 1, "unopened group") }
+    let _ = p.bump()
+    p.out.push(')')
+    p.flags = g.flags
+    p.atom = g.out
+    p.repeated = false
+    p.atom_cost = p.cost - g.cost + 1
+    p.cost += 1
+}
+
+fn rx_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn rx_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+fn Rx.group_name(mut p: Rx) fails { PatternError } {
+    if p.eof() { fail p.bad(p.at, p.at, "unclosed capture group name") }
+    let from = p.at
+    while p.char() != '>' {
+        let c = p.char()
+        // Which letters of other alphabets rg takes is not worth a table.
+        if c >= 128 { fail .Declined }
+        if !(c == '_' || rx_letter(c) || (p.at > from && (c == '.' || c == '[' || c == ']' || rx_digit(c)))) { fail p.bad(p.at, p.at + 1, "invalid capture group character") }
+        if !p.bump() { break }
+    }
+    let to = p.at
+    if p.eof() { fail p.bad(to, to, "unclosed capture group name") }
+    let _ = p.bump()
+    if to == from { fail p.bad(from, from, "empty capture group name") }
+    let name = p.pat[from..to].clone()
+    for n in p.names { if n.0 == name { fail p.bad_twice(from, to, n.1, n.2, "duplicate capture group name") } }
+    p.names.push((move name, from, to))
+}
+
+/// Up to `:` or `)`. False when there is no flag.
+fn Rx.read_flags(mut p: Rx, mut flags: RxFlags) -> bool fails { PatternError } {
+    let seen: Vec<(u32, u64)> = []
+    let dangling = false
+    let on = true
+    while p.char() != ':' && p.char() != ')' {
+        let c = p.char()
+        for s in seen { if s.0 == c { fail p.bad_twice(p.at, p.at + 1, s.1, s.1 + 1, if c == '-' { "flag negation operator repeated" } else { "duplicate flag" }) } }
+        if c == '-' {
+            on = false
+            dangling = true
+        } else {
+            dangling = false
+            match c {
+                'i' => flags.i = on
+                'm' => flags.m = on
+                's' => flags.s = on
+                'U' => flags.swap = on
+                'x' => flags.x = on
+                'u' | 'R' => ()
+                _ => fail p.bad(p.at, p.at + p.width(), "unrecognized flag")
+            }
+            // Bytes in place of characters, other ends of a line, and `^` as the start of the text: rarely asked, easy to get wrong.
+            if (c == 'u' && !on) || c == 'R' || (c == 'm' && !on && p.rules.spans) { fail .Declined }
+        }
+        seen.push((c, p.at))
+        if !p.bump() { fail p.bad(p.at, p.at, "expected flag but got end of regex") }
+    }
+    if dangling { fail p.bad(p.at - 1, p.at, "dangling flag negation operator") }
+    !seen.is_empty()
+}
+
+// Repetitions.
+
+fn Rx.repeat(mut p: Rx, op: u32) fails { PatternError } {
+    if p.atom == RX_NONE { fail p.bad(p.at, p.at, "repetition operator missing expression") }
+    let lazy = p.flags.swap
+    if p.bump() && p.char() == '?' {
+        lazy = !lazy
+        let _ = p.bump()
+    }
+    p.wrap()
+    p.out.push(op.to_u8())
+    if lazy { p.out.push('?') }
+}
+
+/// Makes room for one more repetition after the last atom.
+fn Rx.wrap(mut p: Rx) {
+    p.plain = false
+    if p.repeated {
+        let rest = p.out.view_of()[p.atom..].to_vec()
+        p.out.truncate(p.atom)
+        p.out.push_str("(?:")
+        p.out.push_bytes(rest)
+        p.out.push(')')
+    }
+    p.repeated = true
+}
+
+fn Rx.repeat_counted(mut p: Rx) fails { PatternError } {
+    let from = p.at
+    if p.atom == RX_NONE { fail p.bad(from, from, "repetition operator missing expression") }
+    if !p.bump_both() { fail p.bad(from, p.at, "unclosed counted repetition") }
+    let (low_from, low_to) = (0u64, 0u64)
+    let low = p.decimal(mut low_from, mut low_to)?
+    if p.eof() { fail p.bad(from, p.at, "unclosed counted repetition") }
+    let high = low
+    let open = false
+    let empty = "repetition quantifier expects a valid decimal"
+    if p.char() == ',' {
+        if !p.bump_both() { fail p.bad(from, p.at, "unclosed counted repetition") }
+        if low is .None { fail p.bad(low_from, low_to, empty) }
+        if p.char() != '}' {
+            let (a, b) = (0u64, 0u64)
+            high = p.decimal(mut a, mut b)?
+            if high is .None { fail p.bad(a, b, empty) }
+        } else { open = true }
+    } else if low is .None { fail p.bad(low_from, low_to, empty) }
+    if p.eof() || p.char() != '}' { fail p.bad(from, p.at, "unclosed counted repetition") }
+    let lazy = p.flags.swap
+    if p.bump_both() && p.char() == '?' {
+        lazy = !lazy
+        let _ = p.bump()
+    }
+    let (n, m) = (low ?? 0, high ?? 0)
+    if !open && n > m { fail p.bad(from, p.at, "invalid repetition count range, the start must be <= the end") }
+    let most = p.atom_cost.saturating_mul(std.num.max(std.num.max(n, m), 1))
+    if most > RX_MOST { fail .Declined }
+    p.cost = p.cost - p.atom_cost + most
+    p.atom_cost = most
+    p.wrap()
+    p.out.push('{')
+    p.out.push_u64(n)
+    if open { p.out.push(',') } else if m != n {
+        p.out.push(',')
+        p.out.push_u64(m)
+    }
+    p.out.push('}')
+    if lazy { p.out.push('?') }
+}
+
+/// `.None` without a digit. `from..to` is where it was looked for.
+fn Rx.decimal(mut p: Rx, mut from: u64, mut to: u64) -> Option<u64> fails { PatternError } {
+    while !p.eof() && rx_space(p.char()) { let _ = p.bump() }
+    from = p.at
+    let n: u64 = 0
+    let any = false
+    while !p.eof() && rx_digit(p.char()) {
+        any = true
+        n = std.num.min(n * 10 + (p.char() - '0').to_u64(), 0x1_0000_0000)
+        let _ = p.bump_both()
+    }
+    to = p.at
+    while !p.eof() && rx_space(p.char()) { let _ = p.bump_both() }
+    if !any { return .None }
+    if n > 0xFFFF_FFFF { fail p.bad(from, to, "decimal literal invalid") }
+    .Some(n)
+}
+
+// Escapes.
+
+fn Rx.escape(mut p: Rx) -> RxItem fails { PatternError } {
+    let from = p.at
+    if !p.bump() { fail p.bad(from, p.at, "incomplete escape sequence, reached end of pattern prematurely") }
+    let c = p.char()
+    if rx_digit(c) { fail p.bad(from, p.at + 1, "backreferences are not supported") }
+    match c {
+        'x' | 'u' | 'U' => return .Char(p.hex(c)?)
+        'p' | 'P' => return p.property(c == 'P')?
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            let _ = p.bump()
+            return rx_perl(c, !p.rules.single)
+        }
+        _ => ()
+    }
+    let _ = p.bump()
+    match c {
+        'a' => return .Char(7)
+        'f' => return .Char(12)
+        't' => return .Char(9)
+        'n' => return .Char(10)
+        'r' => return .Char(13)
+        'v' => return .Char(11)
+        'A' | 'z' => {
+            // In a line they are `^` and `$`; for the spans of `-o` they are the ends of a buffer that only rg knows.
+            if p.rules.spans { fail .Declined }
+            p.anchored = true
+            if p.rules.single { return .Look(if c == 'A' { "\\A" } else { "\\z" }) }
+            return .Look(if c == 'A' { "(?m:^)" } else { "(?m:$$)" })
+        }
+        'b' => {
+            if !p.eof() && p.char() == '{' { if p.word_boundary(from)? is .Some(kind) { return .Look("\\b{$kind}") } }
+            return .Look("\\b")
+        }
+        'B' => return .Look("\\B")
+        '<' => return .Look("\\b{start}")
+        '>' => return .Look("\\b{end}")
+        _ => ()
+    }
+    if c < 128 && !rx_letter(c) { return .Char(c) }
+    fail p.bad(from, p.at, "unrecognized escape sequence")
+}
+
+fn Rx.word_boundary(mut p: Rx, from: u64) -> Option<str> fails { PatternError } {
+    let open = p.at
+    if !p.bump_both() { fail p.bad(from, p.at, "found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening brace, but no closing brace") }
+    let inside = p.at
+    let name = ""
+    if !(rx_letter(p.char()) || p.char() == '-') {
+        p.at = open
+        return .None
+    }
+    while !p.eof() && (rx_letter(p.char()) || p.char() == '-') {
+        name.push_scalar(p.char())
+        let _ = p.bump_both()
+    }
+    if p.eof() || p.char() != '}' { fail p.bad(open, p.at, "special word boundary assertion is either unclosed or contains an invalid character") }
+    let end = p.at
+    let _ = p.bump()
+    if name == "start" || name == "end" || name == "start-half" || name == "end-half" { return .Some(name) }
+    fail p.bad(inside, end, "unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half")
+}
+
+fn rx_hex(c: u32) -> Option<u32> {
+    if rx_digit(c) { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+fn Rx.hex(mut p: Rx, kind: u32) -> u32 fails { PatternError } {
+    let short = "incomplete escape sequence, reached end of pattern prematurely"
+    if !p.bump_both() { fail p.bad(p.at, p.at, short) }
+    let n: u64 = 0
+    let from = p.at
+    let to = from
+    if p.char() == '{' {
+        from = p.at + 1
+        let any = false
+        while p.bump_both() && p.char() != '}' {
+            let .Some(d) = rx_hex(p.char()) else { fail p.bad(p.at, p.at + p.width(), "invalid hexadecimal digit") }
+            n = std.num.min(n * 16 + d.to_u64(), 0x1_0000_0000)
+            any = true
+        }
+        if p.eof() { fail p.bad(from - 1, p.at, short) }
+        to = p.at
+        let _ = p.bump_both()
+        if !any { fail p.bad(from - 1, p.at, "hexadecimal literal empty") }
+    } else {
+        let digits: u64 = if kind == 'x' { 2 } else if kind == 'u' { 4 } else { 8 }
+        for i in 0..digits {
+            if i > 0 && !p.bump_both() { fail p.bad(p.at, p.at, short) }
+            let .Some(d) = rx_hex(p.char()) else { fail p.bad(p.at, p.at + p.width(), "invalid hexadecimal digit") }
+            n = n * 16 + d.to_u64()
+        }
+        let _ = p.bump_both()
+        to = p.at
+    }
+    if n > 0x10_FFFF || (n >= 0xD800 && n < 0xE000) { fail p.bad(from, to, "hexadecimal literal is not a Unicode scalar value") }
+    n.to_u32()
+}
+
+fn rx_perl(c: u32, strip: bool) -> RxItem {
+    match c {
+        'd' => .Set { text: "\\d", feed: false, cost: 20 }
+        'D' => .Set { text: if strip { "[^\\d\\n]" } else { "\\D" }, feed: true, cost: 20 }
+        'w' => .Set { text: "\\w", feed: false, cost: 50 }
+        'W' => .Set { text: if strip { "[^\\w\\n]" } else { "\\W" }, feed: true, cost: 50 }
+        's' => .Set { text: if strip { "\\t\\x{b}-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}" } else { "\\s" }, feed: true, cost: 5 }
+        _ => .Set { text: "\\S", feed: false, cost: 10 }
+    }
+}
+
+/// The general categories and the scripts that both sides name alike.
+const RX_PROPERTIES: [str; 58] = [
+    "l", "m", "n", "p", "s", "z", "lu", "ll", "lt", "lm", "lo", "mn", "mc", "me", "nd", "nl", "no", "pc", "pd", "ps", "pe", "pi", "pf", "po", "sm", "sc", "sk", "so", "zs", "zl", "zp"
+    "letter", "mark", "number", "punctuation", "symbol", "separator", "uppercaseletter", "lowercaseletter", "alphabetic", "uppercase", "lowercase"
+    "latin", "greek", "cyrillic", "han", "hiragana", "katakana", "hangul", "hebrew", "arabic", "thai", "devanagari", "armenian", "georgian", "bengali", "tamil", "ethiopic"
+]
+fn Rx.property(mut p: Rx, negated: bool) -> RxItem fails { PatternError } {
+    let short = "incomplete escape sequence, reached end of pattern prematurely"
+    if !p.bump_both() { fail p.bad(p.at, p.at, short) }
+    let name = ""
+    if p.char() == '{' {
+        while p.bump_both() && p.char() != '}' { name.push_scalar(p.char()) }
+        if p.eof() { fail p.bad(p.at, p.at, short) }
+        let _ = p.bump()
+    } else {
+        if p.char() == '\\' { fail p.bad(p.at, p.at + 1, "invalid Unicode character class") }
+        name.push_scalar(p.char())
+        let _ = p.bump_both()
+    }
+    let not = negated
+    if name.starts_with("^") {
+        not = !not
+        name = name[1..].clone()
+    }
+    let key = std.text.ascii_lower_str(name).replace("_", "").replace(" ", "").replace("-", "")
+    let known = false
+    for k in RX_PROPERTIES { if k == key { known = true } }
+    if !known { fail .Declined }
+    if not { return .Set { text: if p.rules.single { "\\P{$key}" } else { "[^\\p{$key}\\n]" }, feed: true, cost: 50 } }
+    // The separators hold U+2028, not the line feed.
+    .Set { text: "\\p{$key}", feed: false, cost: 50 }
+}
+
+// Classes.
+
+fn rx_ascii_class(name: str) -> Option<str> {
+    match name {
+        "alnum" => .Some("0-9A-Za-z")
+        "alpha" => .Some("A-Za-z")
+        "ascii" => .Some("\\x{0}-\\x{7f}")
+        "blank" => .Some("\\t ")
+        "cntrl" => .Some("\\x{0}-\\x{1f}\\x{7f}")
+        "digit" => .Some("0-9")
+        "graph" => .Some("\\x{21}-\\x{7e}")
+        "lower" => .Some("a-z")
+        "print" => .Some("\\x{20}-\\x{7e}")
+        "punct" => .Some("\\x{21}-\\x{2f}\\x{3a}-\\x{40}\\x{5b}-\\x{60}\\x{7b}-\\x{7e}")
+        "space" => .Some("\\t-\\r ")
+        "upper" => .Some("A-Z")
+        "word" => .Some("0-9A-Z_a-z")
+        "xdigit" => .Some("0-9A-Fa-f")
+        _ => .None
+    }
+}
+fn Rx.push_range(p: Rx, mut text: str, lo: u32, hi: u32) {
+    if !p.rules.single && lo <= '\n' && hi >= '\n' {
+        if lo < '\n' { p.push_range(mut text, lo, 9) }
+        if hi > '\n' { p.push_range(mut text, 11, hi) }
+        return
+    }
+    rx_class_char(mut text, lo)
+    if hi != lo {
+        text.push("-")
+        rx_class_char(mut text, hi)
+    }
+}
+fn rx_class_char(mut text: str, c: u32) {
+    if rx_letter(c) || rx_digit(c) { text.push_scalar(c) } else {
+        text.push("\\x{")
+        text.push_hex_u64(c.to_u64(), 1)
+        text.push("}")
+    }
+}
+
+/// `[:alpha:]` at the reader, which stays where it was when there is none.
+fn Rx.ascii_class(mut p: Rx) -> Option<(str, bool)> {
+    let start = p.at
+    p.at += 1
+    if !p.bump_if(":") || p.eof() {
+        p.at = start
+        return .None
+    }
+    let negated = p.bump_if("^")
+    let from = p.at
+    while !p.eof() && p.char() != ':' { let _ = p.bump() }
+    let name = p.pat[from..p.at].clone()
+    if !p.bump_if(":]") {
+        p.at = start
+        return .None
+    }
+    if rx_ascii_class(name) is .Some(text) { return .Some((text, negated)) }
+    p.at = start
+    .None
+}
+
+/// From `[` to after its `]`: what goes inside the brackets, whether it is negated, whether the part inside can match a line feed, and the cost.
+fn Rx.class(mut p: Rx) -> (str, bool, bool, u64) fails { PatternError } {
+    let open = p.at
+    let unclosed = "unclosed character class"
+    let text = ""
+    let feed = false
+    let cost: u64 = 1
+    let any = false
+    if !p.bump_both() { fail p.bad(open, p.at, unclosed) }
+    let negated = p.char() == '^'
+    if negated && !p.bump_both() { fail p.bad(open, p.at, unclosed) }
+    while p.char() == '-' {
+        p.saw_literal('-')
+        rx_class_char(mut text, '-')
+        any = true
+        if !p.bump_both() { fail p.bad(open, open, unclosed) }
+    }
+    if !any && p.char() == ']' {
+        p.saw_literal(']')
+        rx_class_char(mut text, ']')
+        if !p.bump_both() { fail p.bad(open, p.at, unclosed) }
+    }
+    let to = p.at
+    while true {
+        p.bump_space()
+        if p.eof() { fail p.bad(open, to, unclosed) }
+        let c = p.char()
+        if c == '[' {
+            if p.ascii_class() is .Some(named) {
+                let (inside, not) = named
+                let has = inside == "\\t-\\r " || inside.starts_with("\\x{0}")
+                if not { text.push(if p.rules.single { "[^$inside]" } else { "[^$inside\\n]" }) } else if has && !p.rules.single {
+                    text.push(if inside == "\\t-\\r " { "\\t\\x{b}-\\r " } else { "\\x{0}-\\t\\x{b}-${inside[7..].clone()}" })
+                } else { text.push(inside) }
+                feed = feed || has != not
+                continue
+            }
+            // Two levels are enough for a person; the engine keeps 32.
+            let (inside, not, has, more) = p.class()?
+            cost += more
+            feed = feed || has != not
+            if !not { text.push(inside) } else { text.push(if p.rules.single { "[^$inside]" } else { "[^$inside\\n]" }) }
+            continue
+        }
+        if c == ']' {
+            let _ = p.bump()
+            return (move text, negated, feed, cost)
+        }
+        // Intersections and differences.
+        if (c == '&' || c == '-' || c == '~') && p.peek(false) == c { fail .Declined }
+        let from = p.at
+        let first = p.class_item()?
+        let first_to = p.at
+        p.bump_space()
+        if p.eof() { fail p.bad(open, to, unclosed) }
+        let next = p.peek(true)
+        if p.char() != '-' || next == ']' || next == '-' {
+            match first {
+                .Char(x) => {
+                    p.saw_literal(x)
+                    if x == '\n' { feed = true }
+                    p.push_range(mut text, x, x)
+                }
+                .Set { text: inside, feed: has, cost: more } => {
+                    text.push(inside)
+                    feed = feed || has
+                    cost += more
+                }
+                .Look(_) => fail p.bad(from, first_to, "invalid escape sequence found in character class")
+            }
+            continue
+        }
+        if !p.bump_both() { fail p.bad(open, to, unclosed) }
+        let second_from = p.at
+        let second = p.class_item()?
+        let .Char(lo) = first else { fail p.bad(from, first_to, "invalid range boundary, must be a literal") }
+        let .Char(hi) = second else { fail p.bad(second_from, p.at, "invalid range boundary, must be a literal") }
+        if lo > hi { fail p.bad(from, p.at, "invalid character class range, the start must be <= the end") }
+        p.saw_literal(lo)
+        p.saw_literal(hi)
+        if lo <= '\n' && hi >= '\n' { feed = true }
+        p.push_range(mut text, lo, hi)
+    }
+    fail .Declined
+}
+fn Rx.class_item(mut p: Rx) -> RxItem fails { PatternError } {
+    if p.char() == '\\' {
+        // An assertion here is an error, and must not count as one of the pattern.
+        let anchored = p.anchored
+        let item = p.escape()?
+        p.anchored = anchored
+        return item
+    }
+    let c = p.char()
+    let _ = p.bump()
+    .Char(c)
+}
+
+// Errors, as the crate of rg draws them.
+
+fn Rx.bad(p: Rx, from: u64, to: u64, why: str) -> PatternError { p.bad_twice(from, to, RX_NONE, RX_NONE, why) }
+
+@derive(Copy) struct RxSpan { line: u64, column: u64, end_line: u64, end_column: u64 }
+fn rx_place(pat: str, at: u64) -> (u64, u64) {
+    let (line, column): (u64, u64) = (0, 1)
+    let i: u64 = 0
+    while i < at && i < pat.len() {
+        if pat.byte(i) == '\n' {
+            line += 1
+            column = 1
+        } else { column += 1 }
+        i += std.text.scalar_len(pat.byte(i))
+    }
+    (line, column)
+}
+fn rx_span(pat: str, from: u64, to: u64) -> RxSpan {
+    let (a, b) = (rx_place(pat, from), rx_place(pat, to))
+    RxSpan { line: a.0, column: a.1, end_line: b.0, end_column: b.1 }
+}
+fn Rx.bad_twice(p: Rx, from: u64, to: u64, other_from: u64, other_to: u64, why: str) -> PatternError {
+    let spans: Vec<RxSpan> = []
+    // The other place comes before in the text.
+    if other_from != RX_NONE { spans.push(rx_span(p.pat, other_from, other_to)) }
+    spans.push(rx_span(p.pat, from, to))
+    let many = p.pat.contains("\n")
+    let lines = p.pat.split("\n")
+    // A last line without text is counted, and not shown.
+    let count = lines.len()
+    let width: u64 = if !many { 0 } else { "$count".len() }
+    let rule = std.text.repeat("~", 79)
+    let s = "regex parse error:\n"
+    if many { s.push("$rule\n") }
+    for i in 0..count {
+        if many && i + 1 == count && lines[i].is_empty() { break }
+        let line: view str = if lines[i].ends_with("\r") && i + 1 < count { lines[i][0..lines[i].len() - 1] } else { lines[i] }
+        if many { s.push("${std.text.repeat(" ", width - "${i + 1}".len())}${i + 1}: $line\n") } else { s.push("    $line\n") }
+        let notes = ""
+        let at: u64 = 0
+        for x in spans {
+            if x.line != i || x.end_line != i { continue }
+            while at + 1 < x.column {
+                notes.push(" ")
+                at += 1
+            }
+            for _ in 0..std.num.max(1, x.end_column.saturating_sub(x.column)) {
+                notes.push("^")
+                at += 1
+            }
+        }
+        if !notes.is_empty() { s.push("${std.text.repeat(" ", if many { width + 2 } else { 4 })}$notes\n") }
+    }
+    if many {
+        s.push("$rule\n")
+        let notes: Vec<str> = []
+        for x in spans { if x.line != x.end_line { notes.push("on line ${x.line + 1} (column ${x.column}) through line ${x.end_line + 1} (column ${x.end_column - 1})") } }
+        if !notes.is_empty() { s.push("${std.text.join(notes, "\n")}\n") }
+    }
+    s.push("error: $why")
+    .Bad(move s)
+}

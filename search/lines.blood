@@ -1,0 +1,52 @@
+/// Finds the lines that match a pattern, by the rules of rg.
+namespace search
+
+/// Why a pattern cannot be used, in the words of rg.
+pub struct BadPattern { pub text: str }
+
+/// One line at a time, for the readers of logs.
+pub struct LineMatcher { priv m: regex.Matcher }
+
+pub fn LineMatcher.new(pattern: str, ignore_case: bool) -> LineMatcher fails { BadPattern } {
+    let p = read_pattern([pattern.clone()], PatternRules { ignore_case, single: true }) catch {
+        PatternError.Bad(text) => fail BadPattern { text }
+        PatternError.Declined => fail BadPattern { text: "this pattern is not supported here: $pattern" }
+    }
+    let m = regex.Matcher.compile(p.text, regex.CompileOptions { budget: .Runtime }) catch { e => fail BadPattern { text: "this pattern is not supported here: ${e.why}" } }
+    LineMatcher { m }
+}
+/// `line` is any bytes, without its line feed.
+pub fn LineMatcher.is_match(l: LineMatcher, line: [u8]) -> bool { regex.is_match_bytes(l.m, line) }
+
+/// No position.
+const NONE: u64 = std.u64.MAX
+
+/// The pattern of one rg, ready to search. Each thread has its own copy, with its own room to work.
+struct Finder {
+    m: regex.Matcher
+    room: regex.Scratch
+    /// The pattern is this text, with its case.
+    literal: Vec<u8> = []
+    crosses: bool
+    slow: bool
+}
+
+/// `.None` when the engine refuses what rg may take.
+fn Finder.new(p: Pattern) -> Option<Finder> {
+    let m = regex.Matcher.compile(p.text, regex.CompileOptions { budget: .Runtime }) catch { _ => return .None }
+    let literal: Vec<u8> = if p.literal is .Some(s) && !p.fold && !p.word { std.bytes.of_str(s) } else { [] }
+    .Some(Finder { room: m.scratch(), m, literal, crosses: p.crosses, slow: p.slow })
+}
+
+/// Where the next match starts, in this line or in a later one.
+fn Finder.next(mut f: Finder, data: [u8], from: u64) -> u64 {
+    if !f.literal.is_empty() {
+        let at = std.bytes.find(data, from, data.len(), f.literal)
+        return if at == data.len() { NONE } else { at }
+    }
+    if f.m.find_bytes_at_scratch(data, from, mut f.room) is .Some(s) { s.lo } else { NONE }
+}
+/// `line` has no line feed.
+fn Finder.holds(mut f: Finder, line: [u8]) -> bool { f.m.is_match_bytes_at_scratch(line, 0, mut f.room) }
+/// Every match, the first alternative first, as `-o` shows them.
+fn Finder.spans(f: Finder, line: [u8]) -> buf<regex.Span> { regex.pike_find_all_bytes_raw(f.m, line) }
