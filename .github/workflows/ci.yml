@@ -26,7 +26,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/.cache/blood
-          key: blood-0.0.27-windows
+          key: blood-${{ hashFiles('build.ps1') }}-windows
 
       - name: Build
         shell: pwsh
