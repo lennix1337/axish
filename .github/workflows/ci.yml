@@ -46,8 +46,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Together with the documentation tests these are all the targets of `cargo test --workspace`.
-        targets: ["--lib", "--bins --test=*"]
+        # Together with the documentation tests these are all the tests of `cargo test --workspace`. The
+        # first two are complements: what one filter skips, the other runs. Those two modules compare
+        # with bash and pwsh for most of a minute.
+        tests:
+          - "--lib -- --skip fastline:: --skip pwshpool::"
+          - "--lib -- fastline:: pwshpool::"
+          - "--bins --test=*"
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -68,10 +73,10 @@ jobs:
         uses: ./.github/actions/install-ripgrep
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked ${{ matrix.targets }}
+        run: cargo test --workspace --locked ${{ matrix.tests }}
 
       - name: Run documentation tests
-        if: matrix.targets == '--lib'
+        if: contains(matrix.tests, '--skip')
         run: cargo test --workspace --locked --doc
 
   parity:
