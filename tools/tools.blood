@@ -41,7 +41,7 @@ pub fn supports(name: str, args: [str]) -> bool {
 pub fn run(name: str, args: Vec<str>, cwd: str, env: win.Env, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop, p: win.Programs, c: search.Caches) -> Option<i32> needs { win.Sys } {
     // The text tools only by their plain names: a path is that program.
     match name {
-        "grep" | "egrep" | "fgrep" => return grep(name, args, cwd, mut input, mut out, mut err, stop)
+        "grep" | "egrep" | "fgrep" => return grep(name, args, cwd, mut input, mut out, mut err, stop, c)
         "sed" => return sed(args, cwd, mut input, mut out, mut err, stop)
         "cut" => return cut(args, cwd, mut input, mut out, stop)
         _ => ()

@@ -14,7 +14,7 @@ fn Grep.takes(g: Grep, name: str) -> bool {
     (g.include.is_empty() || g.include.any({ i => i.is_match(name) })) && !g.exclude.any({ e => e.is_match(name) })
 }
 
-fn grep(name: str, args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+fn grep(name: str, args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop, c: search.Caches) -> Option<i32> needs { win.Sys } {
     let g = parse_grep(name, args) ?? return .None
     let f = Finder.of(g) ?? return .None
     // An empty match has its own rules with `-w`.
@@ -54,7 +54,7 @@ fn grep(name: str, args: [str], cwd: str, mut input: win.In, mut out: win.Out, m
     let room: Vec<u8> = []
     for t in targets {
         if stop.hit() { break }
-        let next = if t.is_dir { total.tree(g, f, t, show_name, mut room, mut work, mut out, stop) } else { total.search(g, f, t.shown, t.path, show_name, mut room, mut work, mut out, stop) }
+        let next = if t.is_dir { total.tree(g, f, t, show_name, mut room, mut work, mut out, stop, c) } else { total.search(g, f, t.shown, t.path, show_name, mut room, mut work, mut out, stop) }
         if next == Next.Decline { return .None }
         if next == Next.End { break }
     }
@@ -85,6 +85,9 @@ fn load_text(h: u64, mut room: Vec<u8>) -> Option<u64> needs { win.Sys } fails {
         if got == 0 { break }
         end += got
     }
+    unix_text(mut room, end)
+}
+fn unix_text(mut room: Vec<u8>, end: u64) -> Option<u64> {
     let n = drop_cr(mut room, 0, end)
     if n == end { return .Some(n) }
     let write = std.bytes.find_byte(room, 0, n, '\r')
@@ -110,13 +113,14 @@ fn look(g: Grep, f: Finder, mut s: Search, path: str, separate: bool, mut room: 
     match text {
         .Err(e) => .Failed(e)
         .Ok(.None) => .TooLarge
-        .Ok(.Some(n)) => {
-            alive = s.run(g, f, room.view_of()[0..n], separate, mut work, mut out)
-            if s.binary { return .Binary }
-            if alive { alive = s.close(g, mut out) }
-            .Fine
-        }
+        .Ok(.Some(n)) => s.look_at(g, f, room.view_of()[0..n], separate, mut work, mut out, mut alive)
     }
+}
+fn Search.look_at(mut s: Search, g: Grep, f: Finder, text: [u8], separate: bool, mut work: regex.Scratch, mut out: win.Out, mut alive: bool) -> Seen needs { win.Sys } {
+    alive = s.run(g, f, text, separate, mut work, mut out)
+    if s.binary { return .Binary }
+    if alive { alive = s.close(g, mut out) }
+    .Fine
 }
 /// Whether the search of a file printed something.
 fn Search.printed_any(s: Search, g: Grep) -> bool { s.wrote || g.shows == Shows.Count || (g.shows == Shows.Files && s.selected > 0) }
