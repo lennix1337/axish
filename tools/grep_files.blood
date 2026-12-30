@@ -1,0 +1,126 @@
+namespace tools
+
+/// Largest file that is read into memory. A larger one goes to the real tool, or is streamed once something was printed.
+const LARGEST: u64 = 33_554_432
+
+struct Target { shown: str, path: str, is_dir: bool }
+
+/// What all files together gave so far. Messages wait here: a search that is handed to the real tool must leave none.
+struct Total { messages: str = "", failed: bool = false, wrote: bool = false, selected: bool = false }
+
+@derive(Copy, Eq) enum Next { Continue, End, Decline }
+
+fn Grep.takes(g: Grep, name: str) -> bool {
+    (g.include.is_empty() || g.include.any({ i => i.is_match(name) })) && !g.exclude.any({ e => e.is_match(name) })
+}
+
+fn grep(name: str, args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+    let g = parse_grep(name, args) ?? return .None
+    let f = Finder.of(g) ?? return .None
+    let work = f.m.scratch()
+    if g.files.is_empty() && !g.recursive {
+        let s = Search { name: "(standard input)", show_name: g.with_name ?? false, whole: false }
+        if s.stream(g, f, mut input, false, true, mut work, mut out, stop) { let _ = s.close(g, mut out) }
+        return .Some(if s.selected > 0 { 0 } else { 1 })
+    }
+    let total = Total {}
+    let targets: Vec<Target> = []
+    let any_dir = false
+    if g.files.is_empty() {
+        any_dir = true
+        targets.push(Target { shown: "", path: cwd.clone(), is_dir: true })
+    }
+    for operand in g.files {
+        if operand == "-" { return .None }
+        let path = full_path(cwd, operand)
+        match try win.meta(path) {
+            .Ok(m) => {
+                if m.is_dir() {
+                    if !g.recursive { return .None }
+                    any_dir = true
+                    targets.push(Target { shown: operand.clone(), path: move path, is_dir: true })
+                } else if g.takes(win.file_name(path)) { targets.push(Target { shown: operand.clone(), path: move path, is_dir: false }) }
+            }
+            .Err(e) => {
+                if !is_absent(e) { return .None }
+                total.failed = true
+                if !g.silent { total.messages.push("grep: $operand: No such file or directory\n") }
+            }
+        }
+    }
+    let show_name = g.with_name ?? (any_dir || g.files.len() > 1)
+    let room: Vec<u8> = []
+    // The last one is next.
+    targets.reverse()
+    while (try targets.pop()).ok() is .Some(t) {
+        if stop.hit() { break }
+        let next = if t.is_dir { total.enter(g, t, mut targets) } else { total.search(g, f, t, show_name, mut room, mut work, mut out, stop) }
+        if next == Next.Decline { return .None }
+        if next == Next.End { break }
+    }
+    if !total.messages.is_empty() { let _ = err.text(total.messages) }
+    .Some(if total.failed && !(g.shows == Shows.Nothing && total.selected) { 2 } else if total.selected { 0 } else { 1 })
+}
+
+/// Puts what the folder has on top of `targets`, in the order of Windows.
+fn Total.enter(mut total: Total, g: Grep, dir: Target, mut targets: Vec<Target>) -> Next needs { win.Sys } {
+    let entries = win.list_dir(dir.path) catch { e => return total.fail_with(g, dir.shown, e) }
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].is_link() { continue }
+        let is_dir = entries[i].is_dir()
+        if if is_dir { g.exclude_dir.any({ x => x.is_match(entries[i].name) }) } else { !g.takes(entries[i].name) } { continue }
+        let shown = if dir.shown.is_empty() { entries[i].name.clone() } else { "${trim_slashes(dir.shown)}/${entries[i].name}" }
+        targets.push(Target { shown: move shown, path: win.join(dir.path, entries[i].name), is_dir })
+    }
+    .Continue
+}
+
+/// An error of a file or folder: before any output the real tool can still do all of it.
+fn Total.fail_with(mut total: Total, g: Grep, shown: str, e: win.Error) -> Next needs { win.Sys } {
+    if !total.wrote { return .Decline }
+    total.failed = true
+    if !g.silent { total.messages.push("grep: $shown: ${e.text()}\n") }
+    .Continue
+}
+
+/// The text of a file in `room`, with `\n` for `\r\n`, and its length; none when it is too large.
+fn load_text(h: u64, mut room: Vec<u8>) -> Option<u64> needs { win.Sys } fails { win.Error } {
+    let size = win.file_size(h)?
+    if size > LARGEST { return .None }
+    if room.len() < size + 1 { room.resize_u8(size + 1, 0) }
+    let end: u64 = 0
+    while true {
+        if end == room.len() { room.resize_u8(end * 2, 0) }
+        let got = win.read(h, mut room.slice_mut(end, room.len()))?
+        if got == 0 { break }
+        end += got
+    }
+    .Some(drop_cr(mut room, 0, end))
+}
+
+fn Total.search(mut total: Total, g: Grep, f: Finder, t: Target, show_name: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop) -> Next needs { win.Sys } {
+    let h = open_read(t.path) catch { e => return total.fail_with(g, t.shown, e) }
+    defer win.close(h)
+    let separate = g.has_context() && total.wrote
+    let text = load_text(h, mut room) catch { e => return total.fail_with(g, t.shown, e) }
+    let s = Search { name: t.shown.clone(), show_name, whole: text.is_some() }
+    let alive = if text is .Some(n) { s.run(g, f, room.view_of()[0..n], separate, mut work, mut out) } else {
+        if !total.wrote { return .Decline }
+        let file = win.In.from(h)
+        let still = s.stream(g, f, mut file, separate, false, mut work, mut out, stop)
+        if file.error is .Some(e) {
+            total.selected = total.selected || s.selected > 0
+            return total.fail_with(g, t.shown, e)
+        }
+        still
+    }
+    if s.binary && s.whole {
+        if !total.wrote { return .Decline }
+        alive = out.text("Binary file ${s.name} matches\n")
+    } else if alive { alive = s.close(g, mut out) }
+    total.selected = total.selected || s.selected > 0
+    total.wrote = total.wrote || s.wrote || s.binary || g.shows == Shows.Count || (g.shows == Shows.Files && s.selected > 0)
+    if !alive || (g.shows == Shows.Nothing && total.selected) { .End } else { .Continue }
+}

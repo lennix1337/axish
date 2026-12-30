@@ -1,14 +1,19 @@
 namespace win
 
-/// Where a command reads from: nothing, bytes in memory, or a handle that its owner closes.
-pub struct In { priv data: Vec<u8> = [], priv at: u64 = 0, pub handle: u64 = 0, pub given: bool = false }
+/// Where a command reads from: nothing, bytes in memory, or a handle that its owner closes. `error` is why a read failed; it looks like the end.
+pub struct In { priv data: Vec<u8> = [], priv at: u64 = 0, pub handle: u64 = 0, pub given: bool = false, pub error: Option<Error> = .None }
 
 pub fn In.empty() -> In { In {} }
 pub fn In.of(move data: Vec<u8>) -> In { In { data: move data, given: true } }
 pub fn In.from(handle: u64) -> In { In { handle, given: true } }
-/// Zero at the end. A reader that fails looks like the end.
+/// Zero at the end.
 pub fn In.read(mut i: In, mut into: [u8]) -> u64 needs { Sys } {
-    if i.handle != 0 { return read(i.handle, mut into) ?? 0 }
+    if i.handle != 0 {
+        return read(i.handle, mut into) catch { e => {
+            i.error = .Some(e)
+            0
+        } }
+    }
     let n = std.num.min(into.len(), i.data.len() - i.at)
     if n > 0 { let _ = std.slice.copy_bytes(mut into[0..n], i.data.view_of()[i.at..i.at + n]) }
     i.at += n
@@ -41,7 +46,7 @@ pub fn Out.push(mut o: Out, data: [u8]) -> bool needs { Sys } {
     o.waiting.push_bytes(data)
     o.error.is_none()
 }
-pub fn Out.text(mut o: Out, s: str) -> bool needs { Sys } { o.push(std.bytes.of_str(s)) }
+pub fn Out.text(mut o: Out, s: str) -> bool needs { Sys } { o.push(s) }
 fn Out.send(mut o: Out, data: [u8]) -> bool needs { Sys } {
     if o.error.is_some() { return false }
     if o.handle == 0 { o.kept.push(data) } else if (try write_all(o.handle, data)).err() is .Some(e) { o.error = .Some(e) }

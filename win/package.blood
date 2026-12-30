@@ -21,8 +21,8 @@ Package {
             "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole", "SetConsoleCtrlHandler"
             "RmStartSession", "RmRegisterResources", "RmGetList", "RmEndSession"
             "GetProcessHeap", "HeapSetInformation", "HeapCompact", "SetProcessWorkingSetSizeEx"
+            "GetFileInformationByHandleEx", "SetFileInformationByHandle", "RtlGetLastNtStatus"
         ]
-        // Few runs ask who holds a file, and the DLL brings others with it.
-        windows: Link { libs: ["advapi32", "rstrtmgr"], ld_flags: ["-Wl,/DELAYLOAD:rstrtmgr.dll"] }
+        windows: Link { libs: ["advapi32", "rstrtmgr", "ntdll"] }
     }
 }

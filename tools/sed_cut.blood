@@ -1,0 +1,144 @@
+/// `sed -n` with line ranges and `cut -c`.
+namespace tools
+
+/// First and last line; `MAX` stands for `$`.
+@derive(Copy) struct Range { from: u64, to: u64 }
+
+struct SedCall { ranges: Vec<Range>, files: [str] }
+
+fn line_address(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t == "$$" { return .Some(std.u64.MAX) }
+    let .Some(n) = parse_number(t) else { return .None }
+    if n == 0 { .None } else { .Some(n) }
+}
+/// The ranges of `sed -n '1,3p;7p' files..`.
+fn parse_sed(args: [str]) -> Option<Vec<Range>> {
+    if args.len() < 2 || args[0] != "-n" { return .None }
+    for f in args[2..] { if f.starts_with("-") { return .None } }
+    let ranges: Vec<Range> = []
+    for part in args[1].split(";") {
+        let t = part.trim()
+        if !t.ends_with("p") { return .None }
+        let address = t[0..t.len() - 1].clone()
+        let (first, last) = halves(address, ",") ?? (address.clone(), address.clone())
+        let .Some(from) = line_address(first) else { return .None }
+        let .Some(to) = line_address(last) else { return .None }
+        // The last line is known only at the end, so `$` is fine as an end but not as a start.
+        if from == std.u64.MAX { return .None }
+        ranges.push(Range { from, to })
+    }
+    .Some(ranges)
+}
+
+fn sed(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+    let .Some(ranges) = parse_sed(args) else { return .None }
+    let files = args[2..]
+    let opened: Vec<u64> = []
+    defer { for i in 0..opened.len() { win.close(opened[i]) } }
+    let missing: Vec<u64> = []
+    for i in 0..files.len() {
+        match try open_read(full_path(cwd, files[i])) {
+            .Ok(h) => opened.push(h)
+            .Err(e) => {
+                if !is_absent(e) { return .None }
+                missing.push(i)
+            }
+        }
+    }
+    for i in missing { let _ = err.text("sed: can't read ${files[i]}: No such file or directory\n") }
+
+    let first = std.u64.MAX
+    let last: u64 = 0
+    for r in ranges {
+        first = std.num.min(first, r.from)
+        last = std.num.max(last, std.num.max(r.from, r.to))
+    }
+    let s = Sed { ranges: move ranges, first, last }
+    let lines = Lines.new(files.is_empty())
+    if files.is_empty() { let _ = s.read(mut lines, mut input, mut out, stop) }
+    for h in opened {
+        let file = win.In.from(h)
+        lines.restart()
+        if !s.read(mut lines, mut file, mut out, stop) { break }
+    }
+    .Some(if missing.is_empty() { 0 } else { 2 })
+}
+
+/// `number` counts the lines of all files together.
+struct Sed { ranges: Vec<Range>, first: u64, last: u64, number: u64 = 0, ended: bool = true }
+
+/// False when no line that follows can be printed.
+fn Sed.read(mut s: Sed, mut lines: Lines, mut input: win.In, mut out: win.Out, stop: win.Stop) -> bool needs { win.Sys } {
+    while true {
+        if s.number >= s.last { return false }
+        // Whole pieces before the first range are only counted.
+        if s.number + 1 < s.first && lines.at < lines.end {
+            let count = std.bytes.count_byte(lines.room.view_of()[lines.at..lines.end], '\n')
+            if s.number + count < s.first {
+                if count > 0 { lines.at += (std.bytes.rfind_byte(lines.room.view_of()[lines.at..lines.end], '\n') ?? 0) + 1 }
+                s.number += count
+                if lines.fill(mut input, mut out, stop) { continue }
+                // What is left is one line without its end.
+                if s.number + 1 < s.first || lines.at == lines.end {
+                    s.number += if lines.at < lines.end { 1 } else { 0 }
+                    return !stop.hit()
+                }
+            }
+        }
+        let .Some((from, to)) = lines.next(mut input, mut out, stop) else { return !stop.hit() }
+        s.number += 1
+        if s.number < s.first { continue }
+        let n = s.number
+        let ended = lines.room[to - 1] == '\n'
+        // `\r\n` is read as `\n`.
+        let body = if ended && to - from >= 2 && lines.room[to - 2] == '\r' { to - 2 } else if ended { to - 1 } else { to }
+        for r in s.ranges {
+            // `9,3p` prints only line 9.
+            if n < r.from || (n > r.to && n != r.from) { continue }
+            if !s.ended && !out.push("\n") { return false }
+            if !out.push(lines.room.view_of()[from..body]) || (ended && !out.push("\n")) { return false }
+            s.ended = ended
+        }
+    }
+    false
+}
+
+/// `-cN-M`: bytes, because `cut` of coreutils counts bytes even in UTF-8.
+fn parse_cut(args: [str]) -> Option<Range> {
+    if args.is_empty() || !args[0].starts_with("-c") { return .None }
+    for f in args[1..] { if f.starts_with("-") { return .None } }
+    let list = args[0][2..].clone()
+    let (first, last) = halves(list, "-") ?? (list.clone(), list.clone())
+    let open_end = list.contains("-")
+    if list == "-" { return .None }
+    let .Some(from) = (if open_end && first.is_empty() { Option.Some(1u64) } else { parse_number(first) }) else { return .None }
+    let .Some(to) = (if open_end && last.is_empty() { Option.Some(std.u64.MAX) } else { parse_number(last) }) else { return .None }
+    if from == 0 || to < from { return .None }
+    .Some(Range { from, to })
+}
+
+fn cut(args: [str], cwd: str, mut input: win.In, mut out: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+    let .Some(range) = parse_cut(args) else { return .None }
+    let files = args[1..]
+    let opened: Vec<u64> = []
+    defer { for i in 0..opened.len() { win.close(opened[i]) } }
+    for f in files { opened.push(open_read(full_path(cwd, f)) catch { _ => return .None }) }
+    let lines = Lines.new(files.is_empty())
+    if files.is_empty() { let _ = cut_lines(range, mut lines, mut input, mut out, stop) }
+    for h in opened {
+        let file = win.In.from(h)
+        lines.restart()
+        if !cut_lines(range, mut lines, mut file, mut out, stop) { break }
+    }
+    .Some(0)
+}
+fn cut_lines(r: Range, mut lines: Lines, mut input: win.In, mut out: win.Out, stop: win.Stop) -> bool needs { win.Sys } {
+    while lines.next(mut input, mut out, stop) is .Some((from, to)) {
+        let n = if lines.room[to - 1] == '\n' { to - 1 - from } else { to - from }
+        let start = std.num.min(r.from - 1, n)
+        let end = std.num.max(std.num.min(r.to, n), start)
+        if !out.push(lines.room.view_of()[from + start..from + end]) || !out.push("\n") { return false }
+    }
+    !stop.hit()
+}

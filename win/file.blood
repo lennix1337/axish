@@ -153,10 +153,21 @@ pub fn Meta.is_link(m: Meta) -> bool { m.attributes & ATTR_REPARSE != 0 }
 
 fn joined(half: [u32; 2]) -> u64 { half[1].to_u64() << 32 | half[0].to_u64() }
 
+/// The attributes without ATTR_REPARSE when `tag` names no other place: a file or folder that OneDrive keeps, for example, is no link.
+fn plain_unless_link(attributes: u32, tag: u32) -> u32 { if attributes & ATTR_REPARSE != 0 && tag & 0x2000_0000 == 0 { attributes ^ ATTR_REPARSE } else { attributes } }
+
 /// Of the path itself, when it is a link.
 pub fn link_meta(path: str) -> Meta needs { Sys } fails { Error } {
     let d = FileData {}
     if Kernel.attributes_ex(wide_path(path), 0, mut d) == 0 { fail last() }
+    if d.attributes & ATTR_REPARSE != 0 {
+        let data: Vec<u8> = Vec.filled(592, 0)
+        let find = Kernel.find_first(wide_path(path), 1, mut data, 0, 0, 0)
+        if find != INVALID {
+            let _ = Kernel.find_close(find)
+            d.attributes = plain_unless_link(d.attributes, u32_at(data, 36))
+        }
+    }
     Meta { attributes: d.attributes, size: d.size_high.to_u64() << 32 | d.size_low.to_u64(), created: joined(d.created), accessed: joined(d.accessed), written: joined(d.written) }
 }
 /// Of what a link leads to.
@@ -210,7 +221,7 @@ pub fn Entry.is_link(e: Entry) -> bool { e.meta.is_link() }
 fn u32_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24 }
 fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at).to_u64() | u32_at(b, at + 4).to_u64() << 32 }
 
-/// WIN32_FIND_DATAW is 592 bytes: attributes at 0, times at 4, 12 and 20, size at 28 (high first), name at 44 (260 units).
+/// WIN32_FIND_DATAW is 592 bytes: attributes at 0, times at 4, 12 and 20, size at 28 (high first), the reparse tag at 36, name at 44 (260 units).
 fn entry_of(b: [u8]) -> Entry {
     let units: Vec<u16> = Vec.with_capacity<u16>(64)
     let at: u64 = 44
@@ -221,7 +232,7 @@ fn entry_of(b: [u8]) -> Entry {
         at += 2
     }
     Entry { name: from_wide(units), meta: Meta {
-        attributes: u32_at(b, 0), size: u32_at(b, 28).to_u64() << 32 | u32_at(b, 32).to_u64()
+        attributes: plain_unless_link(u32_at(b, 0), u32_at(b, 36)), size: u32_at(b, 28).to_u64() << 32 | u32_at(b, 32).to_u64()
         created: u64_at(b, 4), accessed: u64_at(b, 12), written: u64_at(b, 20)
     } }
 }

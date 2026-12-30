@@ -1,0 +1,59 @@
+/// Input read in large pieces and given out line by line.
+namespace tools
+
+const ROOM: u64 = 65_536
+
+/// `live` is for input that another program is still writing: what is ready goes out before each wait for more.
+struct Lines { room: Vec<u8> = [], at: u64 = 0, end: u64 = 0, done: bool = false, live: bool = false }
+
+fn Lines.new(live: bool) -> Lines { Lines { room: Vec.filled(ROOM, 0), live } }
+/// Empty again, for the next file; the room stays.
+fn Lines.restart(mut l: Lines) {
+    l.at = 0
+    l.end = 0
+    l.done = false
+}
+/// Reads more behind what is left. False at the end, and when the command must stop.
+fn Lines.fill(mut l: Lines, mut input: win.In, mut out: win.Out, stop: win.Stop) -> bool needs { win.Sys } {
+    if l.done { return false }
+    if l.live { let _ = out.flush() }
+    if stop.hit() {
+        l.done = true
+        l.at = l.end
+        return false
+    }
+    if l.at > 0 {
+        if l.at < l.end { l.room.copy_within(0, l.at, l.end - l.at) }
+        l.end -= l.at
+        l.at = 0
+    }
+    if l.end == l.room.len() { l.room.resize_u8(l.end * 2, 0) }
+    let got = input.read(mut l.room.slice_mut(l.end, l.room.len()))
+    l.end += got
+    l.done = got == 0
+    got > 0
+}
+/// Where the next line is in `room`, with its `\n`; the last one may have none.
+fn Lines.next(mut l: Lines, mut input: win.In, mut out: win.Out, stop: win.Stop) -> Option<(u64, u64)> needs { win.Sys } {
+    let seen: u64 = 0
+    while true {
+        let stop_at = std.bytes.find_byte(l.room, l.at + seen, l.end, '\n')
+        if stop_at < l.end {
+            let from = l.at
+            l.at = stop_at + 1
+            return .Some((from, stop_at + 1))
+        }
+        seen = l.end - l.at
+        if !l.fill(mut input, mut out, stop) { break }
+    }
+    if l.at == l.end { return .None }
+    let from = l.at
+    l.at = l.end
+    .Some((from, l.end))
+}
+
+/// What Rust calls `NotFound`: also a drive or a server that is not there.
+fn is_absent(e: win.Error) -> bool { e.is_missing() || e.code == 15 || e.code == 53 || e.code == 67 }
+
+/// Opens a file to read it.
+fn open_read(path: str) -> u64 needs { win.Sys } fails { win.Error } { win.open(path, win.READ, win.SHARE_ALL, win.OPEN_EXISTING, 0)? }
