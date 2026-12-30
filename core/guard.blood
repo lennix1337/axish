@@ -400,12 +400,14 @@ fn names_of(w: str, mode: Quoting) -> Vec<str> {
     let value = unquoted(bare[from..].clone(), mode)
     add_stem(mut out, value)
     // `$x=program`
-    if mode is .PowerShell && !bare.contains("\"") && !bare.contains("'") {
-        let rest = value.clone()
+    if mode is .PowerShell {
+        let rest = bare.clone()
         while rest.starts_with("$") {
             let .Some(at) = (try rest.find("=")).ok() else { break }
             rest = rest[at + 1..].clone()
-            add_stem(mut out, rest)
+            // Text in quotes is a value here.
+            if rest.starts_with("\"") || rest.starts_with("'") { break }
+            add_stem(mut out, unquoted(rest, mode))
         }
     }
     // A redirection can follow without a space.
@@ -455,8 +457,11 @@ fn unquoted(b: [u8], mode: Quoting) -> str {
         } else if mode is .Posix && c == '$' && !double && after == '"' {
             i += 1
         } else if mode is .Posix && ((c == '$' && (after == '@' || after == '*' || after == '!' || after == '(' || after == '{' || (after >= '1' && after <= '9'))) || c == '`') {
-            // Nothing, in a line that has no arguments and for a command that prints nothing.
+            // Nothing, in a line without arguments and when the command prints nothing.
             i = if c == '`' || after == '(' || after == '{' { expansion_end(b, i, double, 0) } else { i + 2 }
+        } else if mode is .Posix && c == '$' && is_name_byte(after) {
+            i += 1
+            while i < b.len() && is_name_byte(b[i]) { i += 1 }
         } else {
             out.push(c)
             i += 1
