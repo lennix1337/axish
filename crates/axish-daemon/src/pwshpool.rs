@@ -280,6 +280,10 @@ mod tests {
         ];
         for script in scripts {
             let args = args(script);
+            // The process that will wait starts beside the normal one, not after it.
+            if let Some(call) = Call::new(&pwsh, &args, &vars) {
+                call.replenish();
+            }
             let mut cold = run_command(
                 &pwsh.to_string_lossy(),
                 &args,

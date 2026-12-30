@@ -903,6 +903,8 @@ fn tty_conpty_python_repl_supports_prompt_input_resize_ctrl_c_and_kill() {
     );
     assert!(!is_err, "{interrupted}");
     assert!(interrupted.contains("KeyboardInterrupt"), "{interrupted}");
+    // The report of a wait that ran out repeats the pattern.
+    assert!(!interrupted.contains("not matched"), "{interrupted}");
 
     // The REPL itself must remain alive after interrupting the foreground statement.
     let (alive, is_err) = mcp.call(
@@ -917,6 +919,7 @@ fn tty_conpty_python_repl_supports_prompt_input_resize_ctrl_c_and_kill() {
     );
     assert!(!is_err, "{alive}");
     assert!(alive.contains("STILL_ALIVE"), "{alive}");
+    assert!(!alive.contains("not matched"), "{alive}");
 
     let (killed, is_err) = mcp.call("job", json!({"action": "kill", "id": "j1"}));
     assert!(!is_err, "{killed}");
@@ -1090,6 +1093,8 @@ fn foreground_tty_conpty_yield_promotion_supports_input_resize_ctrl_c_and_kill()
     );
     assert!(!is_err, "{interrupted}");
     assert!(interrupted.contains("KeyboardInterrupt"), "{interrupted}");
+    // The report of a wait that ran out repeats the pattern.
+    assert!(!interrupted.contains("not matched"), "{interrupted}");
 
     let (killed, is_err) = mcp.call("job", json!({"action": "kill", "id": "j1"}));
     assert!(!is_err, "{killed}");
