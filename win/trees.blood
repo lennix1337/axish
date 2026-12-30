@@ -61,6 +61,7 @@ pub fn Trees.relay(mut t: Trees) { if t.all.len() > 0 { t.all[t.all.len() - 1].r
 pub fn Trees.stop_reading(mut t: Trees) needs { Sys } {
     if t.all.is_empty() { return }
     let k = t.all.len() - 1
+    if t.all[k].has_file() { return }
     t.all[k].run.out.end()
     t.all[k].run.caught.out.close()
     t.all[k].end.out.close()
@@ -71,6 +72,7 @@ pub fn Trees.stop_reading(mut t: Trees) needs { Sys } {
 pub fn Trees.read(mut t: Trees, mut into: [u8]) -> u64 needs { Sys } {
     if t.all.is_empty() { return 0 }
     let k = t.all.len() - 1
+    if t.all[k].has_file() { return 0 }
     while true {
         if t.all[k].done {
             let n = t.all[k].end.out.read(t.at, mut into)
@@ -129,6 +131,9 @@ fn Trees.turn(mut t: Trees) needs { Sys } {
     }
 }
 
+/// Its stdout goes to a file, so it has nothing for whoever is after it.
+fn Tree.has_file(x: Tree) -> bool { x.run.caught.out_file != 0 }
+
 /// Takes in what came, and the end.
 fn Tree.look(mut x: Tree, cancelled: bool) needs { Sys } {
     x.run.take_moved()
@@ -158,6 +163,7 @@ fn Tree.close(mut x: Tree, code: i32) needs { Sys } {
 }
 /// Gives what tree `i` wrote to the next one.
 fn Trees.pass_on(mut t: Trees, i: u64) needs { Sys } {
+    if t.all[i].has_file() { return t.all[i + 1].run.end_input() }
     let gone = t.all[i + 1].done || t.all[i + 1].run.input.handle == 0
     if gone {
         t.all[i].run.out.end()
