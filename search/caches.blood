@@ -47,6 +47,8 @@ struct Watched {
     /// With a final `\`, and in lower case in `key`.
     base: str
     key: str
+    /// Its name for `load`.
+    place: str
     volume: u32
     index: u64
     watch: win.Watch
@@ -71,7 +73,7 @@ struct Known {
 /// What must still hold for a list that was read from the disk to be kept.
 struct Ticket { key: str, outside: str, ignores: bool, excludes: str, hidden: bool, names: u64, touches: u64 }
 /// Work that only serves later commands.
-struct Later { name: str, root: u64, base: str, list: Shared<List>, ticket: Option<Ticket>, contents: bool }
+struct Later { name: str, root: u64, base: str, place: str, list: Shared<List>, ticket: Option<Ticket>, contents: bool }
 
 pub fn Caches.off() -> Caches { Caches {} }
 /// Starts two threads: one that answers the oplocks and one that reads for later commands.
@@ -157,26 +159,26 @@ fn fresh(move w: Walked, root: str, below: str) -> Tree {
 }
 
 /// What the watch of a repository says at the start of a command.
-struct Visit { root: u64, base: str, below: str, ticket: Ticket, hit: Option<Hit> }
+struct Visit { root: u64, base: str, place: str, below: str, ticket: Ticket, hit: Option<Hit> }
 struct Hit { rules: Vec<(str, u64)>, far: Vec<Rule>, list: Shared<List>, kept: Shared<win.Gathered> }
 
 fn remembered(s: Store, a: Asked, walk: () -> Walked) -> Tree needs { win.Sys } {
     let place = place_of(win.normalize(a.root))
     let visit: Option<Visit> = if place is .Some(p) { look(s, a, p.0, p.1) } else { .None }
     let .Some(v) = visit else { return fresh(walk(), "", "") }
-    let Visit { root, base, below, ticket, hit } = move v
+    let Visit { root, base, place, below, ticket, hit } = move v
     let synced = s.files.with { f => f.sync() }
-    let known = still_right(s, a, root, base, synced, move hit)
+    let known = still_right(s, a, root, base, place, synced, move hit)
     if move known is .Some(t) { return t }
     let w = walk()
     let whole = w.complete && synced
     let Tree { list, kept, .. } = fresh(move w, a.root, below)
     // A new name ends the list, not the contents.
     let now = if a.contents && synced && s.files.with({ f => f.size().0 > 0 }) { kept_now(s, root, list, move kept) } else { move kept }
-    if whole { later(s, Later { name: "$root|${a.key}", root, base: move base, list: list.share(), ticket: .Some(move ticket), contents: a.contents }) }
+    if whole { later(s, Later { name: "$root|${a.key}", root, base: move base, place: move place, list: list.share(), ticket: .Some(move ticket), contents: a.contents }) }
     Tree { list: move list, kept: move now }
 }
-fn still_right(s: Store, a: Asked, root: u64, base: str, synced: bool, move hit: Option<Hit>) -> Option<Tree> needs { win.Sys } {
+fn still_right(s: Store, a: Asked, root: u64, base: str, place: str, synced: bool, move hit: Option<Hit>) -> Option<Tree> needs { win.Sys } {
     let .Some(h) = hit else { return .None }
     let Hit { rules, far, list, kept } = move h
     if !synced || !s.files.with({ f => f.alive(root, rules) }) || !far.all({ x => still_reads(x) }) {
@@ -185,7 +187,7 @@ fn still_right(s: Store, a: Asked, root: u64, base: str, synced: bool, move hit:
         return .None
     }
     let now = if a.contents { kept_now(s, root, list, move kept) } else { move kept }
-    if a.contents && !now.with({ g => g.complete }) { later(s, Later { name: "$root|${a.key}", root, base: base.clone(), list: list.share(), ticket: .None, contents: true }) }
+    if a.contents && !now.with({ g => g.complete }) { later(s, Later { name: "$root|${a.key}", root, base: base.clone(), place: place.clone(), list: list.share(), ticket: .None, contents: true }) }
     .Some(Tree { list: move list, kept: move now, from_memory: true })
 }
 fn kept_now(s: Store, root: u64, list: Shared<List>, move old: Shared<win.Gathered>) -> Shared<win.Gathered> {
@@ -232,15 +234,18 @@ fn look(s: Store, a: Asked, base: str, below: str) -> Option<Visit> needs { win.
     let folder = if base.len() == 3 { base.clone() } else { base[0..base.len() - 1].clone() }
     let h = win.open(folder, 0, win.SHARE_ALL, win.OPEN_EXISTING, win.FLAG_BACKUP) catch { _ => return .None }
     let info = try win.handle_info(h)
+    let place = win.name_on_drive(h)
     win.close(h)
     let .Ok(it) = info else { return .None }
+    let .Some(place) = place else { return .None }
+    if place == "\\" { place = "" }
     let key = std.text.ascii_lower_str(base)
     let outside = if a.ignores { rules_outside(base, a.excludes) } else { "" }
     let list_key = "${a.key}|${a.root}"
     s.roots.with { mut all =>
         let at: u64 = 0
         while at < all.len_linear() && all[at].key != key { at += 1 }
-        if at < all.len_linear() && (all[at].volume != it.volume || all[at].index != it.index || !refresh(s, mut all[at])) {
+        if at < all.len_linear() && (all[at].volume != it.volume || all[at].index != it.index || all[at].place != place || !refresh(s, mut all[at])) {
             // Another folder at this path, or lost changes: watch it from here on.
             end_watch(s, mut all, at)
             at = all.len_linear()
@@ -254,7 +259,7 @@ fn look(s: Store, a: Asked, base: str, below: str) -> Option<Visit> needs { win.
                 at = all.len_linear()
             }
             let watch = win.Watch.open(folder, win.NAMES, true) catch { _ => return .None }
-            all.push_linear(Watched { id: s.next_root.fetch_add(1, .Relaxed), base: base.clone(), key: key.clone(), volume: it.volume, index: it.index, watch, lists: Vec.new_linear<Known>() })
+            all.push_linear(Watched { id: s.next_root.fetch_add(1, .Relaxed), base: base.clone(), key: key.clone(), place: place.clone(), volume: it.volume, index: it.index, watch, lists: Vec.new_linear<Known>() })
         }
         all[at].used_ms = win.now_ms()
         // A folder inside `.git` shows what changes there.
@@ -268,7 +273,7 @@ fn look(s: Store, a: Asked, base: str, below: str) -> Option<Visit> needs { win.
         }
         let hit = if k < all[at].lists.len_linear() { Option.Some(Hit { rules: all[at].lists[k].rules.clone(), far: all[at].lists[k].far.clone(), list: all[at].lists[k].list.share(), kept: all[at].lists[k].kept.share() }) } else { Option<Hit>.None }
         .Some(Visit {
-            root: all[at].id, base: base.clone(), below: below.clone(), hit: move hit
+            root: all[at].id, base: base.clone(), place: place.clone(), below: below.clone(), hit: move hit
             ticket: Ticket { key: move list_key, outside: move outside, ignores: a.ignores, excludes: a.excludes.clone(), hidden, names, touches: all[at].touches }
         })
     }
@@ -417,7 +422,7 @@ fn work(s: Store, j: Later) needs { win.Sys } {
             if !g.has(i) { some.push(win.Wanted { path: l.walked.files.at(i).to_owned(), name: l.name(i) }) }
             if some.len() == win.LOAD_STEP || (i + 1 == n && !some.is_empty()) {
                 give_way(s)
-                if !s.files.with({ f => f.load(j.root, some) }) { break }
+                if !s.files.with({ f => f.load(j.root, j.place, some) }) { break }
                 some.clear()
             }
         }
@@ -442,7 +447,7 @@ fn keep_list(s: Store, j: Later, t: Ticket) needs { win.Sys } {
         let at: u64 = 0
         while at < some.len() {
             let end = std.num.min(at + win.LOAD_STEP, some.len())
-            if !s.files.with({ f => f.load(j.root, some.view_of()[at..end]) }) { return false }
+            if !s.files.with({ f => f.load(j.root, j.place, some.view_of()[at..end]) }) { return false }
             at = end
         }
         for i in 0..some.len() {

@@ -12,6 +12,8 @@ shareable extern service Ports {
     fn next(port: u64, mut size: u32, mut key: u64, mut overlapped: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
     fn post(port: u64, size: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
     fn control(handle: u64, code: u32, input: u64, input_size: u32, output: u64, output_size: u32, got: u64, overlapped: u64) -> i32 = "DeviceIoControl"
+    fn read_into(handle: u64, into: u64, size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
+    fn info(handle: u64, class: i32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
 }
 
 pub struct Content { pub bytes: Vec<u8>, pub has_nul: bool, pub has_cr: bool }
@@ -20,8 +22,8 @@ const MOST_FILES: u64 = 50_000
 const MOST_BYTES: u64 = 134_217_728
 /// A larger file is never kept.
 pub const MOST_FILE: u64 = 33_554_432
-/// How many files `load` takes in one step.
-pub const LOAD_STEP: u64 = 64
+/// How many files `load` takes in one step. Others wait for a file from its open to its oplock, so they are few.
+pub const LOAD_STEP: u64 = 16
 
 /// Breaking the oplocks below a renamed folder one by one costs more with each step: 2 s for 3,700 files. So this many renames or deletes within `BURST_NS` close every handle at once, and nothing is read for `AFTER_BURST_NS`.
 const BURST: u64 = 8
@@ -328,21 +330,25 @@ pub fn FileCache.release(c: FileCache) needs { Sys } {
 /// A file to keep: `path` opens it, `name` is its path below the folder of the watch.
 pub struct Wanted { pub path: str, pub name: str, pub rule: bool = false }
 
-/// Reads up to `LOAD_STEP` files and keeps them, one caller at a time. A file that is gone, locked, a link or too large is left out. False when no more can be kept now.
-pub fn FileCache.load(c: FileCache, root: u64, files: [Wanted]) -> bool needs { Sys } {
+/// A file that `load` opened. The guardian closes the handle of the slot when it wants, so `mine` is another one to the same open file. A rename by others waits for both.
+struct Opened { file: u64, serial: u64, slot: u64, mine: u64 }
+
+/// Reads up to `LOAD_STEP` files and keeps them, one caller at a time. `place` is the name of the watched folder, from `name_on_drive`. A file that is gone, locked, a link or too large is left out. False when no more can be kept now.
+pub fn FileCache.load(c: FileCache, root: u64, place: str, files: [Wanted]) -> bool needs { Sys } {
     let now = now_ns()
     let room = c.held.with { mut h => h.by_key.len() + files.len() <= MOST_FILES && h.bytes < MOST_BYTES && now >= h.paused_until }
     if !room { return false }
-    // The serial and slot of each file, and what the handle showed of it.
-    let taken: Vec<(u64, u64, u64, HandleInfo)> = []
+    let opened: Vec<Opened> = []
     for f in 0..files.len() {
         let key = content_key(root, files[f].name)
         if c.held.with({ mut h => h.by_key.contains_str(key) }) { continue }
-        let handle = open(files[f].path, READ, SHARE_ALL, OPEN_EXISTING, FLAG_OVERLAPPED | FLAG_REPARSE) catch { _ => continue }
+        // FILE_FLAG_OPEN_REQUIRING_OPLOCK: whoever wants to rename or delete it in the meantime waits for the oplock and is not refused.
+        let handle = open(files[f].path, READ, SHARE_ALL, OPEN_EXISTING, FLAG_OVERLAPPED | FLAG_REPARSE | 0x4_0000) catch { _ => continue }
         let block = Async.alloc(0x40, BLOCK)
-        let info = try handle_info(handle)
-        let plain = if info is .Ok(x) { is_plain(x) } else { false }
-        if block == 0 || !plain {
+        let mine: u64 = 0
+        let plain = if (try handle_info(handle)).ok() is .Some(x) { is_plain(x) } else { false }
+        // DUPLICATE_SAME_ACCESS
+        if block == 0 || !plain || Kernel.duplicate(Kernel.this_process(), handle, Kernel.this_process(), mut mine, 0, 0, 2) == 0 {
             close(handle)
             let _ = Async.free(block)
             continue
@@ -354,34 +360,40 @@ pub fn FileCache.load(c: FileCache, root: u64, files: [Wanted]) -> bool needs { 
         ask.push_u32_le(3)
         ask.push_u32_le(1)
         Async.copy_in(block + 32, ask, 12)
-        let (serial, i) = c.held.with { mut h => settle(mut h, root, key, files[f], handle, block) }
-        if info is .Ok(x) { taken.push((f, serial, i, x)) }
+        let (serial, slot) = c.held.with { mut h => settle(mut h, root, key, files[f], handle, block) }
+        opened.push(Opened { file: f, serial, slot, mine })
     }
-    if taken.is_empty() { return true }
-    if Ports.post(c.port, 0, GUARD, 0) == 0 { return false }
+    if opened.is_empty() { return true }
+    // The port is open as long as the process, so this does not fail.
+    let _ = Ports.post(c.port, 0, GUARD, 0)
     let _ = wait(c.answer, FOREVER)
-    for (f, serial, i, info) in taken {
-        if !c.held.with({ mut h => still(h, i, serial) }) { continue }
-        match move read_same(files[f].path, info) {
-            .Some(data) => {
-                let size = data.bytes.len()
-                let d = Shared.new(move data)
-                let spare = c.held.with { mut h =>
-                    if still(h, i, serial) {
-                        h.bytes += size
-                        h.filled += 1
-                        std.mem.replace(mut h.slots[i].data, .Some(move d))
-                    } else { Option.Some(move d) }
-                }
-                match move spare {
-                    .Some(x) => x.release()
-                    .None => ()
-                }
-            }
-            .None => c.drop_where({ s => s.serial == serial })
+    let room = Async.alloc(0, HEAD + READ_PIECE)
+    for o in opened {
+        let live = c.held.with { mut h => still(h, o.slot, o.serial) }
+        let data = if live && room != 0 { read_held(o.mine, "$place\\${files[o.file].name}", room) } else { Option<Content>.None }
+        close(o.mine)
+        match move data {
+            .Some(d) => fill_slot(c, o, move d)
+            .None => if live { c.drop_where({ s => s.serial == o.serial }) }
         }
     }
+    let _ = Async.free(room)
     true
+}
+fn fill_slot(c: FileCache, o: Opened, move data: Content) {
+    let size = data.bytes.len()
+    let d = Shared.new(move data)
+    let spare = c.held.with { mut h =>
+        if still(h, o.slot, o.serial) {
+            h.bytes += size
+            h.filled += 1
+            std.mem.replace(mut h.slots[o.slot].data, .Some(move d))
+        } else { Option.Some(move d) }
+    }
+    match move spare {
+        .Some(x) => x.release()
+        .None => ()
+    }
 }
 fn settle(mut h: Held, root: u64, move key: str, f: Wanted, handle: u64, block: u64) -> (u64, u64) {
     h.serial += 1
@@ -404,16 +416,47 @@ fn settle(mut h: Held, root: u64, move key: str, f: Wanted, handle: u64, block: 
 fn still(h: Held, i: u64, serial: u64) -> bool { i < h.slots.len_linear() && h.slots[i].serial == serial && h.slots[i].live }
 fn is_plain(x: HandleInfo) -> bool { !x.meta.is_dir() && !x.meta.is_link() && x.meta.size <= MOST_FILE }
 
-/// The path is opened again now that the oplock is held and the name can be found: another file renamed over it before that has another number. A later one is reported to the watch.
-fn read_same(path: str, info: HandleInfo) -> Option<Content> needs { Sys } {
-    let h = open(path, READ, SHARE_ALL, OPEN_EXISTING, FLAG_SEQUENTIAL) catch { _ => return .None }
-    defer close(h)
-    let now = handle_info(h) catch { _ => return .None }
-    if now.volume != info.volume || now.index != info.index || !is_plain(now) { return .None }
-    let bytes = read_handle(h) catch { _ => return .None }
-    let n = bytes.len()
-    let has_nul = std.bytes.find_byte(bytes, 0, n, 0) < n
-    let has_cr = std.bytes.find_byte(bytes, 0, n, '\r') < n
+const READ_PIECE: u64 = 262_144
+
+/// The path of an open file or folder without its drive: `\\folder\\file`. Of a file that is gone or replaced it is another one.
+pub fn name_on_drive(handle: u64) -> Option<str> needs { Sys } {
+    let room: Vec<u8> = Vec.filled(1024, 0)
+    // FileNameInfo: the length in bytes, then the name. ERROR_MORE_DATA when it does not fit.
+    if Ports.info(handle, 2, mut room, 1024) == 0 {
+        if last().code != 234 { return .None }
+        room = Vec.filled(65_540, 0)
+        if Ports.info(handle, 2, mut room, 65_540) == 0 { return .None }
+    }
+    let size = std.num.min(u32_at(room, 0).to_u64(), room.len() - 4)
+    let units: Vec<u16> = Vec.with_capacity<u16>(size / 2)
+    for i in 0..size / 2 { units.push(std.bytes.load_u16_le(room, 4 + i * 2)) }
+    .Some(from_wide(units))
+}
+/// The whole file, now that its oplock is held and the slot can be found. When it still has the name, the path leads to it; whoever takes that name later is reported to the watch.
+fn read_held(handle: u64, name: str, room: u64) -> Option<Content> needs { Sys } {
+    let .Some(now) = name_on_drive(handle) else { return .None }
+    if !std.text.eq_ignore_ascii_case(now, name) { return .None }
+    let size = file_size(handle) catch { _ => return .None }
+    if size > MOST_FILE { return .None }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    let done = event()
+    defer close(done)
+    let at: u64 = 0
+    while at < size {
+        let head: Vec<u8> = Vec.filled(HEAD, 0)
+        head.put_u32_le(16, at.to_u32())
+        // The lowest bit keeps this read out of the port of the guardian.
+        head.put_u64_le(24, done | 1)
+        Async.copy_in(room, head, HEAD)
+        if Ports.read_into(handle, room + HEAD, std.num.min(size - at, READ_PIECE).to_u32(), 0, room) == 0 && last().code != IO_PENDING { return .None }
+        let got: u32 = 0
+        if Async.result(handle, room, mut got, 1) == 0 || got == 0 { return .None }
+        let n = got.to_u64()
+        Kernel.copy_out(mut bytes.items.slice_mut(at, at + n), room + HEAD, n)
+        at += n
+    }
+    let has_nul = std.bytes.find_byte(bytes, 0, size, 0) < size
+    let has_cr = std.bytes.find_byte(bytes, 0, size, '\r') < size
     .Some(Content { bytes: move bytes, has_nul, has_cr })
 }
 
