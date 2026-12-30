@@ -21,8 +21,8 @@ const MS: u64 = 1_000_000
 const SECOND: u64 = 1_000 * MS
 /// Replacements start after the answer, or this long after the command began when it is a slow one.
 const LATE: u64 = 300 * MS
-/// Bash needs a moment between its `R` and its read. A thread that stops before the read only loses the gain.
-const SETTLE: u64 = 5 * MS
+/// Bash needs this long between its `R` and a steady wait in its read. One that is paused sooner often sees its script a timer tick late (measured: 5 ms, 43% of them; 60 ms, 5%).
+const SETTLE: u64 = 60 * MS
 /// A process that did not get ready in this time never will.
 const START_LIMIT: u64 = 60 * SECOND
 /// Environments to remember.
@@ -147,6 +147,12 @@ fn Shelves.drop_shelf(mut s: Shelves, i: u64) {
     if s.all.try_remove(i) is .Some(f) { for w in move f.workers { s.dead.push(w.run) } }
 }
 
+/// A worker that can serve now, the oldest first. One that settles serves too, only later.
+fn Shelf.best(f: Shelf) -> Option<u64> {
+    let ready = f.workers.find_index { k => k.phase == .Ready }
+    if ready.is_some() { ready } else { f.workers.find_index { k => k.phase != .Starting } }
+}
+
 /// A ready worker for the command, and for python the way to its environment. Asks for the replacement in any case.
 fn take(w: Shared<World>, kind: Kind, program: str, args: [str], env: win.Env) -> Option<(win.Running, Change)> needs { win.Sys } {
     let now = win.now_ns()
@@ -158,7 +164,7 @@ fn take(w: Shared<World>, kind: Kind, program: str, args: [str], env: win.Env) -
             let i = s.shelf(kind, program, args, env, now)
             s.all[i].used = now
             if kind != .Pwsh { s.all[i].due = std.num.min(s.all[i].due, now + LATE) }
-            while s.all[i].workers.find_index({ k => k.phase == .Ready }) is .Some(k) {
+            while s.all[i].best() is .Some(k) {
                 let .Some(one) = s.all[i].workers.try_remove(k) else { break }
                 if one.run.alive() {
                     let c = if kind == .Python { change(s.all[i].recipe.env, env) } else { Change { set: win.Env.new() } }
@@ -287,7 +293,8 @@ fn Shelves.get_ready(mut s: Shelves, i: u64, now: u64, mut next: u64, mut on: Ve
             .Starting => {
                 let (ready, end) = (s.all[i].workers[k].ready, s.all[i].workers[k].born + START_LIMIT)
                 if ready != 0 && !win.wait(ready, 0) && now < end {
-                    on.push(ready)
+                    // Windows waits for 64 handles at most. The others are looked at on the next turn.
+                    if on.len() < 64 { on.push(ready) }
                     next = std.num.min(next, end)
                 } else if s.all[i].workers[k].run.expect('R', win.Stop.after(0, 0)) {
                     if s.all[i].recipe.kind == .Bash {
