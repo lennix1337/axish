@@ -128,6 +128,7 @@ pub fn serve() needs { win.Sys } fails { win.Error } {
     let next = win.create_pipe(name, false)?
     let shared = Shared.new(Core.new())
     let idle_ms = shared.with { c => c.config().idle_secs.saturating_mul(1_000) }
+    if win.env_var("AXISH_PYPOOL_PREWARM") == .Some("1") { shared.with { c => shell.prewarm_python(c.config().env.apply(win.process_env(), win.Env.new()), c.world) } }
     shared.with { c =>
         let _ = c.crew.go((shared.share(), idle_ms), { move a =>
             let (s, ms) = move a

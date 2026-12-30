@@ -52,6 +52,11 @@ pub fn is_console(handle: u64) -> bool needs { Sys } {
     let mode: u32 = 0
     Kernel.console_mode(handle, mut mode) != 0
 }
+/// A file or a pipe, which somebody may have filled; a console and NUL are not.
+pub fn has_input(handle: u64) -> bool needs { Sys } {
+    let t = Kernel.file_type(handle)
+    t == 1 || t == 3
+}
 /// Writes text, ignoring a reader that left.
 pub fn print(s: str) needs { Sys } { write_all(std_out(), std.bytes.of_str(s)) ?? () }
 pub fn print_line(s: str) needs { Sys } { print("$s\n") }

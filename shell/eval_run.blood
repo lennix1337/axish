@@ -112,14 +112,14 @@ fn who_runs(r: Ready, has_input: bool, with_stderr: bool, sh: Shell) -> Who {
     if needs_program(name, r.words, fed) { .Program } else { .Here }
 }
 
-/// Stages that one thread does: programs, and at the end maybe one of ours, which reads from the last of them. `read` and `write` are the pipes to the stages around, closed here.
+/// Stages that one thread does: programs, and at the end maybe one of ours, which reads from the last of them. A subshell gets a pipe instead: each of its commands takes only what it reads. `read` and `write` are the pipes to the stages around, closed here.
 struct Section { parts: Vec<Part> = [], input: win.In = win.In.empty(), read: u64 = 0, write: u64 = 0 }
 
 /// What a section left on its thread.
-struct SectionEnd { sh: Shell, err: win.Spill, input: win.In }
+struct SectionEnd { sh: Shell, err: win.Spill }
 
 /// Runs stages side by side, with pipes between them. All are subshells; the exit code is the one of the last.
-fn eval_pipeline(p: Pipeline, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+fn eval_pipeline(p: Pipeline, mut sh: Shell, input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
     let (captured, exited, detach, interactive, fell_back) = (sh.captured, sh.exited, sh.detach, sh.interactive, sh.fell_back)
     sh.detach = false
     sh.interactive = false
@@ -133,10 +133,11 @@ fn eval_pipeline(p: Pipeline, mut sh: Shell, mut input: win.In, mut out: win.Out
         let r = prepare(p.stages[i].command, captured || !is_last, mut sh, mut err, w)
         let with_stderr = p.stages[i].with_stderr && !is_last
         let who = who_runs(r, i > 0 || input.given, with_stderr, sh)
+        let before = sections[sections.len() - 1].parts.len()
+        if r.list.is_some() && before > 0 { sections.push(Section {}) }
+        // One wait takes only so many programs.
+        if before >= win.MOST_TREES { who = .Here }
         let s = sections.len() - 1
-        let k = sections[s].parts.len()
-        // The input of the stages around this pipeline is not ours to give away, and one wait takes only so many programs.
-        if (i == 0 && input.trees.len() > 0) || k >= win.MOST_TREES { who = .Here }
         sections[s].parts.push(Part { ready: move r, who, with_stderr })
         if who == .Here && !is_last { sections.push(Section {}) }
     }
@@ -145,7 +146,7 @@ fn eval_pipeline(p: Pipeline, mut sh: Shell, mut input: win.In, mut out: win.Out
         // A forbidden stage stops the others too.
         for s in sections { for part in s.parts { win.close(part.ready.file) } }
         code = BLOCKED
-    } else { code = run_sections(move sections, first, mut sh, mut input, mut out, mut err, w) }
+    } else { code = run_sections(move sections, first, mut sh, input, mut out, mut err, w) }
     sh.captured = captured
     sh.exited = exited
     sh.detach = detach
@@ -164,11 +165,18 @@ fn heredoc_of(s: Stage, sh: Shell) -> Option<Vec<u8>> {
     if heredoc_body(sh, [number.clone()]) is .Some(body) { .Some(std.bytes.of_str(body)) } else { .None }
 }
 
-fn run_sections(move sections: Vec<Section>, first: Option<Vec<u8>>, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+fn run_sections(move sections: Vec<Section>, first: Option<Vec<u8>>, mut sh: Shell, input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
     let count = sections.len()
-    for i in 1..count {
+    if input.given { sections[0].input = win.In.from(input.handle) }
+    for i in 0..count {
         try {
-            if sections[i].parts[0].who == .Python {
+            if i == 0 {
+                let .Some(body) = first else { continue }
+                if sections[0].parts[0].ready.list.is_some() {
+                    sections[0].read = win.handle_of(body)?
+                    sections[0].input = win.In.from(sections[0].read)
+                } else { sections[0].input = win.In.of(body.clone()) }
+            } else if sections[i].parts[0].who == .Python {
                 // Its input is a pipe of ours, so what is before it writes to that.
                 let trees = win.Trees.new()
                 sections[i - 1].write = trees.add_pipe()?
@@ -189,8 +197,6 @@ fn run_sections(move sections: Vec<Section>, first: Option<Vec<u8>>, mut sh: She
             return 1
         } }
     }
-    let owns_input = first.is_some()
-    sections[0].input = if first is .Some(body) { win.In.of(body.clone()) } else { std.mem.replace(mut input, win.In.empty()) }
     let threads: Vec<std.sys.Thread<SectionEnd>> = Vec.new_linear<std.sys.Thread<SectionEnd>>()
     let routes = std.mem.replace(mut sh.routes, [])
     let code: i32 = 0
@@ -216,19 +222,15 @@ fn run_sections(move sections: Vec<Section>, first: Option<Vec<u8>>, mut sh: She
         let mark = sh.enter()
         code = run_section(mut last, mut sh, mut out, mut last_err, w)
         sh.leave(mark)
-        if count == 1 && !owns_input { input = std.mem.replace(mut last.input, win.In.empty()) }
     }
     let last_routes = std.mem.replace(mut sh.routes, routes)
-    let is_first = true
     threads.drain_with { move t =>
-        let SectionEnd { sh: over, err: told, input: rest } = std.sys.Thread.join(move t)
+        let SectionEnd { sh: over, err: told } = std.sys.Thread.join(move t)
         for r in over.routes { sh.routes.push(r.clone()) }
         sh.timed_out = sh.timed_out || over.timed_out
         sh.cancelled = sh.cancelled || over.cancelled
         sh.blocked = sh.blocked || over.blocked
         err.take_in(move told)
-        if is_first && !owns_input { input = move rest }
-        is_first = false
     }
     for r in last_routes { sh.routes.push(r.clone()) }
     err.take_in(last_err.finish())
@@ -241,7 +243,7 @@ fn section_on_thread(move a: (Shell, Section, Shared<World>)) -> SectionEnd need
     let _ = out.flush()
     win.close(s.write)
     win.let_go(move w)
-    SectionEnd { sh: move sh, err: err.finish(), input: std.mem.replace(mut s.input, win.In.empty()) }
+    SectionEnd { sh: move sh, err: err.finish() }
 }
 
 fn run_section(mut s: Section, mut sh: Shell, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {

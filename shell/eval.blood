@@ -115,7 +115,7 @@ fn eval_sequence(s: Sequence, mut sh: Shell, mut input: win.In, mut out: win.Out
             let code: i32 = if p.stages.len() == 1 {
                 let r = prepare(p.stages[0].command, sh.captured, mut sh, mut err, w)
                 run_ready(r, mut sh, mut input, mut out, mut err, w)
-            } else { eval_pipeline(p, mut sh, mut input, mut out, mut err, w) }
+            } else { eval_pipeline(p, mut sh, input, mut out, mut err, w) }
             if p.negated && !sh.cancelled && !sh.timed_out { code = if code == 0 { 1 } else { 0 } }
             sh.last = code
             code
