@@ -24,6 +24,7 @@ Package {
             "GetFileInformationByHandleEx", "SetFileInformationByHandle", "RtlGetLastNtStatus"
             "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification"
         ]
-        windows: Link { libs: ["advapi32", "rstrtmgr", "ntdll"] }
+        // Loaded by the first call: with its own libraries each takes time and memory from every start.
+        windows: Link { libs: ["advapi32", "rstrtmgr", "ntdll"], ld_flags: ["-Wl,/DELAYLOAD:rstrtmgr.dll", "-Wl,/DELAYLOAD:advapi32.dll", "-Wl,/DELAYLOAD:ws2_32.dll"] }
     }
 }
