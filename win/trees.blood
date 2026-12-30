@@ -113,10 +113,13 @@ fn Trees.turn(mut t: Trees) needs { Sys } {
     let (left, cancel) = (FOREVER, 0u64)
     for i in 0..t.all.len() {
         if t.all[i].done { continue }
+        let open = t.all[i].run.open_ends()
         t.all[i].run.write_more()
         // A tree that relays waits for the one after it.
         if !t.all[i].relays || i + 1 >= t.all.len() || t.all[i + 1].run.feed.is_empty() { t.all[i].run.out.read(PIECE) }
         t.all[i].run.err.read(PIECE)
+        // An end that closed at once sets no event, and somebody waits for just that.
+        if t.all[i].run.open_ends() != open { left = 0 }
         let r = t.all[i].run
         for h in [r.process, r.out.waits_on(), r.err.waits_on(), r.input.waits_on(), r.feeder.done] { if h != 0 { on.push(h) } }
         left = std.num.min(left, t.all[i].stop.left_ms())
@@ -133,6 +136,12 @@ fn Trees.turn(mut t: Trees) needs { Sys } {
 
 /// Its stdout goes to a file, so it has nothing for whoever is after it.
 fn Tree.has_file(x: Tree) -> bool { x.run.caught.out_file != 0 }
+
+fn Running.open_ends(r: Running) -> u64 {
+    let n: u64 = 0
+    for h in [r.out.handle, r.err.handle, r.input.handle] { if h != 0 { n += 1 } }
+    n
+}
 
 /// Takes in what came, and the end.
 fn Tree.look(mut x: Tree, cancelled: bool) needs { Sys } {
