@@ -81,7 +81,8 @@ fn count_of(line: [u8]) -> (u64, Option<Vec<u8>>) {
     (0, .None)
 }
 fn number(d: [u8]) -> Option<u64> {
-    let t = std.bytes.trim_ascii(d)
+    let (from, to) = trim_range(d)
+    let t = d[from..to]
     let digits = if t.len() > 1 && t[0] == '+' { t[1..] } else { t }
     if digits.is_empty() { return .None }
     let n: u64 = 0

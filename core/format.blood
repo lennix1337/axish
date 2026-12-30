@@ -495,3 +495,17 @@ fn Reading.cut_bytes(r: Reading, caller: Caller) -> Vec<u8> {
     out.push_bytes(hits)
     out
 }
+
+/// Both streams as one text for the agent, with how the command ended when that was not well.
+pub fn Response.as_text(r: Response) -> str {
+    let out = r.stdout.clone()
+    push_block(mut out, r.stderr)
+    if r.timed_out { push_block(mut out, "[AXI: timeout after ${r.duration_ms}ms — process tree killed. For servers/watchers use background=true, or set yield_ms / on_timeout=\"detach\" to promote on timeout]") } else if r.cancelled { push_block(mut out, "[AXI: cancelled — process tree killed]") } else if r.exit_code != 0 && r.route != "job" { push_block(mut out, "[AXI: exit ${r.exit_code}]") }
+    if out.is_empty() { "[AXI: no output]" } else { out }
+}
+/// Starts on a line of its own.
+fn push_block(mut out: str, more: str) {
+    if more.is_empty() { return }
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    out.push(more)
+}
