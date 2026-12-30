@@ -1,0 +1,77 @@
+/// This process: its folder, its environment, its handles and the clock.
+namespace win
+
+pub fn pid() -> u32 needs { Sys } { Kernel.pid() }
+/// A copy that the compiler cannot see through, so a constant that something changes in the finished executable is read as it is there.
+pub fn as_built(data: [u8]) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = Vec.filled(data.len(), 0)
+    Kernel.copy_const(mut out, data, data.len())
+    out
+}
+/// Steady, for deadlines and durations.
+pub fn now_ns() -> u64 { std.perf.now_ns() }
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+/// FILETIME now: 100 ns since 1601, in UTC.
+pub fn file_time() -> u64 needs { Sys } {
+    let t: u64 = 0
+    Kernel.system_time(mut t)
+    t
+}
+/// FILETIME of 1970-01-01.
+pub const UNIX_EPOCH: u64 = 116_444_736_000_000_000
+pub fn unix_ms() -> u64 needs { Sys } { (file_time() - UNIX_EPOCH) / 10_000 }
+pub fn local_time(time: u64) -> SystemTime needs { Sys } {
+    let t = time
+    let (universal, local) = (SystemTime {}, SystemTime {})
+    let _ = Kernel.split_time(mut t, mut universal)
+    let _ = Kernel.to_local(0, mut universal, mut local)
+    local
+}
+pub fn sleep_ms(ms: u64) needs { Sys } { Kernel.sleep(std.num.min(ms, 0x7FFF_FFFF).to_u32()) }
+/// Ends the process now: threads blocked in a read do not hold it.
+pub fn exit(code: i32) needs { Sys } { Kernel.exit(code.to_u32()) }
+
+fn grown(ask: (u32, mut [u16]) -> u32) -> str {
+    let room: Vec<u16> = Vec.filled(32_768, 0)
+    let n = ask(32_768, mut room.view_of_mut()).to_u64()
+    if n == 0 || n >= 32_768 { "" } else { from_wide(room.view_of()[0..n]) }
+}
+pub fn current_dir() -> str needs { Sys } { grown({ size, mut into => Kernel.current_dir(size, mut into) }) }
+/// The path this program started from.
+pub fn current_exe() -> str needs { Sys } { grown({ size, mut into => Kernel.module_name(0, mut into, size) }) }
+/// Without the final `\`.
+pub fn temp_dir() -> str needs { Sys } {
+    let t = grown({ size, mut into => Kernel.temp_path(size, mut into) })
+    if t.len() > 3 && t.ends_with("\\") { t[0..t.len() - 1].clone() } else { t }
+}
+
+pub fn std_in() -> u64 needs { Sys } { Kernel.std_handle(0xFFFF_FFF6) }
+pub fn std_out() -> u64 needs { Sys } { Kernel.std_handle(0xFFFF_FFF5) }
+pub fn std_err() -> u64 needs { Sys } { Kernel.std_handle(0xFFFF_FFF4) }
+pub fn is_console(handle: u64) -> bool needs { Sys } {
+    let mode: u32 = 0
+    Kernel.console_mode(handle, mut mode) != 0
+}
+/// A file or a pipe, which somebody may have filled; a console and NUL are not.
+pub fn has_input(handle: u64) -> bool needs { Sys } {
+    let t = Kernel.file_type(handle)
+    t == 1 || t == 3
+}
+/// Writes text, ignoring a reader that left.
+pub fn print(s: str) needs { Sys } { write_all(std_out(), std.bytes.of_str(s)) ?? () }
+pub fn print_line(s: str) needs { Sys } { print("$s\n") }
+pub fn warn(s: str) needs { Sys } { write_all(std_err(), std.bytes.of_str("$s\n")) ?? () }
+
+/// True when this program got exactly this one argument, written without quotes. It takes no small block of memory (24 to 64 bytes), as `std.os.args` does: the first one takes 1 MiB of the process.
+pub fn only_argument_is(arg: str) -> bool needs { Sys } {
+    let at = Kernel.command_line()
+    let n = Kernel.wide_len(at).to_u64() * 2
+    let line: Vec<u8> = Vec.filled(std.num.max(n, 256), 0)
+    Kernel.copy_out(mut line, at, n)
+    let said: Vec<u8> = Vec.with_capacity<u8>(line.len())
+    for i in 0..n / 2 { said.push(if line[i * 2 + 1] == 0 { line[i * 2] } else { '?' }) }
+    // The name of the program ends at its second quote, or at a space.
+    let size = said.len()
+    let end = if size > 0 && said[0] == '"' { std.bytes.find_byte(said, 1, size, '"') + 1 } else { std.bytes.find_byte2(said, 0, size, ' ', '\t') }
+    end < size && std.bytes.eq(std.bytes.trim_ascii(said.view_of()[end..]), arg)
+}

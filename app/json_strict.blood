@@ -1,0 +1,192 @@
+/// The strict grammar of JSON, only to say where a text breaks it. The errors are those that serde_json gives, with its columns.
+namespace axish
+
+struct JsonFault { said: str, at: u64 }
+
+/// What is wrong with the text, with its line and column; none when it is one JSON value.
+pub fn json_fault(src: [u8]) -> Option<str> {
+    let at: u64 = 0
+    try {
+        strict_value(src, mut at, 128)?
+        blanks(src, mut at)
+        if at < src.len() { fail next_fault(src, at, "trailing characters") }
+    } catch { f => {
+        let (line, column) = line_of(src, f.at)
+        return .Some("${f.said} at line $line column ${column - 1}")
+    } }
+    .None
+}
+/// Both from 1; a column counts bytes.
+fn line_of(src: [u8], at: u64) -> (u64, u64) {
+    let (line, start): (u64, u64) = (1, 0)
+    for i in 0..std.num.min(at, src.len()) {
+        if src[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    (line, at - start + 1)
+}
+
+/// About the byte that comes next, or the end.
+fn next_fault(src: [u8], at: u64, said: str) -> JsonFault { JsonFault { said: said.clone(), at: std.num.min(at + 1, src.len()) } }
+/// About what was just read.
+fn read_fault(at: u64, said: str) -> JsonFault { JsonFault { said: said.clone(), at } }
+
+/// Zero at the end; a zero in the text is wrong wherever this is asked.
+fn byte_at(src: [u8], at: u64) -> u8 { if at < src.len() { src[at] } else { 0 } }
+fn blanks(src: [u8], mut at: u64) { while at < src.len() && (src[at] == ' ' || src[at] == '\n' || src[at] == '\t' || src[at] == '\r') { at += 1 } }
+fn digits(src: [u8], mut at: u64) -> bool {
+    let from = at
+    while byte_at(src, at) >= '0' && byte_at(src, at) <= '9' { at += 1 }
+    at > from
+}
+
+fn strict_value(src: [u8], mut at: u64, depth: u64) fails { JsonFault } {
+    blanks(src, mut at)
+    if at >= src.len() { fail next_fault(src, at, "EOF while parsing a value") }
+    let c = src[at]
+    if c == '{' || c == '[' {
+        if depth == 1 { fail next_fault(src, at, "recursion limit exceeded") }
+        at += 1
+        return if c == '{' { strict_object(src, mut at, depth - 1)? } else { strict_list(src, mut at, depth - 1)? }
+    }
+    if c == '"' {
+        at += 1
+        let _ = strict_text(src, mut at)?
+    } else if c == '-' || (c >= '0' && c <= '9') { strict_number(src, mut at)? } else {
+        let word = if c == 'n' { "null" } else if c == 't' { "true" } else if c == 'f' { "false" } else { fail next_fault(src, at, "expected value") }
+        for i in 1..word.len() {
+            at += 1
+            if at >= src.len() { fail read_fault(at, "EOF while parsing a value") }
+            if src[at] != word.byte(i) { fail read_fault(at + 1, "expected ident") }
+        }
+        at += 1
+    }
+}
+
+fn strict_list(src: [u8], mut at: u64, depth: u64) fails { JsonFault } {
+    let first = true
+    while true {
+        blanks(src, mut at)
+        if at >= src.len() { fail next_fault(src, at, "EOF while parsing a list") }
+        if src[at] == ']' { break }
+        if !first {
+            if src[at] != ',' { fail next_fault(src, at, "expected `,` or `]`") }
+            at += 1
+            blanks(src, mut at)
+            if byte_at(src, at) == ']' { fail next_fault(src, at, "trailing comma") }
+        }
+        first = false
+        strict_value(src, mut at, depth)?
+    }
+    at += 1
+}
+
+fn strict_object(src: [u8], mut at: u64, depth: u64) fails { JsonFault } {
+    let first = true
+    while true {
+        blanks(src, mut at)
+        if at >= src.len() { fail next_fault(src, at, "EOF while parsing an object") }
+        if src[at] == '}' { break }
+        if !first {
+            if src[at] != ',' { fail next_fault(src, at, "expected `,` or `}`") }
+            at += 1
+            blanks(src, mut at)
+            if at >= src.len() { fail next_fault(src, at, "EOF while parsing a value") }
+            if src[at] == '}' { fail next_fault(src, at, "trailing comma") }
+        }
+        first = false
+        if src[at] != '"' { fail next_fault(src, at, "key must be a string") }
+        at += 1
+        let _ = strict_text(src, mut at)?
+        blanks(src, mut at)
+        if at >= src.len() { fail next_fault(src, at, "EOF while parsing an object") }
+        if src[at] != ':' { fail next_fault(src, at, "expected `:`") }
+        at += 1
+        strict_value(src, mut at, depth)?
+    }
+    at += 1
+}
+
+fn strict_number(src: [u8], mut at: u64) fails { JsonFault } {
+    let from = at
+    if src[at] == '-' { at += 1 }
+    if at >= src.len() { fail read_fault(at, "EOF while parsing a value") }
+    let zero = src[at] == '0'
+    let start = at
+    if !digits(src, mut at) { fail read_fault(at + 1, "invalid number") }
+    if zero && at > start + 1 { fail read_fault(start + 2, "invalid number") }
+    if byte_at(src, at) == '.' {
+        at += 1
+        if !digits(src, mut at) { fail next_fault(src, at, if at >= src.len() { "EOF while parsing a value" } else { "invalid number" }) }
+    }
+    if (byte_at(src, at) | 32) == 'e' {
+        at += 1
+        if byte_at(src, at) == '+' || byte_at(src, at) == '-' { at += 1 }
+        if at >= src.len() { fail read_fault(at, "EOF while parsing a value") }
+        if !digits(src, mut at) { fail read_fault(at + 1, "invalid number") }
+    }
+    let n = std.num.parse_f64(std.bytes.to_str(src[from..at]) ?? "") ?? 0.0
+    if n.is_infinite() { fail read_fault(at, "number out of range") }
+}
+
+/// The text after its first quote, decoded; `at` ends after the last one.
+fn strict_text(src: [u8], mut at: u64) -> str fails { JsonFault } {
+    let out = std.bytes.Bytes.new()
+    while at < src.len() {
+        let from = at
+        while at < src.len() && src[at] != '"' && src[at] != '\\' && src[at] >= 32 { at += 1 }
+        out.push_bytes(src[from..at])
+        if at >= src.len() { break }
+        let c = src[at]
+        at += 1
+        if c == '"' { return std.text.from_utf8_lossy(out.view_of()) }
+        if c != '\\' { fail read_fault(at, "control character (\\u0000-\\u001F) found while parsing a string") }
+        if at >= src.len() { break }
+        let e = src[at]
+        at += 1
+        match e {
+            '"' | '\\' | '/' => out.push_byte(e)
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let n = strict_hex(src, mut at)?
+                if n >= 0xDC00 && n <= 0xDFFF { fail read_fault(at, "lone leading surrogate in hex escape") }
+                if n >= 0xD800 && n <= 0xDBFF {
+                    for want in b"\\u" {
+                        if at >= src.len() { fail read_fault(at, "EOF while parsing a string") }
+                        at += 1
+                        if src[at - 1] != want { fail read_fault(at, "unexpected end of hex escape") }
+                    }
+                    let low = strict_hex(src, mut at)?
+                    if low < 0xDC00 || low > 0xDFFF { fail read_fault(at, "lone leading surrogate in hex escape") }
+                    n = ((n - 0xD800) << 10 | (low - 0xDC00)) + 0x1_0000
+                }
+                let _ = out.push_scalar(n)
+            }
+            _ => fail read_fault(at, "invalid escape")
+        }
+    }
+    fail read_fault(at, "EOF while parsing a string")
+}
+fn strict_hex(src: [u8], mut at: u64) -> u32 fails { JsonFault } {
+    if at + 4 > src.len() {
+        at = src.len()
+        fail read_fault(at, "EOF while parsing a string")
+    }
+    let n: u32 = 0
+    let good = true
+    for i in at..at + 4 {
+        let c = src[i]
+        let d = if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { 16u8 }
+        if d == 16 { good = false }
+        n = n << 4 | (d & 15).to_u32()
+    }
+    at += 4
+    if !good { fail read_fault(at, "invalid escape") }
+    n
+}

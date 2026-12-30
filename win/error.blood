@@ -1,0 +1,51 @@
+namespace win
+
+/// A Win32 error code. `"$e"` is the text that Windows has for it, with the code.
+@derive(Copy, Eq) pub struct Error { pub code: u32 }
+
+pub const NOT_FOUND: u32 = 2
+pub const PATH_NOT_FOUND: u32 = 3
+pub const ACCESS_DENIED: u32 = 5
+pub const SHARING_VIOLATION: u32 = 32
+pub const LOCK_VIOLATION: u32 = 33
+pub const FILE_EXISTS: u32 = 80
+pub const INVALID_PARAMETER: u32 = 87
+pub const BROKEN_PIPE: u32 = 109
+pub const DIR_NOT_EMPTY: u32 = 145
+pub const ALREADY_EXISTS: u32 = 183
+pub const PIPE_BUSY: u32 = 231
+pub const NO_DATA: u32 = 232
+pub const PIPE_NOT_CONNECTED: u32 = 233
+pub const OPERATION_ABORTED: u32 = 995
+pub const IO_PENDING: u32 = 997
+/// Ours, not of Windows: the other end was gone before all the bytes came.
+pub const CUT_SHORT: u32 = 0xFFFF_0001
+
+/// Codes of ours: Windows leaves the ones with this bit to programs.
+pub const BAD_BATCH_ARGUMENT: u32 = 0x2000_0001
+pub const BAD_BATCH_PATH: u32 = 0x2000_0002
+pub const BAD_CMD_TEXT: u32 = 0x2000_0003
+
+/// The error of the last call of this thread. Read it before any other call.
+pub fn last() -> Error needs { Sys } { Error { code: Kernel.last_error() } }
+
+pub fn Error.is_missing(e: Error) -> bool { e.code == NOT_FOUND || e.code == PATH_NOT_FOUND }
+/// The other end of a pipe is gone.
+pub fn Error.is_broken_pipe(e: Error) -> bool { e.code == BROKEN_PIPE || e.code == NO_DATA || e.code == PIPE_NOT_CONNECTED }
+
+/// Like `std::io::Error` in Rust: `The system cannot find the file specified. (os error 2)`.
+pub fn Error.text(e: Error) -> str needs { Sys } {
+    match e.code {
+        CUT_SHORT => return "failed to fill whole buffer"
+        BAD_BATCH_ARGUMENT => return "batch arguments cannot contain CR, LF, or NUL"
+        BAD_BATCH_PATH => return "batch target path cannot be empty or contain CR, LF, NUL, or double quotes"
+        BAD_CMD_TEXT => return "cmd command cannot contain NUL bytes"
+        _ => ()
+    }
+    let room: Vec<u16> = Vec.filled(1024, 0)
+    // FROM_SYSTEM | IGNORE_INSERTS
+    let n = Kernel.format_message(0x1200, 0, e.code, 0, mut room, 1024, 0).to_u64()
+    let said = from_wide(room.view_of()[0..n])
+    let line = said.trim()
+    if line.is_empty() { "os error ${e.code}" } else { "$line (os error ${e.code})" }
+}

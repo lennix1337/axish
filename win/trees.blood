@@ -1,0 +1,200 @@
+/// The programs of a pipeline that run side by side, all served by the one thread that needs their end or their output.
+namespace win
+
+shareable extern service Plain { fn create_pipe(mut read: u64, mut write: u64, security: u64, room: u32) -> i32 = "CreatePipe" }
+
+/// A pipe between two programs, or two threads of ours: the end to read and the end to write.
+pub fn pipe() -> (u64, u64) needs { Sys } fails { Error } { pipe_of(PIECE)? }
+fn pipe_of(room: u32) -> (u64, u64) needs { Sys } fails { Error } {
+    let (from, to): (u64, u64) = (0, 0)
+    if Plain.create_pipe(mut from, mut to, 0, room) == 0 { fail last() }
+    (from, to)
+}
+/// A handle that gives `data` and then ends. Nobody has to stand behind it: the pipe has room for all, and more than a pipe should hold is in a temporary file.
+pub fn handle_of(data: [u8]) -> u64 needs { Sys } fails { Error } {
+    if data.len() <= PIECE.to_u64() {
+        let (from, to) = pipe_of(PIECE * 2)?
+        defer close(to)
+        write_all(to, data) catch { e => {
+            close(from)
+            fail e
+        } }
+        return from
+    }
+    let h = temp_file("axish-input")?
+    try {
+        write_all(h, data)?
+        seek(h, 0)?
+    } catch { e => {
+        close(h)
+        fail e
+    } }
+    h
+}
+
+/// `done`: the main process ended, the rest of its tree is dead and `end` has the result. `relays`: the next tree gets its stdout through us, because one of the two has a pipe of ours and not the other end of a common one.
+struct Tree { run: Running = Running {}, stop: Stop = Stop {}, done: bool = false, end: Finished = Finished { code: 1 }, relays: bool = false }
+
+/// In the order of the pipeline. What reads the stdout of the last one is `read`, or nobody: then it is kept.
+pub struct Trees { priv all: Vec<Tree> = [], priv at: u64 = 0 }
+
+/// More trees than this have more handles than one wait takes.
+pub const MOST_TREES: u64 = 10
+
+pub fn Trees.new() -> Trees { Trees {} }
+pub fn Trees.len(t: Trees) -> u64 { t.all.len() }
+/// `stop` is of this tree alone, but all have the same `cancel`.
+pub fn Trees.add(mut t: Trees, move run: Running, stop: Stop) { t.all.push(Tree { run: move run, stop }) }
+/// For a program that did not start.
+pub fn Trees.add_failed(mut t: Trees, code: i32) { t.all.push(Tree { done: true, end: Finished { code } }) }
+/// A pipe in the place of a program, for what a thread of ours writes: gives the end to write.
+pub fn Trees.add_pipe(mut t: Trees) -> u64 needs { Sys } fails { Error } {
+    let r = Running {}
+    let theirs = r.out.pipe(false)?
+    t.all.push(Tree { run: move r })
+    theirs
+}
+/// The last one that was added writes to the next one that will be.
+pub fn Trees.relay(mut t: Trees) { if t.all.len() > 0 { t.all[t.all.len() - 1].relays = true } }
+
+/// Nothing more comes out of the last tree: what it writes from now on fails, and what it wrote is lost.
+pub fn Trees.stop_reading(mut t: Trees) needs { Sys } {
+    if t.all.is_empty() { return }
+    let k = t.all.len() - 1
+    if t.all[k].has_file() { return }
+    t.all[k].run.out.end()
+    t.all[k].run.caught.out.close()
+    t.all[k].end.out.close()
+    t.at = 0
+}
+
+/// What the last tree wrote. Zero at its end; the others are served meanwhile.
+pub fn Trees.read(mut t: Trees, mut into: [u8]) -> u64 needs { Sys } {
+    if t.all.is_empty() { return 0 }
+    let k = t.all.len() - 1
+    if t.all[k].has_file() { return 0 }
+    while true {
+        if t.all[k].done {
+            let n = t.all[k].end.out.read(t.at, mut into)
+            t.at += n
+            return n
+        }
+        let n = t.all[k].run.caught.out.read(t.at, mut into)
+        if n > 0 {
+            t.at += n
+            if t.at == t.all[k].run.caught.out.len() {
+                t.all[k].run.caught.out.rewind()
+                t.at = 0
+            }
+            return n
+        }
+        // It closed its stdout and works on.
+        if t.all[k].run.out.handle == 0 { return 0 }
+        t.turn()
+    }
+    0
+}
+
+/// Waits for the end of all, each to its own deadline. In the order of the pipeline.
+pub fn Trees.finish(move t: Trees) -> Vec<Finished> needs { Sys } {
+    while t.all.any({ x => !x.done }) { t.turn() }
+    let Trees { all, .. } = move t
+    let out: Vec<Finished> = Vec.with_capacity<Finished>(all.len())
+    for x in move all {
+        let Tree { end, .. } = move x
+        out.push(move end)
+    }
+    out
+}
+
+/// One wait for all of them.
+fn Trees.turn(mut t: Trees) needs { Sys } {
+    let on: Vec<u64> = Vec.with_capacity<u64>(16)
+    let (left, cancel) = (FOREVER, 0u64)
+    for i in 0..t.all.len() {
+        if t.all[i].done { continue }
+        let open = t.all[i].run.open_ends()
+        t.all[i].run.write_more()
+        // A tree that relays waits for the one after it.
+        if !t.all[i].relays || i + 1 >= t.all.len() || t.all[i + 1].run.feed.is_empty() { t.all[i].run.out.read(OUTPUT_PIECE) }
+        t.all[i].run.err.read(OUTPUT_PIECE)
+        // An end that closed at once sets no event, and somebody waits for just that.
+        if t.all[i].run.open_ends() != open { left = 0 }
+        let r = t.all[i].run
+        for h in [r.process, r.out.waits_on(), r.err.waits_on(), r.input.waits_on(), r.feeder.done] { if h != 0 { on.push(h) } }
+        left = std.num.min(left, t.all[i].stop.left_ms())
+        if t.all[i].stop.cancel != 0 { cancel = t.all[i].stop.cancel }
+    }
+    if cancel != 0 { on.push(cancel) }
+    if !on.is_empty() { let _ = wait_any(on, left) }
+    let cancelled = cancel != 0 && wait(cancel, 0)
+    for i in 0..t.all.len() {
+        if !t.all[i].done { t.all[i].look(cancelled) }
+        if t.all[i].relays && i + 1 < t.all.len() { t.pass_on(i) }
+    }
+}
+
+/// Its stdout goes to a file, so it has nothing for whoever is after it.
+fn Tree.has_file(x: Tree) -> bool { x.run.caught.out_file != 0 }
+
+fn Running.open_ends(r: Running) -> u64 {
+    let n: u64 = 0
+    for h in [r.out.handle, r.err.handle, r.input.handle] { if h != 0 { n += 1 } }
+    n
+}
+
+/// Takes in what came, and the end.
+fn Tree.look(mut x: Tree, cancelled: bool) needs { Sys } {
+    x.run.take_moved()
+    if x.run.process == 0 {
+        // A pipe of a thread, which obeys the same limits.
+        if x.run.out.handle == 0 || cancelled || x.stop.expired() { x.close(0) }
+        return
+    }
+    if cancelled {
+        x.run.kill(CANCELLED)
+        x.close(CANCELLED)
+        x.end.cancelled = true
+    } else if wait(x.run.process, 0) {
+        let code = x.run.exit_code()
+        x.close(code)
+    } else if x.stop.expired() {
+        x.run.kill(TIMED_OUT)
+        x.close(TIMED_OUT)
+        x.end.timed_out = true
+    }
+}
+fn Tree.close(mut x: Tree, code: i32) needs { Sys } {
+    let run = std.mem.replace(mut x.run, Running {})
+    if run.process == 0 { run.out.end() }
+    x.end = run.settle(code)
+    x.done = true
+}
+/// Gives what tree `i` wrote to the next one.
+fn Trees.pass_on(mut t: Trees, i: u64) needs { Sys } {
+    if t.all[i].has_file() { return t.all[i + 1].run.end_input() }
+    let gone = t.all[i + 1].done || t.all[i + 1].run.input.handle == 0
+    if gone {
+        t.all[i].run.out.end()
+        t.all[i].run.caught.out.close()
+        t.all[i].end.out.close()
+        return
+    }
+    if !t.all[i + 1].run.feed.is_empty() { return }
+    let over = t.all[i].done || t.all[i].run.out.handle == 0
+    let more = if t.all[i].done { std.mem.replace(mut t.all[i].end.out, Spill {}) } else { std.mem.replace(mut t.all[i].run.caught.out, Spill {}) }
+    if !more.is_empty() { t.all[i + 1].run.give(more.into_bytes()) }
+    if over { t.all[i + 1].run.end_input() }
+}
+
+/// The rest of `input` goes to the program while it runs. The end of the program, the deadline and the cancellation are for `finish` to see.
+pub fn Running.feed(mut r: Running, mut input: In, stop: Stop) needs { Sys } {
+    let room: Vec<u8> = Vec.filled(PIECE.to_u64(), 0)
+    while r.input.handle != 0 {
+        let n = input.read(mut room)
+        if n == 0 { break }
+        r.give(room.view_of()[0..n].to_vec())
+        while !r.input_done() { if r.pump(stop.left_ms(), [stop.cancel]) is .Exited | .Other(_) | .Late { return } }
+    }
+    r.end_input()
+}

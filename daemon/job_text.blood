@@ -1,0 +1,137 @@
+/// A job as the agent reads it: a header, lines of its log, and the call that gives more.
+namespace daemon
+
+/// The most lines and bytes of one answer.
+fn job_limits(b: Option<core.Budget>) -> (u64, u64) {
+    let .Some(asked) = b else { return (MAX_JOB_LINES, core.LOG_READ_BYTES) }
+    (std.num.clamp(asked.max_lines ?? MAX_JOB_LINES, 1, core.MAX_CALL_LINES), std.num.clamp(asked.max_bytes ?? core.LOG_READ_BYTES, 1, core.MAX_CALL_BYTES))
+}
+
+/// Where each line of `text` starts and ends. A last one without its line feed counts when it has something.
+fn line_ranges(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        out.push((at, end))
+        at = end + 1
+    }
+    out
+}
+
+/// The header with the lines after `since`, or with the last `tail` lines. Also says whether the job lives.
+fn Jobs.render(j: Jobs, id: str, since: Option<u64>, tail: u64, budget: Option<core.Budget>, caller: core.Caller) -> (str, bool) needs { win.Sys } fails { JobError } {
+    let (max_lines, max_bytes) = job_limits(budget)
+    let r = j.find(id)?
+    let x = j.index(r.id)
+    let total = x.total()
+    let start = if since is .Some(n) { std.num.min(n, total) } else { total.saturating_sub(std.num.min(tail, max_lines)) }
+    let end = if since.is_some() { std.num.min(start + max_lines, total) } else { total }
+    let path = job_file(j.dir, r.id, "log")
+    let clean: str = if start < end { core.clean(read_span(path, x.start_of(path, start), x.start_of(path, end))) } else { "" }
+    let text: [u8] = clean
+    let lines = line_ranges(text)
+    // Whole lines while they fit, from the end that matters. Of a first one that is too long, a part.
+    let (first, last): (u64, u64) = (0, lines.len())
+    let used: u64 = 0
+    let clipped = false
+    if since.is_some() {
+        last = 0
+        while last < lines.len() && used + (lines[last].1 - lines[last].0) + 1 <= max_bytes {
+            used += lines[last].1 - lines[last].0 + 1
+            last += 1
+        }
+        if last == 0 && !lines.is_empty() {
+            clipped = true
+            last = 1
+        }
+    } else {
+        first = last
+        while first > 0 && used + (lines[first - 1].1 - lines[first - 1].0) + 1 <= max_bytes {
+            first -= 1
+            used += lines[first].1 - lines[first].0 + 1
+        }
+        if first == last && last > 0 {
+            clipped = true
+            first -= 1
+        }
+    }
+    let capped = clipped || last - first < lines.len()
+    let out = r.header(total, x.prompt())
+    out.push("\n")
+    if since.is_none() && first < last && start + first > 0 { out.push("[AXI: showing lines ${start + first + 1}..${start + last}]\n") }
+    if clipped {
+        out.push(core.clip(std.text.from_utf8_lossy(text[lines[first].0..lines[first].1]), max_bytes - 1))
+        out.push("\n")
+    } else if first < last {
+        out.push(std.text.from_utf8_lossy(text[lines[first].0..lines[last - 1].1]))
+        out.push("\n")
+    }
+    if capped {
+        let from = if since.is_some() { start + last } else { 0 }
+        let what = if clipped { "line ${start + last} clipped" } else if since.is_some() { "${total - from} more lines" } else { "${start + first} earlier lines" }
+        out.push("[AXI: output capped at $max_bytes bytes ($what) -> ${since_hint(r.id, from, caller)}]\n")
+    } else if end < total { out.push("[AXI: ${total - end} more lines -> ${since_hint(r.id, end, caller)}]\n") }
+    (out, r.status.is_live())
+}
+
+/// The header with the lines that `m` accepts and their numbers, from the lines after `since`, from the last `tail` lines, or from all.
+fn Jobs.render_matches(j: Jobs, id: str, since: Option<u64>, tail: Option<u64>, budget: Option<core.Budget>, m: search.LineMatcher, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+    let (max_lines, max_bytes) = job_limits(budget)
+    let r = j.find(id)?
+    let x = j.index(r.id)
+    let total = x.total()
+    let start = if since is .Some(n) { std.num.min(n, total) } else if tail is .Some(n) { total.saturating_sub(n) } else { 0 }
+    let path = job_file(j.dir, r.id, "log")
+    let found: Vec<u8> = []
+    let (line, hits, shown): (u64, u64, u64) = (start, 0, start)
+    let clipped = false
+    let go_on: Option<u64> = .None
+    each_line(path, x.start_of(path, start), x.start_of(path, total), { text =>
+        line += 1
+        if !m.is_match(text) { return true }
+        hits += 1
+        // The others are only counted.
+        if hits > max_lines { return true }
+        let label = "$line: "
+        if found.len() + label.len() + text.len() + 1 <= max_bytes {
+            found.push_bytes(label)
+            found.push_bytes(text)
+            found.push('\n')
+            shown = line
+            return true
+        }
+        clipped = found.is_empty()
+        if clipped {
+            found.push_bytes(label)
+            found.push_bytes(core.clip(std.text.from_utf8_lossy(text), max_bytes.saturating_sub(label.len() + 1)))
+            found.push('\n')
+        }
+        go_on = .Some(if clipped { line } else { line - 1 })
+        false
+    })
+    let out = r.header(total, x.prompt())
+    out.push("\n")
+    if hits == 0 {
+        out.push("(no matches)\n")
+        return out
+    }
+    out.push(std.text.from_utf8_lossy(found))
+    let flag = if caller is .Cli { "--since-line " } else { "since_line=" }
+    if go_on is .Some(n) {
+        let part = if clipped { " (line $n clipped)" } else { "" }
+        out.push("[AXI: output capped at $max_bytes bytes$part; narrow the pattern or use $flag$n]\n")
+    } else if hits > max_lines { out.push("[AXI: $hits matches, first $max_lines shown; narrow the pattern or use $flag$shown]\n") }
+    out
+}
+
+fn since_hint(id: str, line: u64, caller: core.Caller) -> str { if caller is .Cli { "axish job output $id --since-line $line" } else { "job(action=\"output\", id=\"$id\", since_line=$line)" } }
+/// What the agent can do with a job that runs.
+fn start_hint(id: str, caller: core.Caller, interactive: bool) -> str {
+    if caller is .Cli {
+        let input = if interactive { "send input with axish job input $id <text>; " } else { "" }
+        return "[AXI: ${input}wait for output with axish job output $id --since-line <n> --wait-ms <ms> (or --wait-for <regex>); stop with axish job kill $id]\n"
+    }
+    let input = if interactive { "send input with job(action=\"input\", id=\"$id\", input=<text>); " } else { "" }
+    "[AXI: ${input}wait for output with job(action=\"output\", id=\"$id\", since_line=<n>) using wait_ms=<ms> or wait_for=<regex>; stop with job(action=\"kill\", id=\"$id\")]\n"
+}

@@ -1,0 +1,164 @@
+/// The side of the pipe that asks: finds the daemon of this build, starts it when there is none, and never runs a request twice.
+namespace daemon
+
+/// How long `JobStart` waits when the caller does not say.
+pub const JOB_WAIT_MS: u64 = 2_000
+
+/// A request without an answer. Only one that did not start may be sent again or run in this process.
+pub enum RpcError { NotStarted { why: str }, MaybeStarted { why: str } }
+pub fn RpcError.text(e: RpcError) -> str {
+    match e {
+        .NotStarted(why) => "request not started: $why"
+        .MaybeStarted(why) => "lost the connection to axishd after the request started ($why). It may have run completely or in part and was not run again; check its effects before repeating it"
+    }
+}
+
+/// An open pipe. `knows_env`: its daemon side holds the environment of this process.
+@derive(Copy) struct Link { pipe: u64, knows_env: bool = false }
+
+/// Pipes kept for the next requests. Each one holds a thread and about 1 MB of the daemon, and opening another takes less than a tenth of a millisecond.
+const MOST_IDLE: u64 = 3
+
+/// Shared by the threads that ask. Each request borrows an open pipe, or opens one, and gives it back.
+///
+/// Nothing here takes a small block of memory (24 to 64 bytes) that stays: the first one takes 1 MiB, in a process that is idle most of its life.
+pub struct Client { priv caller: core.Caller, priv daemon: Mutex<Option<Daemon>>, priv idle: Mutex<Vec<Link>> }
+/// The build id and the pipe of the daemon that is ours.
+struct Daemon { build: str, pipe: str }
+
+pub fn Client.new(caller: core.Caller) -> Client { Client { caller, daemon: Mutex.new(.None), idle: Mutex.new(Vec.with_capacity<Link>(16)) } }
+
+/// Found out by the first request.
+fn Client.target(c: Client) -> Daemon needs { win.Sys } {
+    c.daemon.with { mut known =>
+        if known is .None {
+            let build = core.build_id()
+            build.reserve(100)
+            known = .Some(Daemon { build: move build, pipe: core.pipe_name() })
+        }
+        known.clone() ?? Daemon { build: "", pipe: "" }
+    }
+}
+
+/// Runs `request` in the daemon. It fills `env` with the variables of this process, which travel once on each pipe. After a failure the request is as before, except for `env`.
+pub fn Client.send(c: Client, mut request: core.Request) -> core.Response needs { win.Sys } fails { RpcError } {
+    let ours = c.target()
+    let message = core.Envelope { build_id: ours.build.clone(), caller: c.caller, request: std.mem.replace(mut request, core.Request.Ping) }
+    defer request = std.mem.replace(mut message.request, core.Request.Ping)
+    while (c.idle.with { mut all => (try all.pop()).ok() }) is .Some(kept) {
+        let link = kept
+        return c.ask(mut link, mut message) catch {
+            // The daemon behind this pipe is gone.
+            RpcError.NotStarted(_) => continue
+            e => fail e
+        }
+    }
+    let link = Link { pipe: 0 }
+    let end = win.now_ms() + 1_500
+    while true {
+        link = Link { pipe: win.connect_once(ours.pipe, 50) catch { e => {
+            if e.code == win.ACCESS_DENIED { fail .NotStarted("refusing to connect to daemon pipe ${ours.pipe}: ${e.text()}") }
+            break
+        } } }
+        return c.ask(mut link, mut message) catch {
+            // It is about to end: its pipe goes away within a few milliseconds.
+            RpcError.NotStarted(_) if win.now_ms() < end => {
+                win.sleep_ms(5)
+                continue
+            }
+            e => fail e
+        }
+    }
+    if start_daemon() is .Some(why) { fail .NotStarted("axishd ${ours.build} cannot start ($why); restart this session") }
+    link = Link { pipe: win.connect(ours.pipe, 1_500) catch { e => fail .NotStarted("axishd ${ours.build} is not available (${e.text()}); if axish was upgraded, restart this session") } }
+    c.ask(mut link, mut message)?
+}
+
+/// One request on one pipe, which stays open for the next one when it answers and is closed when it fails.
+fn Client.ask(c: Client, mut link: Link, mut message: core.Envelope) -> core.Response needs { win.Sys } fails { RpcError } {
+    errdefer win.close(link.pipe)
+    message.same_env = link.knows_env && message.request is .ExecShell(_)
+    if message.request is .ExecShell(_) | .JobStart(_) | .ExecPython(_) {
+        let env = if message.same_env { win.Env.new() } else { win.process_env() }
+        message.request = with_env(std.mem.replace(mut message.request, core.Request.Ping), move env)
+        link.knows_env = link.knows_env || message.request is .ExecShell(_)
+    }
+    let answer = exchange(link.pipe, message)?
+    let kept = c.idle.with { mut all =>
+        let room = all.len() < MOST_IDLE
+        if room { all.push(link) }
+        room
+    }
+    if !kept { win.close(link.pipe) }
+    answer
+}
+
+fn with_env(move request: core.Request, move env: win.Env) -> core.Request {
+    match move request {
+        .ExecShell(call) => {
+            call.env = move env
+            .ExecShell(move call)
+        }
+        .JobStart(call) => {
+            call.env = move env
+            .JobStart(move call)
+        }
+        .ExecPython(call) => {
+            call.env = move env
+            .ExecPython(move call)
+        }
+        other => move other
+    }
+}
+
+fn exchange(pipe: u64, message: core.Envelope) -> core.Response needs { win.Sys } fails { RpcError } {
+    core.send(pipe, message) catch { e => fail .NotStarted(e.text()) }
+    let started: Vec<u8> = Vec.filled(1, 0)
+    win.read_exact(pipe, mut started) catch { e => fail .NotStarted(e.text()) }
+    let answer: core.Response = core.receive<core.Response>(pipe) catch { e => fail .MaybeStarted(e.text()) }
+    if answer.route == core.OTHER_BUILD { fail .NotStarted("axishd runs another build (${answer.build_id})") }
+    answer
+}
+
+/// Why it can't start.
+fn start_daemon() -> Option<str> needs { win.Sys } {
+    match win.running_exe() {
+        .Ok(exe) => if (try win.start_detached(exe, ["--daemon"], .None)).err() is .Some(e) { .Some(e.text()) } else { .None }
+        .Err(why) => .Some(why.clone())
+    }
+}
+
+pub enum Shutdown {
+    Stopped
+    NotRunning
+    /// It holds jobs that would end with it.
+    Refused { why: str }
+    /// It agreed, but still answers requests after 2 s.
+    StillRunning
+}
+/// Asks the daemon on `pipe` to end, and waits for it. `force` ends the jobs that it holds.
+pub fn shutdown(pipe: str, force: bool) -> Shutdown needs { win.Sys } {
+    let opened = try win.connect_once(pipe, 50)
+    match opened {
+        .Ok(h) => {
+            let answer = (try exchange(h, core.Envelope { build_id: "", request: .Shutdown(force) })).ok()
+            win.close(h)
+            if answer is .Some(a) && a.exit_code != 0 {
+                let why = core.trimmed(a.stderr)
+                return .Refused(if why.is_empty() { "shutdown refused by axishd" } else { why.to_owned() })
+            }
+        }
+        .Err(e) => { if e.is_missing() { return .NotRunning } }
+    }
+    let end = win.now_ms() + 2_000
+    while true {
+        let again = try win.connect_once(pipe, 5)
+        match again {
+            .Ok(h) => win.close(h)
+            .Err(e) => { if e.is_missing() { return .Stopped } }
+        }
+        if win.now_ms() >= end { break }
+        win.sleep_ms(5)
+    }
+    .StillRunning
+}

@@ -1,0 +1,26 @@
+/// What a walk gives.
+namespace search
+
+/// Many paths in one text.
+pub struct PathList { priv text: str = "", priv ends: Vec<u64> = [] }
+pub fn PathList.len(p: PathList) -> u64 { p.ends.len() }
+pub fn PathList.at(p: PathList, i: u64) -> view str from { p } { p.text[if i == 0 { 0 } else { p.ends[i - 1] }..p.ends[i]] }
+pub fn PathList.push(mut p: PathList, path: str) {
+    p.text.push(path)
+    p.ends.push(p.text.len())
+}
+
+/// An ignore file that a walk read, inside its root or above it, and the bytes that it had. A `.git` file and its `commondir` count too.
+pub struct Rule { pub path: str, pub bytes: Vec<u8> }
+
+/// The paths begin with the root as it was given.
+pub struct Walked {
+    pub files: PathList = PathList {}
+    /// Every folder that was read.
+    pub folders: PathList = PathList {}
+    /// No error and no stop.
+    pub complete: bool = true
+    pub rules: Vec<Rule> = []
+    /// What the walk says of each file, for whoever wrote it; empty when it says nothing.
+    pub marks: Vec<u8> = []
+}

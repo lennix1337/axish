@@ -1,4 +1,3 @@
-/target/
 *.log
 *.exe
 *.pdb
@@ -10,3 +9,6 @@ npm/vendor/
 *.tgz
 .DS_Store
 Thumbs.db
+/dist/
+.blood/
+__pycache__/

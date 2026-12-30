@@ -1,0 +1,235 @@
+/// `mkdir`, `touch`, `rm`, `cp` and `mv`. A wrong delete is the worst that this program can do: what is not certain goes to the real tool or is refused.
+namespace tools
+
+/// The name of what a path leads to: `.` and empty parts at the end do not count, and `..` is no name.
+fn base_name(path: str) -> Option<str> {
+    let floor = win.root_len(path)
+    let end = path.len()
+    while end > floor {
+        let start = end
+        while start > floor && path.byte(start - 1) != '\\' { start -= 1 }
+        let part: view str = path[start..end]
+        if part == ".." { return .None }
+        if !part.is_empty() && part != "." { return .Some(part.to_owned()) }
+        if start == floor { break }
+        end = start - 1
+    }
+    .None
+}
+/// Nothing but a drive or a share.
+fn is_root(path: str) -> bool {
+    let rest = path[win.root_len(path)..].clone()
+    for part in rest.split("\\") { if !part.is_empty() && part != "." { return false } }
+    true
+}
+
+fn mkdir(args: [str], cwd: str, mut err: win.Out) -> Option<i32> needs { win.Sys } {
+    let parents = false
+    let dirs: Vec<str> = []
+    for a in args {
+        if a == "-p" || a == "--parents" { parents = true } else if a.starts_with("-") || is_drive_relative(a) { return .None } else { dirs.push(a.clone()) }
+    }
+    if dirs.is_empty() {
+        let _ = err.text("mkdir: missing operand\n")
+        return .Some(1)
+    }
+    let code: i32 = 0
+    for d in dirs {
+        let path = full_path(cwd, d)
+        let failed = if parents { make_all(path) } else if (try win.create_dir(path)).err() is .Some(e) { Option.Some(e.text()) } else { Option<str>.None }
+        if failed is .Some(why) {
+            code = 1
+            let _ = err.text("mkdir: $d: $why\n")
+        }
+    }
+    .Some(code)
+}
+/// Makes the folder and those above it; why not, when it cannot.
+fn make_all(path: str) -> Option<str> needs { win.Sys } {
+    let e = (try win.create_dir(path)).err() ?? return .None
+    if !is_absent(e) { return if win.is_dir(path) { .None } else { .Some(e.text()) } }
+    if is_root(path) { return .Some(e.text()) }
+    if make_all(win.parent(path) ?? "") is .Some(why) { return .Some(why) }
+    let again = (try win.create_dir(path)).err() ?? return .None
+    if win.is_dir(path) { .None } else { .Some(again.text()) }
+}
+
+fn touch(args: [str], cwd: str, mut err: win.Out) -> Option<i32> needs { win.Sys } {
+    if args.is_empty() || args.any({ a => a.starts_with("-") || is_drive_relative(a) }) { return .None }
+    let code: i32 = 0
+    for f in args {
+        let path = full_path(cwd, f)
+        if win.exists(path) {
+            if (try win.open(path, win.WRITE, win.SHARE_ALL, win.OPEN_EXISTING, 0)).ok() is .Some(h) {
+                win.touch_now(h)
+                win.close(h)
+            }
+            continue
+        }
+        match try win.open(path, win.WRITE, win.SHARE_ALL, win.OPEN_ALWAYS, 0) {
+            .Ok(h) => win.close(h)
+            .Err(e) => {
+                code = 1
+                let _ = err.text("touch: $f: ${e.text()}\n")
+            }
+        }
+    }
+    .Some(code)
+}
+
+/// Why GNU rm never removes this. An empty variable makes `rm -rf "$DIR"` mean the current folder and `rm -rf $DIR/` the root of the drive.
+fn rm_refusal(raw: str, path: str) -> Option<str> {
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == '/' || raw.byte(end - 1) == '\\') { end -= 1 }
+    let start = end
+    while start > 0 && raw.byte(start - 1) != '/' && raw.byte(start - 1) != '\\' { start -= 1 }
+    let last: view str = raw[start..end]
+    if raw.is_empty() { .Some("cannot remove '': No such file or directory") } else if is_root(path) { .Some("refusing to remove the root of a drive") } else if last == "." || last == ".." { .Some("refusing to remove '.' or '..'") } else { .None }
+}
+
+fn rm(args: [str], cwd: str, mut err: win.Out) -> Option<i32> needs { win.Sys } {
+    let (recursive, force) = (false, false)
+    let targets: Vec<str> = []
+    for a in args {
+        if !is_option(a) {
+            if is_drive_relative(a) { return .None }
+            targets.push(a.clone())
+            continue
+        }
+        for i in 1..a.len() {
+            match a.byte(i) {
+                'r' | 'R' => recursive = true
+                'f' => force = true
+                _ => return .None
+            }
+        }
+    }
+    if targets.is_empty() {
+        let _ = err.text("rm: missing operand\n")
+        return .Some(1)
+    }
+    let code: i32 = 0
+    for t in targets {
+        let path = full_path(cwd, t)
+        if rm_refusal(t, path) is .Some(reason) {
+            code = 1
+            let _ = err.text("rm: $reason\n")
+            continue
+        }
+        let .Ok(m) = try win.meta(path) else {
+            if !force {
+                code = 1
+                let _ = err.text("rm: $t: No such file or directory\n")
+            }
+            continue
+        }
+        if m.is_dir() && !recursive {
+            code = 1
+            let _ = err.text("rm: $path: is a directory\n")
+            continue
+        }
+        let failed = if m.is_dir() { (try win.remove_tree(path)).err() } else { (try win.remove_file(path)).err() }
+        if failed is .Some(e) {
+            code = 1
+            let _ = err.text(path_error("rm", path, e))
+        }
+    }
+    .Some(code)
+}
+
+/// The operands of `cp` and `mv`: two paths, the second one completed with the name of the first when it is a folder. None for what the real tool refuses or does in another way, since a wrong guess loses files.
+fn from_and_to(paths: Vec<str>, cwd: str) -> Option<(str, str)> needs { win.Sys } {
+    // An empty operand is a variable that was not set, and would name the current folder.
+    if paths.len() != 2 || paths[0].is_empty() || paths[1].is_empty() || is_drive_relative(paths[0]) || is_drive_relative(paths[1]) { return .None }
+    // `cp -r d/. to` copies what is in `d`, and not `d`.
+    let last = trim_separators(paths[0])
+    if last == "." || last == ".." || last.ends_with("/.") || last.ends_with("\\.") || last.ends_with("/..") || last.ends_with("\\..") { return .None }
+    let from = full_path(cwd, paths[0])
+    let to = full_path(cwd, paths[1])
+    if win.is_dir(to) { if base_name(from) is .Some(name) { to = win.join(to, name) } } else if trim_separators(paths[1]).len() < paths[1].len() { return .None }
+    // The same file, or only another case of its name.
+    if std.text.lower(from) == std.text.lower(to) { return .None }
+    // A file in the place of a folder, or a folder in that of a file.
+    if (try win.link_meta(to)).ok() is .Some(m) { if m.is_dir() != win.is_dir(from) { return .None } }
+    .Some((from, to))
+}
+
+fn cp(args: [str], cwd: str, mut err: win.Out) -> Option<i32> needs { win.Sys } {
+    let recursive = false
+    let paths: Vec<str> = []
+    for a in args {
+        if !is_option(a) {
+            paths.push(a.clone())
+            continue
+        }
+        for i in 1..a.len() {
+            match a.byte(i) {
+                'r' | 'R' | 'a' => recursive = true
+                'f' => ()
+                _ => return .None
+            }
+        }
+    }
+    let (from, to) = from_and_to(paths, cwd) ?? return .None
+    let is_dir = win.is_dir(from)
+    if is_dir && !recursive {
+        let _ = err.text("cp: -r not specified; omitting directory '$from'\n")
+        return .Some(1)
+    }
+    // A folder into itself would never end.
+    if is_dir && is_below(to, from) { return .None }
+    let failed = if is_dir { (try copy_tree(from, to)).err() } else { (try win.copy_file(from, to)).err() }
+    let e = failed ?? return .Some(0)
+    let _ = err.text(path_error("cp", from, e))
+    .Some(1)
+}
+/// Whether `path`, which may not exist yet, is `dir` or inside it, whatever links lead there. True when it cannot be told.
+fn is_below(path: str, dir: str) -> bool needs { win.Sys } {
+    let .Ok(top) = try win.canonical(dir) else { return true }
+    let at = win.full_path(path) catch { _ => return true }
+    while true {
+        if (try win.canonical(at)).ok() is .Some(real) {
+            let (a, b) = (std.text.lower("${trim_backslashes(real)}\\"), std.text.lower("${trim_backslashes(top)}\\"))
+            return a.starts_with(b)
+        }
+        at = win.parent(at) ?? return true
+    }
+    true
+}
+fn trim_separators(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '/' || s.byte(end - 1) == '\\') { end -= 1 }
+    s[0..end].clone()
+}
+fn trim_backslashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '\\' { end -= 1 }
+    s[0..end].clone()
+}
+/// Stops at the first failure.
+fn copy_tree(from: str, to: str) needs { win.Sys } fails { win.Error } {
+    let waiting: Vec<(str, str, bool)> = [(from.clone(), to.clone(), true)]
+    while (try waiting.pop()).ok() is .Some((source, goal, is_dir)) {
+        if !is_dir {
+            win.copy_file(source, goal)?
+            continue
+        }
+        win.create_dir_all(goal)?
+        let entries = win.list_dir(source)?
+        entries.reverse()
+        for e in entries { waiting.push((win.join(source, e.name), win.join(goal, e.name), e.is_dir() && !e.is_link())) }
+    }
+}
+
+fn mv(args: [str], cwd: str, mut err: win.Out) -> Option<i32> needs { win.Sys } {
+    let paths: Vec<str> = []
+    for a in args {
+        if a == "-f" { continue }
+        if a.starts_with("-") { return .None }
+        paths.push(a.clone())
+    }
+    let (from, to) = from_and_to(paths, cwd) ?? return .None
+    let e = (try win.rename_over(from, to)).err() ?? return .Some(0)
+    let _ = err.text(path_error("mv", from, e))
+    .Some(1)
+}

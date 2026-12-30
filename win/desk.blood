@@ -1,0 +1,103 @@
+/// A pipe that serves one client after another inside the wait loop of its owner. A request comes in a frame and its answer goes in one.
+namespace win
+
+@derive(Copy, Eq) enum Stage { Listening, Reading, Asked, Answering }
+
+pub struct Desk { priv name: str, priv wire: Wire = Wire {}, priv stage: Stage = .Listening, priv got: Vec<u8> = [] }
+
+const DESK_ROOM: u32 = 4096
+
+/// One without a pipe: there is nothing to wait for.
+pub fn Desk.none() -> Desk { Desk { name: "" } }
+/// Fails when somebody has the name already.
+pub fn Desk.open(name: str) -> Desk needs { Sys } fails { Error } {
+    let d = Desk { name: name.clone() }
+    d.wire.handle = desk_pipe(name, true)?
+    d.listen()
+    d
+}
+fn desk_pipe(name: str, first: bool) -> u64 needs { Sys } fails { Error } { private_pipe(name, FLAG_OVERLAPPED | if first { 0x8_0003 } else { 3 }, 255)? }
+
+/// The handle to wait for before `turn`, or zero.
+pub fn Desk.waits_on(d: Desk) -> u64 { d.wire.waits_on() }
+
+fn Desk.listen(mut d: Desk) needs { Sys } {
+    // A client can come and leave before we listen: then the next pipe.
+    for _ in 0..16 {
+        d.stage = .Listening
+        d.got.clear()
+        d.wire.prepare(DESK_ROOM)
+        let e = if Pipes.connect(d.wire.handle, d.wire.block) != 0 { Error { code: IO_PENDING } } else { last() }
+        if e.code == IO_PENDING {
+            d.wire.pending = true
+            return
+        }
+        if e.code == PIPE_CONNECTED {
+            d.stage = .Reading
+            d.wire.read(DESK_ROOM)
+            if d.wire.handle != 0 { return }
+        }
+        if !d.replace() { return }
+    }
+    d.wire.end()
+}
+/// The new pipe is there before the old one goes, so a client always finds one. What the old client has still to read stays readable.
+fn Desk.replace(mut d: Desk) -> bool needs { Sys } {
+    let next = desk_pipe(d.name, false) ?? 0
+    d.wire.end()
+    d.wire = Wire { handle: next }
+    next != 0
+}
+fn Desk.next_client(mut d: Desk) needs { Sys } { if d.replace() { d.listen() } }
+
+/// After its handle was set. Gives a whole request, and then `answer` must follow.
+pub fn Desk.turn(mut d: Desk) -> Option<Vec<u8>> needs { Sys } {
+    let moved = d.wire.moved()
+    if d.wire.handle == 0 {
+        d.next_client()
+        return .None
+    }
+    let .Some(n) = moved else {
+        // The thread that began it ended, and Windows cancelled it.
+        if !d.wire.pending { if d.stage is .Listening { d.listen() } else { d.read_more() } }
+        return .None
+    }
+    if d.stage is .Answering {
+        d.next_client()
+        return .None
+    }
+    if d.stage is .Reading {
+        let piece: Vec<u8> = Vec.filled(n.to_u64(), 0)
+        Kernel.copy_out(mut piece, d.wire.block + HEAD, n.to_u64())
+        d.got.push_bytes(piece)
+        if d.got.len() >= 4 {
+            let size = u32_at(d.got, 0).to_u64()
+            if size > MOST_FRAME {
+                d.next_client()
+                return .None
+            }
+            if d.got.len() >= size + 4 {
+                d.stage = .Asked
+                let all = std.mem.take(mut d.got)
+                all.truncate(size + 4)
+                all.consume(4)
+                return .Some(all)
+            }
+        }
+    }
+    d.stage = .Reading
+    d.read_more()
+    .None
+}
+fn Desk.read_more(mut d: Desk) needs { Sys } {
+    d.wire.read(DESK_ROOM)
+    if d.wire.handle == 0 { d.next_client() }
+}
+pub fn Desk.answer(mut d: Desk, data: [u8]) needs { Sys } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + 4)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    d.stage = .Answering
+    if d.wire.write(out) is .Some(_) { d.next_client() }
+}
+pub fn Desk.close(mut d: Desk) needs { Sys } { d.wire.end() }

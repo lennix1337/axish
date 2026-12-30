@@ -1,0 +1,278 @@
+/// The tools of the MCP server: they check their arguments, ask the daemon and write its answer as text.
+namespace axish
+
+/// Default wait for `wait_for` after a start in the background.
+const READY_WAIT_MS: u64 = 30_000
+
+struct Answer { text: str, wrong: bool = false }
+/// Why a call does not run, for the agent.
+struct Refused { text: str }
+fn refusal(text: str) -> Refused { Refused { text: text.clone() } }
+fn invalid(text: str) -> Refused { Refused { text: "[AXI: invalid_config] $text" } }
+
+fn run_tool(client: daemon.Client, name: str, args: std.json.DocNode, key: str) -> Answer needs { win.Sys } {
+    try {
+        match name {
+            "exec" => exec_tool(client, args, key)?
+            "search" => search_tool(client, args)?
+            "read_log" => read_log_tool(args)?
+            "job" => ask_for_text(client, job_request(args, key)?)?
+            "get_config" => ask_for_text(client, .GetConfig)?
+            "set_config" => {
+                let setting = need_text(args, "key")?
+                let .Some(value) = args.get("value") else { fail refusal("missing required argument: value") }
+                ask_for_text(client, .SetConfig { key: setting, value: std.text.from_utf8_lossy(value.raw_bytes()) })?
+            }
+            _ => fail refusal("unknown tool: $name")
+        }
+    } catch { Refused { text } => Answer { text: text.clone(), wrong: true } }
+}
+
+fn ask_daemon(client: daemon.Client, move request: core.Request) -> core.Response needs { win.Sys } fails { Refused } {
+    client.send(mut request) catch { e => fail refusal("axishd IPC error: ${e.text()}") }
+}
+fn ask_for_text(client: daemon.Client, move request: core.Request) -> Answer needs { win.Sys } fails { Refused } {
+    let core.Response { exit_code, stdout, stderr, .. } = ask_daemon(client, move request)?
+    if exit_code == 0 { Answer { text: move stdout } } else { Answer { text: move stderr, wrong: true } }
+}
+
+// Arguments. One that is `null` is absent.
+
+fn given(args: std.json.DocNode, name: str) -> Option<std.json.DocNode> from { args } {
+    if args.get(name) is .Some(v) && !v.is_null() { .Some(v) } else { .None }
+}
+fn text_arg(args: std.json.DocNode, name: str) -> Option<str> fails { Refused } {
+    let .Some(v) = given(args, name) else { return .None }
+    if v.as_str() is .Some(s) { .Some(s) } else { fail refusal("'$name' must be a string") }
+}
+fn need_text(args: std.json.DocNode, name: str) -> str fails { Refused } {
+    if text_arg(args, name)? is .Some(s) { s.clone() } else { fail refusal("missing required argument: $name") }
+}
+fn bool_arg(args: std.json.DocNode, name: str) -> Option<bool> fails { Refused } {
+    let .Some(v) = given(args, name) else { return .None }
+    if v.as_bool() is .Some(b) { .Some(b) } else { fail refusal("'$name' must be a boolean") }
+}
+fn flag_arg(args: std.json.DocNode, name: str) -> bool fails { Refused } { bool_arg(args, name)? ?? false }
+fn count_arg(args: std.json.DocNode, name: str) -> Option<u64> fails { Refused } { number_arg(args, name, 0, refusal("'$name' must be a non-negative integer"))? }
+/// From `least` on, or the refusal `other`.
+fn number_arg(args: std.json.DocNode, name: str, least: u64, move other: Refused) -> Option<u64> fails { Refused } {
+    let .Some(v) = given(args, name) else { return .None }
+    if v.as_u64() is .Some(n) && n >= least { .Some(n) } else { fail move other }
+}
+/// From 1 to `most`. Both refusals start with `mark`.
+fn bounded_arg(args: std.json.DocNode, name: str, most: u64, mark: str) -> Option<u64> fails { Refused } {
+    let .Some(v) = given(args, name) else { return .None }
+    let .Some(n) = v.as_u64() else { fail refusal("$mark'$name' must be an integer between 1 and $most") }
+    if n == 0 || n > most { fail refusal("$mark'$name' must be between 1 and $most (got $n)") }
+    .Some(n)
+}
+fn side_arg(args: std.json.DocNode, name: str) -> Option<u16> fails { Refused } {
+    if bounded_arg(args, name, core.MAX_TTY.to_u64(), "")? is .Some(n) { .Some(n.to_u16()) } else { .None }
+}
+fn budget_arg(args: std.json.DocNode) -> Option<core.Budget> fails { Refused } {
+    let b = core.Budget { max_lines: bounded_arg(args, "max_output_lines", core.MAX_CALL_LINES, "[AXI: invalid_config] ")?, max_bytes: bounded_arg(args, "max_output_bytes", core.MAX_CALL_BYTES, "[AXI: invalid_config] ")? }
+    if b.max_lines is .None && b.max_bytes is .None { .None } else { .Some(b) }
+}
+fn env_arg(args: std.json.DocNode) -> win.Env fails { Refused } {
+    let out = win.Env.new()
+    let .Some(all) = given(args, "env") else { return out }
+    if !all.is_object() { fail invalid("'env' expects an object mapping variable names to string values") }
+    let it = all.fields()
+    while it.next(all) is .Some(f) {
+        let name = f.key_str()
+        let .Some(value) = f.value.as_str() else { fail invalid("'env.$name' expects a string value") }
+        try {
+            core.check_env_name(name)?
+            core.check_env_value(name, value)?
+        } catch { e => fail refusal(e.axi()) }
+        core.put_env(mut out, name, value)
+    }
+    out
+}
+/// Which of these arguments are there.
+fn those_given(args: std.json.DocNode, names: [str]) -> Vec<str> { [n.clone() for n in names if given(args, n).is_some()] }
+/// Refuses the call when `names` has any; `why` comes after them.
+fn refuse_any(names: Vec<str>, why: str) fails { Refused } { if !names.is_empty() { fail invalid("${std.text.join(names, ", ")} $why") } }
+
+const BUDGET_ARGS: [str; 2] = ["max_output_lines", "max_output_bytes"]
+
+fn exec_tool(client: daemon.Client, args: std.json.DocNode, key: str) -> Answer needs { win.Sys } fails { Refused } {
+    let command = need_text(args, "command")?
+    let cwd = text_arg(args, "cwd")? ?? win.current_dir()
+    let env_overrides = env_arg(args)?
+    let kind: Option<str> = .None
+    if given(args, "shell") is .Some(v) {
+        let .Some(raw) = v.as_str() else { fail invalid("'shell' expects a string value (${core.SHELLS})") }
+        kind = .Some((core.ShellKind.parse(raw) catch { e => fail refusal(e.axi()) }).text())
+    }
+    let background = flag_arg(args, "background")?
+    let tty = flag_arg(args, "tty")?
+    let raw_output = flag_arg(args, "raw")?
+    // A job ends with this session, which is this process.
+    let owner_pid: Option<u32> = if flag_arg(args, "persist")? { .None } else { .Some(win.pid()) }
+    let interactive = flag_arg(args, "interactive")?
+    if !tty { refuse_any(those_given(args, ["cols", "rows"]), "require tty=true")? }
+    let cols = side_arg(args, "cols")?
+    let rows = side_arg(args, "rows")?
+
+    if background {
+        let clash = those_given(args, ["yield_ms", "on_timeout"])
+        if raw_output { clash.push("raw") }
+        clash.append_move(those_given(args, ["timeout_ms", "max_output_lines", "max_output_bytes"]))
+        refuse_any(clash, "cannot be used with background=true")?
+        let wait_for = text_arg(args, "wait_for")?
+        let wait_ms = count_arg(args, "wait_ms")? ?? if wait_for.is_some() { READY_WAIT_MS } else { daemon.JOB_WAIT_MS }
+        let wait_for_prompt = bool_arg(args, "wait_for_prompt")?
+        return ask_for_text(client, .JobStart(core.JobStart { command, cwd, env_overrides, wait_for, wait_ms, wait_for_prompt, owner_pid, interactive, tty, cols, rows, shell: kind }))?
+    }
+
+    refuse_any(those_given(args, ["wait_for", "wait_ms", "wait_for_prompt"]), "require background=true")?
+    let yield_ms = number_arg(args, "yield_ms", 1, invalid("'yield_ms' expects a positive integer (milliseconds)"))?
+    let on_timeout: Option<core.TimeoutPolicy> = .None
+    if given(args, "on_timeout") is .Some(v) {
+        let .Some(raw) = v.as_str() else { fail invalid("'on_timeout' expects a string value (\"kill\" or \"detach\")") }
+        on_timeout = .Some(core.TimeoutPolicy.parse(raw) catch { e => fail refusal(e.axi()) })
+    }
+    if raw_output { refuse_any(those_given(args, BUDGET_ARGS), "cannot be used with raw=true")? }
+    let output_budget = budget_arg(args)?
+    let clash = those_given(args, ["yield_ms", "on_timeout", "max_output_lines", "max_output_bytes"])
+    if !clash.is_empty() && shell.strip_single_async(command).is_some() { refuse_any(clash, "cannot be used with a trailing '&' background command")? }
+    // Zero: the daemon has its own.
+    let timeout_ms = number_arg(args, "timeout_ms", 1, refusal("'timeout_ms' must be a positive integer"))? ?? if yield_ms.is_some() { 0 } else { std.num.parse_u64(win.env_var("AXISH_TIMEOUT_MS") ?? "") ?? 0 }
+    if yield_ms is .Some(y) && !(on_timeout is .Some(.Kill)) && timeout_ms > 0 && y >= timeout_ms {
+        fail invalid("'yield_ms' ($y) must be less than 'timeout_ms' ($timeout_ms) when on_timeout=\"detach\"")
+    }
+    let r = ask_daemon(client, .ExecShell(core.ExecShell { command, cwd, env_overrides, timeout_ms, raw_output, request_key: .Some(key.clone()), owner_pid, shell: kind, yield_ms, on_timeout, interactive, tty, cols, rows, output_budget }))?
+    let wrong = r.exit_code != 0
+    Answer { text: exec_text(move r), wrong }
+}
+
+/// The output, the errors, and what else the agent must know: exit code, time limit, cancelling.
+fn exec_text(move r: core.Response) -> str {
+    let note = if r.timed_out {
+        "[AXI: timeout after ${r.duration_ms}ms — process tree killed. For servers/watchers use background=true, or set yield_ms / on_timeout=\"detach\" to promote on timeout]"
+    } else if r.cancelled { "[AXI: cancelled — process tree killed]" } else if r.exit_code != 0 && r.route != "job" { "[AXI: exit ${r.exit_code}]" } else { "" }
+    let core.Response { stdout: text, stderr, .. } = move r
+    for more in [move stderr, move note] {
+        if more.is_empty() { continue }
+        if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+        text.push(more)
+    }
+    if text.is_empty() { "[AXI: no output]" } else { text }
+}
+
+fn search_tool(client: daemon.Client, args: std.json.DocNode) -> Answer needs { win.Sys } fails { Refused } {
+    let rg = rg_args(args)?
+    let cwd = text_arg(args, "cwd")? ?? win.current_dir()
+    let core.Response { exit_code, stdout, stderr, .. } = ask_daemon(client, .ExecRg(core.ExecRg { args: rg, cwd, output_budget: budget_arg(args)? }))?
+    if stdout.is_empty() && exit_code == 1 { return Answer { text: "(no matches)" } }
+    stdout.push(stderr)
+    Answer { text: move stdout, wrong: exit_code > 1 }
+}
+
+/// The rg command line of a search.
+fn rg_args(args: std.json.DocNode) -> Vec<str> fails { Refused } {
+    let mode = text_arg(args, "mode")? ?? "content"
+    if mode != "content" && mode != "files" && mode != "count" { fail refusal("invalid 'mode': ${core.debug_text(mode)} (expected \"content\", \"files\", or \"count\")") }
+    let pattern = text_arg(args, "pattern")?
+    let ignore_case = flag_arg(args, "ignore_case")?
+    let files_only = flag_arg(args, "files_only")?
+    let fixed_strings = flag_arg(args, "fixed_strings")?
+    let word_regexp = flag_arg(args, "word_regexp")?
+    let hidden = flag_arg(args, "hidden")?
+    let no_ignore = flag_arg(args, "no_ignore")?
+    let context = count_arg(args, "context")?
+    let before = count_arg(args, "context_before")?
+    let after = count_arg(args, "context_after")?
+    let max_count = count_arg(args, "max_count")?
+    let globs = globs_arg(args)?
+    let kind = text_arg(args, "type")?
+    let kind_not = text_arg(args, "type_not")?
+    let path = text_arg(args, "path")?
+
+    let no_context = [("context", context.is_some()), ("context_before", before.is_some()), ("context_after", after.is_some())]
+    if mode == "files" {
+        if pattern.is_some() { fail refusal("'pattern' cannot be used with mode \"files\"") }
+        for (name, there) in [("ignore_case", ignore_case), ("files_only", files_only), ("fixed_strings", fixed_strings), ("word_regexp", word_regexp)] { if there { fail unfit(name, mode) } }
+        for (name, there) in no_context { if there { fail unfit(name, mode) } }
+        if max_count.is_some() { fail unfit("max_count", mode) }
+    } else if pattern.is_none() { fail refusal("missing required argument: pattern${if mode == "count" { " (required for mode \"count\")" } else { "" }}") } else if mode == "count" {
+        if files_only { fail unfit("files_only", mode) }
+        for (name, there) in no_context { if there { fail unfit(name, mode) } }
+    }
+
+    let out: Vec<str> = [match mode { "files" => "--files", "count" => "-c", _ => "-n" }]
+    for (flag, on) in [("-i", ignore_case), ("-l", files_only), ("-F", fixed_strings), ("-w", word_regexp), ("--hidden", hidden), ("--no-ignore", no_ignore)] { if on { out.push(flag.clone()) } }
+    // `-B` and `-A` after `-C`, which they replace on their side.
+    for (flag, count) in [("-C", context), ("-B", before), ("-A", after), ("-m", max_count)] { if count is .Some(n) {
+        out.push(flag.clone())
+        out.push("$n")
+    } }
+    for g in globs {
+        out.push("-g")
+        out.push(g.clone())
+    }
+    // `-e`: a pattern may start with `-`.
+    for (flag, value) in [("-t", kind), ("-T", kind_not), ("-e", pattern), ("--", path)] { if value is .Some(v) {
+        out.push(flag.clone())
+        out.push(v.clone())
+    } }
+    out
+}
+fn unfit(name: str, mode: str) -> Refused { refusal("'$name' cannot be used with mode \"$mode\"") }
+fn globs_arg(args: std.json.DocNode) -> Vec<str> fails { Refused } {
+    let out: Vec<str> = []
+    let .Some(v) = given(args, "glob") else { return out }
+    if v.as_str() is .Some(one) { return [one] }
+    if v.is_array() && v.len() == 0 { fail refusal("'glob' array must not be empty") }
+    let it = v.elems()
+    while it.next(v) is .Some(e) { if e.as_str() is .Some(s) { out.push(s) } else { fail refusal("'glob' must be a string or an array of strings") } }
+    if out.is_empty() { fail refusal("'glob' must be a string or an array of strings") }
+    out
+}
+
+/// The daemon has no part in it.
+fn read_log_tool(args: std.json.DocNode) -> Answer needs { win.Sys } fails { Refused } {
+    let run_id = need_text(args, "run_id")?
+    let start = number_arg(args, "start_line", 1, refusal("'start_line' must be a positive integer (>= 1)"))? ?? 1
+    let end = number_arg(args, "end_line", 1, refusal("'end_line' must be a positive integer (>= 1)"))?
+    if end is .Some(e) && e < start { fail refusal("invalid line range: 'end_line' ($e) must be >= 'start_line' ($start) (expected 1 <= start_line <= end_line)") }
+    let pattern = text_arg(args, "pattern")?
+    let ignore_case = flag_arg(args, "ignore_case")?
+    let dir = core.Policy.default().log_dir
+    let read = if pattern is .Some(p) {
+        let lines = search.LineMatcher.new(p, ignore_case) catch { e => fail refusal("invalid pattern: ${e.text}") }
+        try core.search_log(dir, run_id, start, end, core.LOG_READ_BYTES, .Mcp, p, ignore_case, { line => lines.is_match(line) })
+    } else { try core.read_log(dir, run_id, start, end, core.LOG_READ_BYTES, .Mcp) }
+    match read {
+        .Ok(text) => Answer { text: text.clone() }
+        .Err(e) => fail refusal("read_log failed: ${e.text()}")
+    }
+}
+
+fn job_request(args: std.json.DocNode, key: str) -> core.Request fails { Refused } {
+    let action = need_text(args, "action")?
+    if action != "output" && action != "input" { refuse_any(those_given(args, BUDGET_ARGS), "are only supported for job actions \"output\" and \"input\"")? }
+    if action == "list" { return .JobList }
+    if action != "output" && action != "input" && action != "resize" && action != "kill" { fail refusal("action must be one of: list, output, input, resize, kill") }
+    let .Some(id) = text_arg(args, "id")? else { fail refusal("job $action needs an id") }
+    match action {
+        "output" => {
+            let since_line = count_arg(args, "since_line")?
+            let tail = count_arg(args, "tail")?
+            if since_line.is_some() && tail.is_some() { fail refusal("cannot combine 'since_line' and 'tail'; pass only one") }
+            .JobOutput(core.JobOutput { id, since_line, tail, wait_for: text_arg(args, "wait_for")?, wait_ms: count_arg(args, "wait_ms")?, wait_for_prompt: bool_arg(args, "wait_for_prompt")?, pattern: text_arg(args, "pattern")?, ignore_case: flag_arg(args, "ignore_case")?, request_key: .Some(key.clone()), output_budget: budget_arg(args)? })
+        }
+        "input" => {
+            let call = core.JobInput { id, input: text_arg(args, "input")?, eof: flag_arg(args, "eof")?, wait_for: text_arg(args, "wait_for")?, wait_ms: count_arg(args, "wait_ms")?, wait_for_prompt: bool_arg(args, "wait_for_prompt")?, output_budget: budget_arg(args)? }
+            if !call.eof && (call.input ?? "").is_empty() { fail refusal("job input needs `input` text or `eof=true`") }
+            .JobInput(move call)
+        }
+        "resize" => {
+            let .Some(cols) = side_arg(args, "cols")? else { fail refusal("job resize needs `cols` and `rows`") }
+            let .Some(rows) = side_arg(args, "rows")? else { fail refusal("job resize needs `cols` and `rows`") }
+            .JobResize { id, cols, rows }
+        }
+        _ => .JobKill(id)
+    }
+}

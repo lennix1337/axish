@@ -1,0 +1,740 @@
+/// The guardrails: commands that never run and the folders where commands may run.
+/// They read the text of a line, so what only exists when it runs (`x=reg; $x`, a script file, text piped into a shell) is seen by `blocked_in`, by the next shell that gets it, or not at all. What the reader is not sure of counts as a command.
+namespace core
+
+/// Whose rules a text follows.
+@derive(Copy, Eq) enum Quoting { Posix, PowerShell, Cmd }
+
+/// A scan of one line. `left` limits the bytes it reads: nested texts are read more than once.
+struct Guard { blocked: Vec<str>, left: u64 = 4_194_304 }
+
+/// The name in the list that `program` is, whatever its folder and extension.
+pub fn Config.blocked_program(c: Config, program: str) -> Option<str> {
+    if c.blocked_commands.is_empty() { return .None }
+    listed(c.blocked_commands, command_stem(program))
+}
+/// The first blocked command in a line for bash or for the evaluator: in pipelines, lists, subshells, substitutions and behind wrappers such as `cmd /c`.
+pub fn Config.blocked_in_line(c: Config, command: str) -> Option<str> {
+    if c.blocked_commands.is_empty() { return .None }
+    let g = Guard { blocked: c.blocked_commands.clone() }
+    g.scan(strip_heredocs(command, true), 0, .Posix)
+}
+/// The same for a line for PowerShell.
+pub fn Config.blocked_in_raw_line(c: Config, command: str) -> Option<str> {
+    if c.blocked_commands.is_empty() { return .None }
+    let g = Guard { blocked: c.blocked_commands.clone() }
+    g.scan(command, 0, .PowerShell)
+}
+/// The same for a line for cmd.exe.
+pub fn Config.blocked_in_cmd_line(c: Config, command: str) -> Option<str> {
+    if c.blocked_commands.is_empty() { return .None }
+    let g = Guard { blocked: c.blocked_commands.clone() }
+    g.scan(command, 0, .Cmd)
+}
+/// The same for a program and its arguments after every expansion.
+pub fn Config.blocked_in(c: Config, program: str, args: Vec<str>) -> Option<str> {
+    if c.blocked_program(program) is .Some(hit) { return .Some(hit) }
+    if c.blocked_commands.is_empty() { return .None }
+    let g = Guard { blocked: c.blocked_commands.clone() }
+    g.behind(command_stem(program), args, 0, .Posix, true)
+}
+pub fn blocked_command_text(name: str) -> str { "[AXI: blocked_command] '$name' is blocked by axish safety config. To allow it, update blocked_commands locally via: axish config set blocked_commands <list>\n" }
+
+fn trim_byte(s: view str, c: u8) -> view str {
+    let (from, to): (u64, u64) = (0, s.len())
+    while from < to && s.byte(from) == c { from += 1 }
+    while to > from && s.byte(to - 1) == c { to -= 1 }
+    s[from..to]
+}
+const EXTENSIONS: [str; 5] = [".exe", ".cmd", ".bat", ".com", ".ps1"]
+/// The name of a program without quotes, folder and extension, in lower case.
+fn command_stem(raw: str) -> str {
+    let s: view str = trim_byte(trim_byte(trimmed(raw), '"'), '\'')
+    let from = s.len()
+    while from > 0 && s.byte(from - 1) != '\\' && s.byte(from - 1) != '/' { from -= 1 }
+    let base = std.text.ascii_lower_str(s[from..].clone())
+    for ext in EXTENSIONS { if base.ends_with(ext) { return base[0..base.len() - 4].clone() } }
+    base
+}
+/// Windows drops dots and spaces at the end of a name.
+fn listed(blocked: Vec<str>, stem: str) -> Option<str> {
+    if stem.is_empty() { return .None }
+    let end = stem.len()
+    while end > 0 && (stem.byte(end - 1) == '.' || stem.byte(end - 1) == ' ') { end -= 1 }
+    let bare = if end < stem.len() { command_stem(stem[0..end].clone()) } else { "" }
+    for b in blocked { if b == stem || (!bare.is_empty() && b == bare) { return .Some(b.clone()) } }
+    .None
+}
+
+fn strip_outer_quotes(s: str) -> str {
+    let n = s.len()
+    if n >= 2 && (s.byte(0) == '"' || s.byte(0) == '\'') && s.byte(n - 1) == s.byte(0) { s[1..n - 1].clone() } else { s.clone() }
+}
+
+/// Nested texts below this are read as plain words.
+const MOST_DEEP: u64 = 6
+
+fn Guard.scan(mut g: Guard, text: [u8], depth: u64, mode: Quoting) -> Option<str> {
+    if depth > MOST_DEEP || text.len() > g.left {
+        // Too deep or too long to follow: the name alone is enough.
+        let from: u64 = 0
+        for i in 0..=text.len() {
+            if i < text.len() && (is_name_byte(text[i]) || text[i] == '-' || text[i] == '.' || text[i] >= 128) { continue }
+            if i > from { if listed(g.blocked, command_stem(lossy(text[from..i]))) is .Some(hit) { return .Some(hit) } }
+            from = i + 1
+        }
+        return .None
+    }
+    g.left -= text.len()
+    if mode is .PowerShell && text.find(0, text.len(), b"\xE2\x80") < text.len() { return g.scan_as(std.bytes.of_str(plain_quotes(lossy(text))), depth, mode) }
+    g.scan_as(text, depth, mode)
+}
+/// The typographic quotes work as quotes in PowerShell.
+fn plain_quotes(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 0x2018 && u <= 0x201B { out.push("'") } else if u >= 0x201C && u <= 0x201E { out.push("\"") } else { out.push_char(c) }
+    }
+    out
+}
+fn Guard.scan_as(mut g: Guard, text: [u8], depth: u64, mode: Quoting) -> Option<str> {
+    for inner in substitutions(text, mode) { if g.scan(inner, depth + 1, mode) is .Some(hit) { return .Some(hit) } }
+    let doubtful = false
+    for words in split_commands(text, mode, true, mut doubtful) { if g.command(words, depth, mode) is .Some(hit) { return .Some(hit) } }
+    if !doubtful { return .None }
+    // The quotes can be read in a simpler way too: what either of them shows counts.
+    for words in split_commands(text, mode, false, mut doubtful) {
+        for w in words { for inner in substitutions(w, mode) { if g.scan(inner, depth + 1, mode) is .Some(hit) { return .Some(hit) } } }
+        if g.command(words, depth, mode) is .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
+/// Where `".."` of PowerShell ends, with the quotes of the `$(..)` inside.
+fn ps_double_end(b: [u8], at: u64, depth: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() {
+        if b[i] == '"' { return i + 1 }
+        i = if b[i] == '`' { after_escape(b, i) } else if has_at(b, i, "$(") { ps_parens_end(b, i + 2, depth + 1) } else { i + 1 }
+    }
+    b.len()
+}
+fn ps_parens_end(b: [u8], from: u64, depth: u64) -> u64 {
+    if depth > MOST_NESTED { return b.len() }
+    let (i, left): (u64, u64) = (from, 1)
+    while i < b.len() {
+        let c = b[i]
+        if c == ')' {
+            left -= 1
+            if left == 0 { return i + 1 }
+        }
+        if c == '(' { left += 1 }
+        i = if c == '`' { after_escape(b, i) } else if here_string_end(b, i) is .Some(end) { end } else if c == '\'' { single_end(b, i) } else if c == '"' { ps_double_end(b, i, depth) } else { i + 1 }
+    }
+    b.len()
+}
+/// Where the here-string of PowerShell at `at` ends.
+fn here_string_end(b: [u8], at: u64) -> Option<u64> {
+    if b[at] != '@' || at + 1 >= b.len() || (b[at + 1] != '"' && b[at + 1] != '\'') { return .None }
+    let i = at + 2
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r') { i += 1 }
+    if i >= b.len() || b[i] != '\n' { return .None }
+    let shut = b.find(i, b.len(), if b[at + 1] == '"' { "\n\"@" } else { "\n'@" })
+    if shut < b.len() { .Some(shut + 3) } else { .None }
+}
+
+/// The end of `[i]=` or `[i]+=` at `at`. A longer index than this is not one, and a line full of brackets stays quick to read.
+fn assigned_end(b: [u8], at: u64) -> Option<u64> {
+    let end = bracket_end(b[0..std.num.min(b.len(), at + 4096)], at + 1, '[', ']', false, 0)
+    if has_at(b, end, "=") || has_at(b, end, "+=") { .Some(end) } else { .None }
+}
+
+/// The commands inside `$(..)` and backticks. In a comment a quote is plain text.
+fn substitutions(b: [u8], mode: Quoting) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let (double, comment) = (false, false)
+    while i < b.len() {
+        let c = b[i]
+        if c == '\n' || c == '\r' { comment = false }
+        if mode is .PowerShell {
+            if has_at(b, i, "$(") {
+                let end = ps_parens_end(b, i + 2, 0)
+                let inner = lossy(b[i + 2..if b[end - 1] == ')' && end > i + 2 { end - 1 } else { end }])
+                if !trimmed(inner).is_empty() { out.push(move inner) }
+                i = end
+                continue
+            }
+        } else if substitution_at(b, i) is .Some(found) {
+            if !trimmed(found.0).is_empty() { out.push(found.0.clone()) }
+            i = found.1
+            continue
+        }
+        let escape: u8 = if mode is .PowerShell { '`' } else { '\\' }
+        if c == escape && !(mode is .Cmd) { i = after_escape(b, i) } else if comment { i += 1 } else if c == '"' {
+            double = !double
+            i += 1
+        } else if double { i += 1 } else if mode is .Posix && is_ansi_c(b, i) { i = ansi_c_end(b, i) ?? i + 2 } else if c == '\'' && !(mode is .Cmd) {
+            let end = b.find_byte(i + 1, b.len(), '\'')
+            i = if end < b.len() { end + 1 } else { i + 1 }
+        } else {
+            if c == '#' && !(mode is .Cmd) && (i == 0 || starts_comment(b[i - 1])) { comment = true }
+            i += 1
+        }
+    }
+    out
+}
+
+/// The words of each command in a text, with their quotes. Commands end at `;`, `|`, `&`, lines, parentheses and braces outside quotes. `careful` follows the quotes that a substitution has inside other quotes, and what only PowerShell has; `doubtful` becomes true where that makes a difference.
+fn split_commands(b: [u8], mode: Quoting, careful: bool, mut doubtful: bool) -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = []
+    let words: Vec<str> = []
+    let cur: Vec<u8> = []
+    let comment = false
+    // Parentheses of cmd.exe that are open: another `)` is plain text there.
+    let open: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let after = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        // How much of a quoted or escaped part starts here.
+        let end = i
+        if c == '\n' || c == '\r' { comment = false }
+        if comment && (c == '"' || c == '\'') { end = i + 1 } else if c == '"' {
+            let simple = i + 1
+            while simple < b.len() && b[simple] != '"' { simple = if b[simple] == '\\' && !(mode is .Cmd) { after_escape(b, simple) } else { simple + 1 } }
+            end = std.num.min(simple + 1, b.len())
+            if careful && !(mode is .Cmd) {
+                let nested = if mode is .Posix { double_end(b, i, 0) } else { ps_double_end(b, i, 0) }
+                if nested != end { doubtful = true }
+                end = nested
+            }
+        } else if mode is .Posix {
+            if c == '\\' && !comment && (after == '\n' || has_at(b, i, "\\\r\n")) {
+                i += if after == '\n' { 2 } else { 3 }
+                continue
+            }
+            if careful && !comment && (c == '`' || (c == '$' && (after == '(' || after == '{' || after == '['))) {
+                // Its commands come from `substitutions`.
+                doubtful = true
+                end = expansion_end(b, i, false, 0)
+            } else if careful && c == '[' && !cur.is_empty() && is_name_byte(cur[0]) && assigned_end(b, i) is .Some(shut) {
+                doubtful = true
+                end = shut
+            } else if c == '\\' && (after == '\'' || after == '"' || after == '\\') { end = i + 2 } else if !comment && is_ansi_c(b, i) { end = ansi_c_end(b, i) ?? i + 2 } else if c == '\'' { end = single_end(b, i) } else if c == '#' && cur.is_empty() {
+                comment = true
+                end = i + 1
+            }
+        } else if mode is .PowerShell {
+            if careful && !comment && c == '`' && after != 0 {
+                doubtful = true
+                if after == '\n' || has_at(b, i, "`\r\n") {
+                    i += if after == '\n' { 2 } else { 3 }
+                    continue
+                }
+                end = after_escape(b, i)
+            } else if careful && !comment && c == '$' && after == '(' {
+                doubtful = true
+                end = ps_parens_end(b, i + 2, 0)
+            } else if careful && here_string_end(b, i) is .Some(shut) {
+                doubtful = true
+                end = shut
+            } else if careful && cur.is_empty() && has_at(b, i, "<#") {
+                doubtful = true
+                i = std.num.min(b.find(i + 2, b.len(), "#>") + 2, b.len())
+                continue
+            } else if careful && c == '#' && cur.is_empty() {
+                doubtful = true
+                comment = true
+                end = i + 1
+            } else if c == '\'' { end = single_end(b, i) }
+        } else if c == '^' && after != 0 && after != '\n' && after != '\r' {
+            cur.push_bytes(b[i + 1..after_escape(b, i)])
+            i = after_escape(b, i)
+            continue
+        }
+        if end > i {
+            cur.push_bytes(b[i..end])
+            i = end
+            continue
+        }
+
+        let space = space_at(b, i)
+        let ends = c == ';' || c == '\n' || c == '\r' || c == '(' || c == ')' || c == '{' || c == '}'
+        if careful && mode is .Cmd && (c == '{' || c == '}') {
+            doubtful = true
+            ends = false
+        }
+        if c == '(' { open += 1 }
+        if c == ')' {
+            if open > 0 { open -= 1 } else if careful && mode is .Cmd {
+                doubtful = true
+                ends = false
+            }
+        }
+        let step: u64 = 1
+        let before = if cur.is_empty() { 0 } else { cur[cur.len() - 1] }
+        if c == '|' && !(mode is .Posix && before == '>') {
+            // `>|` of bash writes to a file.
+            ends = true
+            if after == '|' { step = 2 }
+        } else if c == '&' {
+            if after == '&' {
+                ends = true
+                step = 2
+            } else if ((before == '>' || before == '<') && (mode is .Posix || std.text.is_ascii_digit(after))) || (cur.is_empty() && words.is_empty()) {
+                // `2>&1`, and `& program` of PowerShell.
+            } else if mode is .Posix && after == '>' {
+                if !cur.is_empty() {
+                    words.push(lossy(cur))
+                    cur.clear()
+                }
+            } else { ends = true }
+        }
+        if ends || space > 0 {
+            if !cur.is_empty() {
+                    words.push(lossy(cur))
+                    cur.clear()
+                }
+            if ends && !words.is_empty() { all.push(std.mem.take(mut words)) }
+            i += if ends { step } else { space }
+        } else {
+            cur.push(c)
+            i += 1
+        }
+    }
+    if !cur.is_empty() { words.push(lossy(cur)) }
+    if !words.is_empty() { all.push(move words) }
+    all
+}
+
+/// Words that can stand before the program.
+fn is_prefix(w: str) -> bool {
+    match w { "&" | "." | "!" | "{" | "(" | "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "time" => true, _ => false }
+}
+/// `NAME=value`, and in bash also `NAME+=value` and `NAME[i]=value`.
+fn is_assignment(w: str, mode: Quoting) -> bool {
+    let i: u64 = 0
+    while i < w.len() && is_name_byte(w.byte(i)) { i += 1 }
+    if i == 0 || std.text.is_ascii_digit(w.byte(0)) || i >= w.len() { return false }
+    if w.byte(i) == '[' && mode is .Posix { i = assigned_end(w, i) ?? return false }
+    if i < w.len() && w.byte(i) == '+' && mode is .Posix { i += 1 }
+    i < w.len() && w.byte(i) == '='
+}
+/// How many words the redirection at the start of `w` takes: `2>file` one, `>` two, no redirection zero.
+fn redirection(w: str) -> u64 {
+    let i: u64 = 0
+    if i < w.len() && w.byte(0) == '&' { i += 1 }
+    while i < w.len() && std.text.is_ascii_digit(w.byte(i)) { i += 1 }
+    if i >= w.len() || (w.byte(i) != '<' && w.byte(i) != '>') { return 0 }
+    let from = i
+    while i < w.len() && (w.byte(i) == '<' || w.byte(i) == '>' || w.byte(i) == '|' || w.byte(i) == '&' || (w.byte(i) == '-' && i == from + 2)) { i += 1 }
+    if i < w.len() { 1 } else { 2 }
+}
+
+/// The words from `from` on, which can be past the end.
+fn after(words: Vec<str>, from: u64) -> Vec<str> { words.slice(std.num.min(from, words.len()), words.len()) }
+
+/// Where the program is among the words of a command.
+fn program_at(words: Vec<str>, mode: Quoting) -> u64 {
+    let i: u64 = 0
+    while i < words.len() {
+        let w = strip_outer_quotes(words[i])
+        if mode is .Cmd && std.text.eq_ignore_ascii_case(w, "if") {
+            i = after_condition(words, i + 1)
+        } else if is_prefix(w) || (mode is .Cmd && w == "@") || is_assignment(words[i], mode) || w.ends_with("()") {
+            i += 1
+        } else if redirection(words[i]) > 0 {
+            i += redirection(words[i])
+        } else if mode is .PowerShell && std.text.eq_ignore_ascii_case(w, "return") {
+            i += 1
+        } else if mode is .PowerShell && w.starts_with("$") && i + 2 < words.len() && words[i + 1].ends_with("=") && !words[i + 2].starts_with("\"") && !words[i + 2].starts_with("'") {
+            // `$x = program`
+            i += 2
+        } else if mode is .PowerShell && w.starts_with("$") && w.ends_with("=") && i + 1 < words.len() && !words[i + 1].starts_with("\"") && !words[i + 1].starts_with("'") {
+            i += 1
+        } else if mode is .PowerShell && w.starts_with("$") && i + 1 < words.len() && words[i + 1].starts_with("=") && words[i + 1].len() > 1 && words[i + 1].byte(1) != '"' && words[i + 1].byte(1) != '\'' {
+            i += 1
+        } else { break }
+    }
+    i
+}
+/// After the condition of an `if` of cmd.exe.
+fn after_condition(words: Vec<str>, from: u64) -> u64 {
+    let i = from
+    while i < words.len() && (std.text.eq_ignore_ascii_case(words[i], "/i") || std.text.eq_ignore_ascii_case(words[i], "not")) { i += 1 }
+    if i >= words.len() { return i }
+    match std.text.ascii_lower_str(words[i]) {
+        "exist" | "defined" | "errorlevel" | "cmdextversion" => return i + 2
+        _ => ()
+    }
+    if (try words[i].find("==")).ok() is .Some(at) { return if at + 2 == words[i].len() { i + 2 } else { i + 1 } }
+    if i + 1 < words.len() && words[i + 1].starts_with("==") && words[i + 1].len() > 2 { i + 2 } else { i + 3 }
+}
+
+fn Guard.command(mut g: Guard, words: Vec<str>, depth: u64, mode: Quoting) -> Option<str> {
+    let at = program_at(words, mode)
+    // cmd.exe has no assignments: `format=x` runs it.
+    if mode is .Cmd { for i in 0..std.num.min(at, words.len()) { if is_assignment(words[i], mode) { for name in names_of(words[i], mode) { if listed(g.blocked, name) is .Some(hit) { return .Some(hit) } } } } }
+    if at >= words.len() { return .None }
+    for name in names_of(words[at], mode) {
+        if listed(g.blocked, name) is .Some(hit) { return .Some(hit) }
+        let rest = after(words, at + 1)
+        // `cmd/c x` has no space after the program.
+        if mode is .Cmd { if unspaced(words[at]) is .Some(more) { rest.insert(0, move more) ?? () } }
+        if g.behind(name, rest, depth, mode, false) is .Some(hit) { return .Some(hit) }
+    }
+    if mode is .Posix { return g.by_pattern(words[at]) }
+    .None
+}
+/// What follows the name in `shutdown/s`.
+fn unspaced(w: str) -> Option<str> {
+    if w.starts_with("\"") { return .None }
+    let at = (try w.find("/")).ok()?
+    if at > 0 { .Some(w[at..].clone()) } else { .None }
+}
+
+/// The stems that a word can mean: as it is, and without the quotes and escapes inside it.
+fn names_of(w: str, mode: Quoting) -> Vec<str> {
+    let bare = strip_outer_quotes(w)
+    let out: Vec<str> = [command_stem(bare)]
+    let from: u64 = 0
+    while from < bare.len() && (bare.byte(from) == '&' || bare.byte(from) == '@' || bare.byte(from) == '=') { from += 1 }
+    let value = unquoted(bare[from..].clone(), mode)
+    add_stem(mut out, value)
+    // `$x=program`
+    if mode is .PowerShell {
+        let rest = bare.clone()
+        while rest.starts_with("$") {
+            let .Some(at) = (try rest.find("=")).ok() else { break }
+            rest = rest[at + 1..].clone()
+            // Text in quotes is a value here.
+            if rest.starts_with("\"") || rest.starts_with("'") { break }
+            add_stem(mut out, unquoted(rest, mode))
+        }
+    }
+    // A redirection can follow without a space.
+    for i in 1..bare.len() { if bare.byte(i) == '<' || bare.byte(i) == '>' {
+        add_stem(mut out, unquoted(bare[0..i].clone(), mode))
+        break
+    } }
+    // cmd.exe ends a name at these, and bash makes words of `{a,b}`.
+    let cut: u64 = 0
+    while cut < value.len() && value.byte(cut) == ',' { cut += 1 }
+    let start = cut
+    while cut < value.len() && (value.byte(cut) != ',' || mode is .PowerShell || (mode is .Posix && cut + 1 == value.len())) && !(mode is .Cmd && (value.byte(cut) == '/' || value.byte(cut) == '=')) { cut += 1 }
+    if cut < value.len() || start > 0 { add_stem(mut out, value[start..cut].clone()) }
+    out
+}
+
+fn add_stem(mut out: Vec<str>, s: str) {
+    let stem = command_stem(s)
+    if !stem.is_empty() && !out.contains(stem) { out.push(move stem) }
+}
+
+/// The value of a word without its quotes and escapes.
+fn unquoted(b: [u8], mode: Quoting) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let double = false
+    while i < b.len() {
+        let c = b[i]
+        let after = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if c == '"' {
+            double = !double
+            i += 1
+        } else if mode is .Cmd || (double && c == '\'') {
+            out.push(c)
+            i += 1
+        } else if c == '\'' {
+            let end = single_end(b, i)
+            out.push_bytes(b[i + 1..if end > i + 1 && b[end - 1] == '\'' { end - 1 } else { end }])
+            i = end
+        } else if (mode is .PowerShell && c == '`') || (mode is .Posix && c == '\\' && (!double || after == '$' || after == '`' || after == '"' || after == '\\')) {
+            out.push_bytes(b[i + 1..after_escape(b, i)])
+            i = after_escape(b, i)
+        } else if mode is .Posix && !double && c == '$' && after == '\'' {
+            let end = ansi_c_end(b, i) ?? b.len()
+            push_ansi_c(mut out, b[i + 2..std.num.max(end - 1, i + 2)])
+            i = end
+        } else if mode is .Posix && c == '$' && !double && after == '"' {
+            i += 1
+        } else if mode is .Posix && ((c == '$' && (after == '@' || after == '*' || after == '!' || after == '(' || after == '{' || (after >= '1' && after <= '9'))) || c == '`') {
+            // Nothing, in a line without arguments and when the command prints nothing.
+            i = if c == '`' || after == '(' || after == '{' { expansion_end(b, i, double, 0) } else { i + 2 }
+        } else if mode is .Posix && c == '$' && is_name_byte(after) {
+            i += 1
+            while i < b.len() && is_name_byte(b[i]) { i += 1 }
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    lossy(out)
+}
+/// The escapes of `$'..'` that can write a name.
+fn push_ansi_c(mut out: Vec<u8>, b: [u8]) {
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' || i + 1 >= b.len() {
+            out.push(b[i])
+            i += 1
+            continue
+        }
+        let c = b[i + 1]
+        let octal = c >= '0' && c <= '7'
+        let most: u64 = if octal { 3 } else if c == 'x' { 2 } else if c == 'u' { 4 } else if c == 'U' { 8 } else { 0 }
+        let from = if octal { i + 1 } else { i + 2 }
+        let at = from
+        let u: u32 = 0
+        while at < b.len() && at - from < most && (if octal { b[at] >= '0' && b[at] <= '7' } else { std.text.is_ascii_hexdigit(b[at]) }) {
+            let d = b[at]
+            u = (u << (if octal { 3u32 } else { 4u32 })) | (if d <= '9' { d - '0' } else { (d | 32) - 'a' + 10 }).to_u32()
+            at += 1
+        }
+        if at > from { if u < 128 { out.push(u.to_u8()) } else { out.push('?') } } else { out.push_bytes(b[i + 1..after_escape(b, i)]) }
+        i = std.num.max(at, after_escape(b, i))
+    }
+}
+
+/// bash finds a program through a pattern too: `/c/Windows/System32/r?g.exe`.
+fn Guard.by_pattern(g: Guard, w: str) -> Option<str> {
+    if !w.contains("/") || (!w.contains("*") && !w.contains("?") && !w.contains("[")) { return .None }
+    let stem = command_stem(unquoted(w, .Posix))
+    let pattern: Vec<u8> = []
+    let (i, plain): (u64, u64) = (0, 0)
+    while i < stem.len() {
+        let c = stem.byte(i)
+        let shut: Option<u64> = if c == '[' { (try stem.find_from("]", i)).ok() } else { .None }
+        if shut is .Some(end) { i = end } else if is_name_byte(c) { plain += 1 }
+        pattern.push(if shut.is_some() { '?' } else { c })
+        i += 1
+    }
+    if plain == 0 { return .None }
+    for b in g.blocked { if wildcard(pattern, b) || wildcard(pattern, "$b.exe") { return .Some(b.clone()) } }
+    .None
+}
+
+/// The options of a wrapper that take the next word, and whether `w` is one.
+fn takes_value(wrapper: str, w: str) -> bool {
+    let options = match wrapper {
+        "env" => " -u -C --unset --chdir "
+        "xargs" => " -n -P -I -L -d -a -s -E --max-args --max-procs --replace --delimiter --arg-file "
+        "nice" => " -n --adjustment "
+        "ionice" => " -c -n -p "
+        "timeout" => " -s -k --signal --kill-after "
+        "exec" => " -a "
+        "sudo" => " -u -g -h -p -C -T -D "
+        "stdbuf" => " -i -o -e "
+        _ => ""
+    }
+    options.contains(" $w ")
+}
+fn is_amount(w: str) -> bool { !w.is_empty() && std.text.is_ascii_digit(w.byte(0)) && !w.contains("/") && !w.contains("\\") }
+
+/// What a program runs for its caller. `values` says that the arguments have no quotes to remove.
+fn Guard.behind(mut g: Guard, stem: str, args: Vec<str>, depth: u64, mode: Quoting, values: bool) -> Option<str> {
+    let bare = if values { args.clone() } else { [strip_outer_quotes(a) for a in args] }
+    match stem {
+        "cmd" | "%comspec%" | "$$comspec" | "$$env:comspec" => {
+            for i in 0..args.len() {
+                // cmd.exe takes the first of them wherever it is: `/d/s/c x`, `/cx`.
+                let a = bare[i]
+                for at in 1..a.len() { if a.byte(at - 1) == '/' && (match a.byte(at) | 32 { 'c' | 'k' | 'r' => true, _ => false }) { return g.text_after(a[at + 1..].clone(), args, i + 1, depth, .Cmd, mode, values) } }
+            }
+            .None
+        }
+        "pwsh" | "powershell" => {
+            for i in 0..args.len() { match std.text.ascii_lower_str(bare[i].clone()) {
+                "-c" | "/c" | "-command" => {
+                    if g.text_after("", args, i + 1, depth, .PowerShell, mode, values) is .Some(hit) { return .Some(hit) }
+                    break
+                }
+                _ => ()
+            } }
+            let i: u64 = 0
+            while i < args.len() {
+                let a = std.text.ascii_lower_str(bare[i].clone())
+                if !a.starts_with("-") && !a.starts_with("/") { return g.text_after("", args, i, depth, .PowerShell, mode, values) }
+                let name = a[1..].clone()
+                if !name.is_empty() && ("command".starts_with(name) || "commandwithargs".starts_with(name) || name == "cwa") { return g.text_after("", args, i + 1, depth, .PowerShell, mode, values) }
+                if !name.is_empty() && ("encodedcommand".starts_with(name) || name == "ec") { return if i + 1 < args.len() { g.scan(decoded(bare[i + 1]), depth + 1, .PowerShell) } else { .None } }
+                // A script file: what is after it is for the script.
+                if !name.is_empty() && "file".starts_with(name) { return .None }
+                let alone = "nologo".starts_with(name) || "noprofile".starts_with(name) || "noninteractive".starts_with(name) || "noexit".starts_with(name) || "sta" == name || "mta" == name || "login".starts_with(name) || name == "nop" || name == "noni"
+                i += if alone { 1 } else { 2 }
+            }
+            .None
+        }
+        "bash" | "sh" | "axish" | "dash" | "zsh" | "ksh" => {
+            for i in 0..args.len() {
+                let a = std.text.ascii_lower_str(bare[i].clone())
+                let short = a.starts_with("-") && !a.starts_with("--") && a.ends_with("c") && a.len() < 8
+                if !(short || a == "/c" || a == "-command") { continue }
+                if g.text_after("", args, i + 1, depth, .Posix, mode, values) is .Some(hit) { return .Some(hit) }
+                if stem != "axish" { return .None }
+                // Which shell axish takes is in its other options.
+                if g.text_after("", args, i + 1, depth, .PowerShell, mode, values) is .Some(hit) { return .Some(hit) }
+                return g.text_after("", args, i + 1, depth, .Cmd, mode, values)
+            }
+            .None
+        }
+        "start-process" | "saps" | "start" => g.started(args, depth, mode, values)
+        "eval" | "iex" | "invoke-expression" | "trap" => g.text_after("", args, if args.len() > 0 && std.text.ascii_lower_str(bare[0].clone()) == "-command" { 1 } else { 0 }, depth, mode, mode, values)
+        "forfiles" => {
+            for i in 0..args.len() { if std.text.ascii_lower_str(bare[i].clone()) == "/c" { return g.text_after("", args, i + 1, depth, .Cmd, mode, values) } }
+            .None
+        }
+        "find" => {
+            for i in 0..args.len() { match std.text.ascii_lower_str(bare[i].clone()) {
+                "-exec" | "-execdir" | "-ok" | "-okdir" => { if g.inner(after(args, i + 1), depth, mode, values) is .Some(hit) { return .Some(hit) } }
+                _ => ()
+            } }
+            .None
+        }
+        "env" | "nohup" | "exec" | "command" | "builtin" | "nice" | "ionice" | "timeout" | "stdbuf" | "setsid" | "sudo" | "doas" | "winpty" | "xargs" | "coproc" | "time" | "call" | "conhost" | "runas" => {
+            let i: u64 = 0
+            while i < args.len() {
+                let a = bare[i]
+                // Only says where the program is.
+                if stem == "command" && a.starts_with("-") && (a.contains("v") || a.contains("V")) { return .None }
+                if stem == "env" && (a == "-S" || a == "--split-string") { return g.text_after("", args, i + 1, depth, .Posix, mode, values) }
+                if takes_value(stem, a) { i += 2 } else if a.starts_with("-") || (stem == "runas" && a.starts_with("/")) || ((stem == "timeout" || stem == "nice") && is_amount(a)) || is_assignment(a, .Posix) { i += 1 } else { break }
+            }
+            if stem == "runas" { return g.text_after("", args, i, depth, .Cmd, mode, values) }
+            g.inner(after(args, i), depth, mode, values)
+        }
+        _ => .None
+    }
+}
+/// `words` are a command of their own.
+fn Guard.inner(mut g: Guard, words: Vec<str>, depth: u64, mode: Quoting, values: bool) -> Option<str> {
+    if words.is_empty() { return .None }
+    if depth >= MOST_DEEP { return g.scan(std.bytes.of_str(std.text.join(words, " ")), depth + 1, mode) }
+    if !values { return g.command(words, depth + 1, mode) }
+    let stem = command_stem(words[0])
+    if listed(g.blocked, stem) is .Some(hit) { return .Some(hit) }
+    g.behind(stem, after(words, 1), depth + 1, mode, true)
+}
+/// `first` and the arguments from `from` on are the text of a command in `mode`; `outer` is the shell that removes their quotes.
+fn Guard.text_after(mut g: Guard, first: str, args: Vec<str>, from: u64, depth: u64, mode: Quoting, outer: Quoting, values: bool) -> Option<str> {
+    let (kept, bare): (str, str) = (first.clone(), first.clone())
+    for i in from..args.len() {
+        kept.push(" ")
+        bare.push(" ")
+        kept.push(if values { args[i].clone() } else { strip_outer_quotes(args[i]) })
+        bare.push(if values { args[i].clone() } else { unquoted(args[i], outer) })
+    }
+    if g.scan(kept, depth + 1, mode) is .Some(hit) { return .Some(hit) }
+    if bare != kept { g.scan(bare, depth + 1, mode) } else { .None }
+}
+
+/// `Start-Process` and the `start` of cmd.exe.
+fn Guard.started(mut g: Guard, args: Vec<str>, depth: u64, mode: Quoting, values: bool) -> Option<str> {
+    let bare = if values { args.clone() } else { [strip_outer_quotes(a) for a in args] }
+    let i: u64 = 0
+    // The first one can be the title of the window.
+    let seen: u64 = 0
+    while i < args.len() && seen < 2 {
+        let a = std.text.ascii_lower_str(bare[i])
+        if a.starts_with("-") {
+            let name = a[1..].clone()
+            let value: Option<str> = .None
+            if (try name.find(":")).ok() is .Some(at) {
+                value = .Some(bare[i][at + 2..].clone())
+                name = name[0..at].clone()
+            }
+            i += 1
+            if !name.is_empty() && "filepath".starts_with(name) {
+                if value is .Some(v) { return g.target(v, args, i, depth, mode) }
+                return if i < args.len() { g.target(bare[i], args, i + 1, depth, mode) } else { .None }
+            }
+            let alone = value.is_some() || name.starts_with("nonew") || name == "nnw" || name.starts_with("wai") || name.starts_with("pas") || name.starts_with("use") || name.starts_with("loa") || name == "lup" || name.starts_with("whatif") || name == "confirm"
+            if !alone && i < args.len() && !bare[i].starts_with("-") { i += 1 }
+            continue
+        }
+        if a.is_empty() || a.starts_with("/") {
+            i += if a == "/d" || a == "/node" || a == "/affinity" || a == "/machine" { 2 } else { 1 }
+            continue
+        }
+        if g.target(bare[i], args, i + 1, depth, mode) is .Some(hit) { return .Some(hit) }
+        seen += 1
+        i += 1
+    }
+    .None
+}
+/// The started program, which can itself run another.
+fn Guard.target(mut g: Guard, program: str, args: Vec<str>, from: u64, depth: u64, mode: Quoting) -> Option<str> {
+    let stem = command_stem(program)
+    if listed(g.blocked, stem) is .Some(hit) { return .Some(hit) }
+    // `-ArgumentList '/c', 'x'` gives them one by one.
+    let words: Vec<str> = []
+    for i in from..args.len() {
+        let a = args[i].replace("\"", " ").replace("'", " ").replace(",", " ")
+        for w in a.split(" ") { if !w.is_empty() && !std.text.eq_ignore_ascii_case(w, "-argumentlist") && !std.text.eq_ignore_ascii_case(w, "-args") { words.push(w.clone()) } }
+    }
+    if depth >= MOST_DEEP { return g.scan(std.bytes.of_str(std.text.join(words, " ")), depth + 1, mode) }
+    g.behind(stem, words, depth + 1, mode, true)
+}
+
+/// The text of `-EncodedCommand`: UTF-16 in base64.
+fn decoded(s: str) -> str {
+    let raw = std.enc.base64_decode_vec(s, .Standard) ?? return ""
+    let units: Vec<u16> = []
+    for i in 0..raw.len() / 2 { units.push(raw[i * 2].to_u16() | raw[i * 2 + 1].to_u16() << 8) }
+    win.from_wide(units)
+}
+
+/// Whether a command of the line is a shell that reads commands from its input, so the heredoc of the line is not only data.
+fn feeds_shell(line: [u8]) -> bool {
+    let doubtful = false
+    for words in split_commands(line, .Posix, true, mut doubtful) {
+        let i = program_at(words, .Posix)
+        while i < words.len() && (words[i].starts_with("-") || is_assignment(words[i], .Posix) || (match command_stem(words[i]) { "env" | "sudo" | "exec" | "command" | "nohup" | "winpty" | "time" => true, _ => false })) { i += 1 }
+        if i >= words.len() { continue }
+        match command_stem(unquoted(words[i], .Posix)) {
+            "bash" | "sh" | "dash" | "zsh" | "ksh" | "cmd" | "pwsh" | "powershell" | "axish" => ()
+            _ => continue
+        }
+        i += 1
+        while i < words.len() {
+            let n = redirection(words[i])
+            // A script or `-c`: the input is for them.
+            if n == 0 && ((!words[i].starts_with("-") && !words[i].starts_with("/")) || words[i] == "-c") { break }
+            i += std.num.max(n, 1)
+        }
+        if i >= words.len() { return true }
+    }
+    false
+}
+
+/// The text for the agent when `dir` is not in an allowed folder. Links are followed and `..` resolved. An empty list allows all.
+pub fn Config.refuses_directory(c: Config, dir: str) -> Option<str> needs { win.Sys } {
+    if c.allowed_directories.is_empty() { return .None }
+    if real_folder(dir) is .Some(at) {
+        for entry in c.allowed_directories {
+            let .Some(inside) = real_folder(entry) else { continue }
+            if at == inside || at.starts_with(if inside.ends_with("\\") { inside.clone() } else { "$inside\\" }) { return .None }
+        }
+    }
+    .Some("[AXI: blocked_directory] '$dir' is outside allowed_directories. To allow it, update allowed_directories locally via: axish config set allowed_directories <list>\n")
+}
+/// Where a folder is, in lower case, without links. For one that does not exist the links before the missing part are followed; None is a link that leads nowhere.
+fn real_folder(path: str) -> Option<str> needs { win.Sys } {
+    let full = win.full_path(path) ?? return .None
+    let at = win.normalize(win.strip_verbatim(full))
+    let rest = ""
+    while true {
+        if (try win.canonical(at)).ok() is .Some(real) {
+            let whole = if rest.is_empty() { real } else { win.join(real, rest) }
+            return .Some(std.text.ascii_lower_str(whole))
+        }
+        if (try win.link_meta(at)).ok() is .Some(m) { if m.is_link() { return .None } }
+        let name = win.file_name(at)
+        let .Some(up) = win.parent(at) else { return .Some(std.text.ascii_lower_str(if rest.is_empty() { at } else { win.join(at, rest) })) }
+        rest = if rest.is_empty() { name } else { "$name\\$rest" }
+        at = up
+    }
+    .None
+}

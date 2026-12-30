@@ -1,0 +1,5 @@
+/// The resident process: its pipe, its requests and the background jobs.
+Package {
+    name: "daemon"
+    deps: [Dep { name: "win", allow_ffi: true }, Dep { name: "core", allow_ffi: true }, Dep { name: "search", allow_ffi: true }, Dep { name: "tools", allow_ffi: true }, Dep { name: "shell", allow_ffi: true }, Dep { name: "regex", source: .Blood }]
+}

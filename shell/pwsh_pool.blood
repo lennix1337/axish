@@ -1,0 +1,51 @@
+/// One PowerShell 7 process that waits for one script.
+///
+/// Its stdin is NUL, as in a normal start: the folder and the script arrive on a named pipe. The script runs dot-sourced in the global scope, and one that could tell the difference starts pwsh itself.
+namespace shell
+
+/// Loads the two modules that almost every script uses and warms the engine, then connects to the pipe, writes `R`, reads the folder and the script, and writes `S` right before the script runs: without it nothing ran, and a script that does not parse never writes it. `$?` of the last statement decides the exit code, as with `-Command`.
+const PWSH_BOOTSTRAP: str = r#"Import-Module Microsoft.PowerShell.Utility,Microsoft.PowerShell.Management;$null=. ([scriptblock]::Create('1|%{$_}'))|Out-String;$__axp=[IO.Pipes.NamedPipeClientStream]::new('.','PIPE',[IO.Pipes.PipeDirection]::In);$__axp.Connect();$__axo=[Console]::OpenStandardOutput();$__axo.WriteByte(82);$__axo.Flush();$__axr=[IO.BinaryReader]::new($__axp);$__axd=[Text.Encoding]::UTF8.GetString($__axr.ReadBytes($__axr.ReadInt32()));$__axs=[Text.Encoding]::UTF8.GetString($__axr.ReadBytes($__axr.ReadInt32()));$__axp.Dispose();$__axe=$null;$null=[Management.Automation.Language.Parser]::ParseInput($__axs,[ref]$null,[ref]$__axe);if($__axe){exit 125};try{$ExecutionContext.SessionState.Path.SetLocation([Management.Automation.WildcardPattern]::Escape($__axd))>$null;[Environment]::CurrentDirectory=$__axd}catch{exit 125};$__axo.WriteByte(83);$__axo.Flush();$global:__axq=$true;. ([scriptblock]::Create($__axs+[char]10+'$global:__axq=$?'));if(-not $global:__axq){exit 1}"#
+
+/// The script can see that it runs in a process that started earlier: its call stack, variables, loaded modules, command line or location history, or a jump that would leave the bootstrap.
+const TELLS: [str; 19] = ["myinvocation", "callstack", "get-variable", "get-module", "variable:", "commandline", "stacktrace", "invocationinfo", "get-error", "get-history", "psdebug", "starttime", "__ax", "listimported", "pop-location", "location -", "cd -", "cd +", "sl -"]
+fn can_tell(script: str) -> bool {
+    let text = std.text.ascii_lower_str(script)
+    for t in TELLS { if text.contains(t) { return true } }
+    // A continuation would take the line that the bootstrap appends.
+    if text.trim().ends_with("`") { return true }
+    let b: [u8] = text
+    let from: u64 = 0
+    for i in 0..=b.len() {
+        if i < b.len() && is_word(b[i]) { continue }
+        match text[from..i] {
+            "return" | "break" | "continue" | "popd" | "gmo" | "gv" | "gcs" | "ghy" | "gerr" => return true
+            _ => ()
+        }
+        from = i + 1
+    }
+    false
+}
+fn is_word(c: u8) -> bool { c >= 128 || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
+/// Windows PowerShell always starts itself.
+fn pwsh_can_wait(program: str, args: Vec<str>, w: Shared<World>) -> bool {
+    !args.is_empty() && waits(w) && std.text.eq_ignore_ascii_case(win.file_name(program), "pwsh.exe") && !can_tell(args[args.len() - 1])
+}
+
+/// Hands the script, the last of `args`, to the waiting pwsh. Only `finish` it. None: nothing ran, so start a normal pwsh.
+pub fn take_pwsh(program: str, args: Vec<str>, cwd: str, env: win.Env, stop: win.Stop, w: Shared<World>) -> Option<win.Running> needs { win.Sys } {
+    if !pwsh_can_wait(program, args, w) || !on_drive(cwd) { return .None }
+    let script: view str = args[args.len() - 1]
+    let .Some(found) = take(w, .Pwsh, program, args.view_of()[0..args.len() - 1], env) else { return .None }
+    let request: Vec<u8> = Vec.with_capacity<u8>(script.len() + 512)
+    let fields: Vec<view str> = [cwd, script]
+    for field in fields {
+        request.push_u32_le(field.len().to_u32())
+        request.push_bytes(field)
+    }
+    let (run, _) = move found
+    begin(move run, move request, true, stop)
+}
+/// Call it with the same arguments when the script ended, warm or not, so that the script does not see the next process.
+pub fn refill_pwsh(program: str, args: Vec<str>, env: win.Env, w: Shared<World>) needs { win.Sys } {
+    if pwsh_can_wait(program, args, w) { want(w, .Pwsh, program, args.view_of()[0..args.len() - 1], env) }
+}

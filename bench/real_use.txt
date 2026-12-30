@@ -1,0 +1,372 @@
+## Lines of the kind that agents send, for bench/side_by_side.py --folder. All of them only read; what
+## a line keeps for itself goes to $TEMP, which the ruler puts in its throwaway folder (never to /tmp: all
+## bash processes of a user share the one of the first). A `⏎` is a new line.
+## Never add one that prints the environment, the time or a list of processes, or that installs something. `fd` prints in
+## any order: sort it.
+## git
+git status
+git status --short
+git status --porcelain=v1 -b | head -1 | cut -c1-3
+git log --oneline -5
+git log -1 --format=%s
+git log -1 --format='%h %an' | wc -w
+git log --oneline | wc -l
+git log -3 --stat --format=%h | tail -5
+git show --stat HEAD | head -20
+git show HEAD:README.rst 2>/dev/null | head -5 || echo none
+git show HEAD:README.md 2>/dev/null | head -5
+git diff
+git diff --stat
+git diff HEAD --name-only | wc -l
+git ls-files | wc -l
+git ls-files | head -20
+git ls-files '*.py' | wc -l
+git ls-files '*.rs' | xargs wc -l | tail -1
+git ls-files | sed 's/.*\.//' | sort | uniq -c | sort -rn | head -8
+git ls-files | grep -E '\.(md|rst|txt)$' | head -10
+git rev-parse --is-inside-work-tree
+git rev-parse --show-toplevel | wc -l
+git rev-parse --abbrev-ref HEAD | wc -c
+git branch --show-current | wc -l
+git grep -n "TODO" -- '*.py' | head -5
+git grep -c "import" -- '*.py' '*.rs' | head -10
+git grep -l "fn main" | sort
+git blame -L 1,3 LICENSE | cut -c1-9 | sort -u | wc -l
+git config --get core.bare
+git config --get axish.nothing; echo "st=$?"
+git cat-file -t HEAD
+git rev-list --count HEAD
+git merge-base HEAD HEAD | wc -c
+git remote | sort | head -3 | wc -l
+git tag | wc -l
+git stash list | wc -l
+git nope
+git log --nope 2>&1 | head -2
+git -C . status --short | head -3
+git --no-pager log -2 --oneline | cat
+git diff --quiet && echo clean || echo dirty
+git show HEAD --format=%B -s | head -3
+git log -1 --format="%H" | cut -c1-8 | wc -c
+git ls-tree --name-only HEAD | head -30
+git ls-tree -r HEAD --name-only | grep -c /
+git check-ignore -v nothing.txt; echo $?
+## rg
+rg -n "class .*Error" | head -10
+rg -n "class .*Error" --type py | head -10
+rg "TODO|FIXME" -n | head -20
+rg -l "def test_" | wc -l
+rg -c "import" -g "*.py" | head -10
+rg --files | wc -l
+rg --files | head -15
+rg --files -g "*.toml"
+rg --files -g "*.md" -g "!node_modules"
+rg --files | rg "test" | head -10
+rg -n "fn main\(" -g "*.rs"
+rg -n "^use " crates/axish-core/src | head -10
+rg -n "def __init__\(self" django/core | head -10
+rg -n -A3 "class Command" django/core/management/commands/check.py
+rg -n -B2 -A2 "raise ValueError" django/utils/http.py
+rg -i "deprecated" -l | head -10
+rg -w "Path" -c | head -10
+rg -F "if __name__ ==" -n
+rg "get_or_create" django/db -n
+rg "get_or_create" django/db --stats | wc -l
+rg -o "from [a-z_.]+ import" django/http -N -I | sort | uniq -c | sort -rn | head
+rg -n "pub fn [a-z_]+" crates/axish-core/src/config.rs -o | head -20
+rg -tpy "lambda" -c django/template | sort
+rg -trust "unwrap\(\)" -c | sort | head -20
+rg "nothing_like_this_exists_anywhere_7f3a" ; echo "exit $?"
+rg "(" ; echo "exit $?"
+rg "foo(" -F | head -3
+rg -e "async def" -e "await " django/core/handlers -n | head -10
+rg --no-heading -n "SECRET_KEY" django | head
+rg -n "\bNone\b" django/apps/config.py | wc -l
+rg -v "^\s*$" -c LICENSE
+rg -n "^#+ " README.md | head -20
+rg "axish" README.md -c
+rg -n --hidden "on:" .github | head -10
+rg -U "class \w+:\n" django/apps -c --sort path
+rg --max-count 1 "import" django/forms --sort path
+rg -q "pyproject" && echo yes || echo no
+rg -n "é|ã|ç" -g "*.md" | head -5
+rg -n "TcpStream|socket" -g "*.{rs,py}" | head -10
+rg "import (os|sys)$" -g "*.py" -l | sort | head -20
+rg --files-with-matches "HttpResponse" django/views | sort
+rg -n "url" django/urls/__init__.py
+rg --glob "!tests" --glob "*.py" "def save" -l | sort | head
+rg -S "Manager" django/db/models/manager.py | head -5
+rg -n "version" pyproject.toml Cargo.toml package.json
+rg "def (get|post)\(" django/views/generic -n
+cat LICENSE | rg -n "WARRANT"
+## grep
+grep -rn "TODO" . --include=*.py | head -5
+grep -rn "TODO" --include="*.py" django | head -5
+grep -rn "def get_queryset" django | head -10
+grep -rln "ValidationError" django/forms | sort
+grep -n "version" pyproject.toml
+grep -n "^\[" Cargo.toml
+grep -c "" README.rst README.md 2>/dev/null
+grep -rn 'fn .*pipe' crates --include=*.rs | head -10
+grep -E "^(import|from) " django/shortcuts.py
+grep -v "^#" .gitignore | head -10
+grep -i license README.* | head -5
+grep -A2 -n "def render" django/shortcuts.py
+grep -o "[a-z_]*Error" django/core/exceptions.py | sort | uniq -c | sort -rn | head -5
+grep -rn "class Meta" django/contrib/auth/models.py
+grep -w "self" django/apps/config.py | wc -l
+grep -q MIT LICENSE && echo mit
+grep -nE "(def|class) [A-Z]?" django/utils/text.py | head -10
+grep -rl "asyncio" django --include="*.py" | sort | head -5
+grep "nothing_like_this" README*; echo $?
+grep -n "foo" nope.txt
+grep -rn "CancelFlag" crates/axish-daemon/src/*.rs | cut -c1-120 | head -10
+grep -rn "unsafe" crates --include="*.rs" -l | sort
+grep -m 3 "a" LICENSE
+grep -P "\bdef\s+\w+\(self\)" django/apps/config.py | head -3
+grep -rn --exclude-dir=.git "Copyright" . | head -3 | cut -c1-80
+grep -n "a\|b" .gitattributes
+grep -c "fn " crates/axish-core/src/*.rs
+## sed, awk, cut, head, tail, wc
+sed -n '1,20p' README.md
+sed -n '1,20p' README.rst
+sed -n '100,140p' django/db/models/query.py
+sed -n 5p LICENSE
+sed -n '10,12p;20p' django/utils/text.py
+sed -n '/^def /p' django/shortcuts.py
+sed 's/a/A/g' LICENSE | head -3
+sed -e 's/^ *//' -e '/^$/d' LICENSE | head -5
+sed -n '$=' LICENSE
+sed '1,3d' LICENSE | head -2
+sed -n '1,/^$/p' LICENSE
+awk 'NR<=5' LICENSE
+awk '{print $1}' LICENSE | sort | uniq -c | sort -rn | head -5
+awk 'NR==3 {print NF}' LICENSE
+awk -F= '/version/ {print $2}' Cargo.toml | head -3
+awk '{ total += length($0) } END { print total }' LICENSE
+awk '/def /{n++} END{print n}' django/shortcuts.py
+awk 'length > 100' django/shortcuts.py | wc -l
+cut -d: -f1 .gitattributes
+cut -c1-40 LICENSE | head -5
+head -5 LICENSE
+head -n 30 django/conf/__init__.py
+head -c 100 LICENSE
+head -1 README.md README.rst LICENSE
+tail -5 LICENSE
+tail -n +10 LICENSE | head -3
+tail -c 50 LICENSE
+wc -l LICENSE README.md README.rst
+wc LICENSE
+wc -c < LICENSE
+cat LICENSE | wc -w
+cat .gitignore
+cat nope.txt
+cat -n LICENSE | head -3
+cat package.json | head -20
+nl LICENSE | tail -1
+tac LICENSE | head -2
+sort LICENSE | uniq | wc -l
+sort -u .gitignore | head
+tr 'a-z' 'A-Z' < LICENSE | head -2
+diff LICENSE LICENSE && echo same
+diff LICENSE .gitignore | head -3
+md5sum LICENSE | cut -c1-32 | wc -c
+sha256sum < LICENSE | wc -c
+paste -sd, .gitattributes
+column -t .gitattributes 2>/dev/null | head -2
+printf '%s\n' a b c | sort -r
+seq 1 5 | paste -sd+ | sed 's/$/\n/' | head -1
+seq 1 400
+seq 1 3 | xargs -n1 echo item
+echo "a,b,c" | tr ',' '\n'
+echo hello | sed 's/l*/X/' | awk '{print toupper($0)}'
+echo -n abc | wc -c
+echo 'x"y' | cat
+printf 'a\tb\n' | cut -f2
+basename "$PWD" | wc -l
+dirname django/db/models/query.py
+## find and ls
+find . -name "*.toml" -not -path "*/target/*" | sort
+find . -maxdepth 1 -type f | sort
+find . -maxdepth 2 -type d -not -path './.git*' | sort | head -20
+find . -name "*.py" | wc -l
+find . -name "*.rs" | xargs wc -l | sort -rn | head -5
+find django/apps -type f -name "*.py" | xargs grep -l "import" | sort
+find . -name "test_*.py" -path "*forms*" | sort | head
+find crates -name "*.rs" -size +40k | sort
+find . -iname "readme*" -not -path "*/node_modules/*" | sort | head
+find django -name "*.html" | head -3 | wc -l
+find . -type f -name "*.lock"
+find nope -name x
+find . -name "__init__.py" -empty | wc -l
+find . -path ./.git -prune -o -name "*.yml" -print | sort | head
+find docs -maxdepth 1 | sort | head -5
+find . -name '*.md' -exec wc -l {} + | tail -1
+find . -name 'LICENSE*' -exec head -1 {} \;
+ls
+ls -1 | wc -l
+ls -d */
+ls django
+ls crates
+ls *.toml
+ls nope
+ls -a | head -5
+ls -la | wc -l
+ls -R crates/axish-core | head -20
+ls django/db django/apps | head -20
+ls -1 docs | tail -3
+ls *.nothing 2>/dev/null || echo "no match"
+ls crates/*/src/*.rs | wc -l
+ls -l LICENSE | awk '{print $5}'
+stat -c '%s' LICENSE
+file LICENSE
+du -s crates 2>/dev/null | wc -l
+tree -L 1 2>/dev/null | tail -1
+fd -e toml | sort
+fd -t d -d 1 | sort
+fd "test_.*query" | sort | head -5
+fd README | sort
+fd . django/apps | sort | head
+## cd, chains, conditions
+cd django && ls | head -5
+cd django && rg -n "def setup" __init__.py
+cd crates/axish-core && ls src
+cd crates && ls && cd .. && ls | wc -l
+cd nope && ls
+cd nope || echo "not there"
+cd docs; ls | wc -l; cd ..; ls LICENSE
+(cd django && ls | wc -l) && ls LICENSE
+cd "django/contrib/auth" && ls *.py | wc -l
+cd django/../django/apps && pwd | tail -c 12
+pwd | wc -l
+test -f Cargo.toml && echo rust || echo other
+test -d django && echo django; test -f package.json && echo node
+[ -f pyproject.toml ] && head -3 pyproject.toml
+if [ -d crates ]; then ls crates; else ls django | head -3; fi
+for f in LICENSE README.md README.rst; do [ -f "$f" ] && wc -l "$f"; done
+for d in crates/*/; do echo "$d $(ls $d/src | wc -l)"; done
+for i in 1 2 3; do echo "line $i"; done | tail -1
+while read -r l; do echo "> $l"; done < .gitattributes | head -3
+x=$(ls | wc -l); echo "count: $x" | wc -w
+N=5; head -$N LICENSE
+FILE=LICENSE; echo "${FILE%.*} ${#FILE}"
+echo "Files: $(git ls-files | wc -l | tr -d ' ')"
+echo $((3 * 7))
+true && echo ok || echo ko
+false; echo "exit=$?"
+ls LICENSE nope 2>&1 | sort
+ls nope 2>/dev/null; echo "rc $?"
+echo "== license ==" && head -2 LICENSE && echo "== ignore ==" && head -2 .gitignore
+cat LICENSE | head -3 && echo --- && cat LICENSE | tail -3
+which git >/dev/null && echo found
+command -v python >/dev/null && echo has python
+type nothing-axish 2>&1 | tail -1
+echo "quote: \"$(echo in)\" 'single' \$HOME"
+echo one; echo two >&2; exit 3
+[[ "abc" == a* ]] && echo match
+case "$(ls | head -1)" in *) echo any;; esac
+set -e; false; echo never
+set -o pipefail; false | true; echo $?
+echo a | tee "$TEMP/axish-real.txt" && cat "$TEMP/axish-real.txt" && rm "$TEMP/axish-real.txt"
+rg --files > "$TEMP/axish-real2.txt"; wc -l < "$TEMP/axish-real2.txt"; rm "$TEMP/axish-real2.txt"
+mkdir -p "$TEMP/axish-real3" && touch "$TEMP/axish-real3/a" && ls "$TEMP/axish-real3" && rm -r "$TEMP/axish-real3"
+{ echo a; echo b; } | wc -l
+echo {1..5}
+echo "multi⏎line" | wc -l
+# a comment⏎echo after
+ls | head -2 # and a comment
+timeout 5 git log --oneline -1 | wc -l
+env -i AXISH_INVENTED=1 /usr/bin/bash -c 'echo $AXISH_INVENTED'
+AXISH_INVENTED=x python -c "import os; print(os.environ['AXISH_INVENTED'])"
+export AXISH_INVENTED=y; python -c "import os; print(os.environ.get('AXISH_INVENTED'))"
+sleep 0.1 && echo slept
+## python and heredocs
+python -c "print(sum(range(10)))"
+python -c "import sys; print(sys.version_info[0])"
+python -c 'import json; print(json.dumps({"a": [1, 2]}))'
+python -c "import ast; print(len(ast.parse(open('django/shortcuts.py', encoding='utf-8').read()).body))"
+python -c "from pathlib import Path; print(sorted(p.name for p in Path('.').iterdir() if p.is_file())[:5])"
+python -c "import tomllib; print(sorted(tomllib.load(open('pyproject.toml','rb')))[:3])"
+python -c "import tomllib; print(sorted(tomllib.load(open('Cargo.toml','rb'))))"
+python -c "raise ValueError('boom')"
+python -c "import sys; sys.exit(2)"
+python -c "import nothing_axish"
+python -c "print('ação')"
+python -c "print('x' * 20000)"
+python -c "for i in range(300): print(i)"
+python -c "import sys; print(len(sys.stdin.read()))" < LICENSE
+cat LICENSE | python -c "import sys; print(sum(1 for _ in sys.stdin))"
+git log -1 --format=%h | python -c "import sys; print(len(sys.stdin.read().strip()) >= 7)"
+python - <<'PY'⏎import os, re⏎n = 0⏎for root, _, names in os.walk('django/utils'):⏎    for name in names:⏎        if name.endswith('.py'):⏎            n += len(re.findall(r'^def ', open(os.path.join(root, name), encoding='utf-8').read(), re.M))⏎print(n)⏎PY
+python - <<'PY'⏎print("it's $HOME and `ticks`")⏎PY
+python - a b <<'EOF'⏎import sys⏎print(sys.argv)⏎EOF
+python3 - <<'EOF' | head -2⏎for i in range(5):⏎    print("row", i)⏎EOF
+cat <<'EOF'⏎{"key": "value with $dollar and \"quotes\""}⏎EOF
+cat <<EOF⏎sum: $((2 + 3))⏎first: $(ls | head -1)⏎EOF
+cat <<'EOF' | jq -r '.items[].name'⏎{"items": [{"name": "one"}, {"name": "two"}]}⏎EOF
+cat <<'EOF' > "$TEMP/axish-real4.py"⏎import sys⏎print("args", sys.argv[1:])⏎EOF⏎python "$TEMP/axish-real4.py" x "y z"; rm "$TEMP/axish-real4.py"
+bash -c 'echo "in bash $0"' name
+bash <<'EOF'⏎for i in a b; do echo "<$i>"; done⏎EOF
+sh -c 'echo $((1+1))'
+python -c "⏎import sys⏎⏎def f(x):⏎    return x * 2⏎⏎print(f(21))⏎"
+python -m json.tool package.json | head -5
+python -c "import subprocess; print(subprocess.run(['git', 'rev-parse', '--is-inside-work-tree'], capture_output=True, text=True).stdout.strip())"
+## node and jq
+node -e "console.log(1 + 1)"
+node -e "console.log(require('fs').readdirSync('.').length > 3)"
+node -p "Object.keys(JSON.parse(require('fs').readFileSync('package.json', 'utf8')))"
+node -e "process.exit(4)"
+node -e "throw new Error('boom')" 2>&1 | grep -c boom
+node --input-type=module -e "import fs from 'node:fs'; console.log(fs.existsSync('LICENSE'))"
+node - <<'JS'⏎const s = `a ${1 + 2} b`;⏎console.log(s);⏎JS
+echo '{"a":{"b":[1,2,3]}}' | jq '.a.b | length'
+echo '{"a":{"b":[1,2,3]}}' | jq -c '.a.b | map(. * 2)'
+jq -r '.name' package.json
+jq -r '.scripts | keys[]' package.json | head -5
+jq . package.json | head -5
+jq -r .nothing.deeper package.json
+echo 'not json' | jq .
+## PowerShell
+Get-ChildItem | Select-Object -First 5 -ExpandProperty Name
+Get-ChildItem -Filter *.toml | ForEach-Object { $_.Name }
+Get-Content LICENSE -TotalCount 3
+Get-Content LICENSE | Select-Object -Last 2
+Get-Content LICENSE | Measure-Object -Line | Select-Object -ExpandProperty Lines
+(Get-Content LICENSE).Count
+Get-ChildItem -Recurse -Filter *.rs | Measure-Object | % Count
+Get-ChildItem -Directory | Sort-Object Name | Select-Object -ExpandProperty Name
+Select-String -Path LICENSE -Pattern "WARRANTY" | Select-Object -First 2 | % LineNumber
+Test-Path Cargo.toml
+Test-Path nope; Test-Path LICENSE
+$n = (Get-ChildItem -File).Count; "files: $n"
+if (Test-Path crates) { "rust" } else { "python" }
+foreach ($i in 1..3) { "row $i" }
+Get-Item LICENSE | Select-Object Name, Length | Format-List
+Get-ChildItem nope
+Get-ChildItem nope -ErrorAction SilentlyContinue; "after"
+[System.IO.File]::ReadAllLines((Resolve-Path LICENSE)).Length
+@{ a = 1; b = 2 }.Keys | Sort-Object
+Get-Content package.json | ConvertFrom-Json | Get-Member -MemberType NoteProperty | % Name | Select-Object -First 3
+"a-b-c" -split "-" | Select-Object -Last 1
+1..5 | Where-Object { $_ % 2 } | ForEach-Object { $_ * 10 }
+Write-Output "ação"; Write-Host "host"
+$ErrorActionPreference = 'Stop'; Get-Item nope
+Get-ChildItem *.md, *.rst | Select-Object -ExpandProperty Name
+powershell -NoProfile -Command "1 + 1"
+pwsh -NoProfile -Command "'x' * 3"
+cmd /c "echo from cmd"
+cmd /c "dir /b LICENSE"
+cmd //c "exit 5"; echo $?
+where.exe git | Select-Object -First 1 | Split-Path -Leaf
+## tools of the project
+npm --version | wc -l
+npx --no-install nothing-axish 2>&1 | wc -l | tr -d ' ' | grep -c .
+nothing-axish --help
+./nothing.sh
+python -B -c "import sys; sys.path.insert(0, '.'); import django; print(django.VERSION[0])"
+python nothing.py
+curl --version | head -1 | cut -d' ' -f1
+tar --version | head -1 | wc -l
+xxd LICENSE | head -1
+od -c LICENSE | head -2
+base64 LICENSE | head -1
+gzip -c LICENSE | wc -c

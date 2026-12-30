@@ -1,0 +1,248 @@
+/// What a client and the daemon say to each other, and what the daemon says to the supervisor of a job. Both ends are the same build, so the format has no versions.
+namespace core
+
+/// The daemon sends it right before it executes a request. A client that did not get it knows that the request did not run, and only then may send it again.
+pub const REQUEST_STARTED: u8 = 1
+
+/// The route of the answer to a client of another build. That request did not run.
+pub const OTHER_BUILD: str = "version-mismatch"
+
+/// `build.ps1` replaces the `@` in the executable. The text has to be in it once.
+const BUILD: [u8; 22] = b"1.0.0-@@@@@@@@@@@@@@@@"
+
+/// Names the build of this program, so that each one has its own daemon. Keep the answer: it costs two system calls.
+pub fn build_id() -> str needs { win.Sys } {
+    let id = std.text.from_utf8_lossy(win.as_built(BUILD))
+    if !id.ends_with("@") { return id }
+    // Not stamped: a build of a developer. The time of the file tells one from the next.
+    let made = if (try win.meta(win.current_exe())).ok() is .Some(m) { m.written } else { win.pid().to_u64() }
+    "${id[0..6].clone()}dev${std.text.fmt_hex_u64(made, 1)}"
+}
+
+/// Every character that is not an ASCII letter or digit becomes `_`; `-` stays when `dash`.
+fn pipe_part(s: str, dash: bool) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 128 && (std.text.is_ascii_alnum(u.to_u8()) || (dash && u == '-')) { out.push_char(c) } else { out.push("_") }
+    }
+    out
+}
+fn user_name() -> str needs { win.Sys } { win.env_var("USERNAME") ?? win.env_var("USER") ?? "default" }
+
+pub fn pipe_name_for(who: Option<win.Identity>, user: str, build: str) -> str {
+    let end = "${pipe_part(user, false)}-${pipe_part(build, true)}"
+    if who is .Some(w) { "\\\\.\\pipe\\axishd-${pipe_part(w.sid, true)}-il${std.text.fmt_hex_u64(w.level.to_u64(), 1)}-$end" } else { "\\\\.\\pipe\\axishd-$end" }
+}
+/// The pipe of the daemon for this user, integrity level and build. An upgrade never stops a daemon that still runs commands of the build before.
+pub fn pipe_name() -> str needs { win.Sys } { pipe_name_for((try win.identity()).ok(), user_name(), build_id()) }
+
+/// The pipe of the supervisor of one interactive job.
+pub fn job_pipe_name(id: str, started_ms: u64) -> str needs { win.Sys } { "\\\\.\\pipe\\axish-job-${pipe_part(user_name(), false)}-${pipe_part(id, false)}-$started_ms" }
+
+/// The size of a terminal when the caller gives none.
+pub const TTY_COLS: u16 = 120
+pub const TTY_ROWS: u16 = 30
+/// The largest side of a terminal in Windows.
+pub const MAX_TTY: u16 = 32_767
+
+
+@derive(Copy, Eq, bind.Pack) pub enum Caller { Cli, Mcp }
+
+/// What happens to a command at its time limit.
+@derive(Copy, Eq, bind.Pack) pub enum TimeoutPolicy { Kill, Detach }
+pub fn TimeoutPolicy.parse(raw: str) -> TimeoutPolicy fails { ConfigError } {
+    let low = trim_lower(raw)
+    match low {
+        "kill" => .Kill
+        "detach" => .Detach
+        _ => fail .Invalid("invalid on_timeout ${debug_text(low)} (expected \"kill\" or \"detach\")")
+    }
+}
+pub fn TimeoutPolicy.text(p: TimeoutPolicy) -> str { if p is .Kill { "kill" } else { "detach" } }
+
+/// Limits of one call for its output.
+@derive(Copy, Eq, bind.Pack) pub struct Budget { pub max_lines: Option<u64> = .None, pub max_bytes: Option<u64> = .None }
+
+@derive(bind.Pack) pub struct Envelope {
+    pub build_id: str
+    pub caller: Caller = .Cli
+    /// `ExecShell.env` is empty here: it is the one of the last `ExecShell` on this connection.
+    pub same_env: bool = false
+    pub request: Request
+}
+
+@derive(bind.Pack) pub enum Request {
+    Ping
+    Shutdown { force: bool }
+    Stats
+    GetConfig
+    /// `value` is JSON.
+    SetConfig { key: str, value: str }
+    ResetConfig
+    Diagnostics
+    ExecShell { call: ExecShell }
+    /// Stops the `ExecShell` or `JobOutput` with this key, with all its processes.
+    Cancel { request_key: str }
+    JobStart { call: JobStart }
+    JobOutput { call: JobOutput }
+    JobInput { call: JobInput }
+    JobResize { id: str, cols: u16, rows: u16 }
+    JobKill { id: str }
+    JobList
+    ExecRg { call: ExecRg }
+    ExecPython { call: ExecPython }
+}
+
+@derive(bind.Pack) pub struct ExecShell {
+    pub command: str
+    pub cwd: str
+    pub env: win.Env = win.Env.new()
+    /// Set by the call itself; they come after the environment policy.
+    pub env_overrides: win.Env = win.Env.new()
+    pub timeout_ms: u64
+    pub raw_output: bool = false
+    /// Chosen by the client; `Cancel` names it.
+    pub request_key: Option<str> = .None
+    /// See `JobStart.owner_pid`; for a job that a final `&` starts.
+    pub owner_pid: Option<u32> = .None
+    /// What `ShellKind.parse_request` reads.
+    pub shell: Option<str> = .None
+    /// After this time in the foreground it goes on as a background job.
+    pub yield_ms: Option<u64> = .None
+    /// None is `Detach` with `yield_ms` and `Kill` without.
+    pub on_timeout: Option<TimeoutPolicy> = .None
+    /// Keeps a stdin for `JobInput` when it becomes a job.
+    pub interactive: bool = false
+    pub tty: bool = false
+    pub cols: Option<u16> = .None
+    pub rows: Option<u16> = .None
+    pub output_budget: Option<Budget> = .None
+}
+
+/// Starts a job and waits up to `wait_ms` for `wait_for`, a regular expression, or for its end.
+@derive(bind.Pack) pub struct JobStart {
+    pub command: str
+    pub cwd: str
+    pub env: win.Env = win.Env.new()
+    pub env_overrides: win.Env = win.Env.new()
+    pub wait_for: Option<str> = .None
+    pub wait_ms: u64
+    /// Also answer at a prompt. None is yes for an interactive or tty job without `wait_for`.
+    pub wait_for_prompt: Option<bool> = .None
+    /// The job ends when this process does. None keeps it.
+    pub owner_pid: Option<u32> = .None
+    pub interactive: bool = false
+    pub tty: bool = false
+    pub cols: Option<u16> = .None
+    pub rows: Option<u16> = .None
+    pub shell: Option<str> = .None
+}
+
+@derive(bind.Pack) pub struct JobOutput {
+    pub id: str
+    pub since_line: Option<u64> = .None
+    pub tail: Option<u64> = .None
+    pub wait_for: Option<str> = .None
+    pub wait_ms: Option<u64> = .None
+    pub wait_for_prompt: Option<bool> = .None
+    pub pattern: Option<str> = .None
+    pub ignore_case: bool = false
+    pub request_key: Option<str> = .None
+    pub output_budget: Option<Budget> = .None
+}
+
+/// Writes to an interactive job and waits for new output.
+@derive(bind.Pack) pub struct JobInput {
+    pub id: str
+    pub input: Option<str> = .None
+    pub eof: bool = false
+    pub wait_for: Option<str> = .None
+    pub wait_ms: Option<u64> = .None
+    pub wait_for_prompt: Option<bool> = .None
+    pub output_budget: Option<Budget> = .None
+}
+
+@derive(bind.Pack) pub struct ExecRg { pub args: Vec<str>, pub cwd: str, pub raw_output: bool = false, pub output_budget: Option<Budget> = .None }
+
+@derive(bind.Pack) pub struct ExecPython {
+    pub args: Vec<str>
+    pub cwd: str
+    pub env: win.Env = win.Env.new()
+    pub stdin: Option<Vec<u8>> = .None
+    pub timeout_ms: u64
+    pub raw_output: bool = false
+}
+
+@derive(bind.Pack) pub struct Response {
+    pub exit_code: i32 = 0
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub timed_out: bool = false
+    pub cancelled: bool = false
+    pub route: str
+    pub duration_ms: u64 = 0
+    pub bytes_saved: u64 = 0
+    /// The daemon writes it right before it answers.
+    pub build_id: str = ""
+}
+pub fn Response.ok(route: str, move stdout: str) -> Response { Response { route: route.clone(), stdout: move stdout } }
+pub fn Response.error(route: str, move stderr: str) -> Response { Response { exit_code: 1, route: route.clone(), stderr: move stderr } }
+
+/// A frame is its length in 4 bytes, low first, and the packed message.
+pub const MAX_FRAME: u64 = 67_108_864
+
+@derive(Copy) pub enum FrameError {
+    Os { error: win.Error }
+    /// The other end hung up before or inside the frame.
+    Closed
+    TooLong { len: u64 }
+    Malformed { at: u64 }
+}
+pub fn FrameError.text(e: FrameError) -> str needs { win.Sys } {
+    match e {
+        .Os(error) => error.text()
+        .Closed => "failed to fill whole buffer"
+        .TooLong(len) => "frame length $len exceeds 64 MiB limit"
+        .Malformed(at) => "malformed message at byte $at"
+    }
+}
+
+pub fn frame<T: bind.Pack>(message: T) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(1024)
+    out.push_u32_le(0)
+    message.pack(mut out.items)
+    // A longer one than this field can say is refused by the reader, like all above the limit.
+    let n = std.num.min(out.len() - 4, 0xFFFF_FFFF)
+    out.put_u32_le(0, n.to_u32())
+    out
+}
+/// The message in a frame without its length.
+pub fn unframe<T: bind.Pack>(body: [u8]) -> T fails { FrameError } {
+    try {
+        let r = bind.reader_with_limit(body, MAX_FRAME)?
+        let message: T = bind.Pack.unpack(body, mut r)?
+        bind.finished(body, r)?
+        message
+    } catch {
+        Malformed { at } => fail .Malformed(at)
+        bind.TooLarge { len, .. } => fail .TooLong(len)
+    }
+}
+
+/// One write for the frame: each write wakes the reader.
+pub fn send<T: bind.Pack>(pipe: u64, message: T) needs { win.Sys } fails { FrameError } {
+    win.write_pipe(pipe, frame(message)) catch { e => fail .Os(e) }
+}
+pub fn receive<T: bind.Pack>(pipe: u64) -> T needs { win.Sys } fails { FrameError } {
+    let head: Vec<u8> = Vec.filled(4, 0)
+    fill(pipe, mut head)?
+    let len = std.bytes.load_u32_le(head, 0).to_u64()
+    if len > MAX_FRAME { fail .TooLong(len) }
+    let body: Vec<u8> = Vec.filled(len, 0)
+    fill(pipe, mut body)?
+    unframe<T>(body)?
+}
+fn fill(pipe: u64, mut into: [u8]) needs { win.Sys } fails { FrameError } {
+    win.read_exact(pipe, mut into) catch { e => if e.code == win.CUT_SHORT { fail .Closed } else { fail .Os(e) } }
+}

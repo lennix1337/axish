@@ -1,0 +1,496 @@
+/// What the daemon remembers of the folders that commands search: the list of a walk and the contents of its files.
+namespace search
+
+/// What a walk depends on.
+pub struct Asked {
+    /// Absolute, as the paths of the walk begin.
+    pub root: str
+    /// Everything else that changes what the walk finds, or its order.
+    pub key: str
+    /// It shows hidden files, so changes inside `.git` count.
+    pub hidden: bool = false
+    /// The walk reads ignore files.
+    pub ignores: bool = false
+    /// The ignore file of the user, from `global_excludes`; empty when there is none.
+    pub excludes: str = ""
+    /// The contents of the files are wanted too.
+    pub contents: bool = false
+}
+
+/// `Caches.off()` for a process that keeps nothing, `Caches.start()` in the daemon.
+pub struct Caches { priv store: Option<Shared<Store>> = .None }
+struct Store {
+    roots: Mutex<Vec<Watched>>
+    files: Shared<win.FileCache>
+    jobs: Mutex<Vec<Later>>
+    /// Set when the loader has something to do.
+    wake: u64
+    answering: Atomic<u64>
+    next_root: Atomic<u64>
+    crew: win.Crew
+}
+
+/// An open watch stops the rename of the folders above it, so an unused one is closed after this.
+const WATCH_IDLE_MS: u64 = 60_000
+const MOST_ROOTS: u64 = 16
+const MOST_LISTS: u64 = 32
+const MOST_FOUND: u64 = 1_000_000
+/// How long one job of the loader waits, in all, for commands that are being answered. Without an end, commands in a row would keep the contents away for seconds.
+const YIELD_MS: u64 = 500
+/// More touched files than this, and every list is made again instead of asking about each.
+const MOST_TOUCHED: u64 = 16
+
+/// A Git repository that is watched. Only there: a watch blocks the rename of the folders above, and the folders inside a repository are renamed all the time.
+struct Watched {
+    /// Never used twice, so a content that another watch saw is not taken for one of this.
+    id: u64
+    /// With a final `\`, and in lower case in `key`.
+    base: str
+    key: str
+    /// Its name for `load`.
+    place: str
+    volume: u32
+    index: u64
+    watch: win.Watch
+    /// Counts of the changes of names: all, and those that a list without hidden files can show.
+    all: u64 = 0
+    visible: u64 = 0
+    touches: u64 = 0
+    used_ms: u64 = 0
+    lists: Vec<Known>
+}
+/// A list that stands as long as no name changes and its ignore files are the same: `rules` inside the repository, by the serials of their kept contents, and `far` outside it, by their bytes.
+struct Known {
+    key: str
+    outside: str
+    hidden: bool
+    names: u64
+    rules: Vec<(str, u64)>
+    far: Vec<Rule>
+    list: Shared<List>
+    kept: Shared<win.Gathered>
+}
+/// What must still hold for a list that was read from the disk to be kept.
+struct Ticket { key: str, outside: str, ignores: bool, excludes: str, hidden: bool, names: u64, touches: u64 }
+/// Work that only serves later commands.
+struct Later { name: str, root: u64, base: str, place: str, list: Shared<List>, ticket: Option<Ticket>, contents: bool }
+
+pub fn Caches.off() -> Caches { Caches {} }
+/// Starts two threads: one that answers the oplocks and one that reads for later commands.
+pub fn Caches.start() -> Caches needs { win.Sys } {
+    let files = win.FileCache.start()
+    match move files {
+        .None => Caches {}
+        .Some(f) => {
+            let s = Shared.new(Store {
+                roots: Mutex.new(Vec.new_linear<Watched>()), files: move f, jobs: Mutex.new(Vec.new_linear<Later>()), wake: win.auto_event()
+                answering: Atomic.new(0), next_root: Atomic.new(1), crew: win.Crew.new()
+            })
+            let _ = s.with { x => match move x.crew.go(s.share(), { move mine =>
+                mine.with { y => while true { loader_turn(y) } }
+                win.let_go(move mine)
+            }) {
+                .Ok(_) => true
+                .Err(back) => {
+                    win.let_go(move back)
+                    false
+                }
+            } }
+            Caches { store: .Some(move s) }
+        }
+    }
+}
+/// The daemon calls `begin` before it runs a request and `end` once its reply is sent: what only serves later commands waits for that.
+pub fn Caches.begin(c: Caches) { if c.store is .Some(s) { s.with { x => { let _ = x.answering.fetch_add(1, .SeqCst) } } } }
+pub fn Caches.end(c: Caches) needs { win.Sys } {
+    if c.store is .Some(s) { s.with { x =>
+        let _ = x.answering.fetch_sub(1, .SeqCst)
+        if x.jobs.with({ mut j => !j.is_empty_linear() }) { win.set(x.wake) }
+    } }
+}
+/// Gives back the contents, for a daemon that has nothing to do. The lists and their ignore files are small and stay for a minute.
+pub fn Caches.release(c: Caches) needs { win.Sys } {
+    if c.store is .Some(s) { s.with { x =>
+        x.roots.with { mut all => for r in 0..all.len_linear() { for k in 0..all[r].lists.len_linear() {
+            free_kept(std.mem.replace(mut all[r].lists[k].kept, Shared.new(win.Gathered.none())))
+        } } }
+        x.files.with { f => f.release() }
+    } }
+}
+pub fn Caches.close(move c: Caches) needs { win.Sys } {
+    let Caches { store } = move c
+    match move store {
+        .Some(s) => win.let_go(move s)
+        .None => ()
+    }
+}
+/// Files kept, their bytes, and handles still held.
+pub fn Caches.size(c: Caches) -> (u64, u64, u64) { if c.store is .Some(s) { s.with { x => x.files.with { f => f.size() } } } else { (0, 0, 0) } }
+
+/// The list of a walk and the contents that are in memory. Each thread takes a `share` of it.
+pub struct Tree { priv list: Shared<List>, priv kept: Shared<win.Gathered>, pub from_memory: bool = false }
+/// `cut` is where a path goes on after the root. `below` is the root below its repository, with a final `\`; empty for the repository itself. `id` is never used twice.
+pub struct List { pub walked: Walked, priv id: u64 = 0, priv cut: u64 = 0, priv below: str = "" }
+/// The path of file `i` below the repository.
+fn List.name(l: List, i: u64) -> str {
+    let part: str = l.walked.files.at(i)[l.cut..].clone()
+    "${l.below}$part"
+}
+
+pub fn Tree.share(t: Tree) -> Tree { Tree { list: t.list.share(), kept: t.kept.share(), from_memory: t.from_memory } }
+pub fn Tree.close(move t: Tree) {
+    let Tree { list, kept, .. } = move t
+    list.release()
+    free_kept(move kept)
+}
+pub fn Tree.with<R>(t: Tree, f: List -> R from { f }) -> R { t.list.with(f) }
+/// The contents in memory: `kept.with(i) { c => .. c.bytes .. }` for item `i`, none for one that must be read from the disk. Enter once and loop inside.
+pub fn Tree.contents<R>(t: Tree, f: win.Gathered -> R from { f }) -> R { t.kept.with(f) }
+fn free_kept(move k: Shared<win.Gathered>) { k.release_with { move g => g.close() } }
+
+/// The list from memory when nothing changed since it was made, else from `walk`.
+pub fn Caches.tree(c: Caches, a: Asked, walk: () -> Walked) -> Tree needs { win.Sys } {
+    if c.store is .Some(s) { return s.with { x => remembered(x, a, walk) } }
+    fresh(walk(), "", "", 0)
+}
+fn fresh(move w: Walked, root: str, below: str, id: u64) -> Tree {
+    let cut = if root.ends_with("\\") || root.ends_with("/") { root.len() } else { root.len() + 1 }
+    Tree { list: Shared.new(List { walked: move w, id, cut, below: below.clone() }), kept: Shared.new(win.Gathered.none()) }
+}
+
+/// What the watch of a repository says at the start of a command.
+struct Visit { root: u64, base: str, place: str, below: str, ticket: Ticket, hit: Option<Hit> }
+struct Hit { rules: Vec<(str, u64)>, far: Vec<Rule>, list: Shared<List>, kept: Shared<win.Gathered> }
+
+fn remembered(s: Store, a: Asked, walk: () -> Walked) -> Tree needs { win.Sys } {
+    let place = place_of(win.normalize(a.root))
+    let visit: Option<Visit> = if place is .Some(p) { look(s, a, p.0, p.1) } else { .None }
+    let .Some(v) = visit else { return fresh(walk(), "", "", 0) }
+    let Visit { root, base, place, below, ticket, hit } = move v
+    let synced = s.files.with { f => f.sync() }
+    let known = still_right(s, a, root, base, place, synced, move hit)
+    if move known is .Some(t) { return t }
+    let w = walk()
+    let whole = w.complete && synced
+    let Tree { list, kept, .. } = fresh(move w, a.root, below, s.next_root.fetch_add(1, .Relaxed))
+    // A new name ends the list, not the contents.
+    let now = if a.contents && synced && s.files.with({ f => f.size().0 > 0 }) { kept_now(s, root, list, move kept) } else { move kept }
+    if whole { later(s, Later { name: "$root|${a.key}", root, base: move base, place: move place, list: list.share(), ticket: .Some(move ticket), contents: a.contents }) }
+    Tree { list: move list, kept: move now }
+}
+fn still_right(s: Store, a: Asked, root: u64, base: str, place: str, synced: bool, move hit: Option<Hit>) -> Option<Tree> needs { win.Sys } {
+    let .Some(h) = hit else { return .None }
+    let Hit { rules, far, list, kept } = move h
+    if !synced || !s.files.with({ f => f.alive(root, rules) }) || !far.all({ x => still_reads(x) }) {
+        list.release()
+        free_kept(move kept)
+        return .None
+    }
+    let now = if a.contents { kept_now(s, root, list, move kept) } else { move kept }
+    if a.contents && !now.with({ g => g.complete }) { later(s, Later { name: "$root|${a.key}", root, base: base.clone(), place: place.clone(), list: list.share(), ticket: .None, contents: true }) }
+    .Some(Tree { list: move list, kept: move now, from_memory: true })
+}
+/// The contents of a list as they are now. New ones stay with the list for the next command.
+fn kept_now(s: Store, root: u64, list: Shared<List>, move old: Shared<win.Gathered>) -> Shared<win.Gathered> {
+    let new = list.with { l => old.with { o => s.files.with { f => f.gather(root, l.walked.files.len(), o, { i => l.name(i) }) } } }
+    let .Some(g) = new else { return old }
+    free_kept(move old)
+    let now = Shared.new(move g)
+    let id = list.with { l => l.id }
+    let spare = s.roots.with { mut all =>
+        for r in 0..all.len_linear() { for k in 0..all[r].lists.len_linear() {
+            if all[r].lists[k].list.with({ l => l.id == id }) { return Option.Some(std.mem.replace(mut all[r].lists[k].kept, now.share())) }
+        } }
+        Option<Shared<win.Gathered>>.None
+    }
+    match move spare {
+        .Some(x) => free_kept(move x)
+        .None => ()
+    }
+    now
+}
+
+/// The repository of a folder and the path below it, when both can be trusted: a plain path on a drive, with no link on the way.
+fn place_of(root: str) -> Option<(str, str)> needs { win.Sys } {
+    let b: [u8] = root
+    if b.len() < 3 || b[1] != ':' || b[2] != '\\' || !std.text.is_ascii_alpha(b[0]) { return .None }
+    let end = if b.len() > 3 && b[b.len() - 1] == '\\' { b.len() - 1 } else { b.len() }
+    // One folder can have several names: `PROGRA~1`, `name.` and `name\..\name` would hide a change from the watch.
+    for i in 3..end {
+        let next: u8 = if i + 1 < end { b[i + 1] } else { '\\' }
+        if b[i] == '/' || b[i] == ':' || (b[i] == '~' && next >= '0' && next <= '9') { return .None }
+        if next == '\\' && (b[i] == '.' || b[i] == ' ' || b[i] == '\\') { return .None }
+    }
+    let found: Option<u64> = .None
+    let at = end
+    while true {
+        let folder: str = root[0..at].clone()
+        if at > 3 && win.attributes(folder) & (win.ATTR_REPARSE | win.ATTR_DIRECTORY) != win.ATTR_DIRECTORY { return .None }
+        if found is .None && win.attributes(if at > 3 { "$folder\\.git" } else { "$folder.git" }) != win.NO_ATTRIBUTES { found = .Some(at) }
+        if at == 3 { break }
+        while at > 3 && b[at - 1] != '\\' { at -= 1 }
+        if at > 3 { at -= 1 }
+    }
+    let .Some(cut) = found else { return .None }
+    let base = if cut == 3 { root[0..3].clone() } else { "${root[0..cut].clone()}\\" }
+    if cut == end { return .Some((base, "")) }
+    let below: str = root[base.len()..end].clone()
+    .Some((base, "$below\\"))
+}
+
+/// Reads the pending changes of the repository, opens its watch when there is none, and finds the list.
+fn look(s: Store, a: Asked, base: str, below: str) -> Option<Visit> needs { win.Sys } {
+    let folder = if base.len() == 3 { base.clone() } else { base[0..base.len() - 1].clone() }
+    let h = win.open(folder, 0, win.SHARE_ALL, win.OPEN_EXISTING, win.FLAG_BACKUP) catch { _ => return .None }
+    let info = try win.handle_info(h)
+    let place = win.name_on_drive(h)
+    win.close(h)
+    let .Ok(it) = info else { return .None }
+    let .Some(place) = place else { return .None }
+    if place == "\\" { place = "" }
+    let key = std.text.ascii_lower_str(base)
+    let outside = if a.ignores { rules_outside(base, a.excludes) } else { "" }
+    let list_key = "${a.key}|${a.root}"
+    s.roots.with { mut all =>
+        let at: u64 = 0
+        while at < all.len_linear() && all[at].key != key { at += 1 }
+        if at < all.len_linear() && (all[at].volume != it.volume || all[at].index != it.index || all[at].place != place || !refresh(s, mut all[at])) {
+            // Another folder at this path, or lost changes: watch it from here on.
+            end_watch(s, mut all, at)
+            at = all.len_linear()
+        }
+        if at == all.len_linear() {
+            if !win.can_watch(base) { return .None }
+            if at >= MOST_ROOTS {
+                let oldest: u64 = 0
+                for i in 0..at { if all[i].used_ms < all[oldest].used_ms { oldest = i } }
+                end_watch(s, mut all, oldest)
+                at = all.len_linear()
+            }
+            let watch = win.Watch.open(folder, win.NAMES, true) catch { _ => return .None }
+            all.push_linear(Watched { id: s.next_root.fetch_add(1, .Relaxed), base: base.clone(), key: key.clone(), place: place.clone(), volume: it.volume, index: it.index, watch, lists: Vec.new_linear<Known>() })
+        }
+        all[at].used_ms = win.now_ms()
+        // A folder inside `.git` shows what changes there.
+        let hidden = a.hidden || in_git(below)
+        let names = if hidden { all[at].all } else { all[at].visible }
+        let k: u64 = 0
+        while k < all[at].lists.len_linear() {
+            let l = all[at].lists[k]
+            if l.key == list_key && l.names == names && l.hidden == hidden && l.outside == outside { break }
+            k += 1
+        }
+        let hit = if k < all[at].lists.len_linear() { Option.Some(Hit { rules: all[at].lists[k].rules.clone(), far: all[at].lists[k].far.clone(), list: all[at].lists[k].list.share(), kept: all[at].lists[k].kept.share() }) } else { Option<Hit>.None }
+        .Some(Visit {
+            root: all[at].id, base: base.clone(), place: place.clone(), below: below.clone(), hit: move hit
+            ticket: Ticket { key: move list_key, outside: move outside, ignores: a.ignores, excludes: a.excludes.clone(), hidden, names, touches: all[at].touches }
+        })
+    }
+}
+
+/// Which ignore files there are outside the repository. A new one there is seen by no watch.
+fn rules_outside(base: str, excludes: str) -> str needs { win.Sys } {
+    let out = ""
+    let at = base.len() - 1
+    while at > 2 {
+        at -= 1
+        while at > 2 && base.byte(at) != '\\' { at -= 1 }
+        for name in [".rgignore", ".ignore", ".gitignore", ".fdignore", ".git", ".jj"] {
+            out.push(if win.attributes("${base[0..at + 1].clone()}$name") == win.NO_ATTRIBUTES { "-" } else { "+" })
+        }
+    }
+    if !excludes.is_empty() { out.push(if win.attributes(excludes) == win.NO_ATTRIBUTES { "-$excludes" } else { "+$excludes" }) }
+    out
+}
+fn still_reads(r: Rule) -> bool needs { win.Sys } { if (try win.read_file(r.path)).ok() is .Some(now) { now == r.bytes } else { false } }
+
+fn in_git(below: str) -> bool {
+    for part in below.split("\\") { if std.text.eq_ignore_ascii_case(part, ".git") { return true } }
+    false
+}
+/// Inside `.git`, where only the exclude file alters a list without hidden files.
+fn behind_git(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    (n.starts_with(".git\\") || n.contains("\\.git\\")) && !n.ends_with(".git\\info\\exclude") && !n.ends_with(".git\\info")
+}
+
+/// Applies the changes that Windows kept for us. False when some were lost.
+fn refresh(s: Store, mut w: Watched) -> bool needs { win.Sys } {
+    let .Some(changes) = w.watch.drain() else { return false }
+    if changes.is_empty() { return true }
+    s.files.with { f => f.forget(w.id, changes) }
+    let (all, visible): (bool, bool) = (false, false)
+    let touched: Vec<str> = []
+    for c in changes {
+        let hidden = behind_git(c.name)
+        if c.touched && !hidden {
+            if !touched.contains(c.name) { touched.push(c.name.clone()) }
+        } else {
+            all = true
+            visible = visible || !hidden
+        }
+    }
+    if !touched.is_empty() { w.touches += 1 }
+    if touched.len() > MOST_TOUCHED { visible = true }
+    if visible || all { w.all += 1 }
+    if visible { w.visible += 1 }
+    if !visible { for t in touched { drop_touched(mut w, t) } }
+    true
+}
+/// Saving a file touches its attributes, and those alone alter a list only when they hide or show it. So a list stays when it has the file and the file is still a plain one that is not hidden.
+fn drop_touched(mut w: Watched, name: str) needs { win.Sys } {
+    let now = win.attributes("${w.base}$name")
+    let plain = now != win.NO_ATTRIBUTES && now & (win.ATTR_HIDDEN | win.ATTR_DIRECTORY | win.ATTR_REPARSE) == 0
+    let k = w.lists.len_linear()
+    while k > 0 {
+        k -= 1
+        let stays = plain && w.lists[k].list.with { l => !name.starts_with(l.below) || has_file(l, name) }
+        if !stays { match move (try w.lists.remove(k)) {
+            .Ok(gone) => free_known(move gone)
+            .Err(_) => ()
+        } }
+    }
+}
+fn has_file(l: List, name: str) -> bool {
+    let b: [u8] = name
+    let part = b[l.below.len()..]
+    for i in 0..l.walked.files.len() { if part.eq(l.walked.files.at(i)[l.cut..]) { return true } }
+    false
+}
+
+fn free_known(move k: Known) {
+    let Known { list, kept, .. } = move k
+    list.release()
+    free_kept(move kept)
+}
+fn end_watch(s: Store, mut all: Vec<Watched>, at: u64) needs { win.Sys } {
+    match move (try all.swap_remove(at)) {
+        .Ok(w) => {
+            let Watched { id, watch, lists, .. } = move w
+            watch.close()
+            s.files.with { f => f.forget_root(id) }
+            lists.drain_with { move k => free_known(move k) }
+        }
+        .Err(_) => ()
+    }
+}
+
+/// Puts work off until the reply is sent. The same work is not put off twice.
+fn later(s: Store, move j: Later) {
+    let spare = s.jobs.with { mut all =>
+        for i in 0..all.len_linear() { if all[i].name == j.name && all[i].ticket.is_some() == j.ticket.is_some() { return Option.Some(std.mem.replace(mut all[i], move j)) } }
+        all.push_linear(move j)
+        Option<Later>.None
+    }
+    match move spare {
+        .Some(x) => free_later(move x)
+        .None => ()
+    }
+}
+fn free_later(move j: Later) {
+    let Later { list, .. } = move j
+    list.release()
+}
+
+fn loader_turn(s: Store) needs { win.Sys } {
+    let watching = s.roots.with { mut all => !all.is_empty_linear() }
+    if !win.wait(s.wake, if watching { (WATCH_IDLE_MS / 4).to_u32() } else { win.FOREVER }) {
+        close_unused(s)
+        return
+    }
+    while (s.jobs.with { mut all => all.try_remove(0) }) is .Some(j) {
+        work(s, j)
+        free_later(move j)
+    }
+}
+fn close_unused(s: Store) needs { win.Sys } {
+    let now = win.now_ms()
+    s.roots.with { mut all =>
+        let i = all.len_linear()
+        while i > 0 {
+            i -= 1
+            if now.saturating_sub(all[i].used_ms) >= WATCH_IDLE_MS { end_watch(s, mut all, i) }
+        }
+    }
+}
+/// Waits while a command is answered: the same disk and processors serve both. `left` is what the job may still wait.
+fn give_way(s: Store, mut left: u64) needs { win.Sys } {
+    let from = win.now_ms()
+    while s.answering.load(.SeqCst) > 0 && win.now_ms() - from < left { win.sleep_ms(1) }
+    left = left.saturating_sub(win.now_ms() - from)
+}
+
+fn work(s: Store, j: Later) needs { win.Sys } {
+    let patience = YIELD_MS
+    give_way(s, mut patience)
+    if j.ticket is .Some(t) { keep_list(s, j, t) }
+    if !j.contents { return }
+    let none = Shared.new(win.Gathered.none())
+    let had = kept_now(s, j.root, j.list, move none)
+    j.list.with { l => had.with { g =>
+        let some: Vec<win.Wanted> = []
+        let n = l.walked.files.len()
+        for i in 0..n {
+            if !g.has(i) { some.push(win.Wanted { path: l.walked.files.at(i).to_owned(), name: l.name(i) }) }
+            if some.len() == win.LOAD_STEP || (i + 1 == n && !some.is_empty()) {
+                give_way(s, mut patience)
+                if !s.files.with({ f => f.load(j.root, j.place, some) }) { break }
+                some.clear()
+            }
+        }
+    } }
+    // The next command finds them collected.
+    free_kept(kept_now(s, j.root, j.list, move had))
+}
+
+/// Keeps a list once every ignore file that it rests on is held and has the bytes that the walk read. The names must be those from before the walk.
+fn keep_list(s: Store, j: Later, t: Ticket) needs { win.Sys } {
+    let rules: Vec<(str, u64)> = []
+    let far: Vec<Rule> = []
+    let proven = j.list.with { l =>
+        let some: Vec<win.Wanted> = []
+        let bytes: Vec<u64> = []
+        for i in 0..l.walked.rules.len() {
+            let path = win.normalize(l.walked.rules[i].path)
+            if path.len() > j.base.len() && std.text.eq_ignore_ascii_case(path[0..path.floor_char_boundary(j.base.len())], j.base) {
+                some.push(win.Wanted { path: path.clone(), name: path[j.base.len()..].clone(), rule: true })
+                bytes.push(i)
+            } else { far.push(l.walked.rules[i].clone()) }
+        }
+        let at: u64 = 0
+        while at < some.len() {
+            let end = std.num.min(at + win.LOAD_STEP, some.len())
+            if !s.files.with({ f => f.load(j.root, j.place, some.view_of()[at..end]) }) { return false }
+            at = end
+        }
+        for i in 0..some.len() {
+            let serial = s.files.with { f => f.serial_of(j.root, some[i].name, l.walked.rules[bytes[i]].bytes) }
+            if serial == 0 { return false }
+            rules.push((some[i].name.clone(), serial))
+        }
+        far.all({ x => still_reads(x) })
+    }
+    if proven && t.ignores { proven = rules_outside(j.base, t.excludes) == t.outside }
+    if !proven { return }
+    s.roots.with { mut all =>
+        let at: u64 = 0
+        while at < all.len_linear() && all[at].id != j.root { at += 1 }
+        if at == all.len_linear() { return }
+        if !refresh(s, mut all[at]) { return end_watch(s, mut all, at) }
+        if (if t.hidden { all[at].all } else { all[at].visible }) != t.names || all[at].touches != t.touches { return }
+        let k = all[at].lists.len_linear()
+        while k > 0 {
+            k -= 1
+            // The one that this replaces, and those that can never be right again.
+            let l = all[at].lists[k]
+            if l.key == t.key || l.names != (if l.hidden { all[at].all } else { all[at].visible }) || all[at].lists.len_linear() >= MOST_LISTS { match move (try all[at].lists.remove(k)) {
+                .Ok(gone) => free_known(move gone)
+                .Err(_) => ()
+            } }
+        }
+        let size = j.list.with { l => l.walked.files.len() }
+        for r in 0..all.len_linear() { for x in 0..all[r].lists.len_linear() { size += all[r].lists[x].list.with { l => l.walked.files.len() } } }
+        if size > MOST_FOUND { return }
+        all[at].lists.push_linear(Known { key: t.key.clone(), outside: t.outside.clone(), hidden: t.hidden, names: t.names, rules: move rules, far: move far, list: j.list.share(), kept: Shared.new(win.Gathered.none()) })
+    }
+}

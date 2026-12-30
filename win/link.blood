@@ -1,0 +1,8 @@
+namespace win
+
+shareable extern service Links {
+    fn hard_link(@ptr new: [u16], @ptr old: [u16], security: u64) -> i32 = "CreateHardLinkW"
+}
+
+/// A second name for a file, on the same drive.
+pub fn hard_link(file: str, name: str) needs { Sys } fails { Error } { if Links.hard_link(wide_path(name), wide_path(file), 0) == 0 { fail last() } }

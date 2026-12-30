@@ -1,0 +1,153 @@
+/// Turns the words of a line into arguments.
+namespace shell
+
+/// The text of a word where bash splits nothing: a value, a file name, a quoted string. What `$(..)` writes to stderr goes to `err`.
+fn expand_text(parts: [WordPart], mut sh: Shell, mut err: win.Out, w: Shared<World>) -> str needs { win.Sys } {
+    if parts.len() == 1 && parts[0] is .Text(t) { return t.clone() }
+    let out = ""
+    for p in parts { out.push(expand_part(p, mut sh, mut err, w)) }
+    out
+}
+fn expand_part(p: WordPart, mut sh: Shell, mut err: win.Out, w: Shared<World>) -> str needs { win.Sys } {
+    match p {
+        .Text(t) => t.clone()
+        .Variable(name) => if name == "?" { "${sh.last}" } else { owned(sh.get(name)) ?? "" }
+        .Tilde => owned(sh.get("USERPROFILE")) ?? owned(sh.get("HOME")) ?? "~"
+        .Quoted(inner) => expand_text(inner, mut sh, mut err, w)
+        .Command(list) => output_of(list, mut sh, mut err, w)
+        .Brace(words) => {
+            let all: Vec<str> = []
+            for b in words { all.push(expand_text(b.parts, mut sh, mut err, w)) }
+            std.text.join(all, " ")
+        }
+    }
+}
+fn output_of(list: SequentialList, mut sh: Shell, mut err: win.Out, w: Shared<World>) -> str needs { win.Sys } {
+    let (captured, exited, detach) = (sh.captured, sh.exited, sh.detach)
+    sh.captured = true
+    sh.detach = false
+    let mark = sh.enter()
+    let (none, out) = (win.In.empty(), win.Out.kept())
+    sh.last = eval_list(list, mut sh, mut none, mut out, mut err, w)
+    sh.leave(mark)
+    sh.captured = captured
+    sh.exited = exited
+    sh.detach = detach
+    let bytes = out.finish().into_bytes()
+    let n = bytes.len()
+    while n > 0 && (bytes[n - 1] == '\n' || bytes[n - 1] == '\r') { n -= 1 }
+    std.text.from_utf8_lossy(bytes.view_of()[0..n])
+}
+
+/// The words of a command after the expansion of variables, `*` and Unix paths.
+fn expand_words(args: Vec<Word>, mut sh: Shell, mut err: win.Out, w: Shared<World>) -> Vec<str> needs { win.Sys } {
+    let words: Vec<str> = Vec.with_capacity<str>(args.len())
+    for a in args {
+        // `timeout 5 ssh host cat /tmp/x`: the rules of `ssh` apply.
+        let tool = if words.is_empty() { "" } else if words[0] == "timeout" && words.len() > 2 { words[2].clone() } else { words[0].clone() }
+        for f in expand_fields(a, mut sh, mut err, w) {
+            if !f.globs && !f.text.starts_with("/") {
+                words.push(f.text.clone())
+                continue
+            }
+            if windows_switch(tool, f.text) is .Some(switch) {
+                words.push(switch.clone())
+                continue
+            }
+            let as_typed = takes_paths_as_typed(tool)
+            let path = tools.msys_to_windows(f.text)
+            if !f.globs {
+                words.push(if as_typed { f.text.clone() } else { path })
+                continue
+            }
+            // `/c/a/*.rs` expands as `C:/a/*.rs`, and a tool that prints its paths gets them as they were typed.
+            let folder = glob_folder(f.text)
+            let rest = f.text.len() - folder
+            let full = path[0..path.len() - rest].clone()
+            for found in expand_glob(sh.cwd, path, sh.stop) {
+                words.push(if as_typed && found.starts_with(full) { "${f.text[0..folder].clone()}${found[full.len()..].clone()}" } else { found.clone() })
+            }
+        }
+    }
+    words
+}
+/// The bytes before the part that has the first `*`.
+fn glob_folder(s: str) -> u64 {
+    let b: [u8] = s
+    let folder: u64 = 0
+    for i in 0..b.len() {
+        if is_glob_char(b[i]) { break }
+        if b[i] == '/' { folder = i + 1 }
+    }
+    folder
+}
+/// Commands whose arguments keep their Unix form: what is here reads and prints paths as they were typed, and `/c/x` can be a pattern. The last ones run commands on another system.
+fn takes_paths_as_typed(cmd: str) -> bool {
+    match cmd {
+        "grep" | "egrep" | "fgrep" | "sed" | "cut" | "find" => true
+        "cat" | "cp" | "echo" | "env" | "head" | "ls" | "mkdir" | "mv" | "rm" | "stat" | "tail" | "touch" | "wc" | "which" => true
+        "docker" | "kubectl" | "podman" | "ssh" | "wsl" => true
+        _ => false
+    }
+}
+
+/// One argument. `globs`: it has a `*`, `?` or `[` outside quotes, so `ls *.md` expands and `rg 'a.*b'` does not.
+struct Field { text: str = "", globs: bool = false }
+/// `open`: `now` is an argument, even when it is empty.
+struct Fields { done: Vec<Field> = [], now: Field = Field {}, open: bool = false }
+fn Fields.end(mut f: Fields) {
+    if !f.open { return }
+    f.done.push(std.mem.replace(mut f.now, Field {}))
+    f.open = false
+}
+fn Fields.add(mut f: Fields, text: str, globs: bool) {
+    f.now.text.push(text)
+    f.now.globs = f.now.globs || globs
+    f.open = true
+}
+
+/// The arguments that bash makes of one word: `{a,b}` gives two, and a variable outside quotes splits at blanks and disappears when it is empty.
+fn expand_fields(word: Word, mut sh: Shell, mut err: win.Out, w: Shared<World>) -> Vec<Field> needs { win.Sys } {
+    let f = Fields {}
+    // Which choice of each brace is next; the last brace turns fastest.
+    let turns: Vec<u64> = Vec.filled(word.parts.len(), 0)
+    while true {
+        for i in 0..word.parts.len() {
+            if word.parts[i] is .Brace(words) {
+                if turns[i] < words.len() { for p in words[turns[i]].parts { f.expand(p, mut sh, mut err, w) } }
+            } else { f.expand(word.parts[i], mut sh, mut err, w) }
+        }
+        f.end()
+        let k = turns.len()
+        while k > 0 {
+            k -= 1
+            if word.parts[k] is .Brace(words) {
+                turns[k] += 1
+                if turns[k] < words.len() {
+                    k += 1
+                    break
+                }
+                turns[k] = 0
+            }
+        }
+        // All of them turned over.
+        if k == 0 { break }
+    }
+    let Fields { done, .. } = move f
+    done
+}
+fn Fields.expand(mut f: Fields, p: WordPart, mut sh: Shell, mut err: win.Out, w: Shared<World>) needs { win.Sys } {
+    let text = expand_part(p, mut sh, mut err, w)
+    if !(p is .Variable(_) | .Command(_)) { return f.add(text, p is .Text(_) && has_glob(text)) }
+    let b: [u8] = text
+    let from: u64 = 0
+    for i in 0..=b.len() {
+        if i < b.len() && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' { continue }
+        if i > from {
+            let piece: view str = text[from..i]
+            f.add(piece, has_glob(piece))
+        }
+        if i < b.len() { f.end() }
+        from = i + 1
+    }
+}

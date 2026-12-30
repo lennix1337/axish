@@ -1,0 +1,363 @@
+/// `grep` as GNU grep 3.0 of Git for Windows prints it. What it would do in another way goes to it.
+namespace tools
+
+@derive(Copy, Eq) enum Shows { Lines, OnlyMatching, Count, Files, Nothing }
+@derive(Copy, Eq) enum Syntax { Basic, Extended, Fixed }
+
+struct Grep {
+    /// The lines of all patterns, in the syntax of `regex`.
+    patterns: Vec<str> = []
+    /// The same lines as they were given, and whether they are plain text.
+    raw: Vec<str> = [], fixed: bool = false
+    files: Vec<str> = [], shows: Shows = .Lines, ignore_case: bool = false, word: bool = false
+    recursive: bool = false, invert: bool = false, numbers: bool = false, with_name: Option<bool> = .None, silent: bool = false
+    before: u64 = 0, after: u64 = 0, most: u64 = std.u64.MAX
+    include: Vec<Glob> = [], exclude: Vec<Glob> = [], exclude_dir: Vec<Glob> = []
+    /// What the globs were, to name a list of files.
+    globs: str = ""
+}
+
+fn is_grep(name: str) -> bool { name == "grep" || name == "egrep" || name == "fgrep" }
+
+/// `-A0` still prints `--` between matches, which only the real tool does.
+fn context_lines(raw: str) -> Option<u64> { if parse_number(raw) is .Some(n) && n > 0 { .Some(n) } else { .None } }
+
+fn Grep.set_shows(mut g: Grep, s: Shows) -> bool {
+    let first = g.shows == Shows.Lines || g.shows == s
+    g.shows = s
+    first
+}
+fn add_glob(mut to: Vec<Glob>, glob: str) -> bool {
+    let .Some(g) = name_glob(glob) else { return false }
+    to.push(g)
+    true
+}
+
+/// None for anything that is not covered exactly.
+fn parse_grep(name: str, args: [str]) -> Option<Grep> {
+    let g = Grep {}
+    let syntax = if name == "egrep" { Syntax.Extended } else if name == "fgrep" { Syntax.Fixed } else { Syntax.Basic }
+    let patterns: Vec<str> = []
+    // `-C` counts only for the side that has no `-A` or `-B`, wherever it stands.
+    let (around, before, after): (u64, Option<u64>, Option<u64>) = (0, .None, .None)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" {
+            for rest in args[i..] { g.files.push(rest.clone()) }
+            break
+        }
+        if arg.starts_with("--") {
+            let (option, value) = halves(arg, "=") ?? return .None
+            let fits = match option {
+                "--include" => add_glob(mut g.include, value)
+                "--exclude" => add_glob(mut g.exclude, value)
+                "--exclude-dir" => add_glob(mut g.exclude_dir, trim_slashes(value))
+                "--color" | "--colour" => value == "never" || value == "auto"
+                _ => false
+            }
+            if !fits { return .None }
+            if !option.starts_with("--col") { g.globs.push("$option=$value|") }
+            continue
+        }
+        if arg.len() < 2 || !arg.starts_with("-") {
+            g.files.push(move arg)
+            continue
+        }
+        for at in 1..arg.len() {
+            let flag = arg.byte(at)
+            if (flag >= '0' && flag <= '9') || is_in(flag.to_u32(), "eABCm") {
+                // The rest of the word, or the next word, is its value.
+                let value = ""
+                if flag <= '9' {
+                    if at != 1 { return .None }
+                    value = arg[1..].clone()
+                } else if at + 1 < arg.len() { value = arg[at + 1..].clone() } else {
+                    if i == args.len() { return .None }
+                    value = args[i].clone()
+                    i += 1
+                }
+                if flag == 'e' { patterns.push(move value) } else if flag == 'm' {
+                    g.most = parse_number(value) ?? return .None
+                } else {
+                    let n = context_lines(value) ?? return .None
+                    if flag == 'A' { after = .Some(n) } else if flag == 'B' { before = .Some(n) } else { around = n }
+                }
+                break
+            }
+            match flag {
+                'n' => g.numbers = true
+                'i' => g.ignore_case = true
+                'v' => g.invert = true
+                'w' => g.word = true
+                'r' => g.recursive = true
+                's' => g.silent = true
+                'h' => g.with_name = .Some(false)
+                'H' => g.with_name = .Some(true)
+                'E' => syntax = .Extended
+                'F' => syntax = .Fixed
+                'G' => syntax = .Basic
+                'o' => { if !g.set_shows(.OnlyMatching) { return .None } }
+                'c' => { if !g.set_shows(.Count) { return .None } }
+                'l' => { if !g.set_shows(.Files) { return .None } }
+                'q' => { if !g.set_shows(.Nothing) { return .None } }
+                _ => return .None
+            }
+        }
+    }
+    if patterns.is_empty() {
+        if g.files.is_empty() { return .None }
+        patterns.push(g.files.remove(0) ?? "")
+    }
+    g.before = before ?? around
+    g.after = after ?? around
+    // Combinations with their own rules in GNU grep stay with GNU grep.
+    if (g.has_context() && (g.shows != Shows.Lines || g.most != std.u64.MAX)) || (g.shows == Shows.OnlyMatching && (g.invert || g.word)) || (!g.include.is_empty() && !g.exclude.is_empty()) || g.most == 0 { return .None }
+    g.fixed = syntax == Syntax.Fixed
+    for p in patterns {
+        for line in p.split("\n") {
+            g.patterns.push(if g.fixed { escape_literal(line) } else { translate_regex(line, syntax == Syntax.Extended) ?? return .None })
+            g.raw.push(line.clone())
+        }
+    }
+    // GNU grep takes the longest alternative, and only `-o` shows it.
+    if g.shows == Shows.OnlyMatching && (g.patterns.len() > 1 || g.patterns[0].contains("|")) && !only_literal_alternatives(g.patterns) { return .None }
+    .Some(g)
+}
+fn trim_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+fn Grep.has_context(g: Grep) -> bool { g.before > 0 || g.after > 0 }
+
+/// Whether a grep that `supports` accepts reads its input and not files.
+pub fn grep_reads_stdin(name: str, args: [str]) -> bool {
+    if !is_grep(name) { return false }
+    let .Some(g) = parse_grep(name, args) else { return false }
+    (g.files.is_empty() && !g.recursive) || g.files.contains("-")
+}
+
+/// A pattern ready to search. `by_line`: it has an anchor, which means the ends of one line. `crosses`: a match may take the end of a line in. `blind`: no `\r` can be in a match or decide about it. `needles`: a file without them has nothing to print.
+struct Finder { m: regex.Matcher, by_line: bool, crosses: bool, blind: bool, needles: win.Needles }
+
+fn Finder.of(g: Grep) -> Option<Finder> {
+    let all = ""
+    for p in g.patterns {
+        if !all.is_empty() { all.push("|") }
+        all.push("(?:$p)")
+    }
+    let pattern = if g.word { r"\b{start-half}(?:" } else { "" }
+    pattern.push(all)
+    if g.word { pattern.push(r")\b{end-half}") }
+    if g.ignore_case { pattern = "(?i)$pattern" }
+    try {
+        let parsed = regex.parse_runtime(pattern)?
+        let by_line = parsed.has_text_anchor()
+        let crosses = parsed.info().can_match_newline
+        let needles = if g.invert || g.shows == Shows.Count { win.Needles.of([]) } else { search.needles_of(parsed) }
+        .Some(Finder { m: regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime, longest: g.shows == Shows.OnlyMatching })?, by_line, crosses, blind: !g.word && !g.patterns.any({ p => sees_cr(p) }), needles })
+    } catch { _ => .None }
+}
+
+/// The next line with a match, from `from`, which starts a line; without its `\n`.
+fn Finder.next(f: Finder, text: [u8], from: u64, mut work: regex.Scratch) -> Option<(u64, u64)> {
+    let at = from
+    while at < text.len() {
+        if f.by_line {
+            let end = std.bytes.find_byte(text, at, text.len(), '\n')
+            if f.m.is_match_bytes_at_scratch(text[at..end], 0, mut work) { return .Some((at, end)) }
+            at = end + 1
+            continue
+        }
+        let .Some(hit) = f.m.find_bytes_at_scratch(text, at, mut work) else { return .None }
+        let start = if std.bytes.rfind_byte(text[at..hit.lo], '\n') is .Some(n) { at + n + 1 } else { at }
+        if start >= text.len() { return .None }
+        let end = std.bytes.find_byte(text, hit.lo, text.len(), '\n')
+        if !f.crosses || f.m.is_match_bytes_at_scratch(text[start..end], 0, mut work) { return .Some((start, end)) }
+        at = end + 1
+    }
+    .None
+}
+
+/// One input on its way. The offsets are in the piece of text that `Search.run` gets; `drop_front` moves them.
+struct Search {
+    name: str, show_name: bool
+    /// There was a zero byte: only that a line was selected is told.
+    binary: bool = false
+    at: u64 = 0, selected: u64 = 0
+    /// Where the lines that were not printed start, and how many after the last match still are.
+    printed: u64 = 0, owed: u64 = 0, wrote: bool = false
+    /// Lines that were not printed are no longer in the text.
+    gap: bool = false
+    counted: u64 = 0, number: u64 = 1
+    /// With `-v`, the next line that does match, once it is known.
+    hit: Option<(u64, u64)> = .None
+    done: bool = false
+    line: Vec<u8> = []
+}
+
+fn Search.next(mut s: Search, g: Grep, f: Finder, text: [u8], mut work: regex.Scratch) -> Option<(u64, u64)> {
+    if !g.invert { return f.next(text, s.at, mut work) }
+    let at = s.at
+    while at < text.len() {
+        let known = if s.hit is .Some(h) { h.0 >= at } else { false }
+        if !known { s.hit = .Some(f.next(text, at, mut work) ?? (std.u64.MAX, std.u64.MAX)) }
+        if s.hit is .Some((start, end)) && start == at {
+            at = end + 1
+            continue
+        }
+        return .Some((at, std.bytes.find_byte(text, at, text.len(), '\n')))
+    }
+    .None
+}
+
+/// The name and the number of the line that starts at `start`.
+fn Search.label(mut s: Search, g: Grep, text: [u8], start: u64, mark: u8, mut out: win.Out) -> bool needs { win.Sys } {
+    s.wrote = true
+    if !s.show_name && !g.numbers { return true }
+    s.line.clear()
+    if s.show_name {
+        s.line.push_str(s.name)
+        s.line.push(mark)
+    }
+    if g.numbers {
+        if start > s.counted {
+            s.number += std.bytes.count_byte(text[s.counted..start], '\n')
+            s.counted = start
+        }
+        s.line.push_u64(s.number)
+        s.line.push(mark)
+    }
+    out.push(s.line)
+}
+/// One line, whose end is at `end`.
+fn Search.print(mut s: Search, g: Grep, text: [u8], start: u64, end: u64, mark: u8, mut out: win.Out) -> bool needs { win.Sys } {
+    if !s.label(g, text, start, mark, mut out) { return false }
+    if end < text.len() { out.push(text[start..end + 1]) } else { out.push(text[start..end]) && out.push("\n") }
+}
+
+/// Prints the lines after the last match, up to `until`.
+fn Search.pay(mut s: Search, g: Grep, text: [u8], until: u64, mut out: win.Out) -> bool needs { win.Sys } {
+    while s.owed > 0 && s.printed < until {
+        let end = std.bytes.find_byte(text, s.printed, text.len(), '\n')
+        let from = s.printed
+        if !s.print(g, text, from, end, '-', mut out) { return false }
+        s.printed = end + 1
+        s.owed -= 1
+    }
+    true
+}
+
+/// Searches the lines of `text` from `at`. `separate`: another file was printed before, so `--` comes first. False when nobody reads the output any more.
+fn Search.run(mut s: Search, g: Grep, f: Finder, text: [u8], separate: bool, mut work: regex.Scratch, mut out: win.Out) -> bool needs { win.Sys } {
+    let context = g.has_context()
+    while !s.done && s.next(g, f, text, mut work) is .Some((start, end)) {
+        s.at = end + 1
+        s.selected += 1
+        match g.shows {
+            .Lines | .OnlyMatching => {
+                if s.binary {
+                    s.done = true
+                    s.wrote = true
+                    return out.text("Binary file ${s.name} matches\n")
+                }
+            }
+            .Count => ()
+            .Files | .Nothing => s.done = true
+        }
+        if g.shows == Shows.Lines {
+            if context {
+                if !s.pay(g, text, start, mut out) { return false }
+                let from = start
+                for _ in 0..g.before {
+                    if from <= s.printed { break }
+                    from = if std.bytes.rfind_byte(text[s.printed..from - 1], '\n') is .Some(n) { s.printed + n + 1 } else { s.printed }
+                }
+                if (if s.wrote { from > s.printed || s.gap } else { separate }) && !out.push("--\n") { return false }
+                while from < start {
+                    let stop_at = std.bytes.find_byte(text, from, start, '\n')
+                    if !s.print(g, text, from, stop_at, '-', mut out) { return false }
+                    from = stop_at + 1
+                }
+                s.printed = end + 1
+                s.owed = g.after
+                s.gap = false
+            }
+            if !s.print(g, text, start, end, ':', mut out) { return false }
+        } else if g.shows == Shows.OnlyMatching {
+            let line = text[start..end]
+            let at: u64 = 0
+            while at < line.len() && f.m.find_bytes_at_scratch(line, at, mut work) is .Some(m) {
+                if m.hi > m.lo {
+                    if !s.label(g, text, start, ':', mut out) || !out.push(line[m.lo..m.hi]) || !out.push("\n") { return false }
+                    at = m.hi
+                    continue
+                }
+                at = m.lo + 1
+                while at < line.len() && line[at] & 0xC0 == 0x80 { at += 1 }
+            }
+        }
+        if s.selected >= g.most { s.done = true }
+    }
+    if context && !s.done && !s.binary { return s.pay(g, text, text.len(), mut out) }
+    true
+}
+
+/// The line that `-c` and `-l` print for an input.
+fn Search.close(s: Search, g: Grep, mut out: win.Out) -> bool needs { win.Sys } {
+    if g.shows == Shows.Count { return out.text(if s.show_name { "${s.name}:${s.selected}\n" } else { "${s.selected}\n" }) }
+    if g.shows == Shows.Files && s.selected > 0 { return out.text("${s.name}\n") }
+    true
+}
+
+/// Forgets the text before the last lines that may still be printed before a match. Gives how much.
+fn Search.drop_front(mut s: Search, g: Grep, text: [u8]) -> u64 {
+    let cut = text.len()
+    for _ in 0..g.before {
+        if cut <= s.printed || cut == 0 { break }
+        cut = if std.bytes.rfind_byte(text[0..cut - 1], '\n') is .Some(n) { n + 1 } else { 0 }
+    }
+    cut = std.num.max(cut, s.printed)
+    if g.numbers {
+        s.number += std.bytes.count_byte(text[s.counted..cut], '\n')
+        s.counted = 0
+    }
+    if cut > s.printed { s.gap = true }
+    s.printed = 0
+    s.at = text.len() - cut
+    s.hit = .None
+    cut
+}
+
+/// Searches what `input` gives, with only a piece of it in memory. False when nobody reads the output any more.
+fn Search.stream(mut s: Search, g: Grep, f: Finder, mut input: win.In, separate: bool, live: bool, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop) -> bool needs { win.Sys } {
+    let room: Vec<u8> = Vec.filled(2 * BLOCK, 0)
+    let end: u64 = 0
+    while !s.done {
+        if live { let _ = out.flush() }
+        if stop.hit() { break }
+        if room.len() - end < BLOCK { room.resize_u8(room.len() * 2, 0) }
+        let got = input.read(mut room.slice_mut(end, end + BLOCK))
+        let from = if end > 0 { end - 1 } else { 0 }
+        end += got
+        let zero = std.bytes.find_byte(room, from, end, 0)
+        if zero < end {
+            s.binary = true
+            zero_to_newline(mut room, zero, end)
+        } else if has_crlf(room, from, end) { end = drop_cr(mut room, from, end) }
+        let cut = end
+        if got > 0 {
+            // Only whole lines.
+            let .Some(n) = std.bytes.rfind_byte(room.view_of()[from..end], '\n') else { continue }
+            cut = from + n + 1
+        }
+        if !s.run(g, f, room.view_of()[0..cut], separate, mut work, mut out) { return false }
+        if got == 0 { break }
+        let gone = s.drop_front(g, room.view_of()[0..cut])
+        room.copy_within(0, gone, end - gone)
+        end -= gone
+    }
+    true
+}

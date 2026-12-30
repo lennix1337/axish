@@ -1,0 +1,463 @@
+/// Runs a line that was read into a tree, as bash does. What is not here runs as a program.
+namespace shell
+
+/// A shell. A subshell is the same one, and `undo` takes back what it changed.
+struct Shell {
+    cwd: str
+    /// What programs get.
+    env: win.Env
+    /// Set without `export`. A name is in one of the two.
+    locals: win.Env = win.Env.new()
+    undo: Vec<Undo> = [], levels: u64 = 0
+    heredocs: Vec<str> = []
+    config: core.Config
+    /// One limit for the whole line: `a && b && c` share it.
+    stop: win.Stop
+    routes: Vec<str> = []
+    timed_out: bool = false, cancelled: bool = false, blocked: bool = false
+    /// `exit` ran: nothing else of this shell runs.
+    exited: bool = false
+    /// A variable, a file or another command gets the output, not the agent.
+    captured: bool = false
+    /// `$?`
+    last: i32 = 0
+    /// The one program of the line may outlive the limit, and then it is in `live`.
+    detach: bool = false, interactive: bool = false, live: Option<win.Running> = .None
+    /// A program ran in the place of something that is here.
+    fell_back: bool = false
+}
+
+/// What a name or the folder was before.
+enum Undo { Folder(str), Exported { name: str, value: Option<str> }, Local { name: str, value: Option<str> } }
+
+fn Shell.new(cwd: str, move env: win.Env, stop: win.Stop, config: core.Config) -> Shell {
+    // Programs that Windows starts have `Path`. Bash and its scripts say `PATH`.
+    if env.remove("Path") is .Some(path) { if !env.has("PATH") { let _ = env.set("PATH", path.clone()) } }
+    // The PWD of the caller can be another folder than the one of this command.
+    let _ = env.set("PWD", win.with_slashes(cwd))
+    let sh = Shell { cwd: cwd.clone(), env: move env, stop, config: config.clone() }
+    if !sh.env.has("HOME") && owned(sh.env.get("USERPROFILE")) is .Some(home) { let _ = sh.locals.set("HOME", win.with_slashes(home)) }
+    sh
+}
+/// For a stage that runs on another thread.
+fn Shell.fork(sh: Shell) -> Shell {
+    Shell { cwd: sh.cwd.clone(), env: sh.env.clone(), locals: sh.locals.clone(), heredocs: sh.heredocs.clone(), config: sh.config.clone(), stop: sh.stop, last: sh.last, captured: sh.captured }
+}
+
+fn Shell.get(sh: Shell, name: str) -> Option<view str> { if sh.locals.get(name) is .Some(v) { .Some(v) } else { sh.env.get(name) } }
+fn Shell.put_exported(mut sh: Shell, name: str, value: Option<str>) {
+    let old = sh.env.remove(name)
+    if value is .Some(v) { let _ = sh.env.set(name.clone(), v.clone()) }
+    if sh.levels > 0 { sh.undo.push(.Exported { name: name.clone(), value: old.clone() }) }
+}
+fn Shell.put_local(mut sh: Shell, name: str, value: Option<str>) {
+    let old = sh.locals.remove(name)
+    if value is .Some(v) { let _ = sh.locals.set(name.clone(), v.clone()) }
+    if sh.levels > 0 { sh.undo.push(.Local { name: name.clone(), value: old.clone() }) }
+}
+/// `NAME=value`: a new name stays inside this shell.
+fn Shell.put(mut sh: Shell, name: str, value: str) { if sh.env.has(name) { sh.put_exported(name, .Some(value.clone())) } else { sh.put_local(name, .Some(value.clone())) } }
+fn Shell.go(mut sh: Shell, folder: str) {
+    if sh.levels > 0 { sh.undo.push(.Folder(sh.cwd.clone())) }
+    sh.cwd = folder.clone()
+}
+/// From here to `leave` the folder and the variables are of a subshell. The answer is for `leave`.
+fn Shell.enter(mut sh: Shell) -> u64 {
+    sh.levels += 1
+    sh.undo.len()
+}
+fn Shell.leave(mut sh: Shell, mark: u64) {
+    // Zero: what is put back is not written down again.
+    let levels = std.mem.replace(mut sh.levels, 0)
+    while sh.undo.len() > mark {
+        let u = sh.undo.pop() catch { _ => break }
+        match u {
+            .Folder(cwd) => sh.cwd = cwd.clone()
+            .Exported { name, value } => sh.put_exported(name, value)
+            .Local { name, value } => sh.put_local(name, value)
+        }
+    }
+    sh.levels = levels - 1
+}
+
+fn Shell.is_over(sh: Shell) -> bool { sh.timed_out || sh.cancelled || sh.blocked || sh.exited || sh.live.is_some() }
+/// False when the time is over or the caller cancelled; then `stop_code` is the exit code.
+fn Shell.has_time(mut sh: Shell) -> bool needs { win.Sys } {
+    if sh.stop.cancelled() { sh.cancelled = true } else if sh.stop.expired() { sh.timed_out = true } else { return true }
+    false
+}
+fn Shell.stop_code(sh: Shell) -> i32 { if sh.cancelled { win.CANCELLED } else { win.TIMED_OUT } }
+fn Shell.program(sh: Shell, name: str, w: Shared<World>) -> Option<str> needs { win.Sys } { w.with({ x => win.resolve(name, sh.cwd, sh.env, x.programs) }) }
+
+fn eval_list(list: SequentialList, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    let code: i32 = 0
+    for item in list.items {
+        code = eval_sequence(item.first, mut sh, mut input, mut out, mut err, w)
+        for next in item.rest {
+            if sh.is_over() { break }
+            if next.op.runs(code) { code = eval_sequence(next.sequence, mut sh, mut input, mut out, mut err, w) }
+        }
+        if sh.is_over() { break }
+    }
+    code
+}
+
+fn eval_sequence(s: Sequence, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    match s {
+        .ShellVar(v) => {
+            let value = expand_text(v.value.parts, mut sh, mut err, w)
+            sh.put(v.name, value)
+            // Else it is the exit code of the last `$(..)` in the value.
+            if !runs_command(v.value.parts) { sh.last = 0 }
+            sh.last
+        }
+        .Pipeline(p) => {
+            let code: i32 = if p.stages.len() == 1 {
+                let r = prepare(p.stages[0].command, sh.captured, mut sh, mut err, w)
+                run_ready(r, mut sh, mut input, mut out, mut err, w)
+            } else { eval_pipeline(p, mut sh, input, mut out, mut err, w) }
+            if p.negated && !sh.cancelled && !sh.timed_out { code = if code == 0 { 1 } else { 0 } }
+            sh.last = code
+            code
+        }
+    }
+}
+fn runs_command(parts: [WordPart]) -> bool {
+    for p in parts { if p is .Command(_) || (p is .Quoted(inner) && runs_command(inner)) { return true } }
+    false
+}
+
+/// Where the one redirect of a command leads.
+@derive(Copy, Eq) enum Way { Usual, Input, Out, Err, Both, ErrToOut, OutToErr }
+
+/// A command whose words are expanded and whose file is open.
+struct Ready {
+    words: Vec<str> = []
+    /// `NAME=value` before the command.
+    sets: Vec<(str, str)> = []
+    /// A subshell has this and no words.
+    list: Option<SequentialList> = .None
+    way: Way = .Usual, file: u64 = 0, path: str = ""
+    captured: bool = false
+    /// `timeout 5 command` is `command` with this limit. `own_limit`: it comes before the one of the line.
+    stop: win.Stop, own_limit: bool = false
+    /// The command does not run: this is its exit code.
+    over: Option<i32> = .None
+}
+
+fn prepare(c: Command, captured: bool, mut sh: Shell, mut err: win.Out, w: Shared<World>) -> Ready needs { win.Sys } {
+    let r = Ready { stop: sh.stop, captured: captured || writes_out(c.redirect) }
+    match c.inner {
+        .Subshell(list) => r.list = .Some(list.clone())
+        .Simple(simple) => {
+            if !sh.has_time() {
+                r.over = .Some(sh.stop_code())
+                return r
+            }
+            for v in simple.env_vars { r.sets.push((v.name.clone(), expand_text(v.value.parts, mut sh, mut err, w))) }
+            r.words = expand_words(simple.args, mut sh, mut err, w)
+            r.take_limits(mut sh, mut err)
+        }
+    }
+    // Bash expands the words before it opens the file: `echo "$(cat f)" > f` reads the old text.
+    let path: Option<str> = .None
+    if c.redirect is .Some(d) && d.target is .Word(target) { path = .Some(expand_path(target.parts, mut sh, mut err, w)) }
+    // A `$(..)` that was stopped or forbidden gave less than the command needs.
+    if r.over.is_none() && (sh.blocked || sh.timed_out || sh.cancelled) { r.over = .Some(if sh.blocked { BLOCKED } else { sh.stop_code() }) }
+    if r.over.is_none() && c.redirect is .Some(d) { r.redirect(d, path, mut err) }
+    r
+}
+fn writes_out(d: Option<Redirect>) -> bool { d is .Some(r) && r.op != RedirectOp.Input && r.fd != Option<RedirectFd>.Some(.Fd(2)) }
+fn expand_path(parts: [WordPart], mut sh: Shell, mut err: win.Out, w: Shared<World>) -> str needs { win.Sys } {
+    let raw = expand_text(parts, mut sh, mut err, w)
+    shell_path(sh.cwd, raw)
+}
+
+/// Takes `timeout` away from the front of the words, and refuses what the settings forbid.
+fn Ready.take_limits(mut r: Ready, mut sh: Shell, mut err: win.Out) needs { win.Sys } {
+    while !r.words.is_empty() {
+        if sh.config.blocked_in(r.words[0], r.words.view_of()[1..].to_vec()) is .Some(name) {
+            sh.blocked = true
+            sh.routes.push("blocked")
+            let _ = err.text(core.blocked_command_text(name))
+            r.over = .Some(BLOCKED)
+            return
+        }
+        if tools.command_name(r.words[0]) != "timeout" { return }
+        let .Some(ns) = timeout_limit(r.words.view_of()[1..]) else { return }
+        let end = win.now_ns().saturating_add(ns)
+        if end < r.stop.deadline_ns {
+            r.stop.deadline_ns = end
+            r.own_limit = true
+        }
+        r.words = r.words.view_of()[2..].to_vec()
+    }
+}
+
+fn Ready.redirect(mut r: Ready, d: Redirect, path: Option<str>, mut err: win.Out) needs { win.Sys } {
+    let to_err = d.fd is .Some(.Fd(n)) && n == 2
+    match d.target {
+        .Fd(n) => {
+            if d.op == RedirectOp.Input { return }
+            if n == 1 && to_err { r.way = .ErrToOut }
+            if n == 2 && (d.fd is .None || d.fd is .Some(.Fd(1))) { r.way = .OutToErr }
+        }
+        .Word(_) => {
+            r.path = path.clone() ?? ""
+            try {
+                if d.op == RedirectOp.Input {
+                    r.file = win.open(r.path, win.READ, win.SHARE_ALL, win.OPEN_EXISTING, 0)?
+                    r.way = .Input
+                } else {
+                    r.file = win.open_to_write(r.path, d.op == RedirectOp.Append)?
+                    r.way = if to_err { .Err } else if d.fd is .Some(.StdoutStderr) { .Both } else { .Out }
+                }
+            } catch { win.Error { code } => {
+                let holders: Option<str> = if code == win.SHARING_VIOLATION && d.op != RedirectOp.Input { win.locked_by(r.path) } else { .None }
+                let hint = if holders is .Some(who) { " [locked by: $who]" } else { "" }
+                let _ = err.text("axish: ${r.path}: ${win.Error { code }.text()}$hint\n")
+                r.over = .Some(1)
+            } }
+        }
+    }
+}
+
+/// Runs a command with its redirect and its limit.
+fn run_ready(r: Ready, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    if r.over is .Some(code) { return code }
+    let captured = std.mem.replace(mut sh.captured, r.captured)
+    let stop = std.mem.replace(mut sh.stop, r.stop)
+    let code = run_way(r, mut sh, mut input, mut out, mut err, w)
+    sh.captured = captured
+    sh.stop = stop
+    // Whoever reads a pipe gets what this command wrote before the next one starts.
+    if out.handle != 0 { let _ = out.flush() }
+    if err.handle != 0 { let _ = err.flush() }
+    if sh.timed_out && r.own_limit {
+        sh.timed_out = false
+        return win.TIMED_OUT
+    }
+    code
+}
+fn run_way(r: Ready, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    match r.way {
+        .Usual => run_inner(r, mut sh, mut input, mut out, mut err, w)
+        .Input => {
+            let from = win.In.from(r.file)
+            let code = run_inner(r, mut sh, mut from, mut out, mut err, w)
+            win.close(r.file)
+            code
+        }
+        .Out => {
+            let to = win.Out.to_file(r.file)
+            let code = run_inner(r, mut sh, mut input, mut to, mut err, w)
+            r.close_file(code, mut to, mut err)
+        }
+        .Err => {
+            let to = win.Out.to_file(r.file)
+            let code = run_inner(r, mut sh, mut input, mut out, mut to, w)
+            r.close_file(code, mut to, mut err)
+        }
+        .Both => {
+            let (to, also) = (win.Out.to_file(r.file), win.Out.to_file(r.file))
+            let code = run_inner(r, mut sh, mut input, mut to, mut also, w)
+            if to.flush() { let _ = also.flush() }
+            if to.error.is_none() { to.error = also.error }
+            r.close_file(code, mut to, mut err)
+        }
+        .ErrToOut => {
+            let to = win.Out.beside(out)
+            let code = run_inner(r, mut sh, mut input, mut out, mut to, w)
+            let _ = out.flush()
+            out.take_in(to.finish())
+            code
+        }
+        .OutToErr => {
+            let to = win.Out.beside(err)
+            let code = run_inner(r, mut sh, mut input, mut to, mut err, w)
+            let _ = err.flush()
+            err.take_in(to.finish())
+            code
+        }
+    }
+}
+/// Tells the first write that failed.
+fn Ready.close_file(r: Ready, code: i32, mut to: win.Out, mut err: win.Out) -> i32 needs { win.Sys } {
+    let _ = to.flush()
+    win.close(r.file)
+    let .Some(e) = to.error else { return code }
+    let _ = err.text("axish: ${r.path}: ${e.text()}\n")
+    1
+}
+
+fn run_inner(r: Ready, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    if r.list is .Some(list) {
+        let exited = sh.exited
+        let mark = sh.enter()
+        let code = eval_list(list, mut sh, mut input, mut out, mut err, w)
+        sh.leave(mark)
+        sh.exited = exited
+        return code
+    }
+    if r.words.is_empty() { return 0 }
+    let name = tools.command_name(r.words[0])
+    if run_builtin(name, r.words.view_of()[1..], mut sh, mut out, mut err) is .Some(code) { return code }
+    if r.sets.is_empty() { return run_words(name, r.words, mut sh, mut input, mut out, mut err, w) }
+    let mark = sh.enter()
+    for s in r.sets { sh.put_exported(s.0, .Some(s.1.clone())) }
+    let code = run_words(name, r.words, mut sh, mut input, mut out, mut err, w)
+    sh.leave(mark)
+    code
+}
+
+/// What changes the shell itself, or waits.
+fn run_builtin(name: str, args: [str], mut sh: Shell, mut out: win.Out, mut err: win.Out) -> Option<i32> needs { win.Sys } {
+    if !is_builtin(name, args) { return .None }
+    if name == ":" { return .Some(0) }
+    if name == HEREDOC {
+        if heredoc_body(sh, args) is .Some(body) { let _ = out.text(body) }
+        return .Some(0)
+    }
+    sh.routes.push("builtin")
+    match name {
+        "cd" => return .Some(change_folder(args, mut sh, mut out, mut err))
+        "export" => for a in args {
+            if (try a.find("=")).ok() is .Some(at) {
+                sh.put_local(a[0..at].clone(), .None)
+                sh.put_exported(a[0..at].clone(), .Some(a[at + 1..].clone()))
+            } else if sh.locals.get(a) is .Some(v) {
+                let value = v.to_owned()
+                sh.put_local(a, .None)
+                sh.put_exported(a, .Some(value))
+            }
+        }
+        "unset" => for a in args {
+            sh.put_local(a, .None)
+            sh.put_exported(a, .None)
+        }
+        "exit" => {
+            sh.exited = true
+            if args.is_empty() { return .Some(sh.last) }
+            let code: Option<i64> = try std.num.parse_i64(args[0])
+            return .Some(if code is .Some(n) && n >= -2_147_483_648 && n <= 2_147_483_647 { (n & 255).to_i32() } else { 2 })
+        }
+        _ => {
+            let end = win.now_ns().saturating_add(sleep_time(args) ?? 0)
+            let until = win.Stop { deadline_ns: std.num.min(end, sh.stop.deadline_ns), cancel: sh.stop.cancel }
+            while !until.hit() { if until.cancel == 0 { win.sleep_ms(until.left_ms().to_u64()) } else { let _ = win.wait(until.cancel, until.left_ms()) } }
+            if win.now_ns() < end || sh.stop.cancelled() {
+                let _ = sh.has_time()
+                return .Some(sh.stop_code())
+            }
+        }
+    }
+    .Some(0)
+}
+fn is_builtin(name: str, args: [str]) -> bool {
+    match name {
+        ":" | "cd" | "export" | "unset" | "exit" => true
+        "sleep" => sleep_time(args).is_some()
+        _ => name == HEREDOC
+    }
+}
+fn heredoc_body(sh: Shell, args: [str]) -> Option<view str> {
+    if args.is_empty() { return .None }
+    let n: Option<u64> = try std.num.parse_u64(args[0])
+    if n is .Some(i) && i < sh.heredocs.len() { .Some(sh.heredocs[i]) } else { .None }
+}
+
+fn change_folder(args: [str], mut sh: Shell, mut out: win.Out, mut err: win.Out) -> i32 needs { win.Sys } {
+    let back = args.len() == 1 && args[0] == "-"
+    let refused = ""
+    if args.len() > 1 { refused = "too many arguments" } else {
+        let target: Option<str> = if back { owned(sh.get("OLDPWD")) } else if args.len() == 1 { .Some(args[0].clone()) } else if sh.get("USERPROFILE") is .Some(v) { .Some(v.to_owned()) } else { owned(sh.get("HOME")) }
+        if target is .Some(raw) {
+            let dir = shell_path(sh.cwd, raw)
+            match try win.canonical(dir) {
+                .Err(e) => refused = "$dir: ${e.text()}"
+                .Ok(real) => {
+                    if win.is_dir(real) {
+                        if sh.config.refuses_directory(real) is .Some(why) {
+                            sh.blocked = true
+                            sh.routes.push("blocked")
+                            let _ = err.text(why)
+                            return BLOCKED
+                        }
+                        let before = win.with_slashes(sh.cwd)
+                        if sh.locals.has("OLDPWD") { sh.put_local("OLDPWD", .Some(before)) } else { sh.put_exported("OLDPWD", .Some(before)) }
+                        sh.put("PWD", win.with_slashes(real))
+                        if back { let _ = out.text("$real\n") }
+                        sh.go(real)
+                        return 0
+                    }
+                    refused = "$dir: Not a directory"
+                }
+            }
+        } else { refused = if back { "OLDPWD not set" } else { "HOME not set" } }
+    }
+    let _ = err.text("cd: $refused\n")
+    1
+}
+fn owned(v: Option<view str>) -> Option<str> { if v is .Some(s) { .Some(s.to_owned()) } else { .None } }
+
+/// A path as bash writes it, for Windows.
+fn shell_path(cwd: str, raw: str) -> str needs { win.Sys } {
+    let path = tools.msys_to_windows(raw)
+    // Beside a folder it could be a file with that name.
+    if std.text.eq_ignore_ascii_case(path, "NUL") { "NUL" } else { win.join(cwd, path) }
+}
+
+/// Runs what is here, else the program. `words` has the name first; `name` is the plain one.
+fn run_words(name: str, words: Vec<str>, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    if is_python(name) { return run_python(words, mut sh, mut input, mut out, mut err, w) }
+    if !needs_program(name, words, input.given) {
+        let args = words.view_of()[1..].to_vec()
+        // The `/` after a folder helps an agent, but breaks `ls | grep 'name$'`.
+        if name == "ls" && sh.captured { args.insert(0, "-1") ?? () }
+        let code = w.with({ x =>
+            if name == "find" { search.find(args, sh.cwd, mut out, mut err, sh.stop, x.caches) } else { tools.run(words[0], args, sh.cwd, sh.env, mut input, mut out, mut err, sh.stop, x.programs, x.caches) }
+        })
+        if code is .Some(n) {
+            sh.routes.push(if name == "find" { "find-inproc" } else if name == "rg" { "rg-inproc" } else { "builtin" })
+            return if sh.has_time() { n } else { sh.stop_code() }
+        }
+        if name == "rg" { sh.fell_back = true }
+    }
+    run_program(words, mut sh, mut input, mut out, mut err, w)
+}
+/// Sure before it starts that only the program can do it. `has_input`: something is on its stdin.
+fn needs_program(name: str, words: [str], has_input: bool) -> bool {
+    let args = words[1..]
+    match name {
+        "find" => return !search.find_supports(args)
+        "rg" | "cat" | "head" | "tail" | "wc" | "ls" | "dir" | "fd" | "pwd" | "which" | "where" | "stat" | "mkdir" | "rm" | "cp" | "mv" | "touch" | "echo" | "true" | "false" | "env" => return false
+        _ => ()
+    }
+    // GNU grep looks for binary data in all that it gets, also after a match, so the real one reads a pipe.
+    !tools.supports(words[0], args) || (has_input && tools.grep_reads_stdin(words[0], args))
+}
+fn is_python(name: str) -> bool {
+    let from = name.len()
+    while from > 0 && name.byte(from - 1) != '/' && name.byte(from - 1) != '\\' { from -= 1 }
+    let base: view str = name[from..]
+    base == "python" || base == "python3"
+}
+/// Windows Python has no `python3.exe`.
+fn python_words(words: Vec<str>, sh: Shell, w: Shared<World>) -> Vec<str> needs { win.Sys } {
+    let out = words.clone()
+    if tools.command_name(words[0]) == "python3" && sh.program(words[0], w).is_none() { out[0] = "python" }
+    out
+}
+
+fn run_python(given: Vec<str>, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    let words = python_words(given, sh, w)
+    if !sh.interactive && python_job(words[0], words.view_of()[1..].to_vec(), input.given) is .Some(job) {
+        if !sh.has_time() { return sh.stop_code() }
+        if take_python(job, sh.cwd, sh.env, sh.stop, w) is .Some(run) {
+            sh.routes.push("python-warm")
+            return finish_program(move run, false, mut sh, mut input, mut out, mut err)
+        }
+    }
+    sh.fell_back = true
+    run_program(words, mut sh, mut input, mut out, mut err, w)
+}

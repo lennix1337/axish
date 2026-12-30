@@ -1,0 +1,288 @@
+/// Output of a program as text to read: UTF-8, without escape codes and control characters, and with only the last state of a line that rewrites itself.
+namespace core
+
+// A byte stops a search when `STOP_LO[low half] & HI[high half]` is not zero. Bit 1: 00 to 0F without \n. Bit 2: 10 to 1F. Bit 4: 80 to FF.
+const STOP_LO: [u8; 16] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 6, 7, 7, 7, 7, 7]
+const CONTROL_HI: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+const UNUSUAL_HI: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4]
+
+/// The first control character other than \n, or the end.
+fn find_control(d: [u8], from: u64) -> u64 { std.bytes.find_stop_nibble(d, from, d.len(), STOP_LO, CONTROL_HI) }
+/// The same, or the first byte that is not ASCII.
+fn find_unusual(d: [u8], from: u64) -> u64 { std.bytes.find_stop_nibble(d, from, d.len(), STOP_LO, UNUSUAL_HI) }
+
+/// Valid UTF-8 without U+0080 to U+009F, which are control characters too.
+fn is_printable_utf8(d: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(d) { return false }
+    let at: u64 = 0
+    while at < d.len() {
+        let c = std.bytes.find_byte(d, at, d.len(), 0xC2)
+        if c + 1 < d.len() && d[c + 1] < 0xA0 { return false }
+        at = c + 1
+    }
+    true
+}
+
+/// Cleans whole lines; only the last one may lack its \n. False when `raw` is clean as it is, and then `out` has nothing to read.
+pub fn clean_lines(raw: [u8], mut out: Vec<u8>) -> bool {
+    let n = raw.len()
+    let stop = find_unusual(raw, 0)
+    if stop == n { return false }
+    // Most text with accents needs no work line by line.
+    let printable = is_printable_utf8(raw)
+    if printable {
+        stop = find_control(raw, stop)
+        if stop == n { return false }
+    }
+    out.clear()
+    let at: u64 = 0
+    while stop < n {
+        if raw[stop] == '\r' && stop + 1 < n && raw[stop + 1] == '\n' {
+            out.push_bytes(raw[at..stop])
+            at = stop + 1
+        } else {
+            let start = if std.bytes.rfind_byte(raw[at..stop], '\n') is .Some(k) { at + k + 1 } else { at }
+            let end = std.bytes.find_byte(raw, stop, n, '\n')
+            out.push_bytes(raw[at..start])
+            clean_line(raw[start..if end < n && end > start && raw[end - 1] == '\r' { end - 1 } else { end }], mut out)
+            at = end
+        }
+        stop = if printable { find_control(raw, at) } else { find_unusual(raw, at) }
+    }
+    out.push_bytes(raw[at..])
+    true
+}
+
+/// `clean_lines` as text.
+pub fn clean(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    if clean_lines(raw, mut out) { text_of(move out) } else { text_of(raw.to_vec()) }
+}
+
+/// Every caller gives valid UTF-8.
+fn text_of(move b: Vec<u8>) -> str { std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move b)) }
+
+/// The last part between carriage returns that shows something.
+fn clean_line(line: [u8], mut out: Vec<u8>) {
+    let end = line.len()
+    let before = out.len()
+    while true {
+        let cut = std.bytes.rfind_byte(line[0..end], '\r')
+        let start = if cut is .Some(k) { k + 1 } else { 0 }
+        clean_segment(line[start..end], mut out)
+        if out.len() > before || start == 0 { return }
+        end = start - 1
+    }
+}
+
+/// `seg` has no \r and no \n.
+fn clean_segment(seg: [u8], mut out: Vec<u8>) {
+    if find_unusual(seg, 0) == seg.len() { out.push_bytes(seg) } else if std.bytes.is_valid_utf8(seg) { strip_escapes(seg, mut out) } else { strip_escapes(from_windows_1252(seg), mut out) }
+}
+
+/// 80 to 9F of Windows-1252. Five of them mean nothing.
+const WINDOWS_1252: [u32; 32] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD,
+    0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+]
+
+/// What is not UTF-8 comes from an old Windows program.
+fn from_windows_1252(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len() + d.len() / 2)
+    let at: u64 = 0
+    while at < d.len() {
+        let high = std.bytes.find_non_ascii(d, at, d.len())
+        out.push_bytes(d[at..high])
+        if high == d.len() { break }
+        let c = if d[high] < 0xA0 { WINDOWS_1252[(d[high] - 0x80).to_u64()] } else { d[high].to_u32() }
+        if c < 0x800 { out.push((0xC0 | c >> 6).to_u8()) } else {
+            out.push((0xE0 | c >> 12).to_u8())
+            out.push((0x80 | c >> 6 & 63).to_u8())
+        }
+        out.push((0x80 | c & 63).to_u8())
+        at = high + 1
+    }
+    out
+}
+
+/// Where a terminal is inside an escape code (https://vt100.net/emu/dec_ansi_parser). `Skip` is a string without a use: it ends only with ESC, CAN or SUB.
+@derive(Copy, Eq) priv enum Code { None, Escape, EscapeMore, Control, DeviceStart, DeviceParams, DeviceMore, Device, Skip, Title }
+
+/// Valid UTF-8 goes in and comes out, without escape codes and control characters.
+fn strip_escapes(d: [u8], mut out: Vec<u8>) {
+    let n = d.len()
+    let at: u64 = 0
+    let code = Code.None
+    while at < n {
+        if code == .None {
+            // C2 starts U+0080 to U+009F.
+            let stop = std.bytes.find_stop_nibble_or2(d, at, n, STOP_LO, CONTROL_HI, 0xC2, 0xC2)
+            out.push_bytes(d[at..stop])
+            if stop == n { return }
+            at = stop + 1
+            if d[stop] == 0x1B { code = .Escape } else if d[stop] == 0xC2 && at < n {
+                if d[at] >= 0xA0 { out.push_bytes(d[stop..at + 1]) }
+                at += 1
+            }
+            continue
+        }
+        let b = d[at]
+        at += 1
+        if b == 0x1B {
+            code = .Escape
+            continue
+        }
+        if b == 0x18 || b == 0x1A {
+            code = .None
+            continue
+        }
+        let middle = b >= 0x20 && b < 0x30
+        let param = b >= 0x30 && b < 0x40
+        let last = b >= 0x40 && b < 0x7F
+        code = match code {
+            .Escape => if middle { Code.EscapeMore } else if b == 'P' { .DeviceStart } else if b == 'X' || b == '^' || b == '_' { .Skip } else if b == '[' { .Control } else if b == ']' { .Title } else if param || last { .None } else { code }
+            .EscapeMore => if param || last { Code.None } else { code }
+            .Control => if last { Code.None } else { code }
+            .DeviceStart => if middle { Code.DeviceMore } else if param { .DeviceParams } else if last { .Device } else { code }
+            .DeviceParams => if middle { Code.DeviceMore } else if b >= 0x3C && param { .Skip } else if last { .Device } else { code }
+            .DeviceMore => if param { Code.Skip } else if last { .Device } else { code }
+            .Device => if b == 0x9C { Code.None } else { code }
+            .Title => if b == 0x07 { Code.None } else { code }
+            .Skip | .None => code
+        }
+        // 9C ends a device string even inside a character, and what is left of that character is not text.
+        if b == 0x9C && code == .None {
+            while at < n && d[at] & 0xC0 == 0x80 {
+                if d[at] >= 0xA0 { out.push_bytes(b"\xEF\xBF\xBD") }
+                at += 1
+            }
+        }
+    }
+}
+
+/// The last place at or before `at` where `d`, valid UTF-8, can be cut.
+fn floor_boundary(d: [u8], at: u64) -> u64 {
+    if at >= d.len() { return d.len() }
+    let i = at
+    while i > 0 && d[i] & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+const CLIP_MARK: str = " ... [clipped]"
+
+/// Adds `line`, cut to `most` bytes, with a mark when there is room for one.
+fn push_clipped(mut out: Vec<u8>, line: [u8], most: u64) {
+    if line.len() <= most { return out.push_bytes(line) }
+    if most <= CLIP_MARK.len() { return out.push_bytes(line[0..floor_boundary(line, most)]) }
+    out.push_bytes(line[0..floor_boundary(line, most - CLIP_MARK.len())])
+    out.push_bytes(CLIP_MARK)
+}
+pub fn clip(line: str, most: u64) -> str {
+    let out: Vec<u8> = []
+    push_clipped(mut out, line, most)
+    text_of(move out)
+}
+
+const SEGMENT_ROOM: u64 = 4096
+/// An escape code cut in two starts at most this far from the cut.
+const CODE_ROOM: u64 = 64
+
+/// Where to cut raw bytes so that no character and no escape code is cut in two.
+fn safe_cut(d: [u8]) -> u64 {
+    let n = d.len()
+    let tail: u64 = 0
+    while tail < 3 && tail < n && d[n - tail - 1] & 0xC0 == 0x80 { tail += 1 }
+    let cut = n
+    if tail < n {
+        let lead = d[n - tail - 1]
+        let size: u64 = if lead & 0xE0 == 0xC0 { 2 } else if lead & 0xF0 == 0xE0 { 3 } else if lead & 0xF8 == 0xF0 { 4 } else { 0 }
+        if tail + 1 < size { cut = n - tail - 1 }
+    }
+    let from = cut.saturating_sub(CODE_ROOM)
+    if std.bytes.rfind_byte(d[from..cut], 0x1B) is .Some(k) { if from + k > 0 { cut = from + k } }
+    if cut == 0 { n } else { cut }
+}
+
+/// The unfinished last line of a stream, cleaned, in little memory however long it gets. Give it the bytes after the last \n as they come and `reset` it at each \n.
+pub struct LastLine { priv most: u64, priv done: Vec<u8> = [], priv raw: Vec<u8> = [], priv too_long: bool = false, priv seen: bool = false, priv line: Vec<u8> = [] }
+
+pub fn LastLine.new(most: u64) -> LastLine { LastLine { most } }
+pub fn LastLine.reset(mut t: LastLine) {
+    t.drop_segment()
+    t.seen = false
+    t.line.clear()
+}
+fn LastLine.drop_segment(mut t: LastLine) {
+    t.done.clear()
+    t.raw.clear()
+    t.too_long = false
+}
+
+/// `d` has no \n.
+pub fn LastLine.feed(mut t: LastLine, d: [u8]) {
+    let first = std.bytes.find_byte(d, 0, d.len(), '\r')
+    if first == d.len() { return t.push(d) }
+    let last = std.bytes.rfind_byte(d, '\r') ?? first
+    // The last segment that shows something hides all before it.
+    let end = last
+    while end > first {
+        let start = first + 1 + (std.bytes.rfind_byte(d[first..end], '\r') ?? 0)
+        if start < end {
+            let part = LastLine.new(t.most)
+            if end - start <= SEGMENT_ROOM {
+                clean_segment(d[start..end], mut part.line)
+                part.seen = !part.line.is_empty()
+                if part.line.len() > t.most { part.line.clear() }
+            } else {
+                part.push(d[start..end])
+                part.settle()
+            }
+            if part.seen {
+                t = move part
+                return t.push(d[last + 1..])
+            }
+        }
+        end = start - 1
+    }
+    t.push(d[0..first])
+    t.settle()
+    t.push(d[last + 1..])
+}
+
+fn LastLine.push(mut t: LastLine, d: [u8]) {
+    let at: u64 = 0
+    while at < d.len() && !t.too_long {
+        let n = std.num.min(d.len() - at, SEGMENT_ROOM - t.raw.len())
+        t.raw.push_bytes(d[at..at + n])
+        at += n
+        if t.raw.len() < SEGMENT_ROOM { return }
+        let cut = safe_cut(t.raw)
+        clean_segment(t.raw.view_of()[0..cut], mut t.done)
+        t.raw.consume(cut)
+        if t.done.len() > t.most {
+            t.drop_segment()
+            t.too_long = true
+        }
+    }
+}
+
+/// A \r came.
+fn LastLine.settle(mut t: LastLine) {
+    let (seen, line) = t.resolved()
+    t.seen = seen
+    t.line = move line
+    t.drop_segment()
+}
+fn LastLine.resolved(t: LastLine) -> (bool, Vec<u8>) {
+    if t.too_long { return (true, []) }
+    let all = t.done.clone()
+    clean_segment(t.raw, mut all)
+    if all.is_empty() { return (t.seen, t.line.clone()) }
+    if all.len() > t.most { all.clear() }
+    (true, move all)
+}
+/// Whether the line shows something, and its text: empty when it is longer than the limit.
+pub fn LastLine.resolve(t: LastLine) -> (bool, str) {
+    let (seen, line) = t.resolved()
+    (seen, text_of(move line))
+}

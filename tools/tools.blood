@@ -1,0 +1,95 @@
+namespace tools
+
+/// `/usr/bin/Grep.exe` as `grep`. A path outside the Unix folders is a program of its own (`./env.sh`, `venv/Scripts/python.exe`) and keeps its full name.
+pub fn command_name(cmd: str) -> str {
+    let lower = std.text.ascii_lower_str(cmd)
+    let base = if lower.starts_with("/usr/bin/") { lower[9..].clone() } else if lower.starts_with("/bin/") { lower[5..].clone() } else { lower }
+    if base.ends_with(".exe") { base[0..base.len() - 4].clone() } else { base }
+}
+
+/// Paths of Git Bash as Windows programs get them from it: `/dev/null` is `NUL`, `/c/Users` is `C:/Users` and `/tmp` is the temporary folder of the user.
+pub fn msys_to_windows(word: str) -> str needs { win.Sys } {
+    if !word.starts_with("/") { return word.clone() }
+    if word == "/dev/null" { return "NUL" }
+    if word == "/tmp" || word.starts_with("/tmp/") { return "${std.text.trim_matches(win.with_slashes(win.temp_dir()), "/")}${word[4..].clone()}" }
+    if word.len() >= 2 && std.text.is_ascii_alpha(word.byte(1)) && (word.len() == 2 || word.byte(2) == '/') {
+        let drive = std.text.ascii_upper_str(word[1..2].clone())
+        return if word.len() == 2 { "$drive:/" } else { "$drive:${word[2..].clone()}" }
+    }
+    word.clone()
+}
+
+/// What an operand names, from the folder of the command. An empty operand names the folder itself.
+fn full_path(cwd: str, raw: str) -> str needs { win.Sys } {
+    if raw.is_empty() { return if cwd.ends_with("\\") { cwd.clone() } else { "$cwd\\" } }
+    win.join(cwd, msys_to_windows(raw))
+}
+/// `C:x`: a name in the current folder of a drive, which only the process of a real tool has right.
+fn is_drive_relative(raw: str) -> bool { raw.len() >= 2 && raw.byte(1) == ':' && std.text.is_ascii_alpha(raw.byte(0)) && raw.len() > 2 && raw.byte(2) != '/' && raw.byte(2) != '\\' }
+
+/// True when `run` does this command, judging by its name and arguments only. For grep, sed and cut, before a line starts.
+pub fn supports(name: str, args: [str]) -> bool {
+    match name {
+        "grep" | "egrep" | "fgrep" => parse_grep(name, args).is_some()
+        "sed" => parse_sed(args).is_some()
+        "cut" => parse_cut(args).is_some()
+        _ => false
+    }
+}
+
+/// Runs `name` here. None when the real tool must run: then nothing was read and nothing was written.
+pub fn run(name: str, args: Vec<str>, cwd: str, env: win.Env, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop, p: win.Programs, c: search.Caches) -> Option<i32> needs { win.Sys } {
+    // The text tools only by their plain names: a path is that program.
+    match name {
+        "grep" | "egrep" | "fgrep" => return grep(name, args, cwd, mut input, mut out, mut err, stop, c)
+        "sed" => return sed(args, cwd, mut input, mut out, mut err, stop)
+        "cut" => return cut(args, cwd, mut input, mut out, stop)
+        _ => ()
+    }
+    match command_name(name) {
+        // A configuration file changes the flags of rg, so only rg.exe reads it.
+        "rg" => if env.find("RIPGREP_CONFIG_PATH").is_some() { .None } else { search.rg(args, cwd, mut input, mut out, mut err, stop, c) }
+        "cat" => cat(args, cwd, mut input, mut out, mut err, stop)
+        "head" => head(args, cwd, mut input, mut out, mut err, stop)
+        "tail" => tail(args, cwd, mut input, mut out, mut err, stop)
+        "wc" => wc(args, cwd, mut input, mut out, mut err, stop)
+        "ls" | "dir" => ls(args, cwd, mut out, mut err, stop)
+        "which" | "where" => which(args, cwd, env, p, mut out, mut err)
+        "fd" => fd(args, cwd, env, mut out, stop, c)
+        "stat" => stat(args, cwd, mut out, mut err)
+        "mkdir" => mkdir(args, cwd, mut err)
+        "touch" => touch(args, cwd, mut err)
+        "rm" => rm(args, cwd, mut err)
+        "cp" => cp(args, cwd, mut err)
+        "mv" => mv(args, cwd, mut err)
+        "echo" => echo(args, mut out)
+        "true" => .Some(0)
+        "false" => .Some(1)
+        "pwd" => {
+            let _ = out.text("$cwd\n")
+            .Some(0)
+        }
+        "env" => {
+            if !args.is_empty() { return .None }
+            for i in 0..env.len() { if !out.text("${env.name_at(i)}=${env.value_at(i)}\n") { break } }
+            .Some(0)
+        }
+        _ => .None
+    }
+}
+
+fn echo(args: [str], mut out: win.Out) -> Option<i32> needs { win.Sys } {
+    let from: u64 = 0
+    if args.len() > 0 {
+        if args[0] == "-n" { from = 1 }
+        // `-e`, `-ne`, `-nn`, `-n -e`: the real one reads them.
+        if from < args.len() && args[from].len() > 1 && args[from].starts_with("-") {
+            let option = true
+            for i in 1..args[from].len() { option = option && (args[from].byte(i) == 'n' || args[from].byte(i) == 'e' || args[from].byte(i) == 'E') }
+            if option { return .None }
+        }
+    }
+    for i in from..args.len() { if (i > from && !out.push(" ")) || !out.push(args[i]) { return .Some(0) } }
+    if from == 0 { let _ = out.push("\n") }
+    .Some(0)
+}

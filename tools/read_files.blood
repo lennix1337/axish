@@ -1,0 +1,315 @@
+/// `cat`, `head`, `tail` and `wc`.
+namespace tools
+
+/// `cat: C:\x\a.txt: Access is denied. (os error 5)`, with who has the file open when that is the reason.
+fn path_error(op: str, path: str, e: win.Error) -> str needs { win.Sys } {
+    if e.code == win.SHARING_VIOLATION { if win.locked_by(path) is .Some(who) { return "$op: $path: ${e.text()} [locked by: $who]\n" } }
+    "$op: $path: ${e.text()}\n"
+}
+
+/// The inputs of a command, one after another: its files, or what it is given for `-` and when there are none. `-` gives something only once.
+struct Inputs { op: str, cwd: str, names: Vec<str>, at: u64 = 0, failed: bool = false, taken: bool = false }
+
+fn Inputs.new(op: str, cwd: str, move names: Vec<str>) -> Inputs {
+    Inputs { op: op.clone(), cwd: cwd.clone(), names: if names.is_empty() { ["-"] } else { move names } }
+}
+/// The next one and its name; `live` when it is what the command was given. `done` it after use.
+struct Source { name: str, from: win.In, file: u64 = 0, live: bool = false }
+fn Inputs.next(mut i: Inputs, mut input: win.In, mut err: win.Out) -> Option<Source> needs { win.Sys } {
+    while i.at < i.names.len() {
+        let name = i.names[i.at].clone()
+        i.at += 1
+        if name == "-" {
+            let from = if i.taken { win.In.empty() } else { std.mem.replace(mut input, win.In.empty()) }
+            i.taken = true
+            return .Some(Source { name: move name, from: move from, live: true })
+        }
+        let path = full_path(i.cwd, name)
+        match try open_read(path) {
+            .Ok(h) => return .Some(Source { name: move name, from: win.In.from(h), file: h })
+            .Err(e) => {
+                i.failed = true
+                let _ = err.text(path_error(i.op, path, e))
+            }
+        }
+    }
+    .None
+}
+/// What was given goes back: the programs before this one live in it, and the next command reads the rest.
+fn Inputs.done(mut i: Inputs, move s: Source, mut input: win.In, mut err: win.Out) needs { win.Sys } {
+    win.close(s.file)
+    if s.from.error is .Some(e) {
+        i.failed = true
+        let _ = err.text("${i.op}: ${s.name}: ${e.text()}\n")
+    }
+    let Source { from, live, .. } = move s
+    if live && from.given { input = move from }
+}
+fn Inputs.code(i: Inputs) -> i32 { if i.failed { 1 } else { 0 } }
+
+fn is_option(word: str) -> bool { word.len() > 1 && word.starts_with("-") }
+
+fn cat(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+    let numbers = false
+    let names: Vec<str> = []
+    for a in args {
+        if a == "-n" { numbers = true } else if is_option(a) { return .None } else { names.push(a.clone()) }
+    }
+    let inputs = Inputs.new("cat", cwd, move names)
+    let lines = Lines.new(false)
+    let count: u64 = 0
+    let alive = true
+    while alive && inputs.next(mut input, mut err) is .Some(s) {
+        lines.restart()
+        lines.live = s.live
+        if numbers {
+            while alive && lines.next(mut s.from, mut out, stop) is .Some((from, to)) {
+                count += 1
+                alive = out.text("${padded(count, 6, ' ')}\t") && out.push(lines.room.view_of()[from..to])
+            }
+        } else {
+            while alive && lines.fill(mut s.from, mut out, stop) {
+                alive = out.push(lines.room.view_of()[lines.at..lines.end])
+                lines.at = lines.end
+            }
+        }
+        inputs.done(move s, mut input, mut err)
+        if stop.hit() { break }
+    }
+    .Some(inputs.code())
+}
+
+/// `-n 5`, `-n5` and `-5`, digits only: `tail -n +3` starts at line 3, which the real tool must do.
+fn count_and_names(args: [str]) -> Option<(u64, Vec<str>)> {
+    let n: u64 = 10
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-n" {
+            if i == args.len() { return .None }
+            n = parse_number(args[i]) ?? return .None
+            i += 1
+        } else if a.starts_with("-n") { n = parse_number(a[2..].clone()) ?? return .None } else if is_option(a) { n = parse_number(a[1..].clone()) ?? return .None } else { names.push(move a) }
+    }
+    .Some((n, move names))
+}
+/// `==> a.txt <==` when there are several files.
+fn title(several: bool, seen: u64, name: str, mut out: win.Out) -> bool needs { win.Sys } {
+    if !several { return true }
+    (seen == 0 || out.push("\n")) && out.text("==> $name <==\n")
+}
+
+fn head(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+    let (n, names) = count_and_names(args) ?? return .None
+    let several = names.len() > 1
+    let inputs = Inputs.new("head", cwd, move names)
+    let lines = Lines.new(false)
+    let seen: u64 = 0
+    let alive = true
+    while alive && !stop.hit() && inputs.next(mut input, mut err) is .Some(s) {
+        lines.restart()
+        lines.live = s.live
+        alive = title(several, seen, s.name, mut out)
+        seen += 1
+        let left = n
+        while alive && left > 0 && lines.fill(mut s.from, mut out, stop) {
+            let end = lines.at
+            while left > 0 && end < lines.end {
+                let stop_at = std.bytes.find_byte(lines.room, end, lines.end, '\n')
+                if stop_at < lines.end { left -= 1 }
+                end = std.num.min(stop_at + 1, lines.end)
+            }
+            alive = out.push(lines.room.view_of()[lines.at..end])
+            lines.at = lines.end
+        }
+        inputs.done(move s, mut input, mut err)
+    }
+    .Some(inputs.code())
+}
+
+/// Where the last `n` lines of `text` start.
+fn last_lines(text: [u8], n: u64) -> u64 {
+    if n == 0 || text.is_empty() { return text.len() }
+    let end = if text[text.len() - 1] == '\n' { text.len() - 1 } else { text.len() }
+    for _ in 0..n {
+        let .Some(at) = std.bytes.rfind_byte(text[0..end], '\n') else { return 0 }
+        end = at
+    }
+    end + 1
+}
+
+fn tail(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+    let (n, names) = count_and_names(args) ?? return .None
+    let several = names.len() > 1
+    let inputs = Inputs.new("tail", cwd, move names)
+    let lines = Lines.new(false)
+    let seen: u64 = 0
+    let alive = true
+    while alive && !stop.hit() && inputs.next(mut input, mut err) is .Some(s) {
+        lines.restart()
+        lines.live = s.live
+        alive = title(several, seen, s.name, mut out)
+        seen += 1
+        // A file is read from its end; what has no end, like a pipe, from its start.
+        let start = if s.file != 0 { tail_start(s.file, n, mut lines.room) } else { Result<u64, win.Error>.Ok(0) }
+        match start {
+            .Err(e) => s.from.error = .Some(e)
+            .Ok(at) => {
+                if n > 0 && s.file != 0 {
+                    win.seek(s.file, at) catch { e => s.from.error = .Some(e) }
+                    while alive && s.from.error.is_none() && lines.fill(mut s.from, mut out, stop) {
+                        alive = out.push(lines.room.view_of()[0..lines.end])
+                        lines.at = lines.end
+                    }
+                } else if n > 0 {
+                    let kept: u64 = 0
+                    while lines.fill(mut s.from, mut out, stop) {
+                        // Only now and then, so that each byte is looked at a few times at most.
+                        if lines.end > kept * 2 + 1_048_576 {
+                            lines.at = last_lines(lines.room.view_of()[0..lines.end], n)
+                            kept = lines.end - lines.at
+                        }
+                    }
+                    if !stop.hit() { alive = out.push(lines.room.view_of()[lines.at + last_lines(lines.room.view_of()[lines.at..lines.end], n)..lines.end]) }
+                }
+            }
+        }
+        inputs.done(move s, mut input, mut err)
+    }
+    .Some(inputs.code())
+}
+/// Where the last `n` lines of a file start.
+fn tail_start(h: u64, n: u64, mut room: Vec<u8>) -> Result<u64, win.Error> needs { win.Sys } {
+    try {
+        if n == 0 { return .Ok(0) }
+        let size = win.file_size(h)?
+        let at = size
+        let left = n
+        while at > 0 {
+            let len = std.num.min(at, room.len())
+            at -= len
+            win.seek(h, at)?
+            let got: u64 = 0
+            while got < len {
+                let more = win.read(h, mut room.slice_mut(got, len))?
+                if more == 0 { return .Ok(at) }
+                got += more
+            }
+            let end = if at + len == size && room[len - 1] == '\n' { len - 1 } else { len }
+            while std.bytes.rfind_byte(room.view_of()[0..end], '\n') is .Some(found) {
+                left -= 1
+                if left == 0 { return .Ok(at + found + 1) }
+                end = found
+            }
+        }
+        .Ok(0)
+    } catch { e => .Err(e) }
+}
+
+struct Counts { lines: u64 = 0, words: u64 = 0, bytes: u64 = 0 }
+
+fn wc(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+    let (show_lines, show_words, show_bytes) = (false, false, false)
+    let names: Vec<str> = []
+    for a in args {
+        if !is_option(a) {
+            names.push(a.clone())
+            continue
+        }
+        for i in 1..a.len() {
+            match a.byte(i) {
+                'l' => show_lines = true
+                'w' => show_words = true
+                'c' => show_bytes = true
+                _ => return .None
+            }
+        }
+    }
+    if !show_lines && !show_words && !show_bytes {
+        show_lines = true
+        show_words = true
+        show_bytes = true
+    }
+    let files = names.len()
+    let unnamed = files == 0 || (files == 1 && names[0] == "-")
+    let inputs = Inputs.new("wc", cwd, move names)
+    let total = Counts {}
+    let lines = Lines.new(false)
+    let alive = true
+    while alive && !stop.hit() && inputs.next(mut input, mut err) is .Some(s) {
+        lines.restart()
+        lines.live = s.live
+        let c = Counts {}
+        let words = Words {}
+        while lines.fill(mut s.from, mut out, stop) {
+            let piece = lines.room.view_of()[lines.at..lines.end]
+            if show_lines { c.lines += std.bytes.count_byte(piece, '\n') }
+            // A character that is cut waits for its rest.
+            let waits = if show_words { words.feed(piece, false) } else { 0 }
+            c.bytes += piece.len() - waits
+            lines.at = lines.end - waits
+        }
+        if stop.hit() {
+            win.close(s.file)
+            break
+        }
+        let _ = words.feed(lines.room.view_of()[lines.at..lines.end], true)
+        c.bytes += lines.end - lines.at
+        c.words = words.count
+        total.lines += c.lines
+        total.words += c.words
+        total.bytes += c.bytes
+        alive = out.text(counts_line(c, show_lines, show_words, show_bytes, if unnamed && s.name == "-" { "" } else { s.name }))
+        inputs.done(move s, mut input, mut err)
+    }
+    if files > 1 && !stop.hit() { let _ = out.text(counts_line(total, show_lines, show_words, show_bytes, "total")) }
+    .Some(inputs.code())
+}
+fn counts_line(c: Counts, lines: bool, words: bool, bytes: bool, name: str) -> str {
+    let parts: Vec<str> = []
+    if lines { parts.push("${c.lines}") }
+    if words { parts.push("${c.words}") }
+    if bytes { parts.push("${c.bytes}") }
+    if !name.is_empty() { parts.push(name.clone()) }
+    "${std.text.join(parts, " ")}\n"
+}
+
+/// Counts words between white space of Unicode. Bytes that are no UTF-8 are part of a word.
+struct Words { count: u64 = 0, inside: bool = false }
+/// Gives how many bytes at the end may be the start of a white space character and were not looked at; none when `ends`.
+fn Words.feed(mut w: Words, text: [u8], ends: bool) -> u64 {
+    let (i, n, count, inside) = (0u64, text.len(), w.count, w.inside)
+    let waits: u64 = 0
+    while i < n {
+        let b = text[i]
+        let space: u64 = if b == ' ' || (b >= 9 && b <= 13) { 1 } else if b == 0xC2 || (b >= 0xE1 && b <= 0xE3) {
+            if !ends && i + 1 == n {
+                waits = 1
+                break
+            }
+            let second: u8 = if i + 1 < n { text[i + 1] } else { 0 }
+            if b == 0xC2 { if second == 0x85 || second == 0xA0 { 2 } else { 0 } } else if (b == 0xE1 && second == 0x9A) || (b == 0xE2 && (second == 0x80 || second == 0x81)) || (b == 0xE3 && second == 0x80) {
+                if !ends && i + 2 == n {
+                    waits = 2
+                    break
+                }
+                let third: u8 = if i + 2 < n { text[i + 2] } else { 0 }
+                let is_space = if b == 0xE2 && second == 0x80 { (third >= 0x80 && third <= 0x8A) || third == 0xA8 || third == 0xA9 || third == 0xAF } else if b == 0xE2 { third == 0x9F } else { third == 0x80 }
+                if is_space { 3 } else { 0 }
+            } else { 0 }
+        } else { 0 }
+        if space > 0 {
+            inside = false
+            i += space
+            continue
+        }
+        if !inside { count += 1 }
+        inside = true
+        i += 1
+    }
+    w.count = count
+    w.inside = inside
+    waits
+}

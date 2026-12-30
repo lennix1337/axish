@@ -1,0 +1,107 @@
+/// Which variables of the caller a program gets.
+namespace core
+
+@derive(Copy, Eq) pub enum EnvInherit { All, Core, None }
+pub fn EnvInherit.parse(raw: str) -> EnvInherit fails { ConfigError } {
+    match trim_lower(raw) {
+        "all" => .All
+        "core" => .Core
+        "none" => .None
+        _ => fail .Invalid("invalid env_inherit '$raw'; expected one of: all, core, none")
+    }
+}
+pub fn EnvInherit.text(i: EnvInherit) -> str { match i { .All => "all", .Core => "core", .None => "none" } }
+
+/// What `EnvInherit.Core` keeps.
+const CORE_VARS: [str; 15] = ["PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "WINDIR", "OS"]
+/// Names of secrets, dropped when `ignore_default_excludes` is off.
+const SECRETS: [str; 3] = ["*KEY*", "*SECRET*", "*TOKEN*"]
+
+/// Patterns have `*` and `?` and ignore the case of ASCII letters.
+@derive(Eq) pub struct EnvPolicy {
+    pub inherit: EnvInherit = .All
+    /// Dropping names of secrets is opt-in: a program gets the environment of its caller.
+    pub ignore_default_excludes: bool = true
+    pub exclude: Vec<str> = []
+    /// Empty keeps all; with `Core` it adds to the core variables.
+    pub include_only: Vec<str> = []
+    pub set: win.Env = win.Env.new()
+}
+
+/// The environment of a program: what the policy keeps of `host`, then its own `set`, then `overrides`.
+pub fn EnvPolicy.apply(p: EnvPolicy, host: win.Env, overrides: win.Env) -> win.Env {
+    let out = win.Env.new()
+    if !(p.inherit is .None) {
+        // The names so far in lower case: only a repeated one needs the search through all.
+        let seen: Set<str> = Set.new()
+        for i in 0..host.len() {
+            let name = host.name_at(i)
+            let listed = matches_any(p.include_only, name)
+            let kept = if p.inherit is .Core { listed || is_core_var(name) } else { listed || p.include_only.is_empty() }
+            if !kept || (!p.ignore_default_excludes && is_secret_name(name)) || matches_any(p.exclude, name) { continue }
+            if seen.insert(std.text.ascii_lower_str(name.to_owned())) { let _ = out.set(name.to_owned(), host.value_at(i).to_owned()) } else { put_env(mut out, name, host.value_at(i)) }
+        }
+    }
+    for i in 0..p.set.len() { put_env(mut out, p.set.name_at(i), p.set.value_at(i)) }
+    for i in 0..overrides.len() { put_env(mut out, overrides.name_at(i), overrides.value_at(i)) }
+    out
+}
+
+/// Sets it in place of the same name in any case: Windows must not get a name twice.
+pub fn put_env(mut e: win.Env, name: str, value: str) {
+    e.remove_any_case(name)
+    let _ = e.set(name.clone(), value.clone())
+}
+
+fn is_core_var(name: str) -> bool {
+    for v in CORE_VARS { if std.text.eq_ignore_ascii_case(v, name) { return true } }
+    false
+}
+fn is_secret_name(name: str) -> bool {
+    for p in SECRETS { if wildcard(p, name) { return true } }
+    false
+}
+fn matches_any(patterns: Vec<str>, name: str) -> bool {
+    for p in patterns { if wildcard(p, name) { return true } }
+    false
+}
+
+/// The whole of the text `t` against the pattern `p`, where `*` is any run and `?` one character. ASCII letters match in any case.
+pub fn wildcard(p: [u8], t: [u8]) -> bool {
+    let (pi, ti): (u64, u64) = (0, 0)
+    let star: Option<u64> = .None
+    let from: u64 = 0
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '?' {
+            pi += 1
+            ti += char_len(t, ti)
+        } else if pi < p.len() && p[pi] == '*' {
+            star = .Some(pi)
+            from = ti
+            pi += 1
+        } else if pi < p.len() && std.text.ascii_lower(p[pi]) == std.text.ascii_lower(t[ti]) {
+            pi += 1
+            ti += 1
+        } else if star is .Some(s) {
+            pi = s + 1
+            from += char_len(t, from)
+            ti = from
+        } else { return false }
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1 }
+    pi == p.len()
+}
+
+pub fn check_env_name(name: str) fails { ConfigError } {
+    if name.is_empty() { fail .Invalid("environment variable name cannot be empty") }
+    if name.contains("=") { fail .Invalid("environment variable name '$name' cannot contain '='") }
+    if name.contains("\0") { fail .Invalid("environment variable name cannot contain NUL bytes") }
+}
+pub fn check_env_value(name: str, value: str) fails { ConfigError } { if value.contains("\0") { fail .Invalid("environment variable '$name' value cannot contain NUL bytes") } }
+/// Every name and value.
+pub fn check_env(e: win.Env) fails { ConfigError } {
+    for i in 0..e.len() {
+        check_env_name(e.name_at(i))?
+        check_env_value(e.name_at(i), e.value_at(i))?
+    }
+}

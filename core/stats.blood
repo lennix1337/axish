@@ -1,0 +1,61 @@
+/// Counters of what the calls did, kept in `stats.json`.
+namespace core
+
+@derive(std.Json, bind.Pack)
+pub struct Stats {
+    pub total_calls: u64 = 0
+    pub fast_rg_calls: u64 = 0
+    pub fast_python_calls: u64 = 0
+    pub fast_builtin_calls: u64 = 0
+    pub external_calls: u64 = 0
+    pub fallback_calls: u64 = 0
+    pub error_calls: u64 = 0
+    pub truncations: u64 = 0
+    pub bytes_raw_total: u64 = 0
+    pub bytes_emitted_total: u64 = 0
+    pub estimated_ms_saved: u64 = 0
+    /// Calls of each route, sorted by name.
+    pub routes: Map<str, u64> = Map.new()
+}
+
+pub fn stats_path() -> str needs { win.Sys } { win.join(data_dir(), "stats.json") }
+
+/// Zeros when there is no file, or one that can't be read.
+pub fn Stats.load(path: str) -> Stats needs { win.Sys } {
+    try { std.json.decode_bytes<Stats>(win.read_file(path)?)? } catch { win.Error { .. } | std.json.Bad { .. } => Stats {} }
+}
+pub fn Stats.save(s: Stats, path: str) needs { win.Sys } fails { win.Error } {
+    if win.parent(path) is .Some(dir) { win.create_dir_all(dir)? }
+    win.replace_file(path, std.json.encode_pretty(s))?
+}
+
+pub fn Stats.record(mut s: Stats, route: str, raw_bytes: u64, emitted_bytes: u64, truncated: bool) {
+    s.total_calls += 1
+    s.bytes_raw_total += raw_bytes
+    s.bytes_emitted_total += emitted_bytes
+    if truncated { s.truncations += 1 }
+    if s.routes.contains(route) { s.routes.insert(route.clone(), (s.routes.lookup(route) ?? 0) + 1) } else {
+        let all = std.mem.take(mut s.routes).into_entries()
+        all.push((route.clone(), 1))
+        all.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+        for (name, n) in move all { s.routes.insert(move name, n) }
+    }
+    match route {
+        "rg-inproc" => {
+            s.fast_rg_calls += 1
+            s.estimated_ms_saved += 25
+        }
+        "python-warm" => {
+            s.fast_python_calls += 1
+            s.estimated_ms_saved += 85
+        }
+        "builtin" | "text-inproc" | "pipeline-inproc" | "pwsh-inproc" | "inproc" | "find-inproc" => {
+            s.fast_builtin_calls += 1
+            s.estimated_ms_saved += 40
+        }
+        "fallback" => s.fallback_calls += 1
+        "blocked" | "shell-not-found" | "spawn-error" | "parse-error" => s.error_calls += 1
+        _ => s.external_calls += 1
+    }
+}
+pub fn Stats.bytes_saved(s: Stats) -> u64 { s.bytes_raw_total.saturating_sub(s.bytes_emitted_total) }

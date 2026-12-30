@@ -1,0 +1,744 @@
+/// Programs and their trees. One thread waits for all of a tree at once: its end, its two outputs, its input, the cancellation and the deadline.
+namespace win
+
+shareable extern service Procs {
+    fn create_process(@ptr app: Option<[u16]>, @ptr mut line: [u16], security: u64, thread_security: u64, inherit: i32, flags: u32, @ptr env: Option<[u16]>, @ptr cwd: Option<[u16]>, @ptr startup: [u64], mut made: ProcessMade) -> i32 = "CreateProcessW"
+    fn init_attributes(list: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn set_attribute(list: u64, flags: u32, which: u64, value: u64, size: u64, previous: u64, got: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn end_attributes(list: u64) = "DeleteProcThreadAttributeList"
+    fn resume(thread: u64) -> u32 = "ResumeThread"
+    fn suspend(thread: u64) -> u32 = "SuspendThread"
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn image_name(process: u64, flags: u32, @ptr mut into: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn create_job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn set_job(job: u64, class: i32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject"
+    fn terminate_job(job: u64, code: u32) -> i32 = "TerminateJobObject"
+    fn create_pipe(@ptr name: [u16], open: u32, mode: u32, most: u32, out_room: u32, in_room: u32, ms: u32, security: u64) -> u64 = "CreateNamedPipeW"
+    fn read_into(handle: u64, into: u64, size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
+    fn write_from(handle: u64, from: u64, size: u32, sent: u64, overlapped: u64) -> i32 = "WriteFile"
+    fn write_now(handle: u64, from: u64, size: u32, mut sent: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn poke_words(to: u64, @ptr from: [u64], size: u64) = "RtlMoveMemory"
+    fn create_console(size: u32, input: u64, output: u64, flags: u32, mut made: u64) -> i32 = "CreatePseudoConsole"
+    fn resize_console(console: u64, size: u32) -> i32 = "ResizePseudoConsole"
+    fn close_console(console: u64) = "ClosePseudoConsole"
+    fn ctrl_handler(handler: u64, add: i32) -> i32 = "SetConsoleCtrlHandler"
+}
+
+/// PROCESS_INFORMATION, 24 bytes.
+@repr(C) @derive(Copy) struct ProcessMade { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: u32 = 0 }
+
+/// What to start. `verbatim` is the text after `cmd /D /S /C`, which cmd gets as it is; then `program` is the cmd.exe to use and `args` has no part.
+pub struct Launch { pub program: str, pub args: Vec<str> = [], pub verbatim: Option<str> = .None, pub cwd: str = "" }
+
+/// `detach`: at the deadline the tree lives on and `run` gives it back. `keep_stdin`: the program gets an input pipe that stays open; else its input is empty. `tty`: a pseudoconsole of that many columns and rows. `request`: the name of a pipe that the program opens by itself to get what we `give`, while its stdin stays empty. A handle in `stdin`, `stdout` or `stderr` goes to the program in the place of a pipe; the caller keeps it and closes it. `joined`: stderr goes where stdout goes.
+pub struct Modes { pub detach: bool = false, pub keep_stdin: bool = false, pub tty: Option<(u16, u16)> = .None, pub stdin: u64 = 0, pub stdout: u64 = 0, pub stderr: u64 = 0, pub request: str = "", pub joined: bool = false }
+
+/// `failed`: why a file of `send_to` took no more.
+pub struct Finished { pub code: i32, pub out: Spill = Spill {}, pub err: Spill = Spill {}, pub timed_out: bool = false, pub cancelled: bool = false, pub failed: Option<Error> = .None }
+pub enum Ran { Finished(Finished), Running(Running) }
+
+/// The exit code of a tree that its deadline ended, and of one that was cancelled (128 + SIGINT).
+pub const TIMED_OUT: i32 = 124
+pub const CANCELLED: i32 = 130
+
+/// One write takes this much.
+const PIECE: u32 = 65_536
+/// One read, and what a pipe keeps for it: with less, 100 MB take 10% more time. Memory that no output touched costs nothing.
+const OUTPUT_PIECE: u32 = 262_144
+/// An empty pipe takes this much without a reader.
+const PIPE_TAKES: u64 = 32_768
+
+/// A tree that runs, with our ends of its pipes. Any thread can go on with it, one at a time. It holds handles, and the tree lives until its job closes: end it with `finish` or `close`.
+pub struct Running {
+    priv job: u64 = 0, priv process: u64 = 0, priv thread: u64 = 0, pub pid: u32 = 0
+    priv console: u64 = 0
+    priv out: Wire = Wire {}, priv err: Wire = Wire {}
+    priv input: Wire = Wire {}, priv feed: Vec<u8> = [], priv fed: u64 = 0, priv input_ends: bool = false, priv input_error: Option<Error> = .None
+    priv feeder: Feeder = Feeder {}
+    priv caught: Caught = Caught {}, priv room: Vec<u8> = []
+}
+
+/// Why `pump` came back: the main process ended, bytes moved, one of the handles of the caller is set, or the time is over.
+@derive(Copy, Eq) pub enum Woke { Exited, Moved, Other(u64), Late }
+
+/// Runs a program to its end, its deadline or its cancellation. The tree dies with its main process: a grandchild that still holds a pipe does not hold us.
+pub fn run(l: Launch, env: Env, move input: Option<Vec<u8>>, stop: Stop, modes: Modes, p: Programs) -> Ran needs { Sys } fails { Error } {
+    let given = input.is_some()
+    let m = modes.clone()
+    m.keep_stdin = modes.keep_stdin || given
+    let r = start(l, env, m, p)?
+    if move input is .Some(data) { r.give(move data) }
+    if given || (!modes.detach && modes.tty.is_none()) { r.end_input() }
+    r.finish(stop, modes.detach)
+}
+
+/// Starts a program and does not wait for it.
+pub fn start(l: Launch, env: Env, modes: Modes, p: Programs) -> Running needs { Sys } fails { Error } {
+    let r = Running {}
+    r.open(l, env, modes, p) catch { e => {
+        r.kill(1)
+        let _ = r.free()
+        fail e
+    } }
+    r
+}
+
+fn Running.open(mut r: Running, l: Launch, env: Env, modes: Modes, p: Programs) needs { Sys } fails { Error } {
+    let (app, line) = command_line(l, env, p)?
+    r.job = tree_job()?
+    // The ends of the child: they close here as soon as it has its own.
+    let lent: Vec<u64> = []
+    defer close_all(lent)
+    let std: [u64; 3] = [modes.stdin, modes.stdout, modes.stderr]
+    if modes.tty is .Some(size) {
+        let coord = console_size(size.0, size.1)?
+        lent.push(r.input.pipe(true)?)
+        lent.push(r.out.pipe(false)?)
+        let made: u64 = 0
+        let hr = Procs.create_console(coord, lent[0], lent[1], 0, mut made)
+        if hr < 0 || made == 0 { fail Error { code: hr.to_u32() } }
+        r.console = made
+    } else {
+        if std[0] == 0 {
+            std[0] = if modes.keep_stdin { r.input.pipe(true)? } else { open("NUL", READ, 3, OPEN_EXISTING, 0)? }
+            lent.push(std[0])
+        }
+        if !modes.request.is_empty() {
+            r.input.handle = private_pipe("\\\\.\\pipe\\${modes.request}", FLAG_OVERLAPPED | 0x8_0002, 1)?
+            r.input.alone = true
+        }
+        if std[1] == 0 {
+            std[1] = r.out.pipe(false)?
+            lent.push(std[1])
+        }
+        if modes.joined { std[2] = std[1] } else if std[2] == 0 {
+            std[2] = r.err.pipe(false)?
+            lent.push(std[2])
+        }
+    }
+    let made = create(app, line, l.cwd, env.block(), std, r.console, r.job)?
+    r.process = made.process
+    r.thread = made.thread
+    r.pid = made.pid
+}
+
+fn close_all(handles: [u64]) needs { Sys } { for h in handles { close(h) } }
+
+/// A job that kills all in it when its last handle closes, which happens too when this process dies.
+fn tree_job() -> u64 needs { Sys } fails { Error } {
+    let job = Procs.create_job(0, 0)
+    if job == 0 { fail last() }
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION: LimitFlags at 16, KILL_ON_JOB_CLOSE.
+    let info: [u64; 18] = [0; 18]
+    info[2] = 0x2000
+    if Procs.set_job(job, 9, info[0..18], 144) == 0 {
+        let e = last()
+        close(job)
+        fail e
+    }
+    job
+}
+
+/// Windows puts the process in its job while it makes it. To assign it later leaves a moment when our death would leave it outside, alive for ever. It inherits only the handles of `std`, whatever other threads start at the same time.
+fn create(app: str, line: str, cwd: str, env: Vec<u16>, std: [u64; 3], console: u64, job: u64) -> ProcessMade needs { Sys } fails { Error } {
+    let size: u64 = 0
+    let _ = Procs.init_attributes(0, 2, 0, mut size)
+    // The job and the list of handles stay after the attributes: Windows keeps their addresses until the list ends.
+    let list = Async.alloc(0, size + 32)
+    if list == 0 { fail Error { code: 8 } }
+    defer { let _ = Async.free(list) }
+    if Procs.init_attributes(list, 2, 0, mut size) == 0 { fail last() }
+    defer Procs.end_attributes(list)
+    let jobs: [u64; 1] = [job]
+    Procs.poke_words(list + size, jobs[0..1], 8)
+    // JOB_LIST
+    if Procs.set_attribute(list, 0, 0x2_000D, list + size, 8, 0, 0) == 0 { fail last() }
+    // STARTUPINFOEXW: size at 0, flags at 60 (USESTDHANDLES), the handles at 80, 88 and 96, the list at 104.
+    let info: [u64; 14] = [0; 14]
+    info[0] = 112
+    info[7] = 0x100u64 << 32
+    info[13] = list
+    // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+    let flags: u32 = 0x8_0400
+    if console != 0 {
+        // PSEUDOCONSOLE takes the handle itself. The null handles above make the program use the pseudoconsole: without them it takes ours.
+        if Procs.set_attribute(list, 0, 0x2_0016, console, 8, 0, 0) == 0 { fail last() }
+        // A process group starts with Ctrl+C ignored and its children inherit that: without this call Ctrl+C never reaches the program.
+        let _ = Procs.ctrl_handler(0, 0)
+    } else {
+        // The list refuses the same handle twice.
+        let given: Vec<u64> = []
+        for i in 0u64..3 {
+            info[10 + i] = std[i]
+            if Kernel.set_handle(std[i], 1, 1) == 0 { fail last() }
+            if !given.contains(std[i]) { given.push(std[i]) }
+        }
+        Procs.poke_words(list + size + 8, given, given.len() * 8)
+        if Procs.set_attribute(list, 0, 0x2_0002, list + size + 8, given.len() * 8, 0, 0) == 0 { fail last() }
+        // CREATE_NO_WINDOW
+        flags |= 0x0800_0000
+    }
+    let made = ProcessMade {}
+    let (wide_app, wide_line, wide_cwd) = (wide(app), wide(line), wide(cwd))
+    let ok = Procs.create_process(
+        if app.is_empty() { .None } else { .Some(wide_app.view_of()) }, mut wide_line, 0, 0
+        if console == 0 { 1 } else { 0 }, flags, .Some(env.view_of())
+        if cwd.is_empty() { .None } else { .Some(wide_cwd.view_of()) }, info[0..14], mut made
+    )
+    if ok == 0 { fail last() }
+    made
+}
+
+/// Adds bytes to the input of the program. They go while somebody pumps.
+pub fn Running.give(mut r: Running, move data: Vec<u8>) {
+    if r.feed.is_empty() { r.feed = move data } else { r.feed.push_bytes(data) }
+}
+/// The input ends after what was given.
+pub fn Running.end_input(mut r: Running) { r.input_ends = true }
+/// All that was given is in the pipe of the program, or it takes no more.
+pub fn Running.input_done(r: Running) -> bool { r.feed.is_empty() }
+pub fn Running.input_open(r: Running) -> bool { r.input.handle != 0 && !r.input_ends }
+/// Why the program takes no more input: it closed its end.
+pub fn Running.input_failure(r: Running) -> Option<Error> { r.input_error }
+/// The rest of the input is what `source` gives until its end: a file, or a pipe whose reads nobody can wait for together with others, so a thread copies it. The tree closes `source`.
+pub fn Running.give_from(mut r: Running, source: u64) needs { Sys } {
+    r.input_moved()
+    let sink = std.mem.replace(mut r.input, Wire {})
+    r.feed.consume(r.fed)
+    r.fed = 0
+    r.feeder = Feeder.start(source, sink, std.mem.take(mut r.feed))
+}
+
+pub fn Running.is_tty(r: Running) -> bool { r.console != 0 }
+pub fn Running.resize(r: Running, columns: u16, rows: u16) needs { Sys } fails { Error } {
+    let size = console_size(columns, rows)?
+    if r.console == 0 { fail Error { code: BROKEN_PIPE } }
+    let hr = Procs.resize_console(r.console, size)
+    if hr < 0 { fail Error { code: hr.to_u32() } }
+}
+
+pub fn Running.exit_code(r: Running) -> i32 needs { Sys } {
+    let code: u32 = 1
+    let _ = Procs.exit_code(r.process, mut code)
+    code.to_i32()
+}
+
+/// Ends the whole tree and waits up to a second for its main process.
+pub fn Running.kill(mut r: Running, code: i32) needs { Sys } {
+    if r.job == 0 || r.process == 0 { return }
+    let _ = Procs.terminate_job(r.job, code.to_u32())
+    let _ = wait(r.process, 1000)
+}
+
+/// Stops the main thread, the one that the process started with. `begin` wakes it.
+pub fn Running.pause(mut r: Running) -> bool needs { Sys } { Procs.suspend(r.thread) != 0xFFFF_FFFF }
+
+/// For a process that waits for work: true when the next byte of its output is `want`. It reads nothing after that byte.
+pub fn Running.expect(mut r: Running, want: u8, stop: Stop) -> bool needs { Sys } {
+    while true {
+        r.write_more()
+        r.out.read(1)
+        if r.out.handle == 0 { return false }
+        let on: Vec<u64> = [r.out.event]
+        if r.input.pending { on.push(r.input.event) }
+        if stop.cancel != 0 { on.push(stop.cancel) }
+        let woke = wait_any(on, stop.left_ms())
+        r.input_moved()
+        if r.out.moved() is .Some(n) {
+            if n == 0 { continue }
+            r.need_room(1)
+            Kernel.copy_out(mut r.room, r.out.block + HEAD, 1)
+            return r.room[0] == want
+        }
+        if woke is .None || stop.hit() { return false }
+    }
+    false
+}
+
+/// Gives a request to a process that waits for one, wakes it when it was paused, and waits for the `S` that says that it began. False says that the program did not begin, and then the tree is dead.
+pub fn Running.begin(mut r: Running, move request: Vec<u8>, stop: Stop) -> bool needs { Sys } {
+    r.give(move request)
+    // Before it wakes: its read must find the request.
+    r.write_more()
+    let _ = Procs.resume(r.thread)
+    if r.expect('S', stop) { return true }
+    r.kill(1)
+    // The answer can have come at the last moment, and then the program ran: to run it again would do its work twice.
+    r.expect('S', Stop.after(1000, 0))
+}
+
+/// Starts to read one byte, for `expect`, and gives an event to wait for it together with other things; zero when the output ended.
+pub fn Running.listen(mut r: Running) -> u64 needs { Sys } {
+    r.out.read(1)
+    r.out.waits_on()
+}
+/// The main process still runs.
+pub fn Running.alive(r: Running) -> bool needs { Sys } { r.process != 0 && !wait(r.process, 0) }
+
+/// One turn: starts the reads and the write that are due, waits for one of them, for the end of the main process or for a handle of `also` (zero is none), and takes in what came. The caller's handles go first, so it must reset what it saw.
+pub fn Running.pump(mut r: Running, ms: u32, also: [u64]) -> Woke needs { Sys } {
+    let open = r.input.handle != 0
+    r.write_more()
+    // The caller must hear at once that the program takes no more input.
+    if open && r.input.handle == 0 { return .Moved }
+    r.out.read(OUTPUT_PIECE)
+    r.err.read(OUTPUT_PIECE)
+    let on: Vec<u64> = Vec.with_capacity<u64>(8)
+    if r.process != 0 { on.push(r.process) }
+    for h in also { if h != 0 { on.push(h) } }
+    let mine = on.len()
+    for h in [r.out.waits_on(), r.err.waits_on(), r.input.waits_on(), r.feeder.done] { if h != 0 { on.push(h) } }
+    if on.is_empty() { return .Late }
+    let .Some(i) = wait_any(on, ms) else { return .Late }
+    if i < mine {
+        if on[i] == r.process { return .Exited }
+        for k in 0..also.len() { if also[k] == on[i] { return .Other(k) } }
+    }
+    r.take_moved()
+    .Moved
+}
+fn Running.take_moved(mut r: Running) needs { Sys } {
+    r.input_moved()
+    if r.feeder.done != 0 && wait(r.feeder.done, 0) { r.feeder.stop() }
+    // Both on each turn: a stream that never rests must not starve the other.
+    if r.out.moved() is .Some(n) { r.take(n, false) }
+    if r.err.moved() is .Some(n) { r.take(n, true) }
+}
+/// From here stdout and stderr go to files of the caller, which it closes after the tree; zero keeps one here. After a failure the program finds its pipe closed.
+pub fn Running.send_to(mut r: Running, out: u64, err: u64) {
+    r.caught.out_file = out
+    r.caught.err_file = err
+}
+/// What the program writes to stderr counts as stdout: for one that started without `Modes.joined`.
+pub fn Running.join_outputs(mut r: Running) { r.caught.joined = true }
+
+fn Running.need_room(mut r: Running, n: u64) { if r.room.len() < n { r.room = Vec.filled(std.num.max(n, 4096), 0) } }
+fn Running.take(mut r: Running, n: u32, is_err: bool) needs { Sys } {
+    if n == 0 { return }
+    let from = if is_err { r.err.block } else { r.out.block } + HEAD
+    if n > PIECE / 4 && r.caught.store(is_err, from, n) { return }
+    r.need_room(n.to_u64())
+    Kernel.copy_out(mut r.room, from, n.to_u64())
+    r.caught.push(is_err, r.room.view_of()[0..n.to_u64()])
+    if r.caught.failed.is_some() { if is_err { r.err.end() } else { r.out.end() } }
+}
+/// Starts the next write, or closes the input after the last one.
+fn Running.write_more(mut r: Running) needs { Sys } {
+    if r.input.handle == 0 {
+        if r.feeder.done == 0 { r.feed.clear() }
+        return
+    }
+    if r.input.pending || (r.input.alone && !r.input.meet()) { return }
+    if r.fed < r.feed.len() {
+        let end = std.num.min(r.feed.len(), r.fed + PIECE.to_u64())
+        if r.input.write(r.feed.view_of()[r.fed..end]) is .Some(e) {
+            r.input_error = .Some(e)
+            r.feed.clear()
+        }
+    } else if r.input_ends { r.input.end() }
+}
+fn Running.input_moved(mut r: Running) needs { Sys } {
+    let had = r.input.pending
+    if r.input.moved() is .Some(n) { r.fed += n.to_u64() } else if had && r.input.handle == 0 { r.input_error = .Some(Error { code: r.input.failed }) }
+    if r.fed == r.feed.len() || r.input.handle == 0 {
+        r.feed = []
+        r.fed = 0
+    }
+}
+
+/// Waits for the end of the main process and gives all that the tree wrote. At the deadline the tree dies, or comes back alive with `detach`; a cancellation always ends it.
+pub fn Running.finish(move r: Running, stop: Stop, detach: bool) -> Ran needs { Sys } {
+    // The thread that detaches ends, and a write that it left pending ends with it, half done. What the pipe takes at once does not wait; the rest gets its own thread.
+    if detach && r.input_ends && r.input.handle != 0 && r.feed.len() - r.fed > PIPE_TAKES { r.give_from(0) }
+    while true {
+        let left = stop.left_ms()
+        if left == 0 {
+            if detach { return .Running(move r) }
+            r.kill(TIMED_OUT)
+            let f = r.settle(TIMED_OUT)
+            f.timed_out = true
+            return .Finished(move f)
+        }
+        match r.pump(left, [stop.cancel]) {
+            .Exited => {
+                let code = r.exit_code()
+                return .Finished(r.settle(code))
+            }
+            .Other(_) => {
+                r.kill(CANCELLED)
+                let f = r.settle(CANCELLED)
+                f.cancelled = true
+                return .Finished(move f)
+            }
+            _ => ()
+        }
+    }
+    .Finished(r.settle(1))
+}
+
+/// From here all output goes to the file `log`, which the caller closes after the tree: first what came until now, stdout and stderr in the order they came. `written` is how much the file has and `most` how much it can have; what is over is lost.
+pub fn Running.log_to(mut r: Running, log: u64, written: u64, most: u64) needs { Sys } fails { Error } { r.caught.log_to(log, written, most)? }
+
+/// Kills what is left of the tree, takes in the rest of its output and frees all.
+pub fn Running.close(move r: Running) needs { Sys } {
+    r.kill(1)
+    let f = r.settle(1)
+    f.out.close()
+    f.err.close()
+}
+
+/// After the end of the main process: the rest of the tree dies with its job and the outputs reach their end.
+fn Running.settle(move r: Running, code: i32) -> Finished needs { Sys } {
+    close(r.process)
+    r.process = 0
+    close(r.job)
+    r.job = 0
+    r.feeder.stop()
+    r.input.end()
+    r.feed.clear()
+    let caught = if r.console == 0 {
+        r.drain()
+        r.free()
+    } else { r.end_console() }
+    let Caught { out, err, order, failed, .. } = move caught
+    order.close()
+    Finished { code, out: move out, err: move err, failed }
+}
+
+/// Reads until the outputs end. What a dead tree wrote is all there: the limit is for a handle that escaped from the job, which would hold us for ever.
+fn Running.drain(mut r: Running) needs { Sys } {
+    let end = Stop.after(5000, 0)
+    while (r.out.handle != 0 || r.err.handle != 0) && !end.expired() { let _ = r.pump(end.left_ms(), []) }
+}
+/// Closing a pseudoconsole waits until somebody reads its last screen, so a thread closes it while we read.
+fn Running.end_console(move r: Running) -> Caught needs { Sys } {
+    let console = r.console
+    r.console = 0
+    match move thread(console, { move h => Procs.close_console(h) }) {
+        .Ok(t) => {
+            r.drain()
+            let caught = r.free()
+            std.sys.Thread.join(move t)
+            caught
+        }
+        .Err(h) => {
+            r.out.end()
+            Procs.close_console(h)
+            r.free()
+        }
+    }
+}
+
+/// Closes all that is open and gives the output.
+fn Running.free(move r: Running) -> Caught needs { Sys } {
+    r.feeder.stop()
+    r.input.end()
+    r.out.end()
+    r.err.end()
+    if r.console != 0 { Procs.close_console(r.console) }
+    close(r.thread)
+    close(r.process)
+    close(r.job)
+    let Running { caught, .. } = move r
+    caught
+}
+
+/// What a tree wrote: each stream alone and, in `order`, the lengths of their turns, first stdout. After `log_to`, a file.
+struct Caught { out: Spill = Spill {}, err: Spill = Spill {}, order: Spill = Spill {}, on_err: bool = false, turn: u32 = 0, log: u64 = 0, written: u64 = 0, most: u64 = 0, out_file: u64 = 0, err_file: u64 = 0, failed: Option<Error> = .None, joined: bool = false }
+
+fn Caught.push(mut c: Caught, from_err: bool, data: [u8]) needs { Sys } {
+    let is_err = from_err && !c.joined
+    let file = if is_err { c.err_file } else { c.out_file }
+    if file != 0 {
+        if (try write_all(file, data)).err() is .Some(e) { c.failed = .Some(e) }
+        return
+    }
+    if c.log != 0 {
+        let n = std.num.min(data.len(), c.most.saturating_sub(c.written))
+        write_all(c.log, data[0..n]) ?? ()
+        c.written += n
+        return
+    }
+    c.count(is_err, data.len().to_u32())
+    if is_err { c.err.push(data) } else { c.out.push(data) }
+}
+fn Caught.count(mut c: Caught, is_err: bool, n: u32) needs { Sys } {
+    if is_err != c.on_err || c.turn > 0x7FFF_FFFF {
+        c.end_turn()
+        // A turn that is too long for its number goes on after an empty one of the other stream.
+        if is_err == c.on_err { c.end_turn() }
+        c.on_err = is_err
+    }
+    c.turn += n
+}
+/// A large piece goes to the file of its stream straight from `from`, without a copy on the way. False when it did not go.
+fn Caught.store(mut c: Caught, from_err: bool, from: u64, n: u32) -> bool needs { Sys } {
+    let is_err = from_err && !c.joined
+    if c.log != 0 || if is_err { c.err_file } else { c.out_file } != 0 || !(if is_err { c.err.store(from, n) } else { c.out.store(from, n) }) { return false }
+    c.count(is_err, n)
+    true
+}
+fn Caught.end_turn(mut c: Caught) needs { Sys } {
+    let n: Vec<u8> = []
+    n.push_u32_le(c.turn)
+    c.order.push(n)
+    c.turn = 0
+}
+
+fn Caught.log_to(mut c: Caught, log: u64, written: u64, most: u64) needs { Sys } fails { Error } {
+    c.end_turn()
+    let turns = c.order.bytes(std.u64.MAX)
+    let (from_out, from_err) = (Ahead {}, Ahead {})
+    let whole: Vec<u8> = Vec.with_capacity<u8>(PIECE.to_u64() * 2)
+    c.written = written
+    for i in 0..turns.len() / 4 {
+        let left = u32_at(turns, i * 4).to_u64()
+        while left > 0 {
+            let n = if i % 2 == 1 { from_err.next(c.err, left, mut whole) } else { from_out.next(c.out, left, mut whole) }
+            if n == 0 { break }
+            left -= n
+            if whole.len() >= PIECE.to_u64() { c.log_out(log, most, mut whole)? }
+        }
+    }
+    c.log_out(log, most, mut whole)?
+    c.out.close()
+    c.err.close()
+    c.order.close()
+    c.log = log
+    c.most = most
+}
+fn Caught.log_out(mut c: Caught, log: u64, most: u64, mut data: Vec<u8>) needs { Sys } fails { Error } {
+    let n = std.num.min(data.len(), most.saturating_sub(c.written))
+    write_all(log, data.view_of()[0..n])?
+    c.written += n
+    data.clear()
+}
+
+/// Reads a `Spill` from the start in large pieces.
+struct Ahead { at: u64 = 0, room: Vec<u8> = [], used: u64 = 0 }
+/// Moves up to `most` bytes; zero only at the end.
+fn Ahead.next(mut a: Ahead, s: Spill, most: u64, mut into: Vec<u8>) -> u64 needs { Sys } {
+    if a.used == a.room.len() {
+        a.room = Vec.filled(std.num.min(PIECE.to_u64(), s.len() - a.at), 0)
+        let got = s.read(a.at, mut a.room)
+        a.room.truncate(got)
+        a.at += got
+        a.used = 0
+    }
+    let n = std.num.min(most, a.room.len() - a.used)
+    into.push_bytes(a.room.view_of()[a.used..a.used + n])
+    a.used += n
+    n
+}
+
+/// Our end of a pipe. An OVERLAPPED and, after `HEAD` bytes, the data are in `block`. Windows writes there while we do other work, so it is memory of the heap that never moves, and it is freed only when no read or write is pending.
+@derive(Copy) struct Wire { handle: u64 = 0, event: u64 = 0, block: u64 = 0, room: u32 = 0, pending: bool = false, failed: u32 = 0, alone: bool = false }
+
+/// Makes the pipe and gives the end of the child, which is a normal one: programs do not expect an overlapped handle.
+fn Wire.pipe(mut w: Wire, to_child: bool) -> u64 needs { Sys } fails { Error } {
+    let name = wide("\\\\.\\pipe\\axish-io-${pid()}-${std.sync.next_unique_id()}-${now_ns()}")
+    // FIRST_PIPE_INSTANCE and one instance: nobody else can own the name or take our place in it. Bytes, no clients from the network.
+    w.handle = Procs.create_pipe(name, FLAG_OVERLAPPED | 0x8_0000 | if to_child { 2 } else { 1 }, 8, 1, PIECE, OUTPUT_PIECE, 0, 0)
+    if w.handle == INVALID {
+        w.handle = 0
+        fail last()
+    }
+    // The rights that CreatePipe gives: programs ask for and change the mode of their pipe.
+    let theirs = Kernel.create_file(name, if to_child { READ | 0x100 } else { WRITE | 0x80 }, 0, 0, OPEN_EXISTING, 0, 0)
+    if theirs == INVALID { fail last() }
+    theirs
+}
+
+fn Wire.waits_on(w: Wire) -> u64 { if w.pending { w.event } else { 0 } }
+
+/// Memory for `size` bytes and an OVERLAPPED that sets the event.
+fn Wire.prepare(mut w: Wire, size: u32) needs { Sys } {
+    if w.event == 0 { w.event = event() }
+    if w.room < size {
+        if w.block != 0 { let _ = Async.free(w.block) }
+        w.block = Async.alloc(0, HEAD + size.to_u64())
+        w.room = size
+    }
+    let zero: [u64; 4] = [0, 0, 0, w.event]
+    Procs.poke_words(w.block, zero[0..4], 32)
+}
+fn Wire.begun(mut w: Wire, ok: i32) -> Option<Error> needs { Sys } {
+    if ok == 0 {
+        let e = last()
+        if e.code != IO_PENDING {
+            w.failed = e.code
+            w.end()
+            return .Some(e)
+        }
+    }
+    w.pending = true
+    .None
+}
+/// Asks for up to `most` bytes, unless a read is pending. The end of the pipe closes our end too.
+fn Wire.read(mut w: Wire, most: u32) needs { Sys } {
+    if w.handle == 0 || w.pending { return }
+    w.prepare(most)
+    let ok = Procs.read_into(w.handle, w.block + HEAD, most, 0, w.block)
+    let _ = w.begun(ok)
+}
+fn Wire.write(mut w: Wire, data: [u8]) -> Option<Error> needs { Sys } {
+    w.prepare(PIECE)
+    Async.copy_in(w.block + HEAD, data, data.len())
+    let ok = Procs.write_from(w.handle, w.block + HEAD, data.len().to_u32(), 0, w.block)
+    w.begun(ok)
+}
+/// Waits for the program to open the other end. True when it did.
+fn Wire.meet(mut w: Wire) -> bool needs { Sys } {
+    w.prepare(8)
+    let ok = Pipes.connect(w.handle, w.block)
+    if ok == 0 && last().code == PIPE_CONNECTED {
+        w.alone = false
+        return true
+    }
+    let _ = w.begun(ok)
+    false
+}
+/// How much the read or the write that was pending moved; none while it is, and when it failed, which closes our end.
+fn Wire.moved(mut w: Wire) -> Option<u32> needs { Sys } {
+    if !w.pending { return .None }
+    let n: u32 = 0
+    if Async.result(w.handle, w.block, mut n, 0) == 0 {
+        let e = last()
+        // ERROR_IO_INCOMPLETE
+        if e.code == 996 { return .None }
+        w.pending = false
+        // Windows cancels what a thread left pending when that thread ends. No byte of a read is lost: the next one gets them.
+        if e.code == OPERATION_ABORTED { return .None }
+        w.failed = e.code
+        w.end()
+        return .None
+    }
+    w.pending = false
+    w.alone = false
+    .Some(n)
+}
+/// Closes our end. What is pending is cancelled and over before its memory goes.
+fn Wire.end(mut w: Wire) needs { Sys } {
+    if w.pending {
+        let _ = Async.cancel(w.handle, w.block)
+        let _ = wait(w.event, FOREVER)
+    }
+    close(w.handle)
+    close(w.event)
+    if w.block != 0 { let _ = Async.free(w.block) }
+    w = Wire { failed: w.failed }
+}
+
+/// A thread that writes bytes and then what a handle gives to the input of a tree. `done` is set when it left both ends.
+@derive(Copy) struct Feeder { source: u64 = 0, ends: u64 = 0, done: u64 = 0, thread: u64 = 0 }
+
+fn Feeder.start(source: u64, move sink: Wire, move first: Vec<u8>) -> Feeder needs { Sys } {
+    let f = Feeder { source, ends: event(), done: event() }
+    match move thread((f, sink, move first), { move a =>
+        let (f, sink, first) = move a
+        copy_to(f, sink, first)
+        set(f.done)
+    }) {
+        .Ok(t) => match move std.hot.try_box_new_shared(move t) {
+            .Ok(held) => f.thread = held
+            .Err(t) => {
+                set(f.ends)
+                std.sys.Thread.join(move t)
+            }
+        }
+        .Err(_) => {
+            sink.end()
+            set(f.done)
+        }
+    }
+    f
+}
+fn copy_to(f: Feeder, move sink: Wire, first: Vec<u8>) needs { Sys } {
+    let at: u64 = 0
+    let room: Vec<u8> = []
+    while sink.sent(f.ends) {
+        if at < first.len() {
+            let end = std.num.min(first.len(), at + PIECE.to_u64())
+            let _ = sink.write(first.view_of()[at..end])
+            at = end
+            continue
+        }
+        if f.source == 0 { break }
+        if room.is_empty() { room = Vec.filled(PIECE.to_u64(), 0) }
+        let n = read(f.source, mut room) ?? 0
+        if n == 0 { break }
+        let _ = sink.write(room.view_of()[0..n])
+    }
+    sink.end()
+}
+/// Waits for the write that is pending. False when the reader is gone or `ends` is set.
+fn Wire.sent(mut w: Wire, ends: u64) -> bool needs { Sys } {
+    while w.pending && !wait(ends, 0) {
+        let _ = wait_any([ends, w.event], FOREVER)
+        let _ = w.moved()
+    }
+    w.handle != 0 && !wait(ends, 0)
+}
+fn Feeder.stop(mut f: Feeder) needs { Sys } {
+    if f.done == 0 { return }
+    set(f.ends)
+    // A read of the source can start just after a cancellation, so again until the thread is out.
+    while !wait(f.done, 0) {
+        if f.source != 0 { let _ = Async.cancel(f.source, 0) }
+        let _ = wait(f.done, 1)
+    }
+    if f.thread != 0 { std.sys.Thread.join(std.hot.box_into_inner<std.sys.Thread<()>>(f.thread)) }
+    close(f.source)
+    close(f.ends)
+    close(f.done)
+    f = Feeder {}
+}
+
+/// COORD, or why Windows would refuse it.
+fn console_size(columns: u16, rows: u16) -> u32 fails { Error } {
+    if size_error(columns, rows).is_some() { fail Error { code: INVALID_PARAMETER } }
+    columns.to_u32() | rows.to_u32() << 16
+}
+/// What is wrong with the size of a terminal.
+pub fn size_error(columns: u16, rows: u16) -> Option<str> {
+    if columns > 0 && rows > 0 && columns <= 32_767 && rows <= 32_767 { return .None }
+    .Some("invalid terminal size ${columns}x$rows: cols and rows must be between 1 and 32767")
+}
+
+/// Starts a program that outlives us, without a console and without any handle of ours. With `env` it gets exactly that, else what we have.
+pub fn start_detached(exe: str, args: [str], env: Option<Env>) needs { Sys } fails { Error } {
+    let line = plain_line(exe, args)
+    // STARTUPINFOW, 104 bytes.
+    let info: [u64; 14] = [0; 14]
+    info[0] = 104
+    let block: Vec<u16> = if env is .Some(e) { e.block() } else { [] }
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT, and out of our job when it lets us.
+    let flags: u32 = 0x208 | if env.is_some() { 0x400 } else { 0 }
+    for more in [0x0100_0000u32, 0] {
+        let made = ProcessMade {}
+        // Its folder is the one of the program: that of the caller could not be renamed or deleted while it lives.
+        let (wide_exe, wide_line, wide_dir) = (wide(exe), wide(line), wide(parent(exe) ?? exe))
+        if Procs.create_process(.Some(wide_exe.view_of()), mut wide_line, 0, 0, 0, flags | more, if env.is_some() { .Some(block.view_of()) } else { .None }, .Some(wide_dir.view_of()), info[0..14], mut made) != 0 {
+            close(made.thread)
+            close(made.process)
+            return
+        }
+        let e = last()
+        if more == 0 || e.code != ACCESS_DENIED { fail e }
+    }
+}
+
+/// Where the file of this program is now, to start another process of the same build, or why there is none: after an upgrade renamed it, the path that it started from is another build.
+pub fn running_exe() -> Result<str, str> needs { Sys } {
+    let room: Vec<u16> = Vec.filled(32_768, 0)
+    let n: u32 = 32_768
+    if Procs.image_name(Kernel.this_process(), 0, mut room, mut n) == 0 { return .Err(last().text()) }
+    let exe = from_wide(room.view_of()[0..n.to_u64()])
+    if is_file(exe) { .Ok(exe) } else { .Err("its binary $exe is gone") }
+}
+
+/// A handle to wait for the end of a process that we did not start; none when it is gone.
+pub fn watch_process(pid: u32) -> Option<u64> needs { Sys } {
+    let h = Token.open_process(0x10_0000, 0, pid)
+    if h == 0 { .None } else { .Some(h) }
+}

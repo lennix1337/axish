@@ -1,0 +1,153 @@
+namespace tools
+
+/// Largest file that is read into memory. A larger one goes to the real tool, or is streamed once output has left.
+const LARGEST: u64 = 33_554_432
+
+/// Output waits up to this size, because a search can still go to the real tool while none has left.
+const HELD: u64 = 4_194_304
+
+struct Target { shown: str, path: str, is_dir: bool }
+
+/// What all files together gave so far. Messages wait here: a search that is handed to the real tool must leave none.
+struct Total { start: win.Place, messages: str = "", failed: bool = false, wrote: bool = false, selected: bool = false }
+
+@derive(Copy, Eq) enum Next { Continue, End, Decline }
+
+fn Grep.takes(g: Grep, name: str) -> bool {
+    (g.include.is_empty() || g.include.any({ i => i.is_match(name) })) && !g.exclude.any({ e => e.is_match(name) })
+}
+
+fn grep(name: str, args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop, c: search.Caches) -> Option<i32> needs { win.Sys } {
+    let g = parse_grep(name, args) ?? return .None
+    let f = Finder.of(g) ?? return .None
+    // An empty match has its own rules with `-w`.
+    if g.word && (regex.is_match_bytes(f.m, "") || g.patterns.any({ p => p.contains(r"\b") || p.contains(r"\B") })) { return .None }
+    let work = f.m.scratch()
+    if g.files.is_empty() && !g.recursive {
+        let s = Search { name: "(standard input)", show_name: g.with_name ?? false }
+        if s.stream(g, f, mut input, false, true, mut work, mut out, stop) { let _ = s.close(g, mut out) }
+        return .Some(if s.selected > 0 { 0 } else { 1 })
+    }
+    out.hold(HELD)
+    defer out.hold(0)
+    let total = Total { start: out.place() }
+    let targets: Vec<Target> = []
+    let any_dir = false
+    if g.files.is_empty() {
+        any_dir = true
+        targets.push(Target { shown: "", path: cwd.clone(), is_dir: true })
+    }
+    for operand in g.files {
+        if operand == "-" { return .None }
+        let path = full_path(cwd, operand)
+        match try win.meta(path) {
+            .Ok(m) => {
+                if m.is_dir() {
+                    // GNU grep also leaves out a folder that was named itself.
+                    if !g.recursive || operand.split("/").any({ part => g.exclude_dir.any({ x => x.is_match(part) }) }) { return .None }
+                    any_dir = true
+                    targets.push(Target { shown: operand.clone(), path: move path, is_dir: true })
+                } else if g.takes(win.file_name(path)) { targets.push(Target { shown: operand.clone(), path: move path, is_dir: false }) }
+            }
+            .Err(e) => {
+                if !is_absent(e) { return .None }
+                total.failed = true
+                if !g.silent { total.messages.push("grep: $operand: No such file or directory\n") }
+            }
+        }
+    }
+    let show_name = g.with_name ?? (any_dir || g.files.len() > 1)
+    let room: Vec<u8> = []
+    for t in targets {
+        if stop.hit() { break }
+        let next = if t.is_dir { total.tree(g, f, t, show_name, mut room, mut work, mut out, stop, c) } else { total.search(g, f, t.shown, t.path, show_name, mut room, mut work, mut out, stop) }
+        if next == Next.Decline { return .None }
+        if next == Next.End { break }
+    }
+    if !total.messages.is_empty() { let _ = err.text(total.messages) }
+    .Some(if total.failed && !(g.shows == Shows.Nothing && total.selected) { 2 } else if total.selected { 0 } else { 1 })
+}
+
+/// An error of a file or folder: before any output the real tool can still do all of it.
+fn Total.fail_with(mut total: Total, g: Grep, shown: str, e: win.Error) -> Next needs { win.Sys } {
+    if !total.wrote { return .Decline }
+    total.failed = true
+    if !g.silent { total.messages.push("grep: $shown: ${e.text()}\n") }
+    .Continue
+}
+
+/// Reads a file into `room` and gives its length; none when it is too large.
+fn load_file(h: u64, mut room: Vec<u8>) -> Option<u64> needs { win.Sys } fails { win.Error } {
+    let size = win.file_size(h)?
+    if size > LARGEST { return .None }
+    if room.len() < size + 1 { room.resize_u8(size + 1, 0) }
+    let end: u64 = 0
+    while true {
+        if end == room.len() { room.resize_u8(end * 2, 0) }
+        let got = win.read(h, mut room.slice_mut(end, room.len()))?
+        if got == 0 { break }
+        end += got
+    }
+    .Some(end)
+}
+
+/// What one file gave. `Unsure`: it is too large, or only GNU grep knows what it prints.
+@derive(Copy) enum Seen { Fine, Unsure, Failed(win.Error) }
+
+/// Searches a file that fits in memory. `alive` is false when nobody reads the output any more.
+fn look(g: Grep, f: Finder, mut s: Search, path: str, separate: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, mut alive: bool) -> Seen needs { win.Sys } {
+    let h = open_read(path) catch { e => return .Failed(e) }
+    let text = try load_file(h, mut room)
+    win.close(h)
+    match text {
+        .Err(e) => .Failed(e)
+        .Ok(.None) => .Unsure
+        .Ok(.Some(n)) => s.look_in(g, f, mut room, n, separate, mut work, mut out, mut alive)
+    }
+}
+/// Searches the first `end` bytes of `room`, as they are in the file.
+fn Search.look_in(mut s: Search, g: Grep, f: Finder, mut room: Vec<u8>, end: u64, separate: bool, mut work: regex.Scratch, mut out: win.Out, mut alive: bool) -> Seen needs { win.Sys } {
+    let form = prepare(mut room, end)
+    let text = room.view_of()[0..form.end]
+    let prints = g.shows == Shows.Lines || g.shows == Shows.OnlyMatching
+    if form.unsure && !is_sure(g, f, text, prints && (!form.binary || form.late), mut work) { return .Unsure }
+    if form.late && prints && s.next(g, f, text, mut work).is_some() { return .Unsure }
+    s.binary = form.binary
+    s.look_at(g, f, text, separate, mut work, mut out, mut alive)
+}
+fn Search.look_at(mut s: Search, g: Grep, f: Finder, text: [u8], separate: bool, mut work: regex.Scratch, mut out: win.Out, mut alive: bool) -> Seen needs { win.Sys } {
+    alive = s.run(g, f, text, separate, mut work, mut out)
+    if alive { alive = s.close(g, mut out) }
+    .Fine
+}
+/// Whether the search of a file printed something.
+fn Search.printed_any(s: Search, g: Grep) -> bool { s.wrote || g.shows == Shows.Count || (g.shows == Shows.Files && s.selected > 0) }
+
+fn Total.search(mut total: Total, g: Grep, f: Finder, shown: str, path: str, show_name: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop) -> Next needs { win.Sys } {
+    let s = Search { name: shown.clone(), show_name }
+    let alive = true
+    let seen = look(g, f, mut s, path, g.has_context() && total.wrote, mut room, mut work, mut out, mut alive)
+    total.wrote = total.wrote || (seen is .Fine && s.printed_any(g))
+    total.settle(g, f, seen, s.selected > 0, shown, path, show_name, mut work, mut out, stop, alive)
+}
+
+/// Counts a file whose lines are printed. For one that was not searched: declines when no output has left yet, else streams it.
+fn Total.settle(mut total: Total, g: Grep, f: Finder, seen: Seen, selected: bool, shown: str, path: str, show_name: bool, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop, alive: bool) -> Next needs { win.Sys } {
+    let on = alive
+    match seen {
+        .Fine => total.selected = total.selected || selected
+        .Failed(e) => return total.fail_with(g, shown, e)
+        .Unsure => {
+            if out.go_back(total.start) { return .Decline }
+            let h = open_read(path) catch { e => return total.fail_with(g, shown, e) }
+            defer win.close(h)
+            let file = win.In.from(h)
+            let s = Search { name: shown.clone(), show_name }
+            on = s.stream(g, f, mut file, g.has_context(), false, mut work, mut out, stop)
+            total.selected = total.selected || s.selected > 0
+            if file.error is .Some(e) { return total.fail_with(g, shown, e) }
+            on = on && s.close(g, mut out)
+        }
+    }
+    if !on || (g.shows == Shows.Nothing && total.selected) { .End } else { .Continue }
+}

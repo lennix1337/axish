@@ -1,0 +1,326 @@
+/// The entry: under the name of a shim it is that tool, else it does what the command line asks.
+namespace axish
+
+pub fn main() -> u8 {
+    provide { win.Live, std.sys.Env.Snapshot } {
+        // An idle session is the most common process of axish: it starts before anything takes memory.
+        if win.only_argument_is("--mcp") { win.exit(run_mcp()) }
+        let args = std.os.args()
+        let name = std.text.ascii_lower_str(win.stem(win.current_exe()))
+        // A copy named as a shim starts the daemon and the supervisors from itself. Read as arguments of that tool, these two would start another daemon, and that one the next, without end.
+        let ours = args.len() > 0 && (args[0] == "--daemon" || args[0] == "--job-host")
+        let code = if ours { run(args) } else { match name {
+            "rg" => rg_shim(args)
+            "python" | "python3" | "py" => python_shim(args)
+            _ => run(args)
+        } }
+        // Threads that wait for a pipe do not hold the process.
+        win.exit(code)
+        0
+    }
+}
+
+fn run(args: [str]) -> i32 needs { win.Sys } {
+    let action = parse_args(args) catch { Usage { text } => {
+        win.warn(text)
+        return 2
+    } }
+    match action {
+        .Help(text) => say(text)
+        .Version => say("axish $VERSION\n")
+        .ServeDaemon => serve_daemon()
+        .ServeMcp => run_mcp()
+        .HostJob { dir, id } => daemon.run_job_host(dir, id)
+        .Shell(ask) => run_shell(ask)
+        .JobList => answer_of(.JobList, "job_error")
+        .JobOutput(a) => answer_of(.JobOutput(core.JobOutput { id: a.id.clone(), since_line: a.since_line, tail: a.tail, wait_for: a.wait_for.clone(), wait_ms: a.wait_ms, pattern: a.pattern.clone(), ignore_case: a.ignore_case }), "job_error")
+        .JobInput(a) => job_input(a)
+        .JobResize { id, cols, rows } => answer_of(.JobResize { id: id.clone(), cols, rows }, "job_error")
+        .JobKill(id) => answer_of(.JobKill(id.clone()), "job_error")
+        .Log(a) => show_log(a)
+        .Stats => show_stats()
+        .Bench(runs) => run_bench(runs)
+        .Install(a) => run_install(a, { => stop_daemon(false) })
+        .Uninstall(a) => run_uninstall(a, { => stop_daemon(false) })
+        .Shim(dir) => run_shim(dir)
+        .HookClaude => say("{}\n")
+        .HookUninstall => run_hook_uninstall()
+        .DaemonStatus => daemon_status()
+        .DaemonStart => daemon_start()
+        .DaemonStop(force) => daemon_stop(force)
+        .ConfigGet(key) => config_get(key)
+        .ConfigSet { key, value } => config_set(key, value)
+        .ConfigReset => config_reset()
+    }
+}
+
+fn say(text: str) -> i32 needs { win.Sys } {
+    win.print(text)
+    0
+}
+fn complain(text: str, code: i32) -> i32 needs { win.Sys } {
+    win.warn(text)
+    code
+}
+
+fn serve_daemon() -> i32 needs { win.Sys } {
+    try {
+        daemon.serve()?
+        0
+    } catch { e => if e.code == win.ACCESS_DENIED { 0 } else { complain("[AXI: daemon_error] ${e.text()}", 1) } }
+}
+
+/// One request of a process that ends after it.
+fn send_once(move request: core.Request) -> core.Response needs { win.Sys } fails { daemon.RpcError } {
+    let asked = move request
+    let client = daemon.Client.new(.Cli)
+    let answer = try client.send(mut asked)
+    win.leak(move client)
+    move answer?
+}
+/// What the daemon answered, on our own output.
+fn show(r: core.Response) -> i32 needs { win.Sys } {
+    win.print(r.stdout)
+    if !r.stderr.is_empty() { win.write_all(win.std_err(), std.bytes.of_str(r.stderr)) ?? () }
+    if r.timed_out { win.warn("[AXI: timeout after ${r.duration_ms}ms — process tree terminated]") }
+    std.num.clamp(r.exit_code, 0, 255)
+}
+fn answer_of(move request: core.Request, tag: str) -> i32 needs { win.Sys } {
+    try { show(send_once(move request)?) } catch { e => complain("[AXI: $tag] ${e.text()}", 1) }
+}
+/// None when the daemon never started it, so it may run here. One that may have started is told and never repeated.
+fn in_daemon(move request: core.Request) -> Option<i32> needs { win.Sys } {
+    try { .Some(show(send_once(move request)?)) } catch { e => if e is .NotStarted(_) { .None } else { .Some(complain("[AXI: daemon_error] ${e.text()}", 1)) } }
+}
+/// Asks a daemon that already runs.
+fn ask_running(move request: core.Request) -> Option<core.Response> needs { win.Sys } {
+    let pipe = win.connect_once(core.pipe_name(), 50) catch { _ => return .None }
+    defer win.close(pipe)
+    (try daemon.exchange(pipe, core.Envelope { build_id: core.build_id(), request: move request })).ok()
+}
+
+/// `AXISH_TIMEOUT_MS`, when it is a positive number.
+fn timeout_of_user() -> Option<u64> needs { win.Sys } {
+    let .Some(raw) = win.env_var("AXISH_TIMEOUT_MS") else { return .None }
+    let n = std.num.parse_u64(raw) ?? 0
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// The script of `-c -`. It never passes through the quotes of a caller, so `ssh pc axish -c - <<'EOF'` runs what was written.
+fn script_from_stdin() -> Result<str, str> needs { win.Sys } {
+    if win.is_console(win.std_in()) { return .Err("'-' reads the script from stdin; pipe one in") }
+    let data: Vec<u8> = []
+    win.read_to_end(win.std_in(), mut data) catch { e => return .Err(e.text()) }
+    let text = data.to_str() catch { _ => return .Err("stream did not contain valid UTF-8") }
+    let script = text.replace("\r\n", "\n")
+    while script.starts_with("\u{feff}") { script = script[3..].clone() }
+    if core.trimmed(script).is_empty() { .Err("the script on stdin is empty") } else { .Ok(script) }
+}
+
+fn run_shell(ask: ShellAsk) -> i32 needs { win.Sys } {
+    let command = ask.command.clone()
+    if command == "-" {
+        match script_from_stdin() {
+            .Ok(s) => command = s
+            .Err(why) => return complain("[AXI: stdin_error] $why", 2)
+        }
+    }
+    let kind: Option<core.ShellKind> = .None
+    if ask.powershell { if tools.translate_pwsh(command) is .Some(posix) { command = posix } else { kind = .Some(.PwshAuto) } }
+    let cwd = win.current_dir()
+    let limit = timeout_of_user()
+    if !ask.no_daemon {
+        // No owner: a job that `cmd &` starts here outlives us, as with nohup.
+        let call = core.ExecShell { command: command.clone(), cwd: cwd.clone(), timeout_ms: limit ?? 0, raw_output: ask.raw, shell: if kind is .Some(k) { .Some(k.text()) } else { .None } }
+        if in_daemon(.ExecShell(move call)) is .Some(code) { return code }
+    }
+    let config = core.Config.load(core.config_path())
+    let env = config.env.apply(win.process_env(), win.Env.new())
+    let world = shell.World.new(false)
+    let ended = shell.eval(command, cwd, move env, win.Stop.after(limit ?? config.default_timeout_ms, 0), config, kind ?? config.default_shell, shell.Options {}, world)
+    win.let_go(move world)
+    match move ended {
+        .Done(d) => {
+            let policy = core.Policy { max_lines: config.max_lines, head_lines: config.head_lines, tail_lines: config.tail_lines, max_bytes: config.max_bytes, log_dir: win.join(core.data_dir(), "logs") }
+            let formatted = core.Formatted.new()
+            emit(win.std_out(), move d.out, ask.raw, formatted, policy)
+            emit(win.std_err(), move d.err, ask.raw, formatted, policy)
+            win.leak(move formatted)
+            if d.timed_out { win.warn("[AXI: timeout — process tree terminated]") }
+            std.num.clamp(d.code, 0, 255)
+        }
+        // Only `detach` gives this.
+        .Yielded { live, .. } => {
+            live.close()
+            1
+        }
+    }
+}
+fn emit(to: u64, move s: win.Spill, raw: bool, f: core.Formatted, policy: core.Policy) needs { win.Sys } {
+    if s.is_empty() { return s.close() }
+    if raw {
+        let o = win.Out.to(to)
+        o.take_in(move s)
+        return done(move o)
+    }
+    win.write_all(to, std.bytes.of_str(f.format(move s, .None, policy, .Cli, false).text)) ?? ()
+}
+
+fn done(move o: win.Out) needs { win.Sys } {
+    let rest = o.finish()
+    rest.close()
+}
+
+/// `rg` under its own name: here, without the daemon.
+fn rg_shim(args: [str]) -> i32 needs { win.Sys } {
+    let (input, out, err) = (if win.has_input(win.std_in()) { win.In.from(win.std_in()) } else { win.In.empty() }, win.Out.to(win.std_out()), win.Out.to(win.std_err()))
+    let caches = search.Caches.off()
+    let code = search.rg(args.to_vec(), win.current_dir(), mut input, mut out, mut err, win.Stop.never(), caches)
+    caches.close()
+    done(move out)
+    done(move err)
+    if code is .Some(n) { n & 255 } else { real_tool("rg", args, win.process_env(), 120_000, 2) }
+}
+fn python_shim(args: [str]) -> i32 needs { win.Sys } {
+    let limit = timeout_of_user() ?? core.DEFAULT_TIMEOUT_MS
+    if in_daemon(.ExecPython(core.ExecPython { args: args.to_vec(), cwd: win.current_dir(), timeout_ms: limit, raw_output: true })) is .Some(code) { return code }
+    let config = core.Config.load(core.config_path())
+    real_tool("python", args, config.env.apply(win.process_env(), win.Env.new()), limit, 1)
+}
+fn real_tool(name: str, args: [str], env: win.Env, limit_ms: u64, broken: i32) -> i32 needs { win.Sys } {
+    let p = win.Programs.new()
+    let ran = try win.run(win.Launch { program: name.clone(), args: args.to_vec(), cwd: win.current_dir() }, env, .None, win.Stop.after(limit_ms, 0), win.Modes {}, p)
+    win.leak(move p)
+    match move ran {
+        .Ok(.Finished(f)) => {
+            let (out, err) = (win.Out.to(win.std_out()), win.Out.to(win.std_err()))
+            out.take_in(move f.out)
+            err.take_in(move f.err)
+            done(move out)
+            done(move err)
+            f.code & 255
+        }
+        .Ok(.Running(r)) => {
+            r.close()
+            broken
+        }
+        .Err(e) => complain("[AXI: ${name}_fallback_error] ${e.text()}", broken)
+    }
+}
+
+fn job_input(ask: InputAsk) -> i32 needs { win.Sys } {
+    let input = ask.text.clone()
+    if input.is_none() && !win.is_console(win.std_in()) {
+        let data: Vec<u8> = []
+        win.read_to_end(win.std_in(), mut data) catch { e => return complain("[AXI: job_error] read stdin: ${e.text()}", 1) }
+        let text = data.to_str() catch { _ => return complain("[AXI: job_error] read stdin: stream did not contain valid UTF-8", 1) }
+        if !text.is_empty() { input = .Some(text) }
+    }
+    if (input.clone() ?? "").is_empty() && !ask.eof { return complain("[AXI: usage] missing [text] or --eof for 'job input' (or pipe input via stdin)", 2) }
+    answer_of(.JobInput(core.JobInput { id: ask.id.clone(), input, eof: ask.eof, wait_for: ask.wait_for.clone(), wait_ms: ask.wait_ms }), "job_error")
+}
+
+fn show_log(ask: LogAsk) -> i32 needs { win.Sys } {
+    let dir = win.join(core.data_dir(), "logs")
+    let text = ""
+    try {
+        if ask.pattern is .Some(p) {
+            let m = search.LineMatcher.new(p, ask.ignore_case)?
+            text = core.search_log(dir, ask.run_id, ask.start, ask.end, core.LOG_READ_BYTES, .Cli, p, ask.ignore_case, { line => m.is_match(line) })?
+        } else { text = core.read_log(dir, ask.run_id, ask.start, ask.end, core.LOG_READ_BYTES, .Cli)? }
+    } catch {
+        search.BadPattern { text: why } => return complain("[AXI: invalid_pattern] $why", 2)
+        core.LogError.BadRunId(id) => return complain("[AXI: log_not_found] ${ask.run_id}: ${core.LogError.BadRunId(id).text()}", 1)
+        core.LogError.NotText => return complain("[AXI: log_not_found] ${ask.run_id}: ${core.LogError.NotText.text()}", 1)
+        core.LogError.Os(e) => return complain("[AXI: log_not_found] ${ask.run_id}: ${core.LogError.Os(e).text()}", 1)
+    }
+    if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+    say(text)
+}
+
+fn show_stats() -> i32 needs { win.Sys } {
+    let s = try { std.json.decode<core.Stats>(send_once(.Stats)?.stdout) ?? core.Stats {} } catch { _ => core.Stats.load(core.stats_path()) }
+    say("calls=${s.total_calls} rg_fast=${s.fast_rg_calls} py_warm=${s.fast_python_calls} builtins=${s.fast_builtin_calls} external=${s.external_calls} fallbacks=${s.fallback_calls} errors=${s.error_calls} truncations=${s.truncations} bytes_saved=${s.bytes_saved()} est_ms_saved=${s.estimated_ms_saved}\n")
+}
+
+/// Whether there was one to stop, or why it did not.
+fn stop_daemon(force: bool) -> Result<bool, str> needs { win.Sys } {
+    match daemon.shutdown(core.pipe_name(), force) {
+        .Stopped => .Ok(true)
+        .NotRunning => .Ok(false)
+        .Refused(why) => .Err(why.clone())
+        .StillRunning => .Err("commands are still running; axishd exits when they finish")
+    }
+}
+fn daemon_stop(force: bool) -> i32 needs { win.Sys } {
+    match stop_daemon(force) {
+        .Err(why) => complain("axishd not stopped: $why", 1)
+        .Ok(false) => say("axishd not running\n")
+        .Ok(true) => {
+            win.print_line("axishd stopped")
+            // Those of the daemon ended with it: the ones alive have a supervisor of their own.
+            let jobs = daemon.Jobs.new(win.join(core.data_dir(), "jobs"))
+            let live = jobs.live_count()
+            win.leak(move jobs)
+            if live > 0 { win.print_line("$live detached background job(s) still running (they outlive the daemon): axish job list | axish job kill all") }
+            0
+        }
+    }
+}
+fn daemon_start() -> i32 needs { win.Sys } {
+    try { say("axishd running (${send_once(.Ping)?.stdout})\n") } catch { e => complain("axishd start failed: ${e.text()}", 1) }
+}
+fn daemon_status() -> i32 needs { win.Sys } {
+    let .Some(r) = ask_running(.Diagnostics) else {
+        win.print_line("axishd stopped")
+        return 1
+    }
+    try {
+        say(status_text(std.json.Cursor.new(r.stdout))?)
+    } catch { _ => complain("axishd unavailable", 1) }
+}
+fn status_text(d: std.json.Cursor) -> str fails { std.json.Bad } {
+    let config = d.field("config_path")?.as_str()?
+    let text = "axishd running (pong, build ${d.field("build_id")?.as_str()?})\nconfig: $config\n"
+    if d.opt_str("config_error")? is .Some(why) { text.push(core.config_load_error(config, why)) }
+    let pool = d.field("pypool")?
+    let how = if pool.opt_str("error")? is .Some(why) { why.clone() } else { "${pool.field("warm_workers")?.as_u64()?} warm workers" }
+    text.push("pypool: ${pool.field("status")?.as_str()?} ($how)\njobs: ${d.field("active_jobs")?.as_u64()?} active\nshells:")
+    let all = d.field("shells")?
+    while all.next_field()? is .Some(f) { text.push(" ${f.key_raw.to_str() ?? ""}=${if f.value.kind()? is .Null { "missing" } else { f.value.as_str()? }}") }
+    text.push("\n")
+    text
+}
+
+fn config_get(key: Option<str>) -> i32 needs { win.Sys } {
+    let path = core.config_path()
+    let found: Option<(core.Config, Option<str>)> = .None
+    if ask_running(.GetConfig) is .Some(r) { if r.exit_code == 0 { found = core.read_snapshot(r.stdout) } }
+    let (config, broken) = match move found {
+        .Some(x) => x
+        .None => {
+            let why: Option<str> = .None
+            if (try core.Config.try_load(path)).err() is .Some(e) { why = .Some(e.text().to_owned()) }
+            (core.Config.load(path), why)
+        }
+    }
+    if broken is .Some(why) { win.write_all(win.std_err(), std.bytes.of_str(core.config_load_error(path, why))) ?? () }
+    let .Some(k) = key else { return say("${config.json(0)}\n") }
+    try { say("${config.get_key(k)?}\n") } catch { e => complain(e.axi(), 1) }
+}
+fn config_set(key: str, raw: str) -> i32 needs { win.Sys } {
+    let value = core.cli_value(key, raw) catch { e => return complain(e.axi(), 2) }
+    if ask_running(.SetConfig { key: key.clone(), value: value.clone() }) is .Some(r) { return show(r) }
+    let path = core.config_path()
+    let config = core.Config.try_load(path) catch { e => {
+        win.write_all(win.std_err(), std.bytes.of_str(core.config_load_error(path, e.text().to_owned()))) ?? ()
+        return 1
+    } }
+    config.set_key(key, value, .Cli) catch { e => return complain(e.axi(), 1) }
+    save_config(config, path)
+}
+fn config_reset() -> i32 needs { win.Sys } { if ask_running(.ResetConfig) is .Some(r) { show(r) } else { save_config(core.Config {}, core.config_path()) } }
+fn save_config(config: core.Config, path: str) -> i32 needs { win.Sys } {
+    config.save(path) catch { e => return complain("[AXI: config_save_error] $path: ${e.text()}", 1) }
+    say("${config.json(0)}\n")
+}

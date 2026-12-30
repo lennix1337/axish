@@ -1,0 +1,12 @@
+namespace shell
+
+/// The command without its final `&`, when the whole line is one command in the background.
+pub fn strip_single_async(command: str) -> Option<str> {
+    let list = parse(command) catch { ParseError { .. } => return .None }
+    if list.items.len() != 1 || !list.items[0].is_async { return .None }
+    let (_, end) = core.trim_range(command)
+    let line: view str = command[0..end]
+    if !line.ends_with("&") || line.ends_with("&&") { return .None }
+    let (_, cut) = core.trim_range(line[0..end - 1])
+    .Some(command[0..cut].clone())
+}

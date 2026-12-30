@@ -1,0 +1,186 @@
+/// Named pipes that only this user, at this integrity level, can open.
+namespace win
+
+shareable extern service Pipes {
+    fn create(@ptr name: [u16], open_mode: u32, pipe_mode: u32, most: u32, out_size: u32, in_size: u32, timeout: u32, mut security: PipeSecurity) -> u64 = "CreateNamedPipeW"
+    fn connect(pipe: u64, overlapped: u64) -> i32 = "ConnectNamedPipe"
+    fn wait(@ptr name: [u16], ms: u32) -> i32 = "WaitNamedPipeW"
+    fn client_pid(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeClientProcessId"
+    fn server_pid(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId"
+    fn descriptor(@ptr sddl: [u16], revision: u32, mut made: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    fn free(at: u64) -> u64 = "LocalFree"
+    fn read_into(pipe: u64, @ptr mut into: [u8], size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
+    fn write_from(pipe: u64, @ptr from: [u8], size: u32, sent: u64, overlapped: u64) -> i32 = "WriteFile"
+}
+
+/// SECURITY_ATTRIBUTES, 24 bytes.
+@repr(C) @derive(Copy) struct PipeSecurity { size: u32 = 24, pad: u32 = 0, descriptor: u64 = 0, inherit: i32 = 0, pad2: u32 = 0 }
+
+/// ERROR_PIPE_CONNECTED: the client was faster than the wait for it.
+const PIPE_CONNECTED: u32 = 535
+/// ERROR_INVALID_DATA
+const INVALID_DATA: u32 = 13
+
+/// SYSTEM and `user` may open it, and a process below the level of this one may neither read nor write it.
+fn pipe_sddl(id: Identity) -> str {
+    let user = if id.sid == "S-1-5-18" { "" } else { "(A;;GA;;;${id.sid})" }
+    "D:P(A;;GA;;;SY)${user}S:(ML;;NWNR;;;S-1-16-${id.level})"
+}
+
+/// One end of a pipe that waits for a client. `first` fails when the name exists already, so nobody can have taken it before.
+pub fn create_pipe(name: str, first: bool) -> u64 needs { Sys } fails { Error } {
+    // Both directions; FILE_FLAG_FIRST_PIPE_INSTANCE.
+    private_pipe(name, FLAG_OVERLAPPED | if first { 0x8_0003 } else { 3 }, 255)?
+}
+fn private_pipe(name: str, open: u32, most: u32) -> u64 needs { Sys } fails { Error } {
+    let sddl = wide(pipe_sddl(identity()?))
+    let security = PipeSecurity {}
+    if Pipes.descriptor(sddl, 1, mut security.descriptor, 0) == 0 { fail last() }
+    // Bytes, and no client from another machine.
+    let pipe = Pipes.create(wide(name), open, 8, most, 65_536, 65_536, 0, mut security)
+    let e = last()
+    let _ = Pipes.free(security.descriptor)
+    if pipe == INVALID { fail e }
+    pipe
+}
+
+/// Waits until a client opens this end. False when the event `stop`, which may be zero, was set first.
+pub fn accept_client(pipe: u64, stop: u64) -> bool needs { Sys } fails { Error } {
+    let k = PipeBlock.new()?
+    defer k.free()
+    if Pipes.connect(pipe, k.at) == 0 {
+        let e = last()
+        if e.code == PIPE_CONNECTED { return true }
+        if e.code != IO_PENDING { fail e }
+        if stop != 0 && wait_any([stop, k.event], FOREVER) is .Some(0) {
+            let _ = Async.cancel(pipe, k.at)
+            // Windows writes into the block until this answer. A client can have come in between.
+            let none: u32 = 0
+            let _ = Async.result(pipe, k.at, mut none, 1)
+            return false
+        }
+    }
+    let none: u32 = 0
+    if Async.result(pipe, k.at, mut none, 1) == 0 { fail last() }
+    true
+}
+
+/// An OVERLAPPED in memory that does not move: Windows writes there after the call returned.
+@derive(Copy) struct PipeBlock { at: u64, event: u64 }
+fn PipeBlock.new() -> PipeBlock needs { Sys } fails { Error } {
+    let at = Async.alloc(0, HEAD)
+    if at == 0 { fail last() }
+    let e = event()
+    let head: Vec<u8> = Vec.filled(HEAD, 0)
+    head.put_u64_le(24, e)
+    Async.copy_in(at, head, HEAD)
+    PipeBlock { at, event: e }
+}
+fn PipeBlock.free(k: PipeBlock) needs { Sys } {
+    close(k.event)
+    let _ = Async.free(k.at)
+}
+/// Waits for the end of a read or a write that answered `started`.
+fn PipeBlock.finish(k: PipeBlock, pipe: u64, started: i32) -> u64 needs { Sys } fails { Error } {
+    if started == 0 {
+        let e = last()
+        if e.code != IO_PENDING { fail e }
+    }
+    let n: u32 = 0
+    if Async.result(pipe, k.at, mut n, 1) == 0 { fail last() }
+    n.to_u64()
+}
+
+/// The client must be of this user and at exactly this level. Ask it before reading a byte.
+pub fn check_client(pipe: u64) needs { Sys } fails { Error } {
+    let other: u32 = 0
+    if Pipes.client_pid(pipe, mut other) == 0 { fail last() }
+    if other == pid() { return }
+    if !client_allowed(identity()?, identity_of(other)?) { fail Error { code: ACCESS_DENIED } }
+}
+/// The server must be of this user and at this level or above, or a program of less trust could answer in its place.
+fn check_server(pipe: u64) needs { Sys } fails { Error } {
+    let other: u32 = 0
+    if Pipes.server_pid(pipe, mut other) == 0 { fail last() }
+    if other == pid() { return }
+    if !server_allowed(identity()?, identity_of(other)?) { fail Error { code: ACCESS_DENIED } }
+}
+fn client_allowed(server: Identity, client: Identity) -> bool { server.sid == client.sid && client.level == server.level }
+fn server_allowed(client: Identity, server: Identity) -> bool { server.sid == client.sid && server.level >= client.level }
+
+/// Opens the pipe now. A busy one is tried again for `busy_ms`; one that does not exist fails at once.
+pub fn connect_once(name: str, busy_ms: u64) -> u64 needs { Sys } fails { Error } { connect_until(name, busy_ms, false)? }
+/// Opens the pipe, and waits up to `ms` for a server that is still starting.
+pub fn connect(name: str, ms: u64) -> u64 needs { Sys } fails { Error } { connect_until(name, ms, true)? }
+
+fn connect_until(name: str, ms: u64, starting: bool) -> u64 needs { Sys } fails { Error } {
+    let path = wide(name)
+    let end = now_ms() + ms
+    let pause: u64 = 1
+    while true {
+        // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS: the server cannot act as this user.
+        let pipe = Kernel.create_file(path, READ | WRITE, 0, 0, OPEN_EXISTING, 0x10_0000, 0)
+        if pipe != INVALID {
+            check_server(pipe) catch { e => {
+                close(pipe)
+                fail e
+            } }
+            return pipe
+        }
+        let e = last()
+        let now = now_ms()
+        if now >= end { fail e }
+        if e.code == PIPE_BUSY {
+            let _ = Pipes.wait(path, std.num.min(end - now, 20).to_u32())
+        } else if e.code == NOT_FOUND && starting {
+            sleep_ms(pause)
+            pause = std.num.min(pause * 2, 10)
+        } else { fail e }
+    }
+    0
+}
+
+/// A longer frame is refused before any memory is taken for it.
+const MOST_FRAME: u64 = 67_108_864
+
+/// Sends the length and the bytes. Only one thread at a time may use one end.
+pub fn write_frame(pipe: u64, data: [u8]) needs { Sys } fails { Error } {
+    if data.len() > MOST_FRAME { fail Error { code: INVALID_DATA } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + 4)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    write_pipe(pipe, out)?
+}
+pub fn read_frame(pipe: u64) -> Vec<u8> needs { Sys } fails { Error } {
+    let head: Vec<u8> = Vec.filled(4, 0)
+    read_exact(pipe, mut head)?
+    let size = std.bytes.load_u32_le(head, 0).to_u64()
+    if size > MOST_FRAME { fail Error { code: INVALID_DATA } }
+    let data: Vec<u8> = Vec.filled(size, 0)
+    read_exact(pipe, mut data)?
+    data
+}
+/// Sends bytes without a length, on either end.
+pub fn write_pipe(pipe: u64, data: [u8]) needs { Sys } fails { Error } {
+    let k = PipeBlock.new()?
+    defer k.free()
+    let at: u64 = 0
+    while at < data.len() { at += k.finish(pipe, Pipes.write_from(pipe, data[at..], std.num.min(data.len() - at, 0x4000_0000).to_u32(), 0, k.at))? }
+}
+/// Fills `into` from either end, or fails with `CUT_SHORT` when the other end is gone before that.
+pub fn read_exact(pipe: u64, mut into: [u8]) needs { Sys } fails { Error } {
+    let k = PipeBlock.new()?
+    defer k.free()
+    let none: Vec<u8> = [0]
+    let at: u64 = 0
+    while at < into.len() {
+        let most = std.num.min(into.len() - at, 0x4000_0000).to_u32()
+        let n = try {
+            // Reading no bytes waits until there are some. The read after it ends inside its call, so Windows never writes into `into` later.
+            let _ = k.finish(pipe, Pipes.read_into(pipe, mut none, 0, 0, k.at))?
+            k.finish(pipe, Pipes.read_into(pipe, mut into[at..], most, 0, k.at))?
+        } catch { e => if e.is_broken_pipe() { 0 } else { fail e } }
+        if n == 0 { fail Error { code: CUT_SHORT } }
+        at += n
+    }
+}

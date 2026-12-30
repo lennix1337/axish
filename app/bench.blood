@@ -1,0 +1,101 @@
+/// `axish bench`: how long the common calls take here, through a new process and through an open pipe.
+namespace axish
+
+struct Timed { what: str, runs: u64, p50: u64, p95: u64, notes: str }
+
+/// Once to warm up, then `runs` times. `once` says which route it took, or fails with the reason.
+fn time_it(what: str, runs: u64, once: () -> Result<str, str>) -> Result<Timed, str> {
+    if once() is .Err(why) { return .Err(why) }
+    let took: Vec<u64> = []
+    let routes: Map<str, u64> = Map.new()
+    for _ in 0..runs {
+        let from = win.now_ns()
+        match once() {
+            .Err(why) => return .Err(why)
+            .Ok(route) => {
+                took.push(win.now_ns() - from)
+                if !route.is_empty() { routes.insert(route.clone(), (routes.lookup(route) ?? 0) + 1) }
+            }
+        }
+    }
+    took.sort()
+    let notes: Vec<str> = []
+    routes.for_each { name, n => notes.push("$name:$n") }
+    .Ok(Timed { what: what.clone(), runs, p50: took[runs * 50 / 100], p95: took[std.num.min(runs * 95 / 100, runs - 1)], notes: std.text.join(notes, ",") })
+}
+
+fn start(program: str, args: Vec<str>, p: win.Programs, env: win.Env) -> Result<str, str> needs { win.Sys } {
+    let ran = try win.run(win.Launch { program: program.clone(), args: args.clone(), cwd: win.current_dir() }, env, .None, win.Stop.after(60_000, 0), win.Modes {}, p)
+    match move ran {
+        .Ok(.Finished(f)) => {
+            let said = f.err.text()
+            f.out.close()
+            f.err.close()
+            if f.code == 0 { .Ok("") } else { .Err("$program exited ${f.code}: $said") }
+        }
+        .Ok(.Running(r)) => {
+            r.close()
+            .Err("$program did not end")
+        }
+        .Err(e) => .Err("$program: ${e.text()}")
+    }
+}
+/// What these two hold ends with the process.
+fn end_bench(move p: win.Programs, move c: daemon.Client) {
+    win.leak(move p)
+    win.leak(move c)
+}
+fn ask_route(c: daemon.Client, move request: core.Request) -> Result<str, str> needs { win.Sys } {
+    let asked = move request
+    try { .Ok(c.send(mut asked)?.route) } catch { e => .Err(e.text()) }
+}
+
+fn ms(ns: u64) -> str {
+    let hundredths = (ns + 5_000) / 10_000
+    let cents = "${hundredths % 100}"
+    "${hundredths / 100}.${if cents.len() < 2 { "0" } else { "" }}$cents"
+}
+fn padded(s: str, width: u64, right: bool) -> str {
+    let gap = " ".repeat(width.saturating_sub(s.len()))
+    if right { "$gap$s" } else { "$s$gap" }
+}
+
+pub fn run_bench(runs: u64) -> i32 needs { win.Sys } {
+    let me = win.current_exe()
+    let env = win.process_env()
+    let cwd = win.current_dir()
+    let p = win.Programs.new()
+    let pwsh = p.find("pwsh") ?? p.find("powershell") ?? ""
+    let c = daemon.Client.new(.Cli)
+    let shell_name = win.stem(pwsh)
+    let find = "rg -n 'needs' ."
+    let code = "import json, re, pathlib; print(1+1)"
+    let _ = stop_daemon(false)
+    let all: Vec<Timed> = []
+    let failed: Option<str> = if pwsh.is_empty() { .Some("neither pwsh nor powershell found on PATH") } else { .None }
+    let from = win.now_ns()
+    if failed.is_none() { if start(me, ["-c", "echo cold_ok"], p, env) is .Err(why) { failed = .Some("cold start failed: $why") } }
+    let cold = win.now_ns() - from
+    all.push(Timed { what: "axish -c echo (COLD auto-start)", runs: 1, p50: cold, p95: cold, notes: "auto-start" })
+    for i in 0u64..9 {
+        if failed.is_some() { break }
+        let done = match i {
+            0 => time_it("$shell_name -Command echo", runs, { => start(pwsh, ["-NoProfile", "-Command", "echo ok"], p, env) })
+            1 => time_it("axish -c echo (WARM)", runs, { => start(me, ["-c", "echo ok"], p, env) })
+            2 => time_it("axishd IPC echo (MCP-like)", runs, { => ask_route(c, .ExecShell(core.ExecShell { command: "echo ok", cwd: cwd.clone(), timeout_ms: 10_000 })) })
+            3 => time_it("$shell_name -Command rg -n", runs, { => start(pwsh, ["-NoProfile", "-Command", find.clone()], p, env) })
+            4 => time_it("axish -c rg -n (WARM)", runs, { => start(me, ["-c", find.clone()], p, env) })
+            5 => time_it("axishd IPC rg -n (MCP-like)", runs, { => ask_route(c, .ExecRg(core.ExecRg { args: ["-n", "needs", "."], cwd: cwd.clone() })) })
+            6 => time_it("$shell_name -Command python -c", runs, { => start(pwsh, ["-NoProfile", "-Command", "python -c '$code'"], p, env) })
+            7 => time_it("axish -c python -c (WARM)", runs, { => start(me, ["-c", "python -c '$code'"], p, env) })
+            _ => time_it("axishd IPC python -c (MCP-like)", runs, { => ask_route(c, .ExecPython(core.ExecPython { args: ["-c", code.clone()], cwd: cwd.clone(), timeout_ms: 10_000 })) })
+        }
+        match move done { .Ok(t) => all.push(move t), .Err(why) => failed = .Some(why) }
+    }
+    end_bench(move p, move c)
+    if failed is .Some(why) { return complain("[AXI: bench_error] $why", 1) }
+    win.print_line("${padded("Case", 34, false)} ${padded("Runs", 4, true)} ${padded("P50_ms", 10, true)} ${padded("P95_ms", 10, true)}  Routes")
+    win.print_line("-".repeat(78))
+    for t in all { win.print_line("${padded(t.what, 34, false)} ${padded("${t.runs}", 4, true)} ${padded(ms(t.p50), 10, true)} ${padded(ms(t.p95), 10, true)}  ${t.notes}") }
+    0
+}

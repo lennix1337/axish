@@ -1,0 +1,310 @@
+/// Registers `axish --mcp` in the configuration of each agent, and takes it out. A file that does not parse is never written.
+namespace axish
+
+@derive(Copy, Eq) pub enum Client { Claude, Codex, Gemini, Antigravity, Cursor, VsCode, Windsurf, ClaudeDesktop, OpenCode }
+const CLIENTS: [Client; 9] = [.Claude, .Codex, .Gemini, .Antigravity, .Cursor, .VsCode, .Windsurf, .ClaudeDesktop, .OpenCode]
+
+/// The name on the command line and the name to show.
+fn Client.names(c: Client) -> (str, str) {
+    match c {
+        .Claude => ("claude", "Claude Code")
+        .Codex => ("codex", "Codex CLI")
+        .Gemini => ("gemini", "Gemini CLI")
+        .Antigravity => ("antigravity", "Antigravity CLI")
+        .Cursor => ("cursor", "Cursor")
+        .VsCode => ("vscode", "VS Code")
+        .Windsurf => ("windsurf", "Windsurf")
+        .ClaudeDesktop => ("claude-desktop", "Claude Desktop")
+        .OpenCode => ("opencode", "OpenCode")
+    }
+}
+fn client_list(between: str) -> str { std.text.join([c.names().0.clone() for c in CLIENTS], between) }
+
+/// Which agents `--mcp` means. `Auto` is those that this user has.
+@derive(Eq) pub enum Clients { Auto, All, These { list: Vec<Client> } }
+pub struct BadClients { pub text: str }
+
+pub fn Clients.parse(raw: str) -> Clients fails { BadClients } {
+    let expected = "(expected ${client_list(", ")}, or all)"
+    if raw.trim().is_empty() { fail BadClients { text: "empty client list for '--mcp=' $expected" } }
+    let list: Vec<Client> = []
+    let all = false
+    for part in raw.trim().split(",") {
+        let name = part.trim()
+        if name.is_empty() { fail BadClients { text: "empty client name in '--mcp=$raw' $expected" } }
+        if std.text.eq_ignore_ascii_case(name, "all") {
+            all = true
+            continue
+        }
+        let found = false
+        for c in CLIENTS {
+            if !std.text.eq_ignore_ascii_case(name, c.names().0) { continue }
+            found = true
+            if !list.contains(c) { list.push(c) }
+        }
+        if !found { fail BadClients { text: "unknown MCP client '$name' $expected" } }
+    }
+    if all { .All } else { .These(list) }
+}
+
+/// The folders where agents keep their configuration: `USERPROFILE` and `APPDATA`.
+pub struct Roots { pub home: str, pub appdata: Option<str> }
+/// None when `USERPROFILE` is not set.
+pub fn Roots.of_user() -> Option<Roots> needs { win.Sys } {
+    let env = win.process_env()
+    let .Some(home) = env.find("USERPROFILE") else { return .None }
+    .Some(Roots { home: home.to_owned(), appdata: if env.find("APPDATA") is .Some(a) { if a.is_empty() { .None } else { .Some(a.to_owned()) } } else { .None } })
+}
+
+/// What each step says when it is done, and what failed.
+pub struct Steps { pub done: Vec<str> = [], pub failed: Vec<str> = [] }
+
+/// A step that failed.
+struct Failure { text: str }
+
+/// Every file where the agent may have its servers, the one that it reads first.
+fn config_paths(c: Client, roots: Roots) -> Vec<str> needs { win.Sys } fails { Failure } {
+    match c {
+        .Claude => [win.join(roots.home, ".claude.json")]
+        .Codex => [win.join(roots.home, ".codex\\config.toml")]
+        .Gemini => [win.join(roots.home, ".gemini\\settings.json")]
+        .Antigravity => [win.join(roots.home, ".gemini\\config\\mcp_config.json")]
+        .Cursor => [win.join(roots.home, ".cursor\\mcp.json")]
+        .OpenCode => [win.join(roots.home, ".config\\opencode\\opencode.json")]
+        .Windsurf => {
+            // Devin Desktop, the renamed Windsurf, reads `%APPDATA%\devin`.
+            let old = win.join(roots.home, ".codeium\\windsurf\\mcp_config.json")
+            let .Some(appdata) = roots.appdata else { return [old] }
+            let new = win.join(appdata, "devin\\mcp_config.json")
+            if win.is_dir(win.join(appdata, "devin")) { [new, old] } else { [old, new] }
+        }
+        .VsCode | .ClaudeDesktop => {
+            let .Some(appdata) = roots.appdata else { fail Failure { text: "APPDATA not set; cannot locate config directory" } }
+            [win.join(appdata, if c is .VsCode { "Code\\User\\mcp.json" } else { "Claude\\claude_desktop_config.json" })]
+        }
+    }
+}
+
+/// True when this user has the agent.
+fn is_detected(c: Client, roots: Roots) -> bool needs { win.Sys } {
+    let paths = config_paths(c, roots) catch { _ => return false }
+    match c {
+        .Claude => win.exists(paths[0]) || win.is_dir(win.join(roots.home, ".claude"))
+        .Windsurf => {
+            for p in paths { if win.is_dir(win.parent(p) ?? "") { return true } }
+            false
+        }
+        .Gemini => {
+            // Antigravity keeps its own `config` in the folder of Gemini.
+            let dir = win.join(roots.home, ".gemini")
+            if !win.is_dir(dir) { return false }
+            let entries = win.list_dir(dir) catch { _ => return true }
+            for e in entries { if !std.text.eq_ignore_ascii_case(e.name, "config") { return true } }
+            entries.is_empty()
+        }
+        _ => win.is_dir(win.parent(paths[0]) ?? "")
+    }
+}
+
+/// The key that holds the servers and the entry of axish; none for Codex, which has TOML.
+fn json_entry(c: Client, bin: str) -> Option<(str, Vec<(str, JsonNew)>)> {
+    let args: JsonNew = .List(["--mcp"])
+    let stdio: JsonNew = .Text("stdio")
+    let command: JsonNew = .Text(bin.clone())
+    match c {
+        .Codex => .None
+        .OpenCode => .Some(("mcp", [("type", JsonNew.Text("local")), ("command", JsonNew.List([bin.clone(), "--mcp"])), ("enabled", JsonNew.True)]))
+        .VsCode => .Some(("servers", [("type", stdio), ("command", command), ("args", args)]))
+        .Claude | .Cursor => .Some(("mcpServers", [("type", stdio), ("command", command), ("args", args)]))
+        _ => .Some(("mcpServers", [("command", command), ("args", args)]))
+    }
+}
+
+/// What a dry run shows.
+fn entry_preview(c: Client, bin: str) -> str {
+    let shown = "\"${bin.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    let args = "\"args\": [\"--mcp\"]}"
+    match c {
+        .Codex => "[mcp_servers.axish] command = $shown, args = [\"--mcp\"]"
+        .OpenCode => "mcp.axish = {\"type\": \"local\", \"command\": [$shown, \"--mcp\"], \"enabled\": true}"
+        .VsCode => "servers.axish = {\"type\": \"stdio\", \"command\": $shown, $args"
+        .Claude | .Cursor => "mcpServers.axish = {\"type\": \"stdio\", \"command\": $shown, $args"
+        _ => "mcpServers.axish = {\"command\": $shown, $args"
+    }
+}
+
+fn failed(verb: str, path: str, e: win.Error) -> Failure needs { win.Sys } { Failure { text: "$verb $path: ${e.text()}" } }
+
+fn read_config(path: str) -> str needs { win.Sys } fails { Failure } {
+    let bytes = win.read_file(path) catch { e => fail failed("read", path, e) }
+    std.text.from_utf8(bytes) catch { _ => fail Failure { text: "read $path: stream did not contain valid UTF-8" } }
+}
+/// Writes beside the file and renames over it, so that nothing ever leaves half of it.
+fn write_config(path: str, text: str) needs { win.Sys } fails { Failure } {
+    let dir = win.parent(path) ?? ""
+    win.create_dir_all(dir) catch { e => fail failed("create", dir, e) }
+    let beside = "$path.tmp.${win.pid()}"
+    win.write_file(beside, text) catch { e => {
+        let why = failed("write", beside, e)
+        win.delete_file(beside) ?? ()
+        fail why
+    } }
+    win.rename(beside, path) catch { e => {
+        let why = failed("replace", path, e)
+        win.delete_file(beside) ?? ()
+        fail why
+    } }
+}
+
+fn parse_config(path: str, text: str) -> JsonNode fails { Failure } {
+    let root = jsonc_parse(text) catch { e => fail Failure { text: "parse $path: ${e.text}" } }
+    if !(root.kind is .Object(_)) { fail Failure { text: "$path is not a JSON object" } }
+    root
+}
+/// The members of an object that has the name `what` in errors.
+fn members_of(path: str, node: JsonNode, what: str) -> [JsonMember] from { node } fails { Failure } {
+    let .Object(members) = node.kind else { fail Failure { text: "$path: '$what' is not a JSON object" } }
+    members.view_of()
+}
+
+@derive(Copy, Eq) enum Change { Installed, Updated, None }
+
+fn json_register(path: str, key: str, fields: [(str, JsonNew)], dry_run: bool) -> Change needs { win.Sys } fails { Failure } {
+    if !win.exists(path) {
+        let whole = JsonNew.Object([(key.clone(), JsonNew.Object([("axish", JsonNew.Object(fields.to_vec()))]))])
+        if !dry_run { write_config(path, "${whole.text("\n", "  ")}\n")? }
+        return .Installed
+    }
+    let text = read_config(path)?
+    let newline = newline_of(text)
+    let root = parse_config(path, text)?
+    let top = members_of(path, root, key)?
+    let unit = indent_unit(text, root, top)
+    let .Some(k) = member_at(top, key) else {
+        if !dry_run { write_config(path, insert_member(text, root, top, key, JsonNew.Object([("axish", JsonNew.Object(fields.to_vec()))]), unit, newline))? }
+        return .Installed
+    }
+    let servers = members_of(path, top[k].value, key)?
+    let .Some(a) = member_at(servers, "axish") else {
+        if !dry_run { write_config(path, insert_member(text, top[k].value, servers, "axish", JsonNew.Object(fields.to_vec()), if servers.len() == 0 { unit.clone() } else { indent_unit(text, top[k].value, servers) }, newline))? }
+        return .Installed
+    }
+    let own = members_of(path, servers[a].value, "$key.axish")?
+    let same = true
+    for f in fields { if !(member_at(own, f.0) is .Some(i) && f.1.is_in(own[i].value)) { same = false } }
+    if same { return .None }
+    if dry_run { return .Updated }
+    let now = text.clone()
+    for f in fields { now = set_field(path, now, key, f.0, f.1, unit, newline)? }
+    write_config(path, now)?
+    .Updated
+}
+/// Gives one field of the entry its value.
+fn set_field(path: str, text: str, key: str, name: str, value: JsonNew, unit: str, newline: str) -> str fails { Failure } {
+    let root = parse_config(path, text)?
+    let top = members_of(path, root, key)?
+    let servers = members_of(path, top[member_at(top, key) ?? 0].value, key)?
+    let node = servers[member_at(servers, "axish") ?? 0].value
+    let own = members_of(path, node, "$key.axish")?
+    let inner = if own.len() == 0 { unit.clone() } else { indent_unit(text, node, own) }
+    let .Some(i) = member_at(own, name) else { return insert_member(text, node, own, name, value, inner, newline) }
+    if value.is_in(own[i].value) { return text.clone() }
+    splice(text, own[i].value.from, own[i].value.to, value.text("$newline${indent_at(text, own[i].key_at)}", inner))
+}
+
+/// False when axish is not there.
+fn json_unregister(path: str, key: str, dry_run: bool) -> bool needs { win.Sys } fails { Failure } {
+    let text = read_config(path)?
+    let root = parse_config(path, text)?
+    let top = members_of(path, root, key)?
+    let .Some(k) = member_at(top, key) else { return false }
+    let servers = members_of(path, top[k].value, key)?
+    let .Some(a) = member_at(servers, "axish") else { return false }
+    if !dry_run { write_config(path, if servers.len() == 1 { remove_member(text, top, k) } else { remove_member(text, servers, a) })? }
+    true
+}
+
+/// The text without its byte order mark, and the mark.
+fn read_toml(path: str) -> (str, str) needs { win.Sys } fails { Failure } {
+    let text = read_config(path)?
+    if text.starts_with("\u{feff}") { (text[3..].clone(), "\u{feff}") } else { (text, "") }
+}
+/// Refuses a text that TOML does not: an edit never breaks a file.
+fn write_toml(path: str, mark: str, text: str) needs { win.Sys } fails { Failure } {
+    toml.check(text) catch { e => fail Failure { text: "edit $path: ${toml_fault(text, e)}" } }
+    write_config(path, "$mark$text")?
+}
+fn toml_register_in(path: str, bin: str, dry_run: bool) -> Change needs { win.Sys } fails { Failure } {
+    let (text, mark) = if win.exists(path) { read_toml(path)? } else { ("", "") }
+    let changed = try { toml_register(text, bin)? } catch {
+        toml.Error { line, col, offset, msg } => fail Failure { text: "parse $path: ${toml_fault(text, toml.Error { line, col, offset, msg })}" }
+        NotTable { name } => fail Failure { text: "$path: '$name' is not a TOML table" }
+    }
+    let .Some((now, installed)) = changed else { return .None }
+    if !dry_run { write_toml(path, mark, now)? }
+    if installed { .Installed } else { .Updated }
+}
+fn toml_unregister_in(path: str, dry_run: bool) -> bool needs { win.Sys } fails { Failure } {
+    let (text, mark) = read_toml(path)?
+    let changed = try { toml_unregister(text)? } catch {
+        toml.Error { line, col, offset, msg } => fail Failure { text: "parse $path: ${toml_fault(text, toml.Error { line, col, offset, msg })}" }
+        NotTable { name } => fail Failure { text: "$path: '$name' is not a TOML table" }
+    }
+    let .Some(now) = changed else { return false }
+    if !dry_run { write_toml(path, mark, now)? }
+    true
+}
+
+fn label(c: Client, dry_run: bool) -> str { "${if dry_run { "[dry-run] " } else { "" }}MCP (${c.names().1} / ${c.names().0}): " }
+
+/// Registers `bin --mcp` for the agents. One that fails does not stop the others.
+pub fn register_clients(roots: Roots, bin: str, clients: Clients, dry_run: bool) -> Steps needs { win.Sys } {
+    let steps = Steps {}
+    let list: Vec<Client> = match clients {
+        .Auto => {
+            let found: Vec<Client> = []
+            for c in CLIENTS { if is_detected(c, roots) { found.push(c) } }
+            found
+        }
+        .All => CLIENTS.to_vec()
+        .These(some) => some.clone()
+    }
+    if list.is_empty() {
+        let searched = if roots.appdata is .Some(a) { "${roots.home} or $a" } else { roots.home.clone() }
+        steps.done.push("MCP: no supported client directories detected under $searched (use --mcp=${client_list(",")} or --mcp=all)")
+    }
+    for c in list {
+        let head = label(c, dry_run)
+        try {
+            let path = config_paths(c, roots)?[0].clone()
+            let change = if json_entry(c, bin) is .Some(entry) { json_register(path, entry.0, entry.1, dry_run)? } else { toml_register_in(path, bin, dry_run)? }
+            steps.done.push(if dry_run {
+                "$head${match change { .Installed => "would add", .Updated => "would update", .None => "already up to date" }} axish in $path -> ${entry_preview(c, bin)}"
+            } else { "$head${match change { .Installed => "installed", .Updated => "updated", .None => "already up to date" }} in $path" })
+        } catch { Failure { text } => steps.failed.push("$head$text") }
+    }
+    steps
+}
+
+/// Takes axish out of the configuration of the agents.
+pub fn unregister_clients(roots: Roots, clients: Clients, dry_run: bool) -> Steps needs { win.Sys } {
+    let steps = Steps {}
+    for c in if clients is .These(some) { some.clone() } else { CLIENTS.to_vec() } {
+        let head = label(c, dry_run)
+        let paths = config_paths(c, roots) catch { Failure { text } => {
+            steps.failed.push("$head$text")
+            continue
+        } }
+        let found = false
+        for path in paths {
+            if !win.exists(path) { continue }
+            found = true
+            try {
+                let removed = if json_entry(c, "") is .Some(entry) { json_unregister(path, entry.0, dry_run)? } else { toml_unregister_in(path, dry_run)? }
+                steps.done.push("$head${if !removed { "no axish entry in" } else if dry_run { "would remove axish from" } else { "removed axish from" }} $path")
+            } catch { Failure { text } => steps.failed.push("$head$text") }
+        }
+        if !found { steps.done.push("${head}config not found (${paths[0]})") }
+    }
+    steps
+}

@@ -1,0 +1,221 @@
+/// The supervisor of a job: one loop that waits for the end of its program, its output, its input and the reasons to end it. A job that starts in the background has a process for it, `axish --job-host`; one that began in the foreground has a thread of the daemon.
+namespace daemon
+
+/// A log stops at this size. The job goes on and what it writes is lost.
+const MOST_LOG: u64 = 67_108_864
+/// How often those who wait hear of output that does not stop. After a rest they hear of the first few writes at once: an answer and its prompt come one right after the other.
+const TELL_MS: u64 = 15
+const REST_MS: u64 = 100
+const AT_ONCE: u64 = 4
+
+/// From the daemon to the supervisor of an interactive job, in JSON as 0.7.0 has it. `resize` is columns and rows.
+@derive(std.Json) struct JobFrame { data: Vec<u8> = [], eof: bool = false, resize: Option<Vec<u16>> = .None }
+@derive(std.Json) struct JobAck { ok: bool, error: Option<str> }
+
+/// When a job must end, and the limit that the caller gave, for the text.
+@derive(Copy) pub struct Ceiling { pub deadline_ns: u64, pub total_ms: u64 }
+
+/// A job that runs, with what its supervisor holds.
+struct Watched {
+    rec: Record
+    run: win.Running
+    log: u64 = 0
+    lock: u64 = 0
+    /// The process that takes the job with it when it ends.
+    owner: u64 = 0
+    /// An event of the daemon: it stops.
+    stopping: u64 = 0
+    ceiling: Option<Ceiling> = .None
+    desk: win.Desk = win.Desk.none()
+    /// Input on its way to the program, that the client waits for. After it the input ends, when `eof`.
+    asked: bool = false
+    eof: bool = false
+}
+
+/// Goes on with the job until it ends, and writes how it ended.
+fn supervise(dir: str, move w: Watched) needs { win.Sys } {
+    let kill_path = job_file(dir, w.rec.id, "kill")
+    let log_path = job_file(dir, w.rec.id, "log")
+    let names = win.notice(dir, win.FILE_NAMES) ?? 0
+    let (told, told_at, at_once): (u64, u64, u64) = (0, 0, 0)
+    let look = true
+    let code: i32 = 1
+    w.rec.status = .Killed
+    while true {
+        if (look || names == 0) && win.exists(kill_path) { break }
+        look = false
+        let ms = if names == 0 { 50u32 } else { win.FOREVER }
+        if w.ceiling is .Some(c) {
+            let left = win.Stop { deadline_ns: c.deadline_ns }.left_ms()
+            if left == 0 {
+                w.rec.reason = .Some("timeout after ${c.total_ms}ms")
+                code = 124
+                break
+            }
+            ms = std.num.min(ms, left)
+        }
+        let size = win.file_size(w.log) ?? told
+        if size > told {
+            let now = win.now_ms()
+            if now >= told_at + REST_MS { at_once = AT_ONCE }
+            if at_once > 0 || now >= told_at + TELL_MS {
+                at_once = at_once.saturating_sub(1)
+                win.tell_written(log_path)
+                told = size
+                told_at = now
+            } else { ms = std.num.min(ms, (told_at + TELL_MS - now).to_u32()) }
+        }
+        w.input_taken()
+        match w.run.pump(ms, [w.stopping, w.owner, names, w.desk.waits_on()]) {
+            .Exited => {
+                w.rec.status = .Exited
+                w.rec.exit_code = .Some(w.run.exit_code())
+                break
+            }
+            .Other(0) => {
+                w.rec.reason = .Some("daemon stopped")
+                break
+            }
+            .Other(1) => {
+                w.rec.reason = .Some("session ended")
+                break
+            }
+            .Other(2) => {
+                win.next_notice(names)
+                look = true
+            }
+            .Other(_) => w.serve()
+            .Moved | .Late => ()
+        }
+    }
+    win.close_notice(names)
+    if w.asked { w.reply(.Some("job stdin closed")) }
+    w.desk.close()
+    let Watched { rec, run, log, lock, owner, .. } = move w
+    if rec.status is .Killed { run.kill(code) }
+    // The job ends with its main process: what it left behind dies here.
+    run.close()
+    win.close(log)
+    win.close(owner)
+    rec.end(dir)
+    win.delete_file(kill_path) ?? ()
+    // Last: the record of a job without a supervisor must be the final one.
+    win.close(lock)
+}
+
+/// Writes the record of a job that is over.
+fn Record.end(mut r: Record, dir: str) needs { win.Sys } {
+    let x = LogIndex.new()
+    x.catch_up(job_file(dir, r.id, "log"))
+    r.line_count = .Some(x.total())
+    r.log_bytes = .Some(x.size)
+    r.ended_ms = .Some(win.unix_ms())
+    // Without this record the job is lost: a disk that is full or a scanner may need a moment.
+    for _ in 0..40 {
+        if (try r.write(dir)).is_ok() { return }
+        win.sleep_ms(50)
+    }
+}
+
+/// Takes a request of a client.
+fn Watched.serve(mut w: Watched) needs { win.Sys } {
+    let .Some(raw) = w.desk.turn() else { return }
+    let f = std.json.decode_bytes<JobFrame>(raw) catch { e => return w.reply(.Some(e.format())) }
+    if f.resize is .Some(size) {
+        if !w.run.is_tty() || size.len() != 2 { return w.reply(.Some("job does not have a ConPTY pseudoconsole")) }
+        w.run.resize(size[0], size[1]) catch { e => return w.reply(.Some("resize pseudoconsole failed: ${e.text()}")) }
+    }
+    if f.data.is_empty() && !f.eof { return w.reply(.None) }
+    if !w.run.input_open() { return w.reply(.Some("job stdin is already closed (EOF was sent)")) }
+    w.asked = true
+    w.eof = f.eof
+    let JobFrame { data, .. } = move f
+    if !data.is_empty() { w.run.give(if w.run.is_tty() { as_keys(data) } else { move data }) }
+}
+/// Answers when the program has all of the input.
+fn Watched.input_taken(mut w: Watched) needs { win.Sys } {
+    if !w.asked || !w.run.input_done() { return }
+    if w.run.input_failure() is .Some(e) { return w.reply(.Some("write to job stdin failed: ${e.text()}")) }
+    if w.eof { w.run.end_input() }
+    w.reply(.None)
+}
+fn Watched.reply(mut w: Watched, move error: Option<str>) needs { win.Sys } {
+    w.asked = false
+    w.desk.answer(std.json.encode(JobAck { ok: error.is_none(), error: move error }))
+}
+
+/// The Enter key is a carriage return.
+fn as_keys(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() {
+        if data[i] != '\n' { out.push(data[i]) } else if i == 0 || data[i - 1] != '\r' { out.push('\r') }
+    }
+    out
+}
+
+/// `axish --job-host <dir> <id>`: runs one job to its end.
+pub fn run_job_host(dir: str, id: str) -> i32 needs { win.Sys } {
+    let lock = take_lock(dir, id) catch { _ => return 1 }
+    let spec_path = job_file(dir, id, "spec.json")
+    let spec = try { std.json.decode_bytes<Spec>(win.read_file(spec_path)?)? } catch { win.Error { .. } | std.json.Bad { .. } => return 1 }
+    win.delete_file(spec_path) ?? ()
+    let .Some(rec) = read_record(dir, id) else { return 1 }
+    let log = win.open(job_file(dir, id, "log"), win.WRITE, win.SHARE_ALL, win.CREATE_ALWAYS, 0) catch { _ => return 1 }
+    let owner: u64 = 0
+    if rec.owner_pid is .Some(pid) {
+        owner = win.watch_process(pid) ?? 0
+        if owner == 0 {
+            rec.status = .Killed
+            rec.reason = .Some("session ended")
+            rec.end(dir)
+            return 0
+        }
+    }
+    let Spec { program, args, cwd, verbatim } = move spec
+    let tty: Option<(u16, u16)> = if rec.tty { .Some((rec.cols ?? core.TTY_COLS, rec.rows ?? core.TTY_ROWS)) } else { .None }
+    let name = program.clone()
+    let programs = win.Programs.new()
+    let started = try win.start(win.Launch { program, args, cwd, verbatim }, win.process_env(), win.Modes { keep_stdin: rec.interactive, tty, joined: true }, programs)
+    programs.close()
+    let run = match move started {
+        .Ok(r) => r
+        .Err(e) => {
+            win.write_all(log, "[AXI: spawn_error] $name: ${e.text()}\n") ?? ()
+            rec.status = .Failed
+            rec.exit_code = .Some(127)
+            rec.end(dir)
+            return 0
+        }
+    }
+    run.log_to(log, 0, MOST_LOG) ?? ()
+    let w = Watched { rec, run, log, lock, owner }
+    w.open(dir) catch { _ => {
+        let Watched { rec, run, .. } = move w
+        run.close()
+        rec.end(dir)
+        return 0
+    } }
+    // What the start needed is over, and this process can live for days.
+    win.release_memory()
+    supervise(dir, move w)
+    0
+}
+
+/// Opens the pipe for the input, and only then says that the job runs: a client that reads this can send at once. On failure the record says so, and the caller ends the job.
+fn Watched.open(mut w: Watched, dir: str) needs { win.Sys } fails { win.Error } {
+    if w.rec.interactive {
+        w.desk = win.Desk.open(core.job_pipe_name(w.rec.id, w.rec.started_ms)) catch { e => {
+            win.write_all(w.log, "[AXI: pipe_error] ${e.text()}\n") ?? ()
+            w.rec.status = .Failed
+            w.rec.exit_code = .Some(1)
+            fail e
+        } }
+    } else { w.run.end_input() }
+    w.rec.pid = w.run.pid
+    w.rec.status = .Running
+    w.rec.write(dir) catch { e => {
+        w.desk.close()
+        w.rec.status = .Failed
+        fail e
+    } }
+}

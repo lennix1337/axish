@@ -1,0 +1,53 @@
+namespace win
+
+/// Threads that nobody waits for. Each `go` first collects the ones that ended.
+pub struct Crew { priv threads: Mutex<Vec<std.sys.Thread<()>>> }
+
+pub fn Crew.new() -> Crew { Crew { threads: Mutex.new(Vec.new_linear<std.sys.Thread<()>>()) } }
+
+/// Runs `entry(arg)` on a thread of its own, or gives `arg` back when Windows has no thread left. `entry` captures nothing.
+pub fn Crew.go<A: ?Discard + std.Portable>(c: Crew, move arg: A, entry: (move A) -> ()) -> Result<(), A> needs { Sys } {
+    let made = thread(move arg, entry)
+    match move made {
+        .Err(a) => .Err(move a)
+        .Ok(t) => {
+            let over: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+            c.threads.with { mut all =>
+                let live: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+                // Not a small block: the first one takes 1 MiB of the process.
+                live.reserve(16)
+                while (try all.pop_linear()) is .Ok(old) { if old.is_finished() { over.push_linear(move old) } else { live.push_linear(move old) } }
+                live.push_linear(move t)
+                let none = std.mem.replace(mut all, move live)
+                none.drain_with { move old => std.sys.Thread.join(move old) }
+            }
+            over.drain_with { move old => std.sys.Thread.join(move old) }
+            .Ok(())
+        }
+    }
+}
+
+/// Only addresses: Windows takes memory for the part that is used.
+const STACK: u64 = 8_388_608
+
+/// A thread to `join` with `std.sys.Thread.join`.
+pub fn thread<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(move arg: A, entry: (move A) -> T) -> Result<std.sys.Thread<T>, A> needs { Sys } {
+    match move std.sys.Thread.spawn(move arg, std.sys.Thread.Options { stack_bytes: .Some(STACK) }, entry) {
+        .Ok(t) => .Ok(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: back, .. } = move e
+            .Err(move back)
+        }
+    }
+}
+
+/// Ends this thread's share of state that lives as long as the process. The last one leaks it on purpose: Windows takes everything back when the process ends.
+pub fn let_go<T: ?Discard + std.Portable + std.Shareable + std.Storable>(move s: Shared<T>) { s.release_with { move v => leak(move v) } }
+
+/// For what the process keeps until its end.
+pub fn leak<T: ?Discard + std.Portable + std.Storable>(move v: T) {
+    match move std.hot.try_box_new_shared(move v) {
+        .Ok(_) => ()
+        .Err(back) => leak(move back)
+    }
+}

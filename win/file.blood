@@ -1,0 +1,319 @@
+namespace win
+
+pub const READ: u32 = 0x8000_0000
+pub const WRITE: u32 = 0x4000_0000
+pub const APPEND: u32 = 4
+pub const DELETE: u32 = 0x1_0000
+/// Read, write and delete: what every open of ours allows the others.
+pub const SHARE_ALL: u32 = 7
+pub const CREATE_NEW: u32 = 1
+pub const CREATE_ALWAYS: u32 = 2
+pub const OPEN_EXISTING: u32 = 3
+pub const OPEN_ALWAYS: u32 = 4
+pub const ATTR_READONLY: u32 = 1
+pub const ATTR_HIDDEN: u32 = 2
+pub const ATTR_DIRECTORY: u32 = 0x10
+pub const ATTR_REPARSE: u32 = 0x400
+pub const FLAG_BACKUP: u32 = 0x0200_0000
+pub const FLAG_REPARSE: u32 = 0x0020_0000
+pub const FLAG_OVERLAPPED: u32 = 0x4000_0000
+pub const FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000
+pub const FLAG_SEQUENTIAL: u32 = 0x0800_0000
+
+/// Opens or makes a file. The caller closes the handle.
+pub fn open(path: str, access: u32, share: u32, how: u32, flags: u32) -> u64 needs { Sys } fails { Error } {
+    let h = Kernel.create_file(wide_path(path), access, share, 0, how, flags, 0)
+    if h == INVALID { fail last() }
+    h
+}
+pub fn close(handle: u64) needs { Sys } { if handle != 0 && handle != INVALID { let _ = Kernel.close(handle) } }
+
+/// Another handle for the same thing. The caller closes both.
+pub fn duplicate(handle: u64) -> u64 needs { Sys } fails { Error } {
+    let made: u64 = 0
+    let me = Kernel.this_process()
+    // DUPLICATE_SAME_ACCESS
+    if Kernel.duplicate(me, handle, me, mut made, 0, 0, 2) == 0 { fail last() }
+    made
+}
+/// For `>` and `>>`: makes the file when it is not there. A hidden file is emptied too, which CREATE_ALWAYS refuses.
+pub fn open_to_write(path: str, append: bool) -> u64 needs { Sys } fails { Error } {
+    // FILE_GENERIC_WRITE without FILE_WRITE_DATA: Windows writes at the end.
+    if append { return open(path, 0x12_0114, SHARE_ALL, OPEN_ALWAYS, 0)? }
+    let h = open(path, WRITE, SHARE_ALL, OPEN_ALWAYS, 0)?
+    // A device has no length.
+    if Kernel.file_type(h) == 1 && Kernel.cut(h) == 0 {
+        let e = last()
+        close(h)
+        fail e
+    }
+    h
+}
+
+/// Reads once: zero at the end of the file or when the writer of the pipe is gone.
+pub fn read(handle: u64, mut into: [u8]) -> u64 needs { Sys } fails { Error } {
+    let got: u32 = 0
+    if Kernel.read(handle, mut into, std.num.min(into.len(), 0x4000_0000).to_u32(), mut got, 0) == 0 {
+        let e = last()
+        // ERROR_HANDLE_EOF
+        if e.is_broken_pipe() || e.code == 38 { return 0 }
+        fail e
+    }
+    got.to_u64()
+}
+
+pub fn write_all(handle: u64, data: [u8]) needs { Sys } fails { Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let sent: u32 = 0
+        let end = std.num.min(data.len(), at + 0x4000_0000)
+        if Kernel.write(handle, data[at..end], (end - at).to_u32(), mut sent, 0) == 0 { fail last() }
+        at += sent.to_u64()
+    }
+}
+
+/// Adds everything that is left in the handle.
+pub fn read_to_end(handle: u64, mut out: Vec<u8>) needs { Sys } fails { Error } {
+    let room: Vec<u8> = Vec.filled(65_536, 0)
+    while true {
+        let n = read(handle, mut room)?
+        if n == 0 { return }
+        out.push_bytes(room.view_of()[0..n])
+    }
+}
+
+pub fn seek(handle: u64, to: u64) needs { Sys } fails { Error } {
+    let at: i64 = 0
+    if Kernel.seek(handle, to.to_i64(), mut at, 0) == 0 { fail last() }
+}
+pub fn seek_end(handle: u64) -> u64 needs { Sys } fails { Error } {
+    let at: i64 = 0
+    if Kernel.seek(handle, 0, mut at, 2) == 0 { fail last() }
+    at.to_u64()
+}
+pub fn file_size(handle: u64) -> u64 needs { Sys } fails { Error } {
+    let n: i64 = 0
+    if Kernel.size(handle, mut n) == 0 { fail last() }
+    n.to_u64()
+}
+
+/// The whole file, with one read when nobody makes it grow.
+pub fn read_handle(h: u64) -> Vec<u8> needs { Sys } fails { Error } {
+    let size = file_size(h)?
+    let out: Vec<u8> = Vec.filled(size + 1, 0)
+    let at: u64 = 0
+    while true {
+        if at == out.len() { for _ in 0..at { out.push(0) } }
+        let n = read(h, mut out.items.slice_mut(at, out.len()))?
+        if n == 0 { break }
+        at += n
+    }
+    out.truncate(at)
+    out
+}
+pub fn read_file(path: str) -> Vec<u8> needs { Sys } fails { Error } {
+    let h = open(path, READ, SHARE_ALL, OPEN_EXISTING, FLAG_SEQUENTIAL)?
+    defer close(h)
+    read_handle(h)?
+}
+/// Invalid UTF-8 becomes U+FFFD.
+pub fn read_text(path: str) -> str needs { Sys } fails { Error } { std.text.from_utf8_lossy(read_file(path)?) }
+
+pub fn write_file(path: str, data: [u8]) needs { Sys } fails { Error } {
+    let h = open(path, WRITE, SHARE_ALL, CREATE_ALWAYS, 0)?
+    defer close(h)
+    write_all(h, data)?
+}
+/// Writes beside the file and renames over it, so a reader never sees half of it.
+pub fn replace_file(path: str, data: [u8]) needs { Sys } fails { Error } {
+    let beside = "$path.${pid()}.${now_ns()}.tmp"
+    write_file(beside, data) catch { e => {
+        delete_file(beside) ?? ()
+        fail e
+    } }
+    rename(beside, path) catch { e => {
+        delete_file(beside) ?? ()
+        fail e
+    } }
+}
+
+pub fn delete_file(path: str) needs { Sys } fails { Error } { if Kernel.delete_file(wide_path(path)) == 0 { fail last() } }
+/// Renames, over an existing file too, even one that somebody has open for reading.
+pub fn rename(from: str, to: str) needs { Sys } fails { Error } {
+    if Kernel.move_file(wide_path(from), wide_path(to), 1) != 0 { return }
+    let e = last()
+    // MoveFileExW does not replace an open file. The rename with POSIX rules does, when all its handles share deletion.
+    if e.code != ACCESS_DENIED { fail e }
+    let h = open(from, DELETE, SHARE_ALL, OPEN_EXISTING, FLAG_BACKUP | FLAG_REPARSE) catch { _ => fail e }
+    defer close(h)
+    let name = wide_path(full_path(to)?)
+    // FILE_RENAME_INFO: flags at 0 (REPLACE_IF_EXISTS | POSIX_SEMANTICS), no folder at 8, the length of the name in bytes at 16, the name at 20.
+    let info: Vec<u8> = Vec.with_capacity<u8>(22 + name.len() * 2)
+    info.push_u64_le(3)
+    info.push_u64_le(0)
+    info.push_u32_le((name.len() * 2 - 2).to_u32())
+    for u in name { info.push_u16_le(u) }
+    // FileRenameInfoEx
+    if Kernel.set_info(h, 22, info, info.len().to_u32()) == 0 { fail e }
+}
+/// Renames or, across drives, copies and deletes.
+pub fn move_path(from: str, to: str) needs { Sys } fails { Error } { if Kernel.move_file(wide_path(from), wide_path(to), 3) == 0 { fail last() } }
+pub fn copy_file(from: str, to: str) needs { Sys } fails { Error } { if Kernel.copy_file(wide_path(from), wide_path(to), 0) == 0 { fail last() } }
+pub fn create_dir(path: str) needs { Sys } fails { Error } { if Kernel.create_dir(wide_path(path), 0) == 0 { fail last() } }
+pub fn create_dir_all(path: str) needs { Sys } fails { Error } {
+    if path.is_empty() || is_dir(path) { return }
+    try { create_dir(path)? } catch { e => {
+        if e.code == ALREADY_EXISTS && is_dir(path) { return }
+        if e.code != PATH_NOT_FOUND { fail e }
+        let .Some(up) = parent(path) else { fail e }
+        create_dir_all(up)?
+        create_dir(path) catch { again => { if again.code != ALREADY_EXISTS || !is_dir(path) { fail again } } }
+    } }
+}
+pub fn remove_dir(path: str) needs { Sys } fails { Error } { if Kernel.remove_dir(wide_path(path)) == 0 { fail last() } }
+/// The folder and all in it. A link inside is removed, never followed.
+pub fn remove_dir_all(path: str) needs { Sys } fails { Error } {
+    let m = link_meta(path)?
+    if m.is_link() { return remove_dir(path)? }
+    for e in list_dir(path)? {
+        let inner = join(path, e.name)
+        if e.is_dir() && !e.is_link() { remove_dir_all(inner)? } else if e.is_dir() { remove_dir(inner)? } else { delete_file(inner)? }
+    }
+    remove_dir(path)?
+}
+pub fn set_attributes(path: str, attributes: u32) needs { Sys } fails { Error } { if Kernel.set_attributes(wide_path(path), attributes) == 0 { fail last() } }
+
+/// Times are FILETIME: 100 ns since 1601, in UTC.
+@derive(Copy, Eq) pub struct Meta { pub attributes: u32 = 0, pub size: u64 = 0, pub created: u64 = 0, pub accessed: u64 = 0, pub written: u64 = 0 }
+pub fn Meta.is_dir(m: Meta) -> bool { m.attributes & ATTR_DIRECTORY != 0 }
+/// A symbolic link, a junction or another reparse point.
+pub fn Meta.is_link(m: Meta) -> bool { m.attributes & ATTR_REPARSE != 0 }
+
+fn joined(half: [u32; 2]) -> u64 { half[1].to_u64() << 32 | half[0].to_u64() }
+
+/// The attributes without ATTR_REPARSE when `tag` names no other place: a file or folder that OneDrive keeps, for example, is no link.
+fn plain_unless_link(attributes: u32, tag: u32) -> u32 { if attributes & ATTR_REPARSE != 0 && tag & 0x2000_0000 == 0 { attributes ^ ATTR_REPARSE } else { attributes } }
+
+/// Of the path itself, when it is a link.
+pub fn link_meta(path: str) -> Meta needs { Sys } fails { Error } {
+    let d = FileData {}
+    if Kernel.attributes_ex(wide_path(path), 0, mut d) == 0 { fail last() }
+    if d.attributes & ATTR_REPARSE != 0 {
+        let data: Vec<u8> = Vec.filled(592, 0)
+        let find = Kernel.find_first(wide_path(path), 1, mut data, 0, 0, 0)
+        if find != INVALID {
+            let _ = Kernel.find_close(find)
+            d.attributes = plain_unless_link(d.attributes, u32_at(data, 36))
+        }
+    }
+    Meta { attributes: d.attributes, size: d.size_high.to_u64() << 32 | d.size_low.to_u64(), created: joined(d.created), accessed: joined(d.accessed), written: joined(d.written) }
+}
+/// Of what a link leads to.
+pub fn meta(path: str) -> Meta needs { Sys } fails { Error } {
+    let m = link_meta(path)?
+    if !m.is_link() { return m }
+    let h = open(path, 0, SHARE_ALL, OPEN_EXISTING, FLAG_BACKUP)?
+    defer close(h)
+    handle_info(h)?.meta
+}
+pub fn exists(path: str) -> bool needs { Sys } { (try meta(path)).is_ok() }
+pub fn is_dir(path: str) -> bool needs { Sys } { if (try meta(path)).ok() is .Some(m) { m.is_dir() } else { false } }
+pub fn is_file(path: str) -> bool needs { Sys } { if (try meta(path)).ok() is .Some(m) { !m.is_dir() } else { false } }
+
+/// `volume` and `index` name the file whatever its path.
+@derive(Copy) pub struct HandleInfo { pub meta: Meta, pub volume: u32, pub index: u64, pub links: u32 }
+pub fn handle_info(handle: u64) -> HandleInfo needs { Sys } fails { Error } {
+    let d = HandleData {}
+    if Kernel.by_handle(handle, mut d) == 0 { fail last() }
+    HandleInfo {
+        meta: Meta { attributes: d.attributes, size: d.size_high.to_u64() << 32 | d.size_low.to_u64(), created: joined(d.created), accessed: joined(d.accessed), written: joined(d.written) }
+        volume: d.volume, index: d.index_high.to_u64() << 32 | d.index_low.to_u64(), links: d.links
+    }
+}
+
+/// Without `\\?\`.
+pub fn handle_path(handle: u64) -> str needs { Sys } fails { Error } {
+    let room: Vec<u16> = Vec.filled(32_768, 0)
+    let n = Kernel.final_path(handle, mut room, 32_768, 0)
+    if n == 0 || n >= 32_768 { fail last() }
+    strip_verbatim(from_wide(room.view_of()[0..n.to_u64()]))
+}
+/// The path with every link resolved, without `\\?\`.
+pub fn canonical(path: str) -> str needs { Sys } fails { Error } {
+    let h = open(path, 0, SHARE_ALL, OPEN_EXISTING, FLAG_BACKUP)?
+    defer close(h)
+    handle_path(h)?
+}
+/// Absolute from the current folder of this process; the path does not have to exist.
+pub fn full_path(path: str) -> str needs { Sys } fails { Error } {
+    let room: Vec<u16> = Vec.filled(32_768, 0)
+    let n = Kernel.full_path(wide(path), 32_768, mut room, 0)
+    if n == 0 || n >= 32_768 { fail last() }
+    from_wide(room.view_of()[0..n.to_u64()])
+}
+
+pub struct Entry { pub name: str, pub meta: Meta }
+pub fn Entry.is_dir(e: Entry) -> bool { e.meta.is_dir() }
+pub fn Entry.is_link(e: Entry) -> bool { e.meta.is_link() }
+
+fn u32_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24 }
+fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at).to_u64() | u32_at(b, at + 4).to_u64() << 32 }
+
+/// WIN32_FIND_DATAW is 592 bytes: attributes at 0, times at 4, 12 and 20, size at 28 (high first), the reparse tag at 36, name at 44 (260 units).
+fn entry_of(b: [u8]) -> Entry {
+    let units: Vec<u16> = Vec.with_capacity<u16>(64)
+    let at: u64 = 44
+    while at < 564 {
+        let u = b[at].to_u16() | b[at + 1].to_u16() << 8
+        if u == 0 { break }
+        units.push(u)
+        at += 2
+    }
+    Entry { name: from_wide(units), meta: Meta {
+        attributes: plain_unless_link(u32_at(b, 0), u32_at(b, 36)), size: u32_at(b, 28).to_u64() << 32 | u32_at(b, 32).to_u64()
+        created: u64_at(b, 4), accessed: u64_at(b, 12), written: u64_at(b, 20)
+    } }
+}
+
+/// What a folder has, in the order of Windows (by name on NTFS), without `.` and `..`.
+pub fn list_dir(dir: str) -> Vec<Entry> needs { Sys } fails { Error } {
+    let out: Vec<Entry> = []
+    let data: Vec<u8> = Vec.filled(592, 0)
+    // Basic information, in large pieces: it asks for no 8.3 names.
+    let find = Kernel.find_first(wide_path(join(dir, "*")), 1, mut data, 0, 0, 2)
+    if find == INVALID {
+        let e = last()
+        // The root of an empty drive has not even `.`.
+        if e.code == NOT_FOUND && is_dir(dir) { return out }
+        fail e
+    }
+    defer { let _ = Kernel.find_close(find) }
+    while true {
+        let e = entry_of(data)
+        if e.name != "." && e.name != ".." { out.push(move e) }
+        if Kernel.find_next(find, mut data) == 0 {
+            let end = last()
+            // ERROR_NO_MORE_FILES
+            if end.code != 18 { fail end }
+            return out
+        }
+    }
+    out
+}
+
+/// A new file in the temporary folder that Windows deletes when its handle closes, whatever happens to this process.
+pub fn temp_file(prefix: str) -> u64 needs { Sys } fails { Error } {
+    let dir = temp_dir()
+    let n: u64 = 0
+    while true {
+        let path = join(dir, "$prefix-${pid()}-${now_ns() + n}.tmp")
+        // Temporary: Windows keeps it in memory while it can.
+        let made = try open(path, READ | WRITE | DELETE, SHARE_ALL, CREATE_NEW, FLAG_DELETE_ON_CLOSE | 0x100)
+        match made {
+            .Ok(h) => return h
+            .Err(e) => { if e.code != FILE_EXISTS || n > 32 { fail e } }
+        }
+        n += 1
+    }
+    0
+}

@@ -1,0 +1,37 @@
+/// What a process keeps between command lines, and what one line answers.
+namespace shell
+
+/// One for the whole process. Threads get it as `Shared<World>`.
+pub struct World {
+    pub programs: win.Programs
+    pub caches: search.Caches
+    pub git: Git
+    pub pools: Pools
+    pub fast: FastCaches
+    /// For threads that nobody waits for.
+    pub crew: win.Crew
+}
+
+/// `resident`: this process stays for other lines, so it keeps file lists and waiting workers.
+pub fn World.new(resident: bool) -> Shared<World> needs { win.Sys } {
+    Shared.new(World {
+        programs: win.Programs.new(), caches: if resident { search.Caches.start() } else { search.Caches.off() }
+        git: Git.new(), pools: Pools.new(resident), fast: FastCaches.new(), crew: win.Crew.new()
+    })
+}
+
+/// `detach`: at the time limit a program goes on and comes back in `Outcome.Yielded`. `interactive`: then it also has an open input. `tty`: columns and rows of a pseudoconsole.
+@derive(Copy) pub struct Options { pub detach: bool = false, pub interactive: bool = false, pub tty: Option<(u16, u16)> = .None }
+
+pub struct Done { pub code: i32, pub out: win.Spill = win.Spill.new(), pub err: win.Spill = win.Spill.new(), pub timed_out: bool = false, pub cancelled: bool = false, pub route: str }
+
+pub enum Outcome {
+    Done(Done)
+    /// `out` and `err` are what came before the program that goes on.
+    Yielded { live: win.Running, out: win.Spill, err: win.Spill, route: str }
+}
+
+/// A command or a folder that the settings forbid.
+pub const BLOCKED: i32 = 126
+/// The shell that the caller asked for is not here, or a program does not start.
+pub const NOT_FOUND: i32 = 127

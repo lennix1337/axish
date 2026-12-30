@@ -1,103 +1,75 @@
 # AGENTS.md — `axish` Repository Guidelines
 
-`axish` is a performance-critical, Windows-native Rust shell and MCP server built for AI coding agents. Every change must preserve low latency, deterministic AXI output, and strict Windows process/pipe safety.
+`axish` is a Windows shell, daemon and MCP server for AI coding agents, written in Blood. Every change must keep latency low, output deterministic, and processes and pipes safe.
 
-## Workspace Map
+## Where the project is
 
-- `crates/axish-core` — AXI sanitization, deterministic truncation, spill logs (`%LOCALAPPDATA%\axish\logs`), shell environment policy (`env_policy.rs`), IPC framing, and `stats`.
-- `crates/axish-win32` — Win32 Job Objects, Named Pipes, pipe-drain and native ConPTY process runners, shim resolver, and Restart Manager (`RmGetList`).
-- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), `grep` / `sed -n` / `cut -c` (`text.rs`), in-memory coreutils (`fs.rs`), `find` (`find.rs`), the file list cache of the daemon (`walk_cache.rs`; contents are in `axish-win32/src/file_cache.rs`), the trigram index and remembered results over both (`tree_index.rs`), folder reads on several threads (`folders.rs`), and simple PowerShell translation.
-- `crates/axish-pypool` — Warm one-shot Python worker pool (`worker.py` + pool manager).
-- `crates/axish-daemon` — Concurrent Named Pipe daemon, `deno_task_shell` evaluator (`shell.rs`: one deadline per command line, cancel flag), Git Bash routing (`gitbash.rs`) and its pool of waiting one-shot bash processes (`bashpool.rs`), the waiting `pwsh` (`pwshpool.rs`), heredocs as pipelines (`heredoc.rs`), and file-backed background jobs with per-job supervisors (`jobs.rs`).
-- `crates/axish-cli` — Entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`). `hook claude` is a retired no-op.
+- **1.0 (December 2026) is a rewrite in Blood.** Up to 0.7.0 it was Rust. There is no Rust left here: `git show v0.7.0:crates/...` has the old code, for a question about old behaviour.
+- **The behaviour of 0.7.0 is the contract**: tools, arguments, messages, `config.json`, logs, jobs and statistics on disk. A difference is a bug unless it is in this list:
+  - it equals Git Bash where 0.7.0 did not: `.*` and `[^a]` in globs, `ls -d */`, `rm \*.txt` (one file, not all), `mv` and `cp` refuse what bash refuses, `{01..03}`, the order of `2>&1`;
+  - blocked commands are found behind `env`, `eval`, `xargs`, `sudo`, `call`, `iex`, quotes and redirections;
+  - `rg -uu` shows hidden files, as the real one; stdin without input is a terminal for Python, as in a normal start;
+  - settings of the agents keep their line ends and layout.
+- **Known costs against 0.7.0:** the very same search repeated takes 0.05 ms more, and an idle daemon reserves about 18 MB instead of 13 (0.1 MB in RAM in both).
+- **Release:** set the version in `app/package.blood`, `BUILD` in `core/messages.blood`, `VERSION` in `app/cli_help.blood` and `npm/package.json`, merge, then push the tag `vX.Y.Z`. The Release workflow builds, tests, publishes the zip and npm. Nothing is published by hand.
 
-## How a Command Line Is Routed
+## Map
 
-`eval_posix_command` in `shell.rs` decides once per line, in this order:
+One package per folder; each file starts with a comment that says what it holds.
 
-1. Blocklist and `allowed_directories` checks.
-2. Explicit shell dispatch when per-call `shell` or `config.default_shell` is `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `cmd.exe /D /S /C`), failing fast with `[AXI: shell_not_found]` if the requested binary is absent.
-3. In `auto` mode, `fastline.rs` answers lines that need Git Bash (or start with `jq`) when every command is in its read-only tables. It writes nothing, so any doubt declines and the next steps run the whole line.
-4. Then Git Bash, when the line parses but `gitbash::needs_bash` finds something that the evaluator runs differently, or when it does not parse and `gitbash::looks_like_powershell` is false.
+- `win/` — Windows. `run.blood`: a process tree in a Job Object with one wait loop for all its pipes (no reader threads), `trees.blood`: the trees of a pipeline in one wait, `spill.blood`: output in memory, then on disk, `file_cache.blood`: contents under oplocks, `watch.blood`: changes of names, `programs.blood`: how a program is found, `pipe.blood`, `locks.blood`, `thread.blood`.
+- `core/` — settings and environment policy, `guard.blood` (blocked commands, allowed folders), messages between client and daemon, output (`format*.blood`), logs, statistics.
+- `search/` — `rg`, `find`, ignore rules, the kept lists and contents (`caches.blood`). `win/sieve.blood` tells which contents cannot hold a text.
+- `tools/` — `grep`, `sed -n`, `cut -c`, coreutils, simple PowerShell.
+- `shell/` — parser, routes (`gitbash.blood`), lines without a process (`fastline.blood`), evaluator (`eval*.blood`), heredocs, and the waiting `python`, `bash` and `pwsh` (`pools.blood`, `*_pool.blood`).
+- `daemon/` — `server.blood`, `client.blood`, background jobs (`jobs.blood`, `job_*.blood`).
+- `app/` — command line, MCP server, installer. `main.blood` is the entry.
+
+## How a command line is routed
+
+`shell.eval` decides once per line, in this order:
+
+1. Blocked commands and `allowed_directories`.
+2. The shell that the call or `default_shell` names (`cmd` gets the text verbatim after `/D /S /C`). A missing one is `[AXI: shell_not_found]`.
+3. `fastline.blood` answers lines that need Git Bash when every command is in its read-only tables. It writes nothing, so any doubt declines and the next steps run the whole line.
+4. Git Bash, when the line parses but `needs_bash` finds something that the evaluator runs differently, or when it does not parse and does not look like PowerShell.
 5. `pwsh`, for PowerShell only.
-6. The in-process evaluator. A builtin that declines (`BuiltinOutcome::Fallback`) runs the real tool: from Git Bash for GNU tools, else from PATH.
+6. The evaluator. A tool that declines (`.None`) runs the real one: from Git Bash for GNU tools, else from PATH.
 
-## Non-Negotiable Invariants
+## Rules that do not bend
 
-1. **Zero `stdout` pollution in `--mcp` mode**
-   - `crates/axish-cli/src/mcp.rs` must emit ONLY valid JSON-RPC frames to `stdout`. Any logs or diagnostics belong on `stderr` or in files.
-   - `initialize` and `tools/list` must respond in `<50 ms` without waiting for daemon startup or Python warm-up.
-   - `tools/call` must route through the shared `axishd` daemon over Named Pipe rather than spawning private per-session Python pools.
-   - Each `tools/call` runs on its own thread. A `notifications/cancelled` request sends `Cancel` to the daemon and gets no response. A `Cancel` that arrives before its `ExecShell` stays armed for 60 s.
+1. **`--mcp` writes only JSON-RPC to stdout.** `initialize` and `tools/list` never wait for the daemon. Each `tools/call` has its own thread. `notifications/cancelled` sends `Cancel` and gets no answer.
+2. **A request never runs twice.** The daemon sends one byte right before it runs a request. Only a request without that byte (`RpcError.NotStarted`) is sent again or runs in this process; `MaybeStarted` is told to the caller.
+3. **The name of the pipe has the build id**, stamped by `build.ps1`, so each build has its own daemon and an upgrade stops none. A new pipe instance exists before a connection is served. A daemon ends only when nothing runs.
+4. **No recursion through our own shims.** A fallback to a real program skips the shim folder and every copy or hard link of this executable.
+5. **Waiting processes are used once and never change a result.** One serves only a caller with the environment that it started with, waits outside the folders of callers, and gives its whole process to the program. It writes `S` right before the program; only a program without it may start again. A script that could tell the difference starts a process of its own.
+6. **Every external program runs in a Job Object** with `KILL_ON_JOB_CLOSE`; both outputs are read while it runs; stdin is NUL unless there is input.
+7. **Decline instead of guessing.** Bash text never goes to PowerShell. `grep`, `sed` and `cut` give the bytes of Git for Windows. A wrong result with exit code 0 is the worst failure of this project.
+8. **Programs see the environment, PATH and folder of their caller**, never those of the daemon.
+9. **A kept file is never older than the disk.** Contents are kept only under a granted read+handle oplock. Lists hold names only and are used after the pending changes are read. The thread that breaks oplocks does nothing that can block.
+10. **Idle memory is a requirement.** Contents go after 5 s without a request, waiting processes after 45 s. Nothing that only serves later commands delays an answer.
+11. **`axish install` never points an agent at a build folder**, and swaps the executable by rename, with sessions open.
+12. **Background jobs outlive the daemon.** Each has a supervisor (`--job-host`) that owns its Job Object. State lives in files; a held `<id>.lock` is the only sign of life. A job's environment is never written to disk.
 
-2. **Named Pipe concurrency and fast auto-start**
-   - The daemon must create and listen on the Named Pipe before background warm-up tasks run.
-   - Always pre-create the next pipe instance (`spare_pipe`) before dispatching a connection handler, and never call `DisconnectNamedPipe` before the client finishes draining the response.
-   - Client connections must retry `ERROR_PIPE_BUSY` with short backoff and fail fast on `ERROR_FILE_NOT_FOUND` to trigger auto-start.
-   - Never run a request twice. The daemon sends `REQUEST_STARTED` right before it executes a request; only a request without that byte (`RpcError::NotStarted`) may be sent again or run in-process. `RpcError::MaybeStarted` is reported to the caller.
-   - The pipe name contains the build id, so each build has its own daemon and an upgrade stops none. A daemon exits (`Shutdown` or idle timeout) only when no request is running.
+## Blood here
 
-3. **Shim anti-loop protection**
-   - Any fallback from an in-process builtin or shim (`rg.exe`, `python.exe`) to a real system binary MUST skip the shim directory and any copy/hardlink of `current_exe()`. Never risk recursive fork loops.
+- The version is pinned in `workspace.blood` and `build.ps1`; each release of the language breaks the last. The guide and the skill are in the folder of the compiler (`share/blood`).
+- Nothing has a destructor for Windows: every handle is closed by hand. `win.Running`, `win.Trees`, `Mutex` and `Shared` are linear, and the compiler asks for their end.
+- A trap ends the process, and the daemon serves all sessions: numbers of the caller only in `saturating_*`, times read before a lock too; check indexes and slices of text at character bounds, and use `saturating_sub` where a length can be smaller.
+- A thread has 8 MiB of stack, of which only the used part takes memory. Recursion over the input still needs a limit.
+- `Out.kept()` holds output in memory and moves it to a file when it grows. Never collect output in a `Vec`.
 
-4. **Strict Python worker isolation**
-   - Workers are strictly one-shot: one program, then the normal shutdown of the interpreter, so threads finish and `atexit` runs. Never reuse a Python interpreter across invocations.
-   - Pool keys must isolate by interpreter, `VIRTUAL_ENV`, `PYTHONPATH` and flags. The interpreter is the one that the command names on its own PATH.
-   - A worker writes one byte (`S`) right before the program starts. Only a worker that ended without it may be replaced by a normal `python.exe`: a started program never runs twice.
-   - After that byte, stdout, stderr, stdin and the exit code belong to the program. `worker.py` writes nothing else, and a traceback must not show its frames.
-
-**Waiting bash processes are one-shot and never change a result** (`bashpool.rs`)
-- A worker starts with exactly the environment of one caller and serves only the same one. It waits in the folder of `bash.exe`, never in a caller's folder, which it would keep locked.
-- Its main thread is suspended while it waits, so that Cygwin does not poll the pipe for up to 16 ms. Never suspend the whole process: `ps` of another bash then waits about 1 s for each worker.
-- It writes `S` right before the script. Only a script without it may start again in a new bash.
-- A new environment variable that changes how bash starts goes in `needs_own_start`.
-
-   - The waiting `pwsh` (`pwshpool.rs`) follows the same rules: at most one, nothing before the first PowerShell line, one script, stdin NUL, idle in the root of the system drive, `S` right before the script. It dot-sources the script, so a script that can see that goes in `can_tell`. Compare it with a normal start in `a_waiting_pwsh_answers_like_one_that_starts`. Node has no waiting process: a warm `node -e` prints other stack frames and another `typeof module`.
-
-5. **Guaranteed process-tree cleanup and deadlock-free pipes**
-   - External commands must run inside a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-   - Always drain `stdout` and `stderr` concurrently to avoid 4 KB Windows pipe buffer deadlocks.
-   - Non-interactive execution by default (`stdin = NUL` when no pipeline input exists).
-
-6. **Transparent fallback over partial emulation**
-   - Never send bash text to PowerShell: it can answer with wrong output and exit code 0. `gitbash.rs` decides; a new construct or tool that the evaluator gets wrong goes in its tables with a case in `bash_syntax_and_gnu_tools_give_the_same_result_as_git_bash`.
-   - `text.rs` must print byte for byte what GNU grep 3.0, sed 4.9 and cut 8.32 of Git for Windows print. When a flag, a regex construct or a file has other rules, decline instead of guessing. Record new expected values from the real tool.
-   - Check changes to the evaluator against Git Bash with `bench/git_bash_parity.py`, which also takes a file with real read-only commands: a wrong result with exit code 0 is the worst failure of this project.
-   - `exit`, `&&`, `||`, subshells, word splitting and unexported variables follow bash. `cd x || exit 1; rm -rf y` depends on it. Cases go in `control_flow_and_variables_work_like_bash`.
-   - Programs start with exactly the environment of the caller, and `resolve_program` finds them with the caller's PATH and folder. Never read PATH or the current folder of the daemon for a command.
-   - Builtins (`rg`, coreutils, `pwsh`, `python`) are optimistic fast-paths. Any unsupported flag or edge case must delegate transparently to the real binary rather than failing or silently altering semantics.
-
-   - `walk_cache.rs` keeps names only: NTFS does not report a write through an open handle, so directory notifications and file times must never guard contents. A list is used only after the pending changes are read, and a folder is watched at the root of its Git repository, so that folders inside it can still be renamed.
-   - `tree_index.rs` answers from memory only for the very same kept list and, for results that read contents, while `FileCache::version` counts no removed content and every file of the list was kept. An ignore file in the folder is proven by the oplock of its content, not by the watch.
-   - Nothing that only serves later commands delays a reply: file lists are kept by jobs that `run_deferred` starts after the daemon answered, and the content loader waits while a command is answered.
-   - Idle memory is a requirement: after `CACHES_IDLE` the daemon keeps no file contents (ignore files excepted), index or result, and after `WORKERS_IDLE` no warm worker.
-   - `file_cache.rs` keeps contents only under a granted read+handle oplock, and compares the name of the held file after a change of names (a POSIX rename over it breaks no oplock). Its guardian thread must never do I/O that can block: renames and deletes of other processes wait for it.
-
-7. **Safe Windows binary upgrades**
-   - `axish install` targets `%LOCALAPPDATA%\axish\bin\axish.exe` (never point MCP configs at `target\release\axish.exe`). Preserve rename-to-`.old` swap behavior so upgrades work even while MCP servers are active.
-
-8. **Background jobs survive the daemon and never leak processes**
-   - Each `background=true` job runs under a detached supervisor (`axish --job-host <dir> <id>`) that owns the job's Job Object; foreground `exec` calls promoted via `yield_ms` or `on_timeout="detach"` are supervised by an in-daemon thread that keeps the daemon alive until the job ends and enforces `owner_pid`, `job kill`, and optional `timeout_ms` ceilings. `job kill`, main-process exit, owner-session exit (MCP jobs without `persist`), and supervisor death terminate the whole tree.
-   - Never write a job's environment to disk. Pass it through the supervisor's environment block (`spawn_detached_with_env`).
-   - Job state lives in files (`<id>.json`, `.log`, `.lock`, `.kill`), never only in daemon memory. A held `<id>.lock` is the only liveness signal.
-   - Job tests run the real binary (`crates/axish-cli/tests/jobs_e2e.rs`) with isolated `USERNAME` and `LOCALAPPDATA`.
-
-## Verification Checklist
-
-`rustup` automatically activates the Rust toolchain version pinned in `rust-toolchain.toml`. Run before finishing any change:
+## Verify
 
 ```powershell
-rustup show active-toolchain
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo audit --file Cargo.lock
-cargo build --release --locked
-.\target\release\axish.exe bench
-python bench\git_bash_parity.py target\release\axish.exe   # after a change to the evaluator, a builtin or gitbash.rs (also run in CI on every PR, without LTO, and by the Release workflow on the binary that ships)
+./build.ps1                                             # builds axish.exe; `blood check --all-errors` while you edit
+python -m unittest discover -s test -t .                # end to end
+python bench\git_bash_parity.py axish.exe          # after a change to the evaluator, a tool or the routes
+python bench\side_by_side.py <released.exe> axish.exe
+axish.exe bench
 ```
 
-- Always benchmark `--release` binaries (never `debug`).
-- Add regression tests for any bug fix touching Win32 pipes, Job Objects, `RmGetList`, `worker.py` FD isolation, shim fallback, or `rg` output/exit-code parity.
-- Keep `README.md` and this file current in the same pull request that changes behavior. The npm page uses `README.md`, copied at release time.
-- Never commit personal paths, `.bak` files, or local `logs/` artifacts.
+- Tests and `side_by_side.py` give each exe its own user and data folder, so they never touch the installed axish.
+- Measure before and after a change that is about speed or memory.
+- Keep `README.md` and this file current in the same pull request. The npm page uses `README.md`.
+- Never commit personal paths, binaries or logs.

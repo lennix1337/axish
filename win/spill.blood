@@ -1,0 +1,164 @@
+namespace win
+
+/// Output above this goes to a temporary file.
+pub const SPILL_ROOM: u64 = 65_536
+
+/// Bytes that a command wrote: in memory while they are few, else in a temporary file that dies with its handle. `close` it, or move it into something that does.
+pub struct Spill { priv memory: Vec<u8> = [], priv file: u64 = 0, priv len: u64 = 0, priv start: u64 = 0, priv room: u64 = SPILL_ROOM, priv disk_failed: bool = false }
+
+pub fn Spill.new() -> Spill { Spill {} }
+/// Keeps all of it in memory, however long.
+pub fn Spill.of(move data: Vec<u8>) -> Spill {
+    let n = data.len()
+    Spill { memory: move data, len: n, room: std.num.max(n, SPILL_ROOM) }
+}
+pub fn Spill.of_text(s: str) -> Spill { Spill.of(std.bytes.of_str(s)) }
+pub fn Spill.len(s: Spill) -> u64 { s.len - s.start }
+pub fn Spill.is_empty(s: Spill) -> bool { s.len == s.start }
+/// The bytes, when they are in memory.
+pub fn Spill.in_memory(s: Spill) -> Option<[u8]> from { s } { if s.file == 0 { .Some(s.memory.view_of()[s.start..]) } else { .None } }
+
+/// Never loses bytes: when the disk refuses them they stay in memory.
+pub fn Spill.push(mut s: Spill, data: [u8]) needs { Sys } {
+    if s.file == 0 && !s.disk_failed && s.memory.len() + data.len() > s.room {
+        if (try temp_file("axish-spill")).ok() is .Some(h) {
+            if (try write_all(h, s.memory)).is_ok() {
+                s.file = h
+                s.memory = []
+            } else { close(h) }
+        }
+        s.disk_failed = s.file == 0
+    }
+    if s.file != 0 {
+        // In pieces of 64 KiB: many small writes would each be a call to Windows.
+        if s.memory.len() + data.len() < 65_536 { s.memory.push_bytes(data) } else if !s.drain(data) { s.memory.push_bytes(data) }
+    } else { s.memory.push_bytes(data) }
+    s.len += data.len()
+}
+pub fn Spill.push_text(mut s: Spill, text: str) needs { Sys } { s.push(std.bytes.of_str(text)) }
+
+/// What waits in memory and `more` go to the end of the file. On failure all of it returns to memory, without `more`.
+fn Spill.drain(mut s: Spill, more: [u8]) -> bool needs { Sys } {
+    let kept = s.len - s.memory.len()
+    let ok = try {
+        seek(s.file, kept)?
+        write_all(s.file, s.memory)?
+        write_all(s.file, more)?
+        true
+    } catch { _ => false }
+    if ok {
+        s.memory.clear()
+        return true
+    }
+    let whole: Vec<u8> = Vec.filled(kept, 0)
+    let got = read_at(s.file, 0, mut whole)
+    whole.truncate(got)
+    whole.push_bytes(s.memory)
+    close(s.file)
+    s.file = 0
+    s.disk_failed = true
+    s.len = whole.len()
+    s.start = std.num.min(s.start, s.len)
+    s.memory = move whole
+    false
+}
+
+/// Writes `n` bytes of memory of Windows straight to the file. False when there is no file yet or the disk refuses: nothing was added then.
+fn Spill.store(mut s: Spill, from: u64, n: u32) -> bool needs { Sys } {
+    if s.file == 0 || (!s.memory.is_empty() && !s.drain([])) { return false }
+    seek(s.file, s.len) catch { _ => return false }
+    let sent: u32 = 0
+    if Procs.write_now(s.file, from, n, mut sent, 0) == 0 || sent != n { return false }
+    s.len += n.to_u64()
+    true
+}
+
+fn read_at(h: u64, from: u64, mut into: [u8]) -> u64 needs { Sys } {
+    seek(h, from) catch { _ => return 0 }
+    let at: u64 = 0
+    while at < into.len() {
+        let n = read(h, mut into[at..]) ?? 0
+        if n == 0 { break }
+        at += n
+    }
+    at
+}
+
+/// Fills `into` from byte `from` of what is left; less only at the end.
+pub fn Spill.read(s: Spill, from: u64, mut into: [u8]) -> u64 needs { Sys } {
+    let want = std.num.min(into.len(), s.len().saturating_sub(from))
+    if want == 0 { return 0 }
+    let at = s.start + from
+    let kept = s.len - s.memory.len()
+    let done: u64 = 0
+    if at < kept { done = read_at(s.file, at, mut into[0..std.num.min(want, kept - at)]) }
+    if at + done >= kept && done < want {
+        let k = at + done - kept
+        let n = std.num.min(want - done, s.memory.len() - k)
+        let _ = std.slice.copy_bytes(mut into[done..done + n], s.memory.view_of()[k..k + n])
+        done += n
+    }
+    done
+}
+
+/// Drops the first byte when it is `b`.
+pub fn Spill.strip_leading(mut s: Spill, b: u8) -> bool needs { Sys } {
+    let one: Vec<u8> = [0]
+    if s.read(0, mut one) == 1 && one[0] == b {
+        s.start += 1
+        return true
+    }
+    false
+}
+
+/// Up to `most` bytes from the start.
+pub fn Spill.bytes(s: Spill, most: u64) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = Vec.filled(std.num.min(most, s.len()), 0)
+    let n = s.read(0, mut out)
+    out.truncate(n)
+    out
+}
+/// Invalid UTF-8 becomes U+FFFD.
+pub fn Spill.text(s: Spill) -> str needs { Sys } { std.text.from_utf8_lossy(s.bytes(std.u64.MAX)) }
+
+/// Moves the bytes of `more` to the end of `s`; without a copy when `s` is empty.
+pub fn Spill.take_in(mut s: Spill, move more: Spill) needs { Sys } {
+    if s.is_empty() {
+        s.close()
+        s = move more
+        return
+    }
+    let room: Vec<u8> = Vec.filled(std.num.min(65_536, more.len()), 0)
+    let at: u64 = 0
+    while at < more.len() {
+        let n = more.read(at, mut room)
+        if n == 0 { break }
+        s.push(room.view_of()[0..n])
+        at += n
+    }
+    more.close()
+}
+
+/// Empties it and keeps its memory for what comes.
+fn Spill.rewind(mut s: Spill) needs { Sys } {
+    if s.file != 0 { return s.close() }
+    s.memory.clear()
+    s.len = 0
+    s.start = 0
+}
+/// Empties it and deletes its file.
+pub fn Spill.close(mut s: Spill) needs { Sys } {
+    close(s.file)
+    s = Spill { room: s.room }
+}
+/// All of it, without a copy when it is in memory.
+pub fn Spill.into_bytes(move s: Spill) -> Vec<u8> needs { Sys } {
+    if s.file != 0 {
+        let all = s.bytes(std.u64.MAX)
+        s.close()
+        return all
+    }
+    let all = std.mem.take(mut s.memory)
+    if s.start > 0 { all.consume(s.start) }
+    all
+}

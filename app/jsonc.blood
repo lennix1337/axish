@@ -1,0 +1,247 @@
+/// JSON with `//` and `/* */` comments and trailing commas, edited in place: only the bytes of the entry change, so comments, order, indentation and line ends stay as their owner wrote them.
+namespace axish
+
+/// A value and the bytes that it takes in the text.
+struct JsonNode { from: u64, to: u64, kind: JsonKind }
+enum JsonKind { Object { members: Vec<JsonMember> }, List { items: Vec<JsonMember> }, Text { value: str }, True, Other }
+/// `comma` is where the comma after the value is. An item of a list has no key and starts at its value.
+struct JsonMember { key: str, key_at: u64, value: JsonNode, comma: Option<u64> }
+struct BadJson { text: str }
+
+fn jsonc_parse(src: str) -> JsonNode fails { BadJson } {
+    let at: u64 = if src.starts_with("\u{feff}") { 3 } else { 0 }
+    jsonc_skip(src, mut at)?
+    if at >= src.len() { fail BadJson { text: "unexpected end of JSON input" } }
+    let root = jsonc_value(src, mut at)?
+    jsonc_skip(src, mut at)?
+    if at < src.len() { fail bad_at(src, at, "trailing characters after JSON value") }
+    root
+}
+fn bad_at(src: str, at: u64, said: str) -> BadJson {
+    let (line, column) = line_of(src, at)
+    BadJson { text: "$said at line $line column $column" }
+}
+
+/// Blanks and comments.
+fn jsonc_skip(src: str, mut at: u64) fails { BadJson } {
+    while true {
+        blanks(src, mut at)
+        if at + 1 >= src.len() || src.byte(at) != '/' { return }
+        if src.byte(at + 1) == '/' {
+            while at < src.len() && src.byte(at) != '\n' && src.byte(at) != '\r' { at += 1 }
+        } else if src.byte(at + 1) == '*' {
+            let .Some(end) = (try src.find_from("*/", at + 2)).ok() else { fail bad_at(src, at, "unterminated block comment") }
+            at = end + 2
+        } else { return }
+    }
+}
+
+fn jsonc_value(src: str, mut at: u64) -> JsonNode fails { BadJson } {
+    jsonc_skip(src, mut at)?
+    if at >= src.len() { fail bad_at(src, at, "unexpected end of JSON input") }
+    let from = at
+    let c = src.byte(at)
+    let kind: JsonKind = match c {
+        '{' => jsonc_object(src, mut at)?
+        '[' => jsonc_list(src, mut at)?
+        '"' => .Text(jsonc_text(src, mut at)?)
+        't' => jsonc_word(src, mut at, "true", .True)?
+        'f' => jsonc_word(src, mut at, "false", .Other)?
+        'n' => jsonc_word(src, mut at, "null", .Other)?
+        _ => {
+            if c != '-' && (c < '0' || c > '9') {
+                // Of a character of more than one byte, the first one alone.
+                let shown = ""
+                std.text.push_scalar(mut shown, c.to_u32())
+                fail bad_at(src, at, "unexpected character '$shown'")
+            }
+            while at < src.len() && ((src.byte(at) >= '0' && src.byte(at) <= '9') || src.byte(at) == '-' || src.byte(at) == '+' || src.byte(at) == '.' || (src.byte(at) | 32) == 'e') { at += 1 }
+            let raw = src[from..at].clone()
+            if json_fault(raw) is .Some(why) {
+                let (line, column) = line_of(src, from)
+                fail BadJson { text: "invalid number '$raw' at line $line column $column: $why" }
+            }
+            .Other
+        }
+    }
+    JsonNode { from, to: at, kind }
+}
+fn jsonc_word(src: str, mut at: u64, word: str, move kind: JsonKind) -> JsonKind fails { BadJson } {
+    let bytes: [u8] = src
+    if !std.bytes.starts_with(bytes[at..], word) { fail bad_at(src, at, "invalid literal") }
+    at += word.len()
+    kind
+}
+fn jsonc_text(src: str, mut at: u64) -> str fails { BadJson } {
+    let from = at
+    at += 1
+    while at < src.len() {
+        let c = src.byte(at)
+        at += 1
+        if c == '"' {
+            let raw = src[from..at].clone()
+            if json_fault(raw) is .Some(why) {
+                let (line, column) = line_of(src, from)
+                fail BadJson { text: "invalid string at line $line column $column: $why" }
+            }
+            let inner: u64 = 1
+            return strict_text(raw, mut inner) ?? ""
+        }
+        if c == '\\' { at = std.num.min(at + 1, src.len()) } else if c < 32 { fail bad_at(src, at, "unescaped control character in string") }
+    }
+    fail bad_at(src, at, "unterminated string")
+}
+/// Goes past the comma after a value, when there is one before `close`.
+fn jsonc_comma(src: str, mut at: u64, close: u8, said: str) -> Option<u64> fails { BadJson } {
+    jsonc_skip(src, mut at)?
+    let c = byte_at(src, at)
+    if c == close { return .None }
+    if c != ',' { fail bad_at(src, at, said) }
+    at += 1
+    .Some(at - 1)
+}
+fn jsonc_list(src: str, mut at: u64) -> JsonKind fails { BadJson } {
+    let items: Vec<JsonMember> = []
+    at += 1
+    while true {
+        jsonc_skip(src, mut at)?
+        if at >= src.len() { fail bad_at(src, at, "unterminated array") }
+        if src.byte(at) == ']' { break }
+        let value = jsonc_value(src, mut at)?
+        items.push(JsonMember { key: "", key_at: value.from, value: move value, comma: jsonc_comma(src, mut at, ']', "expected ',' or ']' in array")? })
+    }
+    at += 1
+    .List(items)
+}
+fn jsonc_object(src: str, mut at: u64) -> JsonKind fails { BadJson } {
+    let members: Vec<JsonMember> = []
+    at += 1
+    while true {
+        jsonc_skip(src, mut at)?
+        if at >= src.len() { fail bad_at(src, at, "unterminated object") }
+        if src.byte(at) == '}' { break }
+        if src.byte(at) != '"' { fail bad_at(src, at, "expected string key or '}' in object") }
+        let key_at = at
+        let key = jsonc_text(src, mut at)?
+        jsonc_skip(src, mut at)?
+        if byte_at(src, at) != ':' { fail bad_at(src, at, "expected ':' after object key") }
+        at += 1
+        let value = jsonc_value(src, mut at)?
+        members.push(JsonMember { key, key_at, value: move value, comma: jsonc_comma(src, mut at, '}', "expected ',' or '}' in object")? })
+    }
+    at += 1
+    .Object(members)
+}
+
+fn member_at(members: [JsonMember], key: str) -> Option<u64> {
+    for i in 0..members.len() { if members[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// A value to write.
+enum JsonNew { Text { value: str }, List { items: Vec<str> }, True, Object { fields: Vec<(str, JsonNew)> } }
+
+/// True when the text already says it. An object is never compared.
+fn JsonNew.is_in(w: JsonNew, node: JsonNode) -> bool {
+    match w {
+        .Text(want) => if node.kind is .Text(value) { value == want } else { false }
+        .True => node.kind is .True
+        .List(want) => {
+            let .List(items) = node.kind else { return false }
+            if items.len() != want.len() { return false }
+            for i in 0..want.len() { if !(items[i].value.kind is .Text(value) && value == want[i]) { return false } }
+            true
+        }
+        .Object(_) => false
+    }
+}
+
+/// `line` is what each new line starts with, line end included; `unit` is one more level. Without a line end it is all on one line.
+fn JsonNew.text(w: JsonNew, line: str, unit: str) -> str {
+    let more = if line.is_empty() { "" } else { "$line$unit" }
+    match w {
+        .Text(value) => std.json.encode(value)
+        .True => "true"
+        .List(items) => "[$more${std.text.join([std.json.encode(i) for i in items], ",$more")}$line]"
+        .Object(fields) => {
+            let colon = if line.is_empty() { ":" } else { ": " }
+            "{$more${std.text.join(["${std.json.encode(f.0)}$colon${f.1.text(more, unit)}" for f in fields], ",$more")}$line}"
+        }
+    }
+}
+
+fn newline_of(src: str) -> str { if src.contains("\r\n") { "\r\n" } else { "\n" } }
+fn has_newline(src: str, from: u64, to: u64) -> bool { std.bytes.find_byte(src, from, to, '\n') < to }
+/// The blanks that start the line of `at`.
+fn indent_at(src: str, at: u64) -> str {
+    let from = at
+    while from > 0 && src.byte(from - 1) != '\n' { from -= 1 }
+    let to = from
+    while to < src.len() && (src.byte(to) == ' ' || src.byte(to) == '\t') { to += 1 }
+    src[from..to].clone()
+}
+fn blanks_before(src: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && (src.byte(i - 1) == ' ' || src.byte(i - 1) == '\t') { i -= 1 }
+    i
+}
+fn blanks_after(src: str, at: u64) -> u64 {
+    let i = at
+    while i < src.len() && (src.byte(i) == ' ' || src.byte(i) == '\t' || src.byte(i) == '\r') { i += 1 }
+    i
+}
+
+/// How much deeper than its object a member of it is; two spaces when nothing shows it.
+fn indent_unit(src: str, object: JsonNode, members: [JsonMember]) -> str {
+    let base = indent_at(src, object.from)
+    for m in members {
+        if !has_newline(src, object.from, m.key_at) { continue }
+        let indent = indent_at(src, m.key_at)
+        if indent.len() > base.len() && indent.starts_with(base) { return indent[base.len()..].clone() }
+    }
+    "  "
+}
+
+fn splice(src: str, from: u64, to: u64, new: str) -> str { "${src[..from].clone()}$new${src[to..].clone()}" }
+
+/// `"key": value` as the last member of the object.
+fn insert_member(src: str, object: JsonNode, members: [JsonMember], key: str, value: JsonNew, unit: str, newline: str) -> str {
+    let close = object.to - 1
+    let outer = indent_at(src, object.from)
+    let empty = members.len() == 0
+    let last = if empty { 0u64 } else { members.len() - 1 }
+    if !empty && !has_newline(src, object.from, close) {
+        // On one line: `{"other": 1}` or `{"other": 1, }`.
+        let one = "\"$key\": ${value.text("", "")}"
+        let to = members[last].value.to
+        return if members[last].comma is .Some(comma) { splice(src, comma + 1, comma + 1, " $one") } else { splice(src, to, to, ", $one") }
+    }
+    let indent = if !empty && has_newline(src, object.from, members[last].key_at) { indent_at(src, members[last].key_at) } else { "$outer$unit" }
+    let member = "$indent\"$key\": ${value.text("$newline$indent", unit)}$newline"
+    let line = blanks_before(src, close)
+    let own_line = line > 0 && src.byte(line - 1) == '\n'
+    if empty && blanks_after(src, object.from + 1) == close { return splice(src, object.from + 1, close, "$newline$member$outer") }
+    let added = if own_line { splice(src, line, line, member) } else { splice(src, close, close, "$newline$member${if empty { indent_at(src, close) } else { outer.clone() }}") }
+    // The comma goes right after the value, before a comment on its line.
+    if empty || members[last].comma.is_some() { return added }
+    splice(added, members[last].value.to, members[last].value.to, ",")
+}
+
+/// Removes member `i` with its line, and the comma before it when it was the last one.
+fn remove_member(src: str, members: [JsonMember], i: u64) -> str {
+    let from = members[i].key_at
+    let end = if members[i].comma is .Some(comma) { comma + 1 } else { members[i].value.to }
+    let last = i + 1 == members.len()
+    let line = blanks_before(src, from)
+    let after = blanks_after(src, end)
+    let starts = line == 0 || src.byte(line - 1) == '\n'
+    let (cut_from, cut_to) = if starts && after == src.len() { (line, after) } else if starts && src.byte(after) == '\n' { (line, after + 1) } else { (from, if last { end } else { after }) }
+    if last && i > 0 {
+        if members[i - 1].comma is .Some(comma) {
+            // Nothing between that comma and this member: both go.
+            if line == comma + 1 { return splice(src, comma, cut_to, "") }
+            return splice(splice(src, cut_from, cut_to, ""), comma, comma + 1, "")
+        }
+    }
+    splice(src, cut_from, cut_to, "")
+}

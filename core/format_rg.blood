@@ -1,0 +1,146 @@
+/// A long output of `rg`, summed up by file.
+namespace core
+
+const SAMPLES: u64 = 2
+const SAMPLE_CHARS: u64 = 160
+
+priv struct FileHits { count: u64 = 0, samples: Vec<Vec<u8>> = [] }
+
+/// What stays in memory of a long output of `rg`.
+priv struct Found {
+    /// Of `Content`: the matches of each file, and where the file of the last line is.
+    files: Map<Vec<u8>, FileHits> = Map.new()
+    last: u64 = 0
+    /// Of `Files` and `Count`: the first lines, as they will show, and their bytes.
+    entries: Vec<Vec<u8>> = []
+    entry_bytes: u64 = 0
+    matches: u64 = 0
+}
+
+fn Found.take(mut s: Found, text: [u8], mode: RgMode, p: Policy) {
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        if mode == .Files && !s.has_room(p) { return }
+        let end = std.bytes.find_byte(text, at, n, '\n')
+        let line = text[at..end]
+        at = end + 1
+        if line.is_empty() { continue }
+        match mode {
+            .Content => s.take_match(line)
+            .Files => s.keep_entry(line.to_vec())
+            .Count => {
+                let (count, shown) = count_of(line)
+                s.matches = s.matches.saturating_add(count)
+                if s.has_room(p) { s.keep_entry(shown ?? line.to_vec()) }
+            }
+        }
+    }
+}
+fn Found.has_room(s: Found, p: Policy) -> bool { s.entries.len() < p.max_lines && s.entry_bytes < p.max_bytes }
+fn Found.keep_entry(mut s: Found, move entry: Vec<u8>) {
+    s.entry_bytes += entry.len() + 1
+    s.entries.push(move entry)
+}
+
+/// `file:text`. The colon of a drive does not end the name.
+fn Found.take_match(mut s: Found, line: [u8]) {
+    if line.len() == 2 && line[0] == '-' && line[1] == '-' { return }
+    let cut: u64 = 0
+    // Most lines are of the same file as the one before.
+    if !s.files.keys_view().is_empty() {
+        let name: [u8] = s.files.keys_view()[s.last]
+        if name.len() >= 2 && line.len() > name.len() && line[name.len()] == ':' && std.bytes.starts_with(line, name) { cut = name.len() }
+    }
+    if cut == 0 {
+        cut = std.bytes.find_byte(line, if line.len() > 2 && line[1] == ':' { 2 } else { 0 }, line.len(), ':')
+        s.last = s.files.index_of_slice_opt(line[0..cut]) ?? s.files.len()
+        if s.last == s.files.len() { s.files.insert(line[0..cut].to_vec(), FileHits {}) }
+    }
+    let all = s.files.values_view_mut()
+    all[s.last].add(line[cut..])
+}
+fn FileHits.add(mut f: FileHits, rest: [u8]) {
+    f.count += 1
+    if f.samples.len() < SAMPLES && !rest.is_empty() { f.samples.push(first_chars(rest[1..], SAMPLE_CHARS)) }
+}
+
+/// The matches that a line of `rg -c` tells, and how it shows when it tells any: `path:12`, or `12` alone.
+fn count_of(line: [u8]) -> (u64, Option<Vec<u8>>) {
+    let colon = std.bytes.rfind_byte(line, ':') ?? 0
+    if colon > 0 && number(line[colon + 1..]) is .Some(n) {
+        let shown = line[0..colon + 1].to_vec()
+        shown.push_u64(n)
+        return (n, .Some(move shown))
+    }
+    if number(line) is .Some(n) {
+        let shown: Vec<u8> = []
+        shown.push_u64(n)
+        return (n, .Some(move shown))
+    }
+    (0, .None)
+}
+fn number(d: [u8]) -> Option<u64> {
+    let (from, to) = trim_range(d)
+    let t = d[from..to]
+    let digits = if t.len() > 1 && t[0] == '+' { t[1..] } else { t }
+    if digits.is_empty() { return .None }
+    let n: u64 = 0
+    for c in digits {
+        if c < '0' || c > '9' { return .None }
+        let v = (c - '0').to_u64()
+        if n > (std.u64.MAX - v) / 10 { return .None }
+        n = n * 10 + v
+    }
+    .Some(n)
+}
+
+fn Reading.sum_up_rg(r: Reading, mode: RgMode, caller: Caller) -> Vec<u8> {
+    let p = r.policy
+    let files = if mode == .Content { r.found.files.len() } else { r.full }
+    let hints = "${range_hint(r.run_id, 1, page_end(1, r.lines), caller)} or ${pattern_hint(r.run_id, caller)}"
+    let said = match mode {
+        .Content => "matched ${r.full} lines across $files"
+        .Files => "listed $files"
+        .Count => "counted ${r.found.matches} matches across $files"
+    }
+    let size = if r.lines == r.full { "" } else { "${r.lines} log lines, " }
+    let out = std.bytes.of_str("[AXI: rg $said files ($size${r.bytes} bytes) -> full output: $hints]\n")
+    let shown: u64 = 0
+    if mode == .Content {
+        let order = [i for i in 0..files]
+        let names = r.found.files.keys_view()
+        order.sort_by { a, b => std.bytes.cmp(names[a], names[b]) }
+        let (lines, bytes): (u64, u64) = (0, 0)
+        for i in order {
+            let f = r.found.files.values_view()[i]
+            let title = " (${f.count} matches):\n"
+            // One endless line can look like a name.
+            let name = if names[i].len() > std.num.max(p.max_bytes, 1_024) { std.bytes.of_str(clip(std.text.from_utf8_lossy(names[i]), p.max_bytes)) } else { names[i].clone() }
+            let size = name.len() + title.len()
+            if shown > 0 && (lines + 1 > p.max_lines || bytes + size > p.max_bytes) { break }
+            out.push_bytes(name)
+            out.push_bytes(title)
+            lines += 1
+            bytes += size
+            shown += 1
+            for t in f.samples {
+                if lines + 1 > p.max_lines || bytes + t.len() + 3 > p.max_bytes { break }
+                out.push_bytes("  ")
+                out.push_bytes(t)
+                out.push('\n')
+                lines += 1
+                bytes += t.len() + 3
+            }
+        }
+    } else {
+        for e in r.found.entries {
+            if shown + 3 > p.max_lines || out.len() + e.len() + 257 > p.max_bytes { break }
+            out.push_bytes(e)
+            out.push('\n')
+            shown += 1
+        }
+    }
+    if shown < files { out.push_bytes("[AXI: ${files - shown} more files omitted -> inspect: $hints]\n") }
+    out
+}

@@ -1,0 +1,105 @@
+/// Tells from the unfinished last line of an interactive job whether it waits for input.
+namespace daemon
+
+/// How much of that line the index of a log keeps.
+const PROMPT_ROOM: u64 = 512
+/// A longer line is no prompt.
+const PROMPT_MOST: u64 = 256
+
+/// The prompt that `line`, which is clean, shows: of a shell, a REPL, a database client, or a question.
+pub fn find_prompt(line: str) -> Option<str> {
+    let s: str = core.trimmed(line).to_owned()
+    if s.is_empty() || s.len() > PROMPT_MOST { return .None }
+    if is_repl(s) || is_windows_shell(s) || is_postgres(s) || is_redis(s) || is_posix_shell(line, s) || is_question(s) { return .Some(s) }
+    .None
+}
+
+fn is_digits(s: [u8]) -> bool {
+    for b in s { if b < '0' || b > '9' { return false } }
+    !s.is_empty()
+}
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn has_space(s: [u8]) -> bool {
+    for i in 0..s.len() { if core.space_at(s, i) > 0 { return true } }
+    false
+}
+
+/// Python, IPython, Node, MySQL and MariaDB.
+fn is_repl(s: str) -> bool {
+    match s {
+        ">>>" | "..." | ">" | "mysql>" | "->" | "'>" | "\">" | "`>" => return true
+        _ => ()
+    }
+    if s.starts_with("In [") && s.ends_with("]:") && s.len() >= 6 { return is_digits(s[4..s.len() - 2]) }
+    (s.starts_with("MariaDB [") && s.ends_with("]>")) || (s.starts_with("mysql ") && s.ends_with(">"))
+}
+
+/// `PS C:\x>`, `C:\x>`. What has `|` or `<` before the end is a command that was echoed.
+fn is_windows_shell(s: str) -> bool {
+    if !s.ends_with(">") { return false }
+    if s == "PS>" || s.starts_with("PS ") || s.starts_with("[DBG]: PS ") { return true }
+    if s.len() < 4 || !std.text.is_ascii_alpha(s.byte(0)) || s.byte(1) != ':' || s.byte(2) != '\\' { return false }
+    !(s.contains("<") || s.contains("|") || s.contains(";") || s.contains("&"))
+}
+
+/// `postgres=#`, `postgres-#`, `mydb=>`, but not `(a, b) =>`.
+fn is_postgres(s: str) -> bool {
+    if s.len() < 3 || !(s.ends_with("=#") || s.ends_with("-#") || s.ends_with("=>")) { return false }
+    let signs: [u8] = "_-.():/@*~!^"
+    for i in 0..s.len() - 2 { if !std.text.is_ascii_alnum(s.byte(i)) && std.bytes.find_byte(signs, 0, signs.len(), s.byte(i)) == signs.len() { return false } }
+    true
+}
+
+/// `127.0.0.1:6379>`, `127.0.0.1:6379[2]>`
+fn is_redis(s: str) -> bool {
+    if !s.ends_with(">") { return false }
+    let b: [u8] = s
+    let head = b[0..b.len() - 1]
+    let .Some(colon) = std.bytes.rfind_byte(head, ':') else { return false }
+    if colon == 0 || has_space(head) { return false }
+    let port = head[colon + 1..]
+    let open = std.bytes.find_byte(port, 0, port.len(), '[')
+    if open == port.len() { return is_digits(port) }
+    port[port.len() - 1] == ']' && open + 1 < port.len() && is_digits(port[open + 1..port.len() - 1]) && is_digits(port[0..open])
+}
+
+/// `user@host:~$`, `bash-5.2$`, `#`, `~/x %`; not `50%`, `100$` or `###`. `raw` still has the space after it.
+fn is_posix_shell(raw: str, s: str) -> bool {
+    if s == "$" || s == "#" || s == "%" { return true }
+    let b: [u8] = s
+    let last = b[b.len() - 1]
+    if last != '$' && last != '#' && last != '%' { return false }
+    let head: view str = s[0..s.len() - 1]
+    let before = b[b.len() - 2]
+    // Twice the same is a rule or an escape.
+    if before == last { return false }
+    let spaced = core.trim_range(head).1 < head.len()
+    let r: [u8] = raw
+    let space_after = r.len() >= 2 && r[r.len() - 2] == last && (r[r.len() - 1] == ' ' || r[r.len() - 1] == '\t')
+    if last == '%' {
+        // `100%` is progress.
+        if is_digit(before) { return false }
+        return space_after || spaced || head.contains("@") || head.contains("~") || head.contains("/")
+    }
+    let named = head.starts_with("bash-") || head.starts_with("sh-") || head.starts_with("zsh-") || head.starts_with("ash-") || head.starts_with("dash-")
+    if is_digit(before) && !named && !head.contains("@") { return false }
+    space_after || named || head.contains("@") || before == '~' || before == '/' || before == ']' || before == ')' || before == ':' || spaced
+}
+
+const CHOICES: [str; 8] = ["[y/n]", "(y/n)", "[yes/no]", "(yes/no)", "[y/n/a]", "[y/n/q]", "(y/n/a)", "(y/n/q)"]
+const QUESTIONS: [str; 5] = ["continue?", "proceed?", "overwrite?", "confirm?", "are you sure?"]
+
+/// A choice, a question, a password or a pause.
+fn is_question(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    let end = low.len()
+    while end > 0 && (low.byte(end - 1) == '?' || low.byte(end - 1) == ':' || low.byte(end - 1) == ' ') { end -= 1 }
+    let bare: view str = low[0..end]
+    for c in CHOICES { if bare.ends_with(c) { return true } }
+    for q in QUESTIONS { if low.ends_with(q) { return true } }
+    if low.ends_with(":") {
+        let what = core.trimmed(low[0..low.len() - 1])
+        if what.ends_with("password") || what.ends_with("passphrase") || what.contains("password for ") || what == "pin" || what.ends_with(" pin") { return true }
+    }
+    low.contains("press any key to continue") || low.contains("press enter to continue")
+}

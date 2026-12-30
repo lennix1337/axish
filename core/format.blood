@@ -1,0 +1,517 @@
+/// Output as the agent gets it: whole while it is short, else its start, its end and the lines that look like errors, with the command that reads the rest from a log.
+namespace core
+
+pub const MAX_CALL_LINES: u64 = 10_000
+pub const MAX_CALL_BYTES: u64 = 4_194_304
+
+/// What is wrong with it, as the agent reads it.
+pub fn Budget.problem(b: Budget) -> Option<str> {
+    if b.max_lines is .Some(n) && (n == 0 || n > MAX_CALL_LINES) { return .Some("[AXI: invalid_config] 'max_output_lines' must be between 1 and $MAX_CALL_LINES (got $n)") }
+    if b.max_bytes is .Some(n) && (n == 0 || n > MAX_CALL_BYTES) { return .Some("[AXI: invalid_config] 'max_output_bytes' must be between 1 and $MAX_CALL_BYTES (got $n)") }
+    .None
+}
+
+/// How much of an output the agent gets. Above `max_lines` or `max_bytes` it is cut to `head_lines` and `tail_lines`, and all of it goes to a log in `log_dir`.
+pub struct Policy { pub max_lines: u64 = 180, pub head_lines: u64 = 60, pub tail_lines: u64 = 100, pub max_bytes: u64 = 16_384, pub log_dir: str }
+
+pub fn Policy.default() -> Policy needs { win.Sys } { Policy { log_dir: win.join(data_dir(), "logs") } }
+
+/// With the limits of one call. `head_lines` and `tail_lines` keep their proportion.
+pub fn Policy.within(p: Policy, b: Budget) -> Policy {
+    let made = p.clone()
+    if b.max_bytes is .Some(n) { made.max_bytes = std.num.clamp(n, 1, MAX_CALL_BYTES) }
+    let .Some(asked) = b.max_lines else { return made }
+    let lines = std.num.clamp(asked, 1, MAX_CALL_LINES)
+    let whole = std.num.max(p.max_lines, 1)
+    let head = p.head_lines.saturating_mul(lines) / whole
+    let tail = p.tail_lines.saturating_mul(lines) / whole
+    if head == 0 && tail == 0 {
+        if p.tail_lines >= p.head_lines && p.tail_lines > 0 { tail = 1 } else if p.head_lines > 0 { head = 1 }
+    }
+    tail = std.num.min(tail, lines.saturating_sub(head))
+    made.max_lines = lines
+    made.head_lines = std.num.min(head, lines)
+    made.tail_lines = tail
+    made
+}
+
+/// `raw_bytes` counts the clean text before it was cut. `run_id` names the log of a cut one.
+pub struct Output { pub text: str, pub truncated: bool = false, pub raw_bytes: u64 = 0, pub run_id: Option<str> = .None }
+
+/// How `rg` was asked to print; it decides how a long output is summed up.
+@derive(Copy, Eq) pub enum RgMode { Content, Files, Count }
+
+const PIECE: u64 = 262_144
+
+/// Gives `take` whole lines, about `PIECE` bytes at a time; only the last piece may lack its \n, and then `open` is true. Stops when `take` says false.
+pub fn each_piece<E>(fill: (mut [u8]) -> u64 fails E, take: ([u8], bool) -> bool fails E, size: u64) fails E {
+    let room: Vec<u8> = Vec.filled(std.num.min(PIECE, size) + 1, 0)
+    let have: u64 = 0
+    while true {
+        if have == room.len() { room.resize_u8(have * 2, 0) }
+        let got = fill(mut room.items.slice_mut(have, room.len()))?
+        if got == 0 { break }
+        let all = have + got
+        let .Some(k) = std.bytes.rfind_byte(room.view_of()[have..all], '\n') else {
+            have = all
+            continue
+        }
+        let end = have + k + 1
+        if !take(room.view_of()[0..end], false)? { return }
+        have = all - end
+        room.copy_within(0, end, have)
+    }
+    if have > 0 { let _ = take(room.view_of()[0..have], true)? }
+}
+
+/// One output on its way to the agent.
+priv struct Reading {
+    policy: Policy
+    mode: Option<RgMode>
+    lines: u64 = 0
+    /// Lines of `rg` that say something.
+    full: u64 = 0
+    bytes: u64 = 0
+    /// The last line had no \n.
+    open: bool = false
+    /// The clean text: all of it until it passes the limits, then a little more than `max_bytes`.
+    first: Vec<u8> = []
+    /// The log, once the output passed the limits.
+    log: u64 = 0
+    run_id: str = ""
+    parts: Parts = Parts {}
+    found: Found = Found {}
+}
+
+/// `text` is clean whole lines; `open` says that one more line without \n ends it, perhaps an empty one.
+fn Reading.take(mut r: Reading, text: [u8], open: bool, f: Formatted) needs { win.Sys } fails { win.Error } {
+    let lines = std.bytes.count_byte(text, '\n') + if open { 1 } else { 0 }
+    r.lines += lines
+    r.bytes += text.len()
+    r.open = open
+    if r.mode.is_some() { r.full += lines - count_empty(text, open) }
+    if r.log == 0 {
+        if (if r.mode.is_some() { r.full } else { r.lines }) <= r.policy.max_lines && r.bytes <= r.policy.max_bytes { return r.first.push_bytes(text) }
+        win.create_dir_all(r.policy.log_dir)?
+        r.run_id = f.next_run_id()
+        r.log = win.open(log_path(r.policy.log_dir, r.run_id), win.WRITE, win.SHARE_ALL, win.CREATE_ALWAYS, 0)?
+        let held = std.mem.take(mut r.first)
+        r.keep(held, r.lines - lines, false)?
+    }
+    r.keep(text, lines, open)?
+}
+
+fn Reading.keep(mut r: Reading, text: [u8], lines: u64, open: bool) needs { win.Sys } fails { win.Error } {
+    // One huge write is several times slower than many of this size.
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + PIECE, text.len())
+        win.write_all(r.log, text[at..end])?
+        at = end
+    }
+    if r.mode is .Some(m) { return Found.take(mut r.found, text, m, r.policy) }
+    // One byte more shows whether the cut falls inside a character.
+    let room = r.policy.max_bytes.saturating_add(1).saturating_sub(r.first.len())
+    r.first.push_bytes(text[0..std.num.min(room, text.len())])
+    r.parts.take(text, lines, open, r.policy)
+}
+
+fn count_empty(text: [u8], open: bool) -> u64 {
+    let n: u64 = 0
+    let line: u64 = 0
+    while line < text.len() {
+        // A line that starts here is empty when its \n is here.
+        if text[line] == '\n' {
+            n += 1
+            line += 1
+        } else {
+            let pair = std.bytes.find(text, line, text.len(), b"\n\n")
+            line = std.num.min(pair + 1, text.len())
+        }
+    }
+    if open && (text.is_empty() || text[text.len() - 1] == '\n') { n += 1 }
+    n
+}
+
+/// Never fails: when the log can't be written, the text says so. With `remember`, the same bytes under the same policy give the same answer and log again.
+pub fn Formatted.format(f: Formatted, move raw: win.Spill, mode: Option<RgMode>, policy: Policy, caller: Caller, remember: bool) -> Output needs { win.Sys } {
+    let size = raw.len()
+    let kept = remember && size <= MAX_KEPT_INPUT
+    // An output that has to be compared is needed in memory, whole.
+    if kept || raw.in_memory().is_some() {
+        let bytes = raw.into_bytes()
+        if kept && f.recall(bytes, mode, policy, caller) is .Some(o) { return o }
+        if size <= policy.max_bytes && find_unusual(bytes, 0) == size && fits(bytes, mode, policy) { return Output { text: text_of(move bytes), raw_bytes: size } }
+        raw = win.Spill.of(move bytes)
+    }
+    let made = try f.read(raw, mode, policy, caller)
+    let o = match move made {
+        .Ok(o) => o
+        .Err(e) => failed(raw.bytes(policy.max_bytes), size, e, policy)
+    }
+    if kept && o.run_id.is_some() { f.remember(raw.into_bytes(), mode, policy, caller, o) } else { raw.close() }
+    o
+}
+
+fn fits(text: [u8], mode: Option<RgMode>, p: Policy) -> bool {
+    let open = !text.is_empty() && text[text.len() - 1] != '\n'
+    let lines = std.bytes.count_byte(text, '\n') + if open { 1 } else { 0 }
+    lines <= p.max_lines || (mode.is_some() && lines - count_empty(text, open) <= p.max_lines)
+}
+
+fn Formatted.read(f: Formatted, raw: win.Spill, mode: Option<RgMode>, policy: Policy, caller: Caller) -> Output needs { win.Sys } fails { win.Error } {
+    let r = Reading { policy: policy.clone(), mode }
+    defer win.close(r.log)
+    let clean: Vec<u8> = []
+    if raw.in_memory() is .Some(d) {
+        let at: u64 = 0
+        while at < d.len() {
+            let end = d.len()
+            if end - at > PIECE { end = std.num.min(std.bytes.find_byte(d, at + PIECE, end, '\n') + 1, end) }
+            let part = d[at..end]
+            let open = part[part.len() - 1] != '\n'
+            if clean_lines(part, mut clean) { r.take(clean, open, f)? } else { r.take(part, open, f)? }
+            at = end
+        }
+    } else {
+        let at: u64 = 0
+        each_piece<win.Error>({ mut into =>
+            let n = raw.read(at, mut into)
+            if n == 0 && at < raw.len() { fail win.last() }
+            at += n
+            n
+        }, { part, open =>
+            if clean_lines(part, mut clean) { r.take(clean, open, f)? } else { r.take(part, open, f)? }
+            true
+        }, raw.len())?
+    }
+    if r.log == 0 { return Output { text: text_of(std.mem.take(mut r.first)), raw_bytes: r.bytes } }
+    win.close(r.log)
+    r.log = 0
+    f.sweep(policy.log_dir)
+    let text = if mode is .Some(m) { r.sum_up_rg(m, caller) } else if r.lines > policy.head_lines.saturating_add(policy.tail_lines) { r.cut_lines(caller) } else { r.cut_bytes(caller) }
+    Output { text: text_of(move text), truncated: true, raw_bytes: r.bytes, run_id: .Some(r.run_id.clone()) }
+}
+
+fn failed(preview: [u8], size: u64, e: win.Error, p: Policy) -> Output needs { win.Sys } {
+    let out: Vec<u8> = []
+    if !clean_lines(preview, mut out) { out = preview.to_vec() }
+    out.truncate(floor_boundary(out, p.max_bytes))
+    if !out.is_empty() && out[out.len() - 1] != '\n' { out.push('\n') }
+    out.push_bytes("[AXI: spill_format_error (${kind_of(e)}): ${e.text()} ($size bytes total; output capped at ${p.max_bytes} bytes)]\n")
+    Output { text: text_of(move out), truncated: true, raw_bytes: size }
+}
+
+/// The name of the error, for the codes that a file can give.
+fn kind_of(e: win.Error) -> str {
+    match e.code {
+        5 => "PermissionDenied"
+        80 | 183 => "AlreadyExists"
+        2 | 3 | 15 | 53 | 67 => "NotFound"
+        109 | 232 => "BrokenPipe"
+        87 | 131 => "InvalidInput"
+        123 | 161 | 206 => "InvalidFilename"
+        8 | 14 => "OutOfMemory"
+        121 | 258 | 995 | 1460 => "TimedOut"
+        120 => "Unsupported"
+        267 => "NotADirectory"
+        336 => "IsADirectory"
+        145 => "DirectoryNotEmpty"
+        19 => "ReadOnlyFilesystem"
+        39 | 112 => "StorageFull"
+        132 => "NotSeekable"
+        1295 => "QuotaExceeded"
+        223 => "FileTooLarge"
+        170 => "ResourceBusy"
+        4 => "TooManyOpenFiles"
+        1921 => "FilesystemLoop"
+        1117 => "InputOutputError"
+        _ => "Uncategorized"
+    }
+}
+
+/// A line cut to `max_bytes`, and how long it was.
+priv struct Line { text: Vec<u8>, full: u64 }
+/// A line that looks like an error. `end` is where it ends in the clean text.
+priv struct Hit { line: u64, end: u64, text: Vec<u8> }
+
+const MAX_HITS: u64 = 20
+const HIT_CHARS: u64 = 200
+
+/// What stays in memory of a long output.
+priv struct Parts {
+    lines: u64 = 0
+    bytes: u64 = 0
+    head: Vec<Line> = []
+    tail: std.VecDeque<Line> = std.VecDeque.new<Line>()
+    /// Of an output with few lines: any of them may fall after the cut.
+    early: Vec<Hit> = []
+    /// The first ones after the head, how many there were, and the numbers of those that may still be in the tail.
+    late: Vec<Hit> = []
+    late_total: u64 = 0
+    recent: std.VecDeque<u64> = std.VecDeque.new<u64>()
+}
+
+/// `text` has `lines` lines.
+fn Parts.take(mut s: Parts, text: [u8], lines: u64, open: bool, p: Policy) {
+    let n = text.len()
+    s.find_hits(text, p)
+    let left = lines
+    let at: u64 = 0
+    while s.head.len() < p.head_lines && left > 0 {
+        let end = std.bytes.find_byte(text, at, n, '\n')
+        s.head.push(line_of(text[at..end], p.max_bytes))
+        at = std.num.min(end + 1, n)
+        left -= 1
+    }
+    // Only the last lines of each piece can stay, so the others are never copied.
+    let more = std.num.min(left, p.tail_lines)
+    if more > 0 {
+        while s.tail.len() + more > p.tail_lines { let _ = s.tail.pop_front() }
+        let spans: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(more)
+        let end = if open { n } else { n - 1 }
+        while true {
+            let start = if std.bytes.rfind_byte(text[at..end], '\n') is .Some(k) { at + k + 1 } else { at }
+            spans.push((start, end))
+            if spans.len() == more { break }
+            end = start - 1
+        }
+        for i in 0..more {
+            let (a, b) = spans[more - 1 - i]
+            s.tail.push_back(line_of(text[a..b], p.max_bytes))
+        }
+    }
+    s.lines += lines
+    s.bytes += n
+}
+
+fn line_of(text: [u8], most: u64) -> Line { Line { text: text[0..floor_boundary(text, most)].to_vec(), full: text.len() } }
+
+fn Parts.find_hits(mut s: Parts, text: [u8], p: Policy) {
+    let n = text.len()
+    // `line` is the number of the line that starts at `start`.
+    let (start, line): (u64, u64) = (0, s.lines + 1)
+    while true {
+        let at = find_marker(text, start)
+        if at == n { return }
+        let passed = text[start..at]
+        if std.bytes.rfind_byte(passed, '\n') is .Some(k) {
+            line += std.bytes.count_byte(passed, '\n')
+            start += k + 1
+        }
+        let end = std.bytes.find_byte(text, at, n, '\n')
+        let whole = text[start..end]
+        if !is_good_news(whole) {
+            let stop = s.bytes + std.num.min(end + 1, n)
+            if line <= p.head_lines.saturating_add(p.tail_lines) { s.early.push(Hit { line, end: stop, text: first_chars(whole, HIT_CHARS) }) }
+            if line > p.head_lines {
+                s.late_total += 1
+                if s.late.len() < MAX_HITS { s.late.push(Hit { line, end: stop, text: first_chars(whole, HIT_CHARS) }) }
+                while s.recent.front() is .Some(old) && old + p.tail_lines <= line { let _ = s.recent.pop_front() }
+                if p.tail_lines > 0 { s.recent.push_back(line) }
+            }
+        }
+        if end == n { return }
+        start = end + 1
+        line += 1
+    }
+}
+
+/// The first `count` characters of valid UTF-8.
+pub fn first_chars(d: [u8], count: u64) -> Vec<u8> {
+    if d.len() <= count { return d.to_vec() }
+    let left = count
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] & 0xC0 != 0x80 {
+            if left == 0 { break }
+            left -= 1
+        }
+        at += 1
+    }
+    d[0..at].to_vec()
+}
+
+/// The first place at or after `from` with a word that failure reports have, in any case, or the end.
+@inline(never)
+fn find_marker(d: [u8], from: u64) -> u64 {
+    let n = d.len()
+    let at = from
+    // Three letters rule out nearly every place, 32 at a time. With bit 0x20 set, only the two cases of a letter are that letter.
+    let fold = std.simd.u8x32.splat(0x20)
+    while n - at >= 34 {
+        let a = std.simd.u8x32.load(d, at) | fold
+        let b = std.simd.u8x32.load(d, at + 1) | fold
+        let c = std.simd.u8x32.load(d, at + 2) | fold
+        let on_a = b == 'a'
+        let on_r = b == 'r'
+        let some = ((a == 'e') & ((on_r & (c == 'r')) | ((b == 'x') & (c == 'c'))))
+            | (on_a & (((a == 'f') & ((c == 'i') | (c == 't'))) | ((a == 'p') & (c == 'n'))))
+            | (on_r & (a == 't') & (c == 'a'))
+            | ((a == 'a') & (b == 's') & (c == 's'))
+        let hits = some.bitmask()
+        while hits != 0 {
+            let i = at + hits.trailing_zeros().to_u64()
+            if is_marker(d, i) { return i }
+            hits = hits & (hits - 1)
+        }
+        at += 32
+    }
+    while at < n {
+        if is_marker(d, at) { return at }
+        at += 1
+    }
+    n
+}
+
+fn has_word(d: [u8], at: u64, word: str) -> bool { d.len() - at >= word.len() && std.bytes.eq_ignore_ascii_case(d, at, at + word.len(), word) }
+
+fn is_marker(d: [u8], at: u64) -> bool {
+    match d[at] | 0x20 {
+        'e' => has_word(d, at, "error") || has_word(d, at, "exception")
+        'f' => has_word(d, at, "fail") || has_word(d, at, "fatal")
+        'p' => has_word(d, at, "panic")
+        't' => has_word(d, at, "traceback")
+        'a' => has_word(d, at, "assert")
+        _ => false
+    }
+}
+
+/// A summary such as "0 failed" or "no errors" tells of a success.
+fn is_good_news(line: [u8]) -> bool {
+    let at: u64 = 0
+    while at < line.len() {
+        let gap = std.bytes.find_byte(line, at, line.len(), ' ')
+        if gap == line.len() { return false }
+        at = gap + 1
+        if gap >= 1 && line[gap - 1] == '0' && (has_word(line, at, "failed") || has_word(line, at, "error") || has_word(line, at, "failures")) { return true }
+        if gap >= 2 && has_word(line, gap - 2, "no errors") { return true }
+    }
+    false
+}
+
+/// The last line of a page of a log that starts at `first`.
+fn page_end(first: u64, last: u64) -> u64 { std.num.min(last, std.num.max(first, 1).saturating_add(LOG_PAGE - 1)) }
+
+fn joined_len(lines: [Line]) -> u64 {
+    let n = lines.len().saturating_sub(1)
+    for l in lines { n += l.full }
+    n
+}
+
+/// Adds as much of `lines` as `budget` bytes allow, from the first or from the last, and says how many are left out. Long lines share what the short ones leave.
+fn push_within(mut out: Vec<u8>, lines: [Line], budget: u64, from_end: bool) -> u64 {
+    if lines.is_empty() || budget == 0 { return lines.len() }
+    let all = joined_len(lines) <= budget
+    // A line that is cut still gets some text beside its mark.
+    let count = if all { lines.len() } else { std.num.min(std.num.max(budget / (CLIP_MARK.len() + 32), 1), lines.len()) }
+    let left_out = lines.len() - count
+    let shown = if from_end { lines[left_out..] } else { lines[0..count] }
+    let room = budget.saturating_sub(count - 1)
+    let most = room / count
+    let (short, long): (u64, u64) = (0, 0)
+    for l in shown { if l.full <= most { short += l.full } else { long += 1 } }
+    if long > 0 { most = room.saturating_sub(short) / long }
+    let used: u64 = 0
+    for i in 0..count {
+        if i > 0 { out.push('\n') }
+        let limit = std.num.min(most, room.saturating_sub(used))
+        let before = out.len()
+        if all || shown[i].full <= limit { out.push_bytes(shown[i].text) } else { push_clipped(mut out, shown[i].text, limit) }
+        used += out.len() - before
+    }
+    left_out
+}
+
+fn hits_head(total: u64) -> str { "[AXI: $total error-like lines in the truncated part:]\n" }
+fn hits_rest(count: u64, run_id: str, caller: Caller) -> str { "[AXI: +$count more -> ${pattern_hint(run_id, caller)}]\n" }
+
+/// `hits` are the first of `total`. At most `most` bytes, but always one line.
+fn hits_text(hits: [Hit], total: u64, run_id: str, caller: Caller, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if total == 0 { return out }
+    out.push_bytes(hits_head(total))
+    for h in hits { out.push_bytes("${h.line}: ${std.text.from_utf8_lossy(h.text)}\n") }
+    if total > hits.len() { out.push_bytes(hits_rest(total - hits.len(), run_id, caller)) }
+    if out.len() <= most { return out }
+    out.clear()
+    out.push_bytes(hits_head(total))
+    let shown: u64 = 0
+    for h in hits {
+        let label = "${h.line}: "
+        let after = total - shown - 1
+        let reserve = if after > 0 { hits_rest(after, run_id, caller).len() } else { 0 }
+        let fits = out.len() + label.len() + h.text.len() + 1 + reserve <= most
+        if !fits && shown > 0 { break }
+        out.push_bytes(label)
+        if fits { out.push_bytes(h.text) } else { push_clipped(mut out, h.text, std.num.max(most.saturating_sub(out.len() + reserve + 1), 24)) }
+        out.push('\n')
+        shown += 1
+        if !fits { break }
+    }
+    if total > shown { out.push_bytes(hits_rest(total - shown, run_id, caller)) }
+    out
+}
+
+/// More lines than the start and the end hold: the middle goes.
+fn Reading.cut_lines(mut r: Reading, caller: Caller) -> Vec<u8> {
+    let most = r.policy.max_bytes
+    let middle_end = r.lines - r.policy.tail_lines
+    // What is still in the tail is on view, not lost.
+    let total = r.parts.late_total
+    while r.parts.recent.pop_back() is .Some(line) && line > middle_end { total -= 1 }
+    r.parts.late.retain({ h => h.line <= middle_end })
+    let tail: Vec<Line> = Vec.with_capacity<Line>(r.parts.tail.len())
+    while r.parts.tail.pop_front() is .Some(l) { tail.push(move l) }
+    let head = std.mem.take(mut r.parts.head)
+
+    let (head_len, tail_len) = (joined_len(head), joined_len(tail))
+    let hits = hits_text(r.parts.late, total, r.run_id, caller, std.u64.MAX)
+    let (head_budget, tail_budget) = (head_len, tail_len)
+    if head_len + tail_len + hits.len() > most {
+        if !hits.is_empty() { hits = hits_text(r.parts.late, total, r.run_id, caller, most / 4) }
+        let room = most.saturating_sub(hits.len())
+        let half = room / 2
+        head_budget = if head.is_empty() { 0 } else if tail.is_empty() { room } else if head_len <= half { head_len } else if tail_len <= room - half { room - tail_len } else { half }
+        tail_budget = if tail.is_empty() { 0 } else { room - head_budget }
+    }
+    let (out, end): (Vec<u8>, Vec<u8>) = ([], [])
+    let head_shown = head.len() - push_within(mut out, head, head_budget, false)
+    let tail_shown = tail.len() - push_within(mut end, tail, tail_budget, true)
+    let first = head_shown + 1
+    let hint = range_hint(r.run_id, first, page_end(first, r.lines - tail_shown), caller)
+    out.push_bytes("\n\n[AXI: truncated ${r.lines - head_shown - tail_shown} lines (${r.bytes} bytes total) -> full output: $hint]\n")
+    out.push_bytes(hits)
+    out.push('\n')
+    out.push_bytes(end)
+    if !r.open { out.push('\n') }
+    out
+}
+
+/// Few lines, but long: the output is cut at a byte.
+fn Reading.cut_bytes(r: Reading, caller: Caller) -> Vec<u8> {
+    let most = r.policy.max_bytes
+    let lost = [h.clone() for h in r.parts.early if h.end > most]
+    let total = lost.len()
+    lost.truncate(MAX_HITS)
+    let hits = hits_text(lost, total, r.run_id, caller, most / 2)
+    let out = r.first.view_of()[0..floor_boundary(r.first, most.saturating_sub(hits.len()))].to_vec()
+    let hint = range_hint(r.run_id, 1, page_end(1, std.num.max(r.lines, 1)), caller)
+    out.push_bytes("\n[AXI: truncated long output (${r.bytes} bytes total) -> inspect: $hint or ${pattern_hint(r.run_id, caller)}]\n")
+    out.push_bytes(hits)
+    out
+}
+
+/// Both streams as one text for the agent, with how the command ended when that was not well.
+pub fn Response.as_text(r: Response) -> str {
+    let out = r.stdout.clone()
+    push_block(mut out, r.stderr)
+    if r.timed_out { push_block(mut out, "[AXI: timeout after ${r.duration_ms}ms — process tree killed. For servers/watchers use background=true, or set yield_ms / on_timeout=\"detach\" to promote on timeout]") } else if r.cancelled { push_block(mut out, "[AXI: cancelled — process tree killed]") } else if r.exit_code != 0 && r.route != "job" { push_block(mut out, "[AXI: exit ${r.exit_code}]") }
+    if out.is_empty() { "[AXI: no output]" } else { out }
+}
+/// Starts on a line of its own.
+fn push_block(mut out: str, more: str) {
+    if more.is_empty() { return }
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    out.push(more)
+}

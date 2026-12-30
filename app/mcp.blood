@@ -1,0 +1,301 @@
+/// `axish --mcp`: one JSON-RPC message for each line of stdin, and the answers on stdout, where nothing else is ever written.
+///
+/// Every agent session keeps this process open, so it must cost little while it waits. The thread that reads runs no call and takes no small block of memory (24 to 64 bytes): the first one takes 1 MiB until the thread ends. So `main` asks `win.only_argument_is("--mcp")` before it reads its arguments. A thread that ran a call waits a few seconds for the next one and ends, which gives all of its memory back. In its place comes one that has run nothing: starting a thread takes longer than a small command.
+namespace axish
+
+/// Newest first.
+const PROTOCOLS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
+/// How long a thread waits after its last call.
+const KEEP_MS: u32 = 3_000
+
+/// A `tools/call` that has not answered. `id` is the JSON of its id.
+struct Call { number: u64, id: Vec<u8>, cancelled: bool = false }
+/// The whole message of a call.
+struct Job { line: Vec<u8>, number: u64 }
+/// `jobs` are for the threads that wait, one for each; `waiting` counts the others that wait.
+struct Desk { jobs: Vec<Job>, waiting: u64 = 0 }
+struct Server {
+    client: daemon.Client
+    /// One message at a time.
+    out: Mutex<u64>
+    calls: Mutex<Vec<Call>>
+    desk: Mutex<Desk>
+    /// Wakes one thread that waits.
+    called: u64
+    /// Calls and cancellations under way, and the event for the end of the last one.
+    running: Atomic<u64>
+    quiet: u64
+    crew: win.Crew
+}
+
+/// Serves until stdin closes and every call has answered. The exit code, for `win.exit`: a thread still waits.
+pub fn run_mcp() -> i32 needs { win.Sys } {
+    let server = Shared.new(Server {
+        client: daemon.Client.new(.Mcp), out: Mutex.new(win.std_out()), calls: Mutex.new(Vec.with_capacity<Call>(16)), desk: Mutex.new(Desk { jobs: Vec.with_capacity<Job>(16) })
+        called: win.auto_event(), running: Atomic.new(0), quiet: win.auto_event(), crew: win.Crew.new()
+    })
+    let failed = try read_messages(server)
+    server.with { s => while s.running.load(.SeqCst) > 0 { let _ = win.wait(s.quiet, win.FOREVER) } }
+    win.let_go(move server)
+    let .Err(e) = failed else { return 0 }
+    win.warn("[AXI: mcp_error] ${e.why}")
+    1
+}
+
+/// Why the server can't go on.
+struct Broken { why: str }
+
+fn read_messages(server: Shared<Server>) needs { win.Sys } fails { Broken } {
+    let stdin = win.std_in()
+    let room: Vec<u8> = Vec.filled(8192, 0)
+    let line: Vec<u8> = Vec.with_capacity<u8>(1024)
+    let next: u64 = 1
+    while true {
+        let n = win.read(stdin, mut room) catch { e => fail Broken { why: e.text() } }
+        if n == 0 { break }
+        let at: u64 = 0
+        while at < n {
+            let end = std.bytes.find_byte(room, at, n, '\n')
+            line.push_bytes(room.view_of()[at..end])
+            at = end + 1
+            if end < n { take_message(server, std.mem.replace(mut line, Vec.with_capacity<u8>(1024)), mut next)? }
+        }
+    }
+    if !line.is_empty() { take_message(server, move line, mut next)? }
+}
+
+/// `next` is the number of the next call.
+fn take_message(server: Shared<Server>, move line: Vec<u8>, mut next: u64) needs { win.Sys } fails { Broken } {
+    if (try std.bytes.validate_utf8(line)).is_err() { fail Broken { why: "stream did not contain valid UTF-8" } }
+    let (from, to) = core.trim_range(line)
+    if from == to { return }
+    let message = line.view_of()[from..to]
+    let named = try member(message, "method")
+    let .Ok(named) = named else { return tell(server, parse_error(message))? }
+    let method = inside(named ?? "")
+    let id = member(message, "id") ?? .None
+    let params = member(message, "params") ?? .None
+    if std.json.key_eq(method, "notifications/cancelled") {
+        if (member(params ?? "0", "requestId") ?? .None) is .Some(target) { if (server.with { s => s.cancel(target) }) is .Some(number) { stop_call(server, number) } }
+        return
+    }
+    let .Some(id) = id else { return }
+    if method.starts_with("notifications/") { return }
+    if std.json.key_eq(method, "tools/call") {
+        let number = next
+        next += 1
+        server.with { s => s.expect(id, number) }
+        start_call(server, Job { line: move line, number })
+        return
+    }
+    let out = start_answer(id, if std.json.key_eq(method, "tools/list") { 13_000 } else { 2_000 })
+    if std.json.key_eq(method, "initialize") {
+        let asked = inside((member(params ?? "0", "protocolVersion") ?? .None) ?? "")
+        out.push_str(r#","result":{"protocolVersion":""#)
+        out.push_str(protocol(asked))
+        out.push_str(r#"","capabilities":{"tools":{}},"serverInfo":{"name":"axish","version":""#)
+        out.push_str(VERSION)
+        out.push_str(r#""},"instructions":""#)
+        out.push_str(INSTRUCTIONS)
+        out.push_str("\"}}\n")
+    } else if std.json.key_eq(method, "tools/list") {
+        out.push_str(r#","result":"#)
+        for piece in TOOLS { out.push_str(piece) }
+        out.push_str("}\n")
+    } else if std.json.key_eq(method, "ping") { out.push_str(",\"result\":{}}\n") } else {
+        out.push_str(r#","error":{"code":-32601,"message":"Method not found: "#)
+        out.push_bytes(method)
+        out.push_str("\"}}\n")
+    }
+    tell(server, out)?
+}
+
+/// The one that the client asked for, or the newest.
+fn protocol(asked: [u8]) -> str {
+    for known in PROTOCOLS { if std.json.key_eq(asked, known) { return known.clone() } }
+    PROTOCOLS[0].clone()
+}
+
+/// The JSON of one member of an object, as it stands there; of a repeated name the last. Other values have no member. Reads all of the text, so it fails for any that is not JSON.
+fn member(json: [u8], name: str) -> Option<[u8]> from { json } fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    let found: Option<[u8]> = .None
+    if p.peek_kind()? is .Object {
+        p.enter_object()?
+        while p.next_field_key()? is .Some(key) {
+            let wanted = std.json.key_eq(key, name)
+            let n = p.read_raw()?.len()
+            if wanted { found = .Some(json[p.offset() - n..p.offset()]) }
+        }
+    } else { p.skip_value()? }
+    if !p.at_end() { fail std.json.Bad { at: p.offset(), expected: "the end", found: .Other } }
+    found
+}
+/// The JSON of a text without its quotes, its escapes as they are. Empty for another value.
+fn inside(json: [u8]) -> [u8] from { json } { if json.starts_with("\"") { json[1..json.len() - 1] } else { json[0..0] } }
+
+/// Up to the id, with room for `more` bytes.
+fn start_answer(id: [u8], more: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(id.len() + more + 64)
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_bytes(id)
+    out
+}
+fn parse_error(message: [u8]) -> std.bytes.Bytes {
+    let out = start_answer("null", 256)
+    out.push_str(r#","error":{"code":-32700,"message":"#)
+    std.json.push_str(mut out, "Parse error: ${json_fault(message) ?? "invalid JSON"}")
+    out.push_str("}}\n")
+    out
+}
+
+fn Server.write(s: Server, message: std.bytes.Bytes) -> Option<win.Error> needs { win.Sys } {
+    s.out.with { mut stdout => (try win.write_all(stdout, message.view_of())).err() }
+}
+fn tell(server: Shared<Server>, message: std.bytes.Bytes) needs { win.Sys } fails { Broken } {
+    if (server.with { s => s.write(message) }) is .Some(e) { fail Broken { why: e.text() } }
+}
+
+fn Server.done(s: Server) needs { win.Sys } { if s.running.fetch_sub(1, .SeqCst) == 1 { win.set(s.quiet) } }
+fn Server.expect(s: Server, id: [u8], number: u64) {
+    let _ = s.running.fetch_add(1, .SeqCst)
+    s.calls.with { mut all =>
+        let kept: Vec<u8> = Vec.with_capacity<u8>(std.num.max(id.len(), 128))
+        kept.push_bytes(id)
+        all.push(Call { number, id: move kept })
+    }
+}
+/// The number of the call with this id, if it still runs. From now on it never answers.
+fn Server.cancel(s: Server, id: [u8]) -> Option<u64> {
+    s.calls.with { mut all =>
+        let found: Option<u64> = .None
+        for c in mut all { if std.bytes.eq(c.id, id) {
+            c.cancelled = true
+            found = .Some(c.number)
+        } }
+        found
+    }
+}
+/// Tells the daemon to end the command of a call, on a thread: this one goes on reading.
+fn stop_call(server: Shared<Server>, number: u64) needs { win.Sys } {
+    server.with { s =>
+        let _ = s.running.fetch_add(1, .SeqCst)
+        if move s.crew.go((server.share(), number), { move a => send_stop(move a) }) is .Err(back) { send_stop(move back) }
+    }
+}
+fn send_stop(move a: (Shared<Server>, u64)) needs { win.Sys } {
+    let (server, number) = move a
+    server.with { s =>
+        let request = core.Request.Cancel(call_key(number))
+        let _ = try s.client.send(mut request)
+        s.done()
+    }
+    win.let_go(move server)
+}
+/// The name of a call for the daemon.
+fn call_key(number: u64) -> str needs { win.Sys } { "mcp-${win.pid()}-$number" }
+
+/// Gives the call to a thread that waits, or to a new one.
+fn start_call(server: Shared<Server>, move job: Job) needs { win.Sys } {
+    let held: Vec<Job> = Vec.with_capacity<Job>(4)
+    held.push(move job)
+    let taken = server.with { s => s.desk.with { mut d =>
+        if d.waiting == 0 { return false }
+        d.waiting -= 1
+        d.jobs.append_move(std.mem.take(mut held))
+        true
+    } }
+    if taken { return server.with { s => win.set(s.called) } }
+    // Without a thread the call still runs, and holds the others back.
+    if !start_worker(server, mut held) { server.with { s => for j in held { s.answer(j) } } }
+}
+
+/// A thread that takes these calls, or waits when there are none; `waiting` must count it already. False, with the calls still here, when Windows has no thread left.
+fn start_worker(server: Shared<Server>, mut jobs: Vec<Job>) -> bool needs { win.Sys } {
+    server.with { s =>
+        match move s.crew.go((server.share(), std.mem.take(mut jobs)), { move a => work(move a) }) {
+            .Ok(_) => true
+            .Err((other, back)) => {
+                win.let_go(move other)
+                jobs = move back
+                false
+            }
+        }
+    }
+}
+
+fn work(move a: (Shared<Server>, Vec<Job>)) needs { win.Sys } {
+    let (server, jobs) = move a
+    let ms = win.FOREVER
+    while true {
+        if !jobs.is_empty() {
+            server.with { s =>
+                for j in jobs { s.answer(j) }
+                s.desk.with { mut d => d.waiting += 1 }
+            }
+            ms = KEEP_MS
+        }
+        let next = server.with { s => s.next_job(ms) }
+        if next is .Over(alone) {
+            win.release_memory()
+            // The last one that waits leaves its place to a thread that has run nothing.
+            let none: Vec<Job> = []
+            if alone && !start_worker(server, mut none) { server.with { s => s.desk.with { mut d => d.waiting -= 1 } } }
+            break
+        }
+        jobs = if move next is .Jobs(got) { got } else { [] }
+    }
+    win.let_go(move server)
+}
+
+/// `Over`: nothing came in time. This thread no longer counts as one that waits, except when it is alone.
+enum Next { Jobs { got: Vec<Job> }, Over { alone: bool } }
+fn Server.next_job(s: Server, ms: u32) -> Next needs { win.Sys } {
+    while true {
+        let called = win.wait(s.called, ms)
+        let got: Vec<Job> = []
+        let over: Option<bool> = .None
+        let more = s.desk.with { mut d =>
+            if (try d.jobs.remove(0)).ok() is .Some(j) {
+                got.push(j)
+                return !d.jobs.is_empty()
+            }
+            if called { return false }
+            let alone = d.waiting == 1
+            if !alone { d.waiting -= 1 }
+            over = .Some(alone)
+            false
+        }
+        // The event counts once for several jobs.
+        if more { win.set(s.called) }
+        if over is .Some(alone) { return .Over(alone) }
+        if !got.is_empty() { return .Jobs(got) }
+    }
+    .Over(false)
+}
+
+/// Runs one `tools/call` and writes its answer.
+fn Server.answer(s: Server, job: Job) needs { win.Sys } {
+    let out = s.call_answer(job)
+    let cancelled = s.calls.with { mut all =>
+        let .Some(i) = all.find_index({ c => c.number == job.number }) else { return false }
+        if (try all.remove(i)).ok() is .Some(c) { c.cancelled } else { false }
+    }
+    if !cancelled { let _ = s.write(out) }
+    s.done()
+}
+fn Server.call_answer(s: Server, job: Job) -> std.bytes.Bytes needs { win.Sys } {
+    let (from, to) = core.trim_range(job.line)
+    let line = job.line.view_of()
+    let doc = std.json.Doc.parse_bytes_with(line[from..to], std.json.ParseOptions { surrogates: .Reject }) catch { std.json.Bad { .. } => return parse_error(line[from..to]) }
+    let root = doc.root()
+    let .Some(nothing) = root.get("method") else { return parse_error("") }
+    // `nothing` is a text, so it has no argument.
+    let params = root.get("params") ?? nothing
+    let answer = run_tool(s.client, if params.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }, params.get("arguments") ?? nothing, call_key(job.number))
+    let out = start_answer(if root.get("id") is .Some(id) { id.raw_bytes() } else { "null" }, answer.text.len() + answer.text.len() / 16)
+    out.push_str(r#","result":{"content":[{"type":"text","text":"#)
+    std.json.push_str(mut out, answer.text)
+    out.push_str(if answer.wrong { "}],\"isError\":true}}\n" } else { "}],\"isError\":false}}\n" })
+    out
+}

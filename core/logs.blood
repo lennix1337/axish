@@ -1,0 +1,220 @@
+/// The logs of the outputs that were cut: their names, their folder and how to read them.
+namespace core
+
+pub const LOG_PAGE: u64 = 200
+pub const LOG_READ_BYTES: u64 = 32_768
+/// The most matching lines that one search of a log gives.
+pub const MAX_LOG_MATCHES: u64 = 200
+const LOG_AGE_NS: u64 = 86_400_000_000_000
+const LOGS_BYTES: u64 = 52_428_800
+
+const MAX_KEPT: u64 = 8
+const MAX_KEPT_INPUT: u64 = 1_048_576
+/// The oldest logs go first when the folder is trimmed, so an old one is not handed out again.
+const KEPT_MS: u64 = 600_000
+
+/// A cut output and the input that gave it.
+priv struct Kept { raw: Vec<u8>, mode: Option<RgMode>, policy: Policy, caller: Caller, made_ms: u64, output: Output }
+
+/// What the formatter remembers between calls: the last cut outputs, the numbers of the logs and when their folder was last trimmed.
+pub struct Formatted { priv kept: Mutex<Vec<Kept>>, priv runs: Atomic<u64>, priv swept_s: Atomic<u64>, priv crew: win.Crew }
+
+pub fn Formatted.new() -> Formatted { Formatted { kept: Mutex.new([]), runs: Atomic.new(1), swept_s: Atomic.new(0), crew: win.Crew.new() } }
+
+/// Forgets the outputs, to give their memory back.
+pub fn Formatted.release(f: Formatted) { f.kept.with { mut all => all = [] } }
+
+fn Formatted.recall(f: Formatted, raw: [u8], mode: Option<RgMode>, p: Policy, caller: Caller) -> Option<Output> needs { win.Sys } {
+    f.kept.with { all =>
+        for k in all {
+            if k.raw.len() != raw.len() || k.mode != mode || k.caller != caller || !same_policy(k.policy, p) || win.now_ms() - k.made_ms >= KEPT_MS || !std.bytes.eq(k.raw, raw) { continue }
+            if k.output.run_id is .Some(id) && win.exists(log_path(p.log_dir, id)) { return .Some(k.output.clone()) }
+        }
+        .None
+    }
+}
+fn same_policy(a: Policy, b: Policy) -> bool { a.max_lines == b.max_lines && a.head_lines == b.head_lines && a.tail_lines == b.tail_lines && a.max_bytes == b.max_bytes && a.log_dir == b.log_dir }
+
+fn Formatted.remember(f: Formatted, move raw: Vec<u8>, mode: Option<RgMode>, p: Policy, caller: Caller, o: Output) {
+    f.kept.with { mut all =>
+        // One whose log is gone, or an old one, gives way.
+        all.retain({ k => k.mode != mode || k.caller != caller || !std.bytes.eq(k.raw, raw) })
+        if all.len() >= MAX_KEPT { let _ = try all.remove(0) }
+        all.push(Kept { raw: move raw, mode, policy: p.clone(), caller, made_ms: win.now_ms(), output: o.clone() })
+    }
+}
+
+fn log_path(dir: str, run_id: str) -> str { win.join(dir, "$run_id.log") }
+
+/// Unique on this machine: the time, the process and a number.
+fn Formatted.next_run_id(f: Formatted) -> str needs { win.Sys } {
+    let n = f.runs.fetch_add(1, .Relaxed)
+    "${hex((win.file_time() - win.UNIX_EPOCH) * 100)}-${hex(win.pid().to_u64())}-${hex(n)}"
+}
+fn hex(n: u64) -> str { std.text.fmt_hex_u64(n, 1) }
+
+/// Trims the folder of the logs on a thread, at most once a minute.
+pub fn Formatted.sweep(f: Formatted, log_dir: str) needs { win.Sys } {
+    let now = win.unix_ms() / 1000
+    let before = f.swept_s.load(.Relaxed)
+    if now.saturating_sub(before) < 60 || !f.swept_s.compare_exchange(before, now, .SeqCst, .Relaxed).1 { return }
+    if f.crew.go(log_dir.clone(), { move dir => sweep_logs(dir, LOG_AGE_NS, LOGS_BYTES) }) is .Err(_) { f.swept_s.store(before, .Relaxed) }
+}
+
+/// Deletes the logs older than `age_ns`, then the oldest ones until the others have at most `bytes`.
+pub fn sweep_logs(dir: str, age_ns: u64, bytes: u64) needs { win.Sys } {
+    let all = win.list_dir(dir) catch { _ => return }
+    let now = win.file_time()
+    let logs: Vec<win.Entry> = []
+    let total: u64 = 0
+    for e in move all {
+        if e.is_dir() || e.is_link() || win.extension(e.name) != "log" { continue }
+        if now.saturating_sub(e.meta.written) > age_ns / 100 {
+            win.delete_file(win.join(dir, e.name)) ?? ()
+            continue
+        }
+        total += e.meta.size
+        logs.push(move e)
+    }
+    if total <= bytes { return }
+    logs.sort_by { a, b => a.meta.written.cmp(b.meta.written) }
+    for e in logs {
+        if total <= bytes { return }
+        if (try win.delete_file(win.join(dir, e.name))).is_ok() { total -= e.meta.size }
+    }
+}
+
+/// The call that reads lines of a log.
+pub fn range_hint(run_id: str, first: u64, last: u64, caller: Caller) -> str {
+    match caller {
+        .Cli => "axish log $run_id --lines $first..$last"
+        .Mcp => "read_log(run_id=\"$run_id\", start_line=$first, end_line=$last)"
+    }
+}
+/// The call that searches a log.
+pub fn pattern_hint(run_id: str, caller: Caller) -> str {
+    match caller {
+        .Cli => "axish log $run_id --pattern <regex>"
+        .Mcp => "read_log(run_id=\"$run_id\", pattern=\"<regex>\")"
+    }
+}
+fn search_hint(run_id: str, first: u64, last: Option<u64>, pattern: str, ignore_case: bool, caller: Caller) -> str {
+    let quoted = escaped(pattern)
+    match caller {
+        .Cli => "axish log $run_id --lines $first..${if last is .Some(n) { "$n" } else { "" }} --pattern \"$quoted\"${if ignore_case { " -i" } else { "" }}"
+        .Mcp => "read_log(run_id=\"$run_id\", start_line=$first${if last is .Some(n) { ", end_line=$n" } else { "" }}, pattern=\"$quoted\"${if ignore_case { ", ignore_case=true" } else { "" }})"
+    }
+}
+fn escaped(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == '\\' { out.push("\\\\") } else if c == '"' { out.push("\\\"") } else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") } else if c < 0x20 || (c >= 0x7F && c < 0xA0) { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// Why a log can't be read.
+pub enum LogError { BadRunId(str), NotText, Os(win.Error) }
+pub fn LogError.text(e: LogError) -> str needs { win.Sys } {
+    match e {
+        .BadRunId(id) => "invalid run_id: $id"
+        .NotText => "stream did not contain valid UTF-8"
+        .Os(why) => why.text()
+    }
+}
+
+fn is_run_id(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c | 32 >= 'a' && c | 32 <= 'z' || c == '-' || c == '_') { return false }
+    }
+    !s.is_empty()
+}
+
+/// Gives `take` each line from `first` to `last` with its number, from 1, until it says false.
+fn each_log_line(dir: str, run_id: str, first: u64, last: u64, take: (u64, [u8]) -> bool) needs { win.Sys } fails { LogError } {
+    if !is_run_id(run_id) { fail .BadRunId(run_id.clone()) }
+    let h = win.open(log_path(dir, run_id), win.READ, win.SHARE_ALL, win.OPEN_EXISTING, win.FLAG_SEQUENTIAL) catch { e => fail .Os(e) }
+    defer win.close(h)
+    if last < first { return }
+    let line: u64 = 0
+    each_piece<LogError>({ mut into => win.read(h, mut into) catch { e => fail LogError.Os(e) } }, { text, open =>
+        let n = text.len()
+        // `at` of a character that the end cuts is the end.
+        let bad = if (try std.bytes.validate_utf8(text)).err() is .Some(e) { e.at } else { n + 1 }
+        let lines = std.bytes.count_byte(text, '\n') + if open { 1 } else { 0 }
+        if bad > n && line + lines < first {
+            line += lines
+            return true
+        }
+        let at: u64 = 0
+        while at < n {
+            let end = std.bytes.find_byte(text, at, n, '\n')
+            if bad <= end { fail LogError.NotText }
+            line += 1
+            if line >= first {
+                let stop = if end < n && end > at && text[end - 1] == '\r' { end - 1 } else { end }
+                if !take(line, text[at..stop]) || line >= last { return false }
+            }
+            at = end + 1
+        }
+        true
+    }, win.file_size(h) catch { e => fail .Os(e) })?
+}
+
+/// Lines of a log on their way to the agent, with their numbers, up to `most` bytes.
+priv struct Page { out: Vec<u8> = [], most: u64, last: u64 = 0, cut_line: bool = false, next: Option<u64> = .None }
+
+/// False when the page is full. A first line longer than the page is cut.
+fn Page.add(mut p: Page, line: u64, text: [u8]) -> bool {
+    let label = "$line: "
+    if p.out.len() + label.len() + text.len() + 1 <= p.most {
+        p.out.push_bytes(label)
+        p.out.push_bytes(text)
+        p.out.push('\n')
+        p.last = line
+        return true
+    }
+    p.next = .Some(line)
+    if p.out.is_empty() {
+        p.out.push_bytes(label)
+        push_clipped(mut p.out, text, p.most.saturating_sub(label.len() + 1))
+        p.out.push('\n')
+        p.cut_line = true
+        p.last = line
+        p.next = .Some(line + 1)
+    }
+    false
+}
+/// Says how to go on; `more` is the call for that, when lines are left.
+fn Page.note_cut(mut p: Page, more: Option<str>, run_id: str, caller: Caller) {
+    let clipped = if p.cut_line { " (line ${p.last} clipped)" } else { "" }
+    let start = "[AXI: log read capped at ${p.most} bytes$clipped ->"
+    if more is .Some(m) { p.out.push_bytes("$start continue: $m or ${pattern_hint(run_id, caller)}]\n") } else if p.cut_line { p.out.push_bytes("$start narrow with ${pattern_hint(run_id, caller)}]\n") }
+}
+
+/// Lines `start` to `end` of a log, or a page from `start`.
+pub fn read_log(dir: str, run_id: str, start: u64, end: Option<u64>, most: u64, caller: Caller) -> str needs { win.Sys } fails { LogError } {
+    let first = std.num.max(start, 1)
+    let last = end ?? page_end(first, std.u64.MAX)
+    let page = Page { most }
+    each_log_line(dir, run_id, first, last, { line, text => page.add(line, text) })?
+    if page.next is .Some(n) { page.note_cut(if n <= last { Option.Some(range_hint(run_id, n, page_end(n, last), caller)) } else { .None }, run_id, caller) }
+    text_of(std.mem.take(mut page.out))
+}
+
+/// The lines of a log that `matches` accepts, from `start` to `end` or to the last. `pattern` and `ignore_case` are what `matches` came from, for the call that goes on.
+pub fn search_log(dir: str, run_id: str, start: u64, end: Option<u64>, most: u64, caller: Caller, pattern: str, ignore_case: bool, matches: [u8] -> bool) -> str needs { win.Sys } fails { LogError } {
+    let last = end ?? std.u64.MAX
+    let page = Page { most }
+    let hits: u64 = 0
+    each_log_line(dir, run_id, std.num.max(start, 1), last, { line, text =>
+        if !matches(text) { return true }
+        hits += 1
+        hits > MAX_LOG_MATCHES || page.add(line, text)
+    })?
+    if hits == 0 { return "(no matches)" }
+    if page.next is .Some(n) { page.note_cut(if n <= last { Option.Some(search_hint(run_id, n, end, pattern, ignore_case, caller)) } else { .None }, run_id, caller) } else if hits > MAX_LOG_MATCHES { page.out.push_bytes("[AXI: $hits matches, first $MAX_LOG_MATCHES shown -> continue: ${search_hint(run_id, page.last + 1, end, pattern, ignore_case, caller)} or narrow the pattern]\n") }
+    text_of(std.mem.take(mut page.out))
+}

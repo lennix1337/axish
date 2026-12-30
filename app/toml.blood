@@ -1,0 +1,292 @@
+/// The `[mcp_servers.axish]` table of a TOML file, edited in place: only its bytes change, so comments, order, spacing and line ends stay as their owner wrote them.
+namespace axish
+
+const TOML_SERVERS: str = "mcp_servers"
+
+/// Bytes `from..to` become `new`.
+struct TomlEdit { from: u64, to: u64, new: str }
+
+fn toml_quoted(text: str) -> str {
+    if !text.contains("\\") && !text.contains("\"") { return toml.format_toml_string(text) }
+    if !text.contains("'") { return "'$text'" }
+    if !text.contains("'''") { "'''$text'''" } else { toml.format_toml_string(text) }
+}
+
+/// The table `mcp_servers`, when there is one.
+fn toml_servers(doc: toml.Value) -> Option<toml.Value> fails { NotTable } {
+    let .Some(servers) = doc.get(TOML_SERVERS) else { return .None }
+    if !(servers is .Table(_)) { fail NotTable { name: TOML_SERVERS } }
+    .Some(servers)
+}
+/// `name` is a value or a list where a table must be.
+struct NotTable { name: str }
+
+/// The text with axish registered; none when it already is.
+fn toml_register(text: str, bin: str) -> Option<(str, bool)> fails { toml.Error, NotTable } {
+    let servers = toml_servers(toml.parse(text)?)?
+    let line_end = newline_of(text)
+    let fields: Vec<(str, str)> = [("command", toml_quoted(bin)), ("args", "[\"--mcp\"]")]
+    let old: Option<toml.Value> = if servers is .Some(s) { s.get("axish") } else { .None }
+    let .Some(axish) = old else {
+        let cst = toml.parse_cst_bytes_with(text, .V1_1)?
+        let parent: Vec<str> = if servers.is_some() { [TOML_SERVERS] } else { [] }
+        let inline = if servers.is_some() { toml_inline(cst, parent) } else { Option<toml.CstInlineTable>.None }
+        let edit = if inline is .Some(t) { toml_into_inline(t, "axish = { ${std.text.join(["${f.0} = ${f.1}" for f in fields], ", ")} }") } else {
+            toml_new_table(text, cst, toml_last_table(cst, parent), fields, line_end)
+        }
+        return .Some((ended(splice(text, edit.from, edit.to, edit.new), line_end), true))
+    }
+    if !(axish is .Table(_)) { fail NotTable { name: "$TOML_SERVERS.axish" } }
+    let now = text.clone()
+    if !((axish.get_str("command") ?? "") == bin) { toml_set(mut now, fields[0].0, fields[0].1, line_end)? }
+    let args = axish.get_array("args") ?? []
+    if !(args.len() == 1 && args[0] is .Str(a) && a == "--mcp") { toml_set(mut now, fields[1].0, fields[1].1, line_end)? }
+    if now == text { .None } else { .Some((ended(now, line_end), false)) }
+}
+
+/// The text without `mcp_servers.axish`, and without `mcp_servers` when nothing else is in it; none when axish is not there.
+fn toml_unregister(text: str) -> Option<str> fails { toml.Error, NotTable } {
+    let .Some(servers) = toml_servers(toml.parse(text)?)? else { return .None }
+    if servers.get("axish") is .None { return .None }
+    let alone = if servers is .Table(entries) { entries.len() == 1 } else { false }
+    let path: Vec<str> = if alone { [TOML_SERVERS] } else { [TOML_SERVERS, "axish"] }
+    let cst = toml.parse_cst_bytes_with(text, .V1_1)?
+    let edits = toml_cuts(text, cst, path)
+    let now = text.clone()
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        now = splice(now, edits[i].from, edits[i].to, "")
+    }
+    .Some(ended(now, newline_of(text)))
+}
+/// With a line end after the last line.
+fn ended(text: str, line_end: str) -> str { if text.is_empty() || text.ends_with("\n") { text.clone() } else { "$text$line_end" } }
+
+fn addr_names(s: toml.CstSection) -> Vec<str> { [p.key.clone() for p in s.addr] }
+fn starts_with_path(path: [str], first: [str]) -> bool {
+    if path.len() < first.len() { return false }
+    for i in 0..first.len() { if path[i] != first[i] { return false } }
+    true
+}
+fn full_path_of(addr: [str], keys: [toml.KeySegment]) -> Vec<str> {
+    let path = addr.to_vec()
+    for k in keys { path.push(k.name.clone()) }
+    path
+}
+
+/// Where the last `key = value` of a section ends, or its header when it has none.
+fn toml_body_end(s: toml.CstSection) -> u64 {
+    let end = s.header_line_span.end
+    for item in s.items { if item is .Entry(e) { end = e.line_span.end } }
+    end
+}
+
+/// The last table inside `path`, or the one of `path`, in the order of first mention: a new table goes after it. Zero is the start of the file.
+fn toml_last_table(cst: toml.CstDoc, path: [str]) -> u64 {
+    let (own, best, child): (u64, u64, str) = (0, 0, "")
+    let seen: Vec<str> = []
+    for i in 1..cst.sections.len() {
+        let addr = addr_names(cst.sections[i])
+        if !starts_with_path(addr, path) { continue }
+        if addr.len() == path.len() {
+            // Each item of a list of tables starts anew.
+            if cst.sections[i].kind is .ArrayTable {
+                best = 0
+                seen = []
+            }
+            own = i
+            continue
+        }
+        let name = addr[path.len()].clone()
+        let is_header = addr.len() == path.len() + 1 && cst.sections[i].kind is .Table
+        if is_header || !seen.contains(name) {
+            seen.push(name.clone())
+            best = i
+            child = name
+        }
+    }
+    if best == 0 { return own }
+    let deeper = path.to_vec()
+    deeper.push(child)
+    toml_last_table(cst, deeper)
+}
+
+/// `[mcp_servers.axish]` after section `after`.
+fn toml_new_table(text: str, cst: toml.CstDoc, after: u64, fields: [(str, str)], line_end: str) -> TomlEdit {
+    let at = toml_body_end(cst.sections[after])
+    let new = if at == 0 { "" } else if text.byte(at - 1) == '\n' { line_end.clone() } else { "$line_end$line_end" }
+    new.push("[$TOML_SERVERS.axish]$line_end")
+    for f in fields { new.push("${f.0} = ${f.1}$line_end") }
+    TomlEdit { from: at, to: at, new }
+}
+
+/// The inline table that `path` is, when it is one.
+fn toml_inline(cst: toml.CstDoc, path: [str]) -> Option<toml.CstInlineTable> {
+    for s in cst.sections {
+        let addr = addr_names(s)
+        for item in s.items {
+            let .Entry(e) = item else { continue }
+            let full = full_path_of(addr, e.keys)
+            if starts_with_path(path, full) { if toml_inside(e.value, path[full.len()..]) is .Some(t) { return .Some(t) } }
+        }
+    }
+    .None
+}
+fn toml_inside(value: toml.CstValue, rest: [str]) -> Option<toml.CstInlineTable> {
+    let .InlineTable(t) = value else { return .None }
+    if rest.len() == 0 { return .Some(t.clone()) }
+    for e in t.entries {
+        let keys = full_path_of([], e.keys)
+        if starts_with_path(rest, keys) { return toml_inside(e.value, rest[keys.len()..]) }
+    }
+    .None
+}
+fn toml_into_inline(t: toml.CstInlineTable, pair: str) -> TomlEdit {
+    if t.entries.len() == 0 { return TomlEdit { from: t.span.start, to: t.span.end, new: "{ $pair }" } }
+    let last = t.entries[t.entries.len() - 1]
+    if last.comma_span is .Some(comma) { return TomlEdit { from: comma.end, to: comma.end, new: " $pair" } }
+    TomlEdit { from: last.value_span.end, to: last.value_span.end, new: ", $pair" }
+}
+
+/// Gives `mcp_servers.axish.<key>` a value, in the place and the form that the table already has.
+fn toml_set(mut text: str, key: str, value: str, line_end: str) fails { toml.Error } {
+    let cst = toml.parse_cst_bytes_with(text, .V1_1)?
+    let edit = toml_set_edit(text, cst, key, value, line_end)
+    text = splice(text, edit.from, edit.to, edit.new)
+}
+fn toml_set_edit(text: str, cst: toml.CstDoc, key: str, value: str, line_end: str) -> TomlEdit {
+    let table: Vec<str> = [TOML_SERVERS, "axish"]
+    let pair = "$key = $value"
+    let (dotted, first, own): (Option<TomlEdit>, u64, u64) = (.None, 0, 0)
+    for i in 0..cst.sections.len() {
+        let s = cst.sections[i]
+        let addr = addr_names(s)
+        if starts_with_path(addr, table) {
+            if first == 0 { first = i }
+            if addr.len() == 2 { own = i }
+        }
+        for item in s.items {
+            let .Entry(e) = item else { continue }
+            let full = full_path_of(addr, e.keys)
+            if !starts_with_path(full, table) { continue }
+            if full.len() == 3 && full[2] == key { return TomlEdit { from: e.value_span.start, to: e.value_span.end, new: value.clone() } }
+            if addr.len() < 2 && full.len() > 2 {
+                // `axish.x = 1`: the new key repeats what stands before the `x`.
+                let start: view str = text[e.line_span.start..e.keys[2 - addr.len()].span.start]
+                let gap = if e.eol_span.is_empty() { line_end.clone() } else { "" }
+                dotted = .Some(TomlEdit { from: e.line_span.end, to: e.line_span.end, new: "$gap$start$pair$line_end" })
+            }
+        }
+    }
+    if own > 0 {
+        let at = toml_body_end(cst.sections[own])
+        return TomlEdit { from: at, to: at, new: if text.byte(at - 1) == '\n' { "$pair$line_end" } else { "$line_end$pair$line_end" } }
+    }
+    if toml_inline(cst, table) is .Some(t) {
+        for e in t.entries { if e.keys.len() == 1 && e.keys[0].name == key { return TomlEdit { from: e.value_span.start, to: e.value_span.end, new: value.clone() } } }
+        return toml_into_inline(t, pair)
+    }
+    if dotted is .Some(edit) { return TomlEdit { from: edit.from, to: edit.to, new: edit.new.clone() } }
+    // `mcp_servers = { axish.x = 1 }`.
+    if toml_inline(cst, [TOML_SERVERS]) is .Some(t) {
+        for e in t.entries { if e.keys.len() == 2 && e.keys[0].name == "axish" && e.keys[1].name == key { return TomlEdit { from: e.value_span.start, to: e.value_span.end, new: value.clone() } } }
+        return toml_into_inline(t, "axish.$pair")
+    }
+    // Only tables inside it, as `[mcp_servers.axish.env]`: it gets a header of its own before them.
+    toml_new_table(text, cst, first - std.num.min(first, 1), [(key.clone(), value.clone())], line_end)
+}
+
+/// What to cut so that nothing of `path` is left, in the order of the file.
+fn toml_cuts(text: str, cst: toml.CstDoc, path: [str]) -> Vec<TomlEdit> {
+    let cuts: Vec<TomlEdit> = []
+    // Comments above this belong to something else.
+    let floor: u64 = 0
+    for i in 0..cst.sections.len() {
+        let s = cst.sections[i]
+        let addr = addr_names(s)
+        let end = toml_body_end(s)
+        if i > 0 && starts_with_path(addr, path) {
+            cuts.push(TomlEdit { from: with_comments(text, s.header_line_span.start, floor), to: end, new: "" })
+            floor = end
+            continue
+        }
+        if i > 0 { floor = s.header_line_span.end }
+        for item in s.items {
+            let .Entry(e) = item else { continue }
+            let full = full_path_of(addr, e.keys)
+            if starts_with_path(full, path) {
+                cuts.push(TomlEdit { from: with_comments(text, e.line_span.start, floor), to: e.line_span.end, new: "" })
+            } else if starts_with_path(path, full) { if e.value is .InlineTable(t) { inline_cuts(t, path[full.len()..], mut cuts) } }
+            floor = e.line_span.end
+        }
+    }
+    cuts
+}
+/// The comment right above the line at `at`, and the empty lines before it.
+fn with_comments(text: str, at: u64, floor: u64) -> u64 {
+    let from = at
+    let empty = false
+    while from > floor {
+        let line = from - 1
+        while line > floor && text.byte(line - 1) != '\n' { line -= 1 }
+        let said = text[line..from].trim()
+        if !said.is_empty() && empty { break }
+        if said.is_empty() { empty = true }
+        from = line
+    }
+    from
+}
+fn inline_cuts(t: toml.CstInlineTable, rest: [str], mut cuts: Vec<TomlEdit>) {
+    let gone = [starts_with_path(full_path_of([], e.keys), rest) for e in t.entries]
+    let kept: Option<u64> = .None
+    for i in 0..t.entries.len() {
+        let e = t.entries[i]
+        if !gone[i] {
+            kept = .Some(e.value_span.end)
+            if starts_with_path(rest, full_path_of([], e.keys)) { if e.value is .InlineTable(inner) { inline_cuts(inner, rest[e.keys.len()..], mut cuts) } }
+            continue
+        }
+        let more = i + 1 < t.entries.len()
+        // The last one goes with the comma before it.
+        let from = if !more && kept is .Some(end) { end } else { e.key_span.start }
+        cuts.push(TomlEdit { from, to: if more { t.entries[i + 1].key_span.start } else { e.value_span.end }, new: "" })
+    }
+}
+
+/// What the usual mistakes are called, and how many bytes they take.
+fn toml_said(line: str, msg: str) -> (str, u64) {
+    let said = match msg {
+        "expected ']' to close the table header" => "unclosed table, expected `]`"
+        "expected ']]' to close the array-of-tables header" => "unclosed array table, expected `]`"
+        "expected '=' after a key" => "key with no value, expected `=`"
+        "table is defined more than once" => "duplicate key"
+        "expected a hexadecimal digit in an escape" => "too few unicode value digits, expected unicode hexadecimal value"
+        "invalid escape in a string" => "missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+        "expected a value" => {
+            let word = ""
+            for c in line.chars() {
+                let u: u32 = c
+                if u == '#' || u == ',' || u == ']' || u == '}' { break }
+                std.text.push_scalar(mut word, u)
+            }
+            let first = if word.is_empty() { 0u8 } else { word.byte(0) | 32 }
+            let kind = if first == 't' { "invalid boolean, expected `true`" } else if first == 'f' { "invalid boolean, expected `false`" } else { "string values must be quoted, expected literal string" }
+            return (kind, std.num.max(word.trim().len(), 1))
+        }
+        _ => msg.clone()
+    }
+    (said, 1)
+}
+
+/// The error with the line that has it.
+fn toml_fault(text: str, e: toml.Error) -> str {
+    let at = std.num.min(e.offset, text.len())
+    let from = at
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    let bytes: [u8] = text
+    let to = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+    let margin = " ".repeat("${e.line}".len() + 1)
+    let (said, wide) = toml_said(text[at..to], e.msg)
+    "TOML parse error at line ${e.line}, column ${e.col}\n$margin|\n${e.line} | ${text[from..to].clone()}\n$margin|${" ".repeat(e.col)}${"^".repeat(wide)}\n$said\n"
+}

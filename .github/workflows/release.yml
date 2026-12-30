@@ -12,66 +12,33 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
-  build-windows:
+  package-windows:
     needs: ci
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      # The file that the tests of this run have passed.
+      - uses: actions/download-artifact@v8
+        with:
+          name: axish-exe
+          path: dist
 
-      - name: Install Rust toolchain
-        run: rustup show active-toolchain
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Verify Cargo version matches git tag
+      - name: Verify the version of the program matches the git tag
         shell: pwsh
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          if ([string]::IsNullOrWhiteSpace($env:TAG_NAME)) {
-            Write-Error "TAG_NAME environment variable is empty or unset."
+          $said = & .\dist\axish.exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ("$said" -cne "axish $($env:TAG_NAME -replace '^v', '')") {
+            Write-Error "Git tag '$($env:TAG_NAME)' does not match '$said'"
             exit 1
           }
-          $metadataJson = & cargo metadata --format-version 1 --locked
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }
-          $metadata = ($metadataJson -join "`n") | ConvertFrom-Json
-          $memberIds = @($metadata.workspace_members)
-          $packages = @($metadata.packages | Where-Object { $memberIds -ccontains $_.id })
-          if ($packages.Count -eq 0) {
-            Write-Error "No workspace packages found in cargo metadata output."
-            exit 1
-          }
-          $mismatches = @()
-          foreach ($pkg in $packages) {
-            $expectedTag = "v$($pkg.version)"
-            if ($env:TAG_NAME -cne $expectedTag) {
-              $mismatches += "$($pkg.name) (Cargo.toml: $($pkg.version), expected tag: $expectedTag)"
-            }
-          }
-          if ($mismatches.Count -gt 0) {
-            Write-Error "Git tag '$($env:TAG_NAME)' does not match Cargo workspace package version(s): $($mismatches -join '; ')"
-            exit 1
-          }
-          Write-Host "Verified $($packages.Count) workspace package(s) match tag '$($env:TAG_NAME)'."
-
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Install ripgrep for parity tests
-        uses: ./.github/actions/install-ripgrep
-
-      - name: Run Git Bash parity suite on the binary that ships
-        run: python bench/git_bash_parity.py target/release/axish.exe
 
       - name: Package zip and SHA256SUMS
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\axish.exe dist\axish.exe
           Compress-Archive -Path dist\axish.exe -DestinationPath axish-x86_64-pc-windows-msvc.zip -Force
           $zipHash = (Get-FileHash axish-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash dist\axish.exe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -90,7 +57,7 @@ jobs:
           if-no-files-found: error
 
   publish-github-release:
-    needs: build-windows
+    needs: package-windows
     runs-on: ubuntu-latest
     permissions:
       contents: write

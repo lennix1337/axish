@@ -1,0 +1,69 @@
+namespace tools
+
+fn is_plain_word(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != '_' && s.byte(i) != '-' { return false } }
+    true
+}
+
+/// `fd` for everything or for a plain word, below the folder of the command or one named with a plain word: its pattern is a regex.
+fn fd(args: [str], cwd: str, env: win.Env, mut out: win.Out, stop: win.Stop, c: search.Caches) -> Option<i32> needs { win.Sys } {
+    let (hidden, no_ignore) = (false, false)
+    let (ending, kind): (Option<str>, Option<u8>) = (.None, .None)
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "-H" | "--hidden" => hidden = true
+            "-I" | "--no-ignore" => no_ignore = true
+            "-e" | "--extension" | "-t" | "--type" => {
+                if i == args.len() { return .None }
+                let value = args[i].clone()
+                i += 1
+                if a == "-e" || a == "--extension" {
+                    if ending.is_some() { return .None }
+                    while value.starts_with(".") { value = value[1..].clone() }
+                    if value.is_empty() { return .None }
+                    ending = .Some(move value)
+                } else {
+                    if kind.is_some() || (value != "f" && value != "d") { return .None }
+                    kind = .Some(if value == "f" { 0 } else { 1 })
+                }
+            }
+            _ => {
+                if a.starts_with("-") { return .None }
+                words.push(move a)
+            }
+        }
+    }
+    if words.len() > 2 { return .None }
+    let pattern = if words.is_empty() || words[0] == "." { "" } else { words[0].clone() }
+    if !is_plain_word(pattern) || (words.len() == 2 && !is_plain_word(words[1])) { return .None }
+    let root = if words.len() == 2 { full_path(cwd, words[1]) } else { cwd.clone() }
+    if !win.is_dir(root) { return .None }
+    if !no_ignore { if win.env_var("APPDATA") is .Some(data) { if win.exists(win.join(data, "fd\\ignore")) { return .None } } }
+    let any_case = std.text.ascii_lower_str(pattern) == pattern
+    // fd prints `/` when the caller is an MSYS shell.
+    let mark = if env.has("MSYSTEM") { "/" } else { "\\" }
+    let cut = if cwd.ends_with("\\") { cwd.len() } else { cwd.len() + 1 }
+    let tree = search.fd_tree(root, cwd, hidden, no_ignore, stop, c)
+    tree.with { l =>
+        for i in 0..l.walked.files.len() {
+            if stop.hit() { break }
+            let is = l.walked.marks[i]
+            if kind is .Some(k) && k != is { continue }
+            let path: view str = l.walked.files.at(i)
+            if ending is .Some(e) { if !std.text.eq_ignore_ascii_case(win.extension(path), e) { continue } }
+            if !pattern.is_empty() {
+                let name = win.file_name(path)
+                if !(if any_case { std.text.ascii_lower_str(name) } else { name }).contains(pattern) { continue }
+            }
+            let below = win.with_slashes(path[cut..].clone())
+            let line = if mark == "/" { below } else { win.native(below) }
+            if !out.text(if is == 1 { "$line$mark\n" } else { "$line\n" }) { break }
+        }
+    }
+    tree.close()
+    .Some(0)
+}

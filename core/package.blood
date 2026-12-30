@@ -1,0 +1,5 @@
+/// What the agent sees: formatted output and its logs, settings, guardrails, statistics and the messages between client and daemon.
+Package {
+    name: "core"
+    deps: [Dep { name: "win", allow_ffi: true }, Dep { name: "regex", source: .Blood }]
+}
