@@ -29,13 +29,18 @@ struct Finder {
     literal: Vec<u8> = []
     crosses: bool
     slow: bool
+    needles: win.Needles
 }
+
+/// What every match of a pattern must have.
+pub fn needles_of(parsed: regex.Parsed) -> win.Needles { win.Needles.of([r.text.clone() for r in parsed.info().required_literals]) }
 
 /// `.None` when the engine refuses what rg may take.
 fn Finder.new(p: Pattern) -> Option<Finder> {
     let m = regex.Matcher.compile(p.text, regex.CompileOptions { budget: .Runtime }) catch { _ => return .None }
+    let needles = if (try regex.parse_runtime(p.text)).ok() is .Some(x) { needles_of(x) } else { win.Needles.of([]) }
     let literal: Vec<u8> = if p.literal is .Some(s) && !p.fold && !p.word { std.bytes.of_str(s) } else { [] }
-    .Some(Finder { room: m.scratch(), m, literal, crosses: p.crosses, slow: p.slow })
+    .Some(Finder { room: m.scratch(), m, literal, crosses: p.crosses, slow: p.slow, needles })
 }
 
 /// Where the next match starts, in this line or in a later one.

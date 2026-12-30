@@ -1,0 +1,62 @@
+/// A quick "this cannot match" for contents in memory: the set of every three bytes that follow each other in a file, as bits.
+namespace win
+
+/// Bits of a sieve: one for each byte and more, within these. More would fill the memory, fewer would let most files through.
+const SIEVE_LEAST: u64 = 512
+const SIEVE_MOST: u64 = 65_536
+
+/// The letters of ASCII count without case. `\r` does not count at all, because grep may leave it out.
+fn sieve_of(bytes: [u8]) -> Vec<u64> {
+    // rg reads UTF-16 as other bytes than these: no sieve, and the file is always searched.
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") { return [] }
+    let bits = SIEVE_LEAST
+    while bits < SIEVE_MOST && bits < bytes.len() { bits *= 2 }
+    let set: Vec<u64> = Vec.filled(bits / 64, 0)
+    let run: u32 = 0
+    let seen: u64 = 0
+    for b in bytes {
+        if b == '\r' { continue }
+        run = (run << 8 | folded(b).to_u32()) & 0xFF_FFFF
+        seen += 1
+        if seen > 2 {
+            let at = run_hash(run) & (bits - 1)
+            set[at / 64] |= 1u64 << (at % 64)
+        }
+    }
+    set
+}
+@inline fn folded(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b | 32 } else { b } }
+@inline fn run_hash(run: u32) -> u64 { run.to_u64() * 0x9E37_79B1 >> 17 }
+
+/// What a match must have: at least one of some texts, each as the places of its runs in a sieve. Without any, nothing is ruled out.
+pub struct Needles { priv texts: Vec<Vec<u64>> = [] }
+/// `texts`: every match has one of these, whatever the case of its letters. One that is too short or has a `\r` makes all of them useless.
+pub fn Needles.of(texts: Vec<str>) -> Needles {
+    let n = Needles {}
+    for t in texts {
+        if t.len() < 3 || t.contains("\r") { return Needles {} }
+        let runs: Vec<u64> = []
+        for i in 2..t.len() { runs.push(run_hash(folded(t.byte(i - 2)).to_u32() << 16 | folded(t.byte(i - 1)).to_u32() << 8 | folded(t.byte(i)).to_u32())) }
+        n.texts.push(move runs)
+    }
+    n
+}
+
+/// False only when no line of the content can match.
+pub fn Content.may_have(c: Content, n: Needles) -> bool { passes(c.sieve, n) }
+fn passes(set: [u64], n: Needles) -> bool {
+    if set.is_empty() || n.texts.is_empty() { return true }
+    let mask = set.len() * 64 - 1
+    for runs in n.texts {
+        let all = true
+        for r in runs {
+            let at = r & mask
+            if set[at / 64] >> (at % 64) & 1 == 0 {
+                all = false
+                break
+            }
+        }
+        if all { return true }
+    }
+    false
+}

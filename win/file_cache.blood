@@ -16,7 +16,7 @@ shareable extern service Ports {
     fn info(handle: u64, class: i32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
 }
 
-pub struct Content { pub bytes: Vec<u8>, pub has_nul: bool, pub has_cr: bool }
+pub struct Content { pub bytes: Vec<u8>, pub has_nul: bool, pub has_cr: bool, sieve: Vec<u64> }
 
 const MOST_FILES: u64 = 50_000
 const MOST_BYTES: u64 = 134_217_728
@@ -457,7 +457,8 @@ fn read_held(handle: u64, name: str, room: u64) -> Option<Content> needs { Sys }
     }
     let has_nul = std.bytes.find_byte(bytes, 0, size, 0) < size
     let has_cr = std.bytes.find_byte(bytes, 0, size, '\r') < size
-    .Some(Content { bytes: move bytes, has_nul, has_cr })
+    let sieve = sieve_of(bytes)
+    .Some(Content { bytes: move bytes, has_nul, has_cr, sieve })
 }
 
 pub fn Gathered.none() -> Gathered { Gathered { seats: Vec.new_linear<Seat>(), removed: 0, filled: 0, complete: false } }

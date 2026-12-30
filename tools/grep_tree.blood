@@ -5,8 +5,6 @@ const WORKERS: u64 = 8
 /// How many files a thread takes at once, and how many such batches may wait for their turn to be printed.
 const BATCH: u64 = 8
 const WAITING: u64 = 128
-/// Threads cost more to start than a few files cost to search.
-const FEW: u64 = 16
 
 /// A folder to list, and what a list has: `child` is the number of a folder, `MAX` for a file.
 struct FolderJob { id: u64, path: str }
@@ -18,10 +16,10 @@ struct Folding { g: Grep, stop: win.Stop, folders: Mutex<Folders>, ready: std.sy
 struct Turns { next: u64 = 0, done: Vec<Option<Batch>> = [] }
 struct Batch { found: Vec<Found> = [], stopped: bool = false }
 struct Found { at: u64, seen: Seen, selected: bool, binary: bool, out: win.Spill }
-/// `cut` is where a path goes on after the root. `errors`: the entries of the list that are folders without a list.
+/// `cut` is where a path goes on after the root. `errors`: the entries of the list that are folders without a list. `only`: the entries that can have something to print; all of them when there are errors.
 struct Hunt {
     g: Grep, f: Finder, shown: str, cut: u64, show_name: bool, stop: win.Stop
-    tree: search.Tree, errors: Vec<(u64, win.Error)>
+    tree: search.Tree, only: Vec<u32>, errors: Vec<(u64, win.Error)>
     turns: Mutex<Turns>, space: std.sync.Semaphore, news: std.sync.Semaphore
     quit: Atomic<bool>, hit: Atomic<bool>
 }
@@ -149,13 +147,14 @@ fn Hunt.search_one(h: Hunt, l: search.List, kept: win.Gathered, mut room: Vec<u8
         t.next += BATCH
         from
     }
-    let count = l.walked.files.len()
+    let count = h.only.len()
     if from >= count {
         h.space.release(1)
         return false
     }
     let batch = Batch {}
-    for i in from..std.num.min(from + BATCH, count) {
+    for at in from..std.num.min(from + BATCH, count) {
+        let i = h.only[at].to_u64()
         // A folder with an error is told by the thread that prints.
         if h.error_at(i).is_some() { continue }
         if h.stop.hit() {
@@ -182,25 +181,28 @@ fn Hunt.search_one(h: Hunt, l: search.List, kept: win.Gathered, mut room: Vec<u8
 fn Total.tree(mut total: Total, g: Grep, f: Finder, dir: Target, show_name: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop, c: search.Caches) -> Next needs { win.Sys } {
     let errors: Vec<(u64, win.Error)> = []
     let tree = c.tree(search.Asked { root: dir.path.clone(), key: "grep|${g.globs}", hidden: true, contents: true }) { => walk_folders(g, dir.path, stop, mut errors) }
-    let count = tree.with { l => l.walked.files.len() }
+    let nothing = win.Needles.of([])
+    let (only, cost) = tree.with { l => tree.contents { kept => search.can_match(l.walked.files.len(), kept, if errors.is_empty() { f.needles } else { nothing }) } }
+    let count = only.len()
     let batches = (count + BATCH - 1) / BATCH
     let done: Vec<Option<Batch>> = Vec.with_capacity<Option<Batch>>(batches)
     for _ in 0..batches { done.push(.None) }
     let h = Shared.new(Hunt {
         g: g.clone(), f: f.clone(), shown: dir.shown.clone(), cut: dir.path.len() + if dir.path.ends_with("\\") { 0 } else { 1 }, show_name, stop
-        tree: move tree, errors: move errors
+        tree: move tree, only: move only, errors: move errors
         turns: Mutex.new(Turns { done: move done }), space: std.sync.Semaphore.new(WAITING), news: std.sync.Semaphore.new(0)
         quit: Atomic.new(false), hit: Atomic.new(false)
     })
-    let next = if count <= FEW { h.with { x => x.tree.with { l => x.tree.contents { kept => total.leaves(x, l, kept, mut room, mut work, mut out) } } } } else { total.hunt(h, batches, mut room, mut work, mut out) }
+    let next = if cost <= search.FEW_BYTES { h.with { x => x.tree.with { l => x.tree.contents { kept => total.leaves(x, l, kept, mut room, mut work, mut out) } } } } else { total.hunt(h, batches, mut room, mut work, mut out) }
     h.release_with { move x => end_hunt(move x) }
     next
 }
 
 /// A few files, on this thread.
 fn Total.leaves(mut total: Total, h: Hunt, l: search.List, kept: win.Gathered, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out) -> Next needs { win.Sys } {
-    for i in 0..l.walked.files.len() {
+    for at in h.only {
         if h.stop.hit() { return .End }
+        let i = at.to_u64()
         let path = l.walked.files.at(i).to_owned()
         let name = h.label(path)
         let next = if h.error_at(i) is .Some(e) { total.fail_with(h.g, name, e) } else {

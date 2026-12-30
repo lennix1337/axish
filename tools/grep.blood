@@ -139,8 +139,8 @@ pub fn grep_reads_stdin(name: str, args: [str]) -> bool {
     (g.files.is_empty() && !g.recursive) || g.files.contains("-")
 }
 
-/// A pattern ready to search. `by_line`: it has an anchor, which means the ends of one line. `crosses`: a match may take the end of a line in. `blind`: no `\r` can be in a match or decide about it.
-struct Finder { m: regex.Matcher, by_line: bool, crosses: bool, blind: bool }
+/// A pattern ready to search. `by_line`: it has an anchor, which means the ends of one line. `crosses`: a match may take the end of a line in. `blind`: no `\r` can be in a match or decide about it. `needles`: a file without them has nothing to print.
+struct Finder { m: regex.Matcher, by_line: bool, crosses: bool, blind: bool, needles: win.Needles }
 
 fn Finder.of(g: Grep) -> Option<Finder> {
     let all = ""
@@ -156,7 +156,8 @@ fn Finder.of(g: Grep) -> Option<Finder> {
         let parsed = regex.parse_runtime(pattern)?
         let by_line = parsed.has_text_anchor()
         let crosses = parsed.info().can_match_newline
-        .Some(Finder { m: regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime, longest: g.shows == Shows.OnlyMatching })?, by_line, crosses, blind: !g.word && !g.patterns.any({ p => sees_cr(p) }) })
+        let needles = if g.invert || g.shows == Shows.Count { win.Needles.of([]) } else { search.needles_of(parsed) }
+        .Some(Finder { m: regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime, longest: g.shows == Shows.OnlyMatching })?, by_line, crosses, blind: !g.word && !g.patterns.any({ p => sees_cr(p) }), needles })
     } catch { _ => .None }
 }
 

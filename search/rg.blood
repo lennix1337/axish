@@ -286,8 +286,8 @@ pub fn rg(args: Vec<str>, cwd: str, mut input: win.In, mut out: win.Out, mut err
         any = tree.with { l => rg_files(l.walked.files, paths, mut out, stop) }
         tree.close()
     } else if move finder is .Some(f) {
-        let count = tree.with { l => l.walked.files.len() }
-        any = rg_search(RgJob { tree: move tree, count, paths: move paths, names, list: p.list, quiet: p.quiet, plan: move plan }, move f, mut out, stop)
+        let (only, work) = tree.with { l => tree.contents { k => can_match(l.walked.files.len(), k, f.needles) } }
+        any = rg_search(RgJob { tree: move tree, count: only.len(), only: move only, few: work <= FEW_BYTES, paths: move paths, names, list: p.list, quiet: p.quiet, plan: move plan }, move f, mut out, stop)
     } else { tree.close() }
     if any && p.quiet { return .Some(0) }
     let _ = err.text(missing)
@@ -346,8 +346,21 @@ fn rg_input(p: RgPlan, move plan: SearchPlan, move f: Finder, mut input: win.In,
     0
 }
 
-/// What all threads of a search share.
-struct RgJob { tree: Tree, count: u64, paths: RgPaths, names: bool, list: bool, quiet: bool, plan: SearchPlan }
+/// What all threads of a search share. `only`: the files of the list that can match, `count` of them.
+struct RgJob { tree: Tree, only: Vec<u32>, count: u64, few: bool, paths: RgPaths, names: bool, list: bool, quiet: bool, plan: SearchPlan }
+
+/// The files of a list without those whose content in memory has nothing of a match, and how many bytes that leaves to search.
+pub fn can_match(count: u64, kept: win.Gathered, needles: win.Needles) -> (Vec<u32>, u64) {
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    let work: u64 = 0
+    for i in 0..count {
+        let size = (kept.with(i) { c => if c.may_have(needles) { c.bytes.len() } else { NONE } }) ?? DISK_FILE
+        if size == NONE { continue }
+        out.push(i.to_u32())
+        work += size
+    }
+    (out, work)
+}
 
 /// Room of one thread.
 struct RgHand { s: Search, b: Rolling, room: Vec<u8> = [], none: win.Out }
@@ -355,8 +368,9 @@ struct RgHand { s: Search, b: Rolling, room: Vec<u8> = [], none: win.Out }
 /// Searches files `from..to` and adds what they have to say to `text`. True when one has a match.
 fn RgJob.some(j: RgJob, from: u64, to: u64, mut h: RgHand, mut text: Vec<u8>, stop: win.Stop) -> bool needs { win.Sys } {
     let any = false
-    j.tree.with { l => j.tree.contents { k => for i in from..to {
+    j.tree.with { l => j.tree.contents { k => for at in from..to {
         if stop.hit() { break }
+        let i = j.only[at].to_u64()
         let path: view str = l.walked.files.at(i)
         h.s.label.clear()
         if j.names && (j.plan.shows == .Lines || j.plan.shows == .Spans) { j.paths.show(path, mut h.s.label) }
@@ -385,8 +399,9 @@ const RG_DISK: (u64, u64) = (8, 8)
 const RG_KEPT: (u64, u64) = (4, 128)
 /// Batches that may wait for the output: few until the output has taken the first one, so that a closed pipe stops the search early.
 const RG_WINDOW: u64 = 16
-/// Up to this many files, one thread is enough.
-const RG_FEW: u64 = 32
+/// Up to this many bytes in memory one thread is enough: to start more takes longer than to search these. A file on the disk takes as long as `DISK_FILE` of them.
+pub const FEW_BYTES: u64 = 4_194_304
+const DISK_FILE: u64 = 131_072
 
 struct RgBatch { text: Vec<u8> = [], any: bool = false }
 struct RgPool { job: RgJob, size: u64, stop: win.Stop, next: std.sync.Atomic<u64>, quit: std.sync.Atomic<bool>, room: std.sync.Semaphore, done: std.sync.Semaphore, made: Mutex<Vec<Option<RgBatch>>> }
@@ -395,7 +410,7 @@ fn rg_search(move job: RgJob, move f: Finder, mut out: win.Out, stop: win.Stop) 
     let n = job.count
     let any = false
     let text: Vec<u8> = []
-    if n <= RG_FEW {
+    if job.few {
         let h = RgHand { s: Search { plan: job.plan.clone(), f: move f }, b: Rolling.new(), none: win.Out.kept() }
         for i in 0..n {
             if stop.hit() { break }
