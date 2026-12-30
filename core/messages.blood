@@ -8,7 +8,7 @@ pub const REQUEST_STARTED: u8 = 1
 pub const OTHER_BUILD: str = "version-mismatch"
 
 /// `build.ps1` replaces the `@` in the executable. The text has to be in it once.
-const BUILD: [u8; 22] = b"1.0.0-@@@@@@@@@@@@@@@@"
+const BUILD: str = "1.0.1-@@@@@@@@@@@@@@@@"
 
 /// Names the build of this program, so that each one has its own daemon. Keep the answer: it costs two system calls.
 pub fn build_id() -> str needs { win.Sys } {
@@ -16,7 +16,7 @@ pub fn build_id() -> str needs { win.Sys } {
     if !id.ends_with("@") { return id }
     // Not stamped: a build of a developer. The time of the file tells one from the next.
     let made = if (try win.meta(win.current_exe())).ok() is .Some(m) { m.written } else { win.pid().to_u64() }
-    "${id[0..6].clone()}dev${std.text.fmt_hex_u64(made, 1)}"
+    "${id[0..id.len() - 16].clone()}dev${std.text.fmt_hex_u64(made, 1)}"
 }
 
 /// Every character that is not an ASCII letter or digit becomes `_`; `-` stays when `dash`.

@@ -5,8 +5,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # The compiler: each version breaks the last one, so it is pinned with its checksum.
-$version = '0.0.27'
-$sum = '38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051'
+$version = '0.0.28'
+$sum = '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b'
 $toolchain = Join-Path $env:USERPROFILE ".cache\blood\toolchain-$version"
 if (-not (Test-Path "$toolchain\bin\blood.exe")) {
     $fresh = "$toolchain.$PID"

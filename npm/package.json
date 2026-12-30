@@ -1,7 +1,7 @@
 {
   "name": "@lennix1337/axish",
-  "version": "1.0.0",
-  "axishRelease": "1.0.0",
+  "version": "1.0.1",
+  "axishRelease": "1.0.1",
   "description": "Fast Windows shell, resident daemon and MCP server for AI coding agents, written in Blood",
   "license": "MIT",
   "os": [
