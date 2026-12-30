@@ -31,8 +31,8 @@ shareable extern service Procs {
 /// What to start. `verbatim` is the text after `cmd /D /S /C`, which cmd gets as it is; then `program` is the cmd.exe to use and `args` has no part.
 pub struct Launch { pub program: str, pub args: Vec<str> = [], pub verbatim: Option<str> = .None, pub cwd: str = "" }
 
-/// `detach`: at the deadline the tree lives on and `run` gives it back. `keep_stdin`: the program gets an input pipe that stays open; else its input is empty. `tty`: a pseudoconsole of that many columns and rows. A handle in `stdin`, `stdout` or `stderr` goes to the program in the place of a pipe; the caller keeps it and closes it.
-@derive(Copy) pub struct Modes { pub detach: bool = false, pub keep_stdin: bool = false, pub tty: Option<(u16, u16)> = .None, pub stdin: u64 = 0, pub stdout: u64 = 0, pub stderr: u64 = 0 }
+/// `detach`: at the deadline the tree lives on and `run` gives it back. `keep_stdin`: the program gets an input pipe that stays open; else its input is empty. `tty`: a pseudoconsole of that many columns and rows. `request`: the name of a pipe that the program opens by itself to get what we `give`, while its stdin stays empty. A handle in `stdin`, `stdout` or `stderr` goes to the program in the place of a pipe; the caller keeps it and closes it.
+pub struct Modes { pub detach: bool = false, pub keep_stdin: bool = false, pub tty: Option<(u16, u16)> = .None, pub stdin: u64 = 0, pub stdout: u64 = 0, pub stderr: u64 = 0, pub request: str = "" }
 
 pub struct Finished { pub code: i32, pub out: Spill = Spill {}, pub err: Spill = Spill {}, pub timed_out: bool = false, pub cancelled: bool = false }
 pub enum Ran { Finished(Finished), Running(Running) }
@@ -62,7 +62,9 @@ pub struct Running {
 /// Runs a program to its end, its deadline or its cancellation. The tree dies with its main process: a grandchild that still holds a pipe does not hold us.
 pub fn run(l: Launch, env: Env, move input: Option<Vec<u8>>, stop: Stop, modes: Modes, p: Programs) -> Ran needs { Sys } fails { Error } {
     let given = input.is_some()
-    let r = start(l, env, Modes { keep_stdin: modes.keep_stdin || given, ..modes }, p)?
+    let m = modes.clone()
+    m.keep_stdin = modes.keep_stdin || given
+    let r = start(l, env, m, p)?
     if move input is .Some(data) { r.give(move data) }
     if given || (!modes.detach && modes.tty.is_none()) { r.end_input() }
     r.finish(stop, modes.detach)
@@ -98,6 +100,10 @@ fn Running.open(mut r: Running, l: Launch, env: Env, modes: Modes, p: Programs) 
         if std[0] == 0 {
             std[0] = if modes.keep_stdin { r.input.pipe(true)? } else { open("NUL", READ, 3, OPEN_EXISTING, 0)? }
             lent.push(std[0])
+        }
+        if !modes.request.is_empty() {
+            r.input.handle = private_pipe("\\\\.\\pipe\\${modes.request}", FLAG_OVERLAPPED | 0x8_0002, 1)?
+            r.input.alone = true
         }
         if std[1] == 0 {
             std[1] = r.out.pipe(false)?
@@ -257,8 +263,17 @@ pub fn Running.begin(mut r: Running, move request: Vec<u8>, stop: Stop) -> bool 
     let _ = Procs.resume(r.thread)
     if r.expect('S', stop) { return true }
     r.kill(1)
-    false
+    // The answer can have come at the last moment, and then the program ran: to run it again would do its work twice.
+    r.expect('S', Stop.after(1000, 0))
 }
+
+/// Starts to read one byte, for `expect`, and gives an event to wait for it together with other things; zero when the output ended.
+pub fn Running.listen(mut r: Running) -> u64 needs { Sys } {
+    r.out.read(1)
+    r.out.waits_on()
+}
+/// The main process still runs.
+pub fn Running.alive(r: Running) -> bool needs { Sys } { r.process != 0 && !wait(r.process, 0) }
 
 /// One turn: starts the reads and the write that are due, waits for one of them, for the end of the main process or for a handle of `also` (zero is none), and takes in what came. The caller's handles go first, so it must reset what it saw.
 pub fn Running.pump(mut r: Running, ms: u32, also: [u64]) -> Woke needs { Sys } {
@@ -297,7 +312,7 @@ fn Running.write_more(mut r: Running) needs { Sys } {
         if r.feeder.done == 0 { r.feed.clear() }
         return
     }
-    if r.input.pending { return }
+    if r.input.pending || (r.input.alone && !r.input.meet()) { return }
     if r.fed < r.feed.len() {
         let end = std.num.min(r.feed.len(), r.fed + PIECE.to_u64())
         if r.input.write(r.feed.view_of()[r.fed..end]) is .Some(e) { r.input_error = .Some(e) }
@@ -482,7 +497,7 @@ fn Ahead.next(mut a: Ahead, s: Spill, most: u64, mut into: Vec<u8>) -> u64 needs
 }
 
 /// Our end of a pipe. An OVERLAPPED and, after `HEAD` bytes, the data are in `block`. Windows writes there while we do other work, so it is memory of the heap that never moves, and it is freed only when no read or write is pending.
-@derive(Copy) struct Wire { handle: u64 = 0, event: u64 = 0, block: u64 = 0, room: u32 = 0, pending: bool = false, failed: u32 = 0 }
+@derive(Copy) struct Wire { handle: u64 = 0, event: u64 = 0, block: u64 = 0, room: u32 = 0, pending: bool = false, failed: u32 = 0, alone: bool = false }
 
 /// Makes the pipe and gives the end of the child, which is a normal one: programs do not expect an overlapped handle.
 fn Wire.pipe(mut w: Wire, to_child: bool) -> u64 needs { Sys } fails { Error } {
@@ -537,6 +552,17 @@ fn Wire.write(mut w: Wire, data: [u8]) -> Option<Error> needs { Sys } {
     let ok = Procs.write_from(w.handle, w.block + HEAD, data.len().to_u32(), 0, w.block)
     w.begun(ok)
 }
+/// Waits for the program to open the other end. True when it did.
+fn Wire.meet(mut w: Wire) -> bool needs { Sys } {
+    w.prepare(8)
+    let ok = Pipes.connect(w.handle, w.block)
+    if ok == 0 && last().code == PIPE_CONNECTED {
+        w.alone = false
+        return true
+    }
+    let _ = w.begun(ok)
+    false
+}
 /// How much the read or the write that was pending moved; none while it is, and when it failed, which closes our end.
 fn Wire.moved(mut w: Wire) -> Option<u32> needs { Sys } {
     if !w.pending { return .None }
@@ -553,6 +579,7 @@ fn Wire.moved(mut w: Wire) -> Option<u32> needs { Sys } {
         return .None
     }
     w.pending = false
+    w.alone = false
     .Some(n)
 }
 /// Closes our end. What is pending is cancelled and over before its memory goes.

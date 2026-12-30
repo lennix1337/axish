@@ -27,11 +27,15 @@ fn pipe_sddl(id: Identity) -> str {
 
 /// One end of a pipe that waits for a client. `first` fails when the name exists already, so nobody can have taken it before.
 pub fn create_pipe(name: str, first: bool) -> u64 needs { Sys } fails { Error } {
+    // Both directions; FILE_FLAG_FIRST_PIPE_INSTANCE.
+    private_pipe(name, if first { 0x8_0003 } else { 3 }, 255)?
+}
+fn private_pipe(name: str, open: u32, most: u32) -> u64 needs { Sys } fails { Error } {
     let sddl = wide(pipe_sddl(identity()?))
     let security = PipeSecurity {}
     if Pipes.descriptor(sddl, 1, mut security.descriptor, 0) == 0 { fail last() }
-    // Both directions; FILE_FLAG_FIRST_PIPE_INSTANCE; bytes, and no client from another machine.
-    let pipe = Pipes.create(wide(name), if first { 0x8_0003 } else { 3 }, 8, 255, 65_536, 65_536, 0, mut security)
+    // Bytes, and no client from another machine.
+    let pipe = Pipes.create(wide(name), open, 8, most, 65_536, 65_536, 0, mut security)
     let e = last()
     let _ = Pipes.free(security.descriptor)
     if pipe == INVALID { fail e }
