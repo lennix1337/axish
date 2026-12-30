@@ -1,0 +1,518 @@
+/// The grammar of the command line: `parse_args` turns the arguments into one `Action`, or fails with the usage error to print.
+namespace axish
+
+/// What the command line asks for. `main` runs it.
+@derive(Eq) pub enum Action {
+    Help { text: str }
+    Version
+    ServeDaemon
+    ServeMcp
+    /// The supervisor of one background job, which the daemon starts.
+    HostJob { dir: str, id: str }
+    Shell { ask: ShellAsk }
+    JobList
+    JobOutput { ask: OutputAsk }
+    JobInput { ask: InputAsk }
+    JobResize { id: str, cols: u16, rows: u16 }
+    JobKill { id: str }
+    Log { ask: LogAsk }
+    Stats
+    Bench { runs: u64 }
+    Install { ask: InstallAsk }
+    Uninstall { ask: UninstallAsk }
+    Shim { dir: Option<str> }
+    /// The retired hook: prints `{}`.
+    HookClaude
+    HookUninstall
+    DaemonStatus
+    DaemonStart
+    DaemonStop { force: bool }
+    ConfigGet { key: Option<str> }
+    ConfigSet { key: str, value: str }
+    ConfigReset
+}
+/// `command` is `-` when the script comes from stdin.
+@derive(Eq) pub struct ShellAsk { pub command: str, pub powershell: bool, pub raw: bool, pub no_daemon: bool }
+@derive(Eq) pub struct OutputAsk { pub id: str, pub since_line: Option<u64> = .None, pub tail: Option<u64> = .None, pub wait_for: Option<str> = .None, pub wait_ms: Option<u64> = .None, pub pattern: Option<str> = .None, pub ignore_case: bool = false }
+@derive(Eq) pub struct InputAsk { pub id: str, pub text: Option<str> = .None, pub eof: bool = false, pub wait_for: Option<str> = .None, pub wait_ms: Option<u64> = .None }
+@derive(Eq) pub struct LogAsk { pub run_id: str, pub start: u64 = 1, pub end: Option<u64> = .None, pub pattern: Option<str> = .None, pub ignore_case: bool = false }
+@derive(Eq) pub struct InstallAsk { pub dir: Option<str> = .None, pub mcp: Option<Clients> = .None, pub shims: bool = false, pub dry_run: bool = false }
+@derive(Eq) pub struct UninstallAsk { pub dir: Option<str> = .None, pub mcp: Option<Clients> = .None, pub hooks: bool = false, pub shims: bool = false, pub binary: bool = false, pub dry_run: bool = false }
+
+/// A command line that `parse_args` refuses: `text` goes to stderr and the exit code is 2.
+@derive(Eq) pub struct Usage { pub text: str }
+fn wrong(said: str) -> Usage { Usage { text: "[AXI: usage] $said" } }
+
+fn is_help(arg: str) -> bool { arg == "-h" || arg == "--help" }
+fn wants_help(args: [str]) -> bool {
+    for a in args { if is_help(a) { return true } }
+    false
+}
+
+/// The arguments without the name of the program.
+pub fn parse_args(args: [str]) -> Action fails { Usage } {
+    if args.len() == 0 { fail wrong("missing command or subcommand; run 'axish --help' for usage") }
+    let first = args[0].clone()
+    let rest = args[1..]
+    match first {
+        "-h" | "--help" => {
+            if rest.len() > 0 { fail wrong("unexpected argument '${rest[0]}' after '$first'; use 'axish help [subcommand]'") }
+            .Help(top_help())
+        }
+        "help" => help_args(rest)?
+        "--version" | "-V" | "--mcp" => {
+            if wants_help(rest) { return .Help(top_help()) }
+            if rest.len() > 0 { fail wrong("unexpected argument '${rest[0]}' after '$first'") }
+            if first == "--mcp" { .ServeMcp } else { .Version }
+        }
+        "--daemon" => {
+            if rest.len() > 0 { fail wrong("unexpected argument '${rest[0]}' after '--daemon'") }
+            .ServeDaemon
+        }
+        "--job-host" => {
+            if rest.len() != 2 { fail wrong("axish --job-host <dir> <id>") }
+            .HostJob { dir: rest[0].clone(), id: rest[1].clone() }
+        }
+        _ => {
+            let usage = usage_of(first)
+            if usage.is_empty() { return shell_args(args)? }
+            if wants_help(rest) { return .Help(command_help(first)) }
+            match first {
+                "job" => job_args(rest, usage)?
+                "log" => log_args(rest, usage)?
+                "bench" => bench_args(rest, usage)?
+                "install" => install_args(rest, usage)?
+                "uninstall" => uninstall_args(rest, usage)?
+                "shim" => shim_args(rest, usage)?
+                "hook" => hook_args(rest, usage)?
+                "daemon" => daemon_args(rest, usage)?
+                "config" => config_args(rest, usage)?
+                _ => {
+                    if rest.len() > 0 { fail wrong("unexpected argument '${rest[0]}'; usage: $usage") }
+                    .Stats
+                }
+            }
+        }
+    }
+}
+
+fn help_args(args: [str]) -> Action fails { Usage } {
+    if args.len() == 0 || (args.len() == 1 && is_help(args[0])) { return .Help(top_help()) }
+    if args.len() > 1 { fail wrong("axish help [subcommand]") }
+    let text = command_help(args[0])
+    if text.is_empty() { fail wrong("unknown subcommand '${args[0]}'; run 'axish --help' for available commands") }
+    .Help(text)
+}
+
+/// Digits, with an optional `+` before them.
+fn whole(raw: str) -> Option<u64> {
+    let from: u64 = if raw.starts_with("+") { 1 } else { 0 }
+    if raw.len() == from { return .None }
+    let n: u64 = 0
+    for i in from..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n.checked_mul(10) ?? return .None
+        n = n.checked_add((c - '0').to_u64()) ?? return .None
+    }
+    .Some(n)
+}
+
+/// `--flag=value` in two when the flag is one of `names`; else the argument and nothing.
+fn split_flag(arg: str, names: [str]) -> (str, Option<str>) {
+    if (try arg.find("=")).ok() is .Some(at) {
+        for n in names { if arg[..at] == n { return (n.clone(), .Some(arg[at + 1..].clone())) } }
+    }
+    (arg.clone(), .None)
+}
+/// The value of the flag at `i` and how many arguments both take.
+fn flag_value(args: [str], i: u64, inline: Option<str>, flag: str, usage: str) -> (str, u64) fails { Usage } {
+    if inline is .Some(v) { return (v.clone(), 1) }
+    if i + 1 >= args.len() { fail wrong("missing value for '$flag'; usage: $usage") }
+    (args[i + 1].clone(), 2)
+}
+fn once(taken: bool, flag: str, usage: str) fails { Usage } { if taken { fail wrong("duplicate '$flag' flag; usage: $usage") } }
+fn tail_count(raw: str, usage: str) -> u64 fails { Usage } {
+    let n = whole(raw) ?? 0
+    if n == 0 { fail wrong("invalid tail count '${if whole(raw) is .Some(_) { "0" } else { raw.clone() }}' (expected positive integer); usage: $usage") }
+    n
+}
+fn wait_count(raw: str, usage: str) -> u64 fails { Usage } {
+    let .Some(n) = whole(raw) else { fail wrong("invalid --wait-ms value '$raw' (expected non-negative integer); usage: $usage") }
+    n
+}
+
+fn job_args(args: [str], usage: str) -> Action fails { Usage } {
+    if args.len() == 0 { return .JobList }
+    let verb = args[0].clone()
+    match verb {
+        "list" => {
+            if args.len() > 1 { fail wrong("unexpected argument '${args[1]}' for 'job list'; expected: $usage") }
+            return .JobList
+        }
+        "output" | "input" | "resize" | "kill" => ()
+        _ => fail wrong("unknown job argument '$verb'; expected: $usage")
+    }
+    if args.len() < 2 { fail wrong("missing ${if verb == "kill" { "<id|all>" } else { "<id>" }} for 'job $verb'; expected: $usage") }
+    let id = args[1].clone()
+    if id.starts_with("-") { fail wrong("unknown flag '$id' for 'job $verb'; expected: $usage") }
+    match verb {
+        "output" => .JobOutput(output_args(args, id, usage)?)
+        "input" => .JobInput(input_args(args, id, usage)?)
+        "resize" => {
+            if args.len() < 3 { fail wrong("missing <cols> for 'job resize'; expected: $usage") }
+            if args.len() < 4 { fail wrong("missing <rows> for 'job resize'; expected: $usage") }
+            if args.len() > 4 { fail wrong("unexpected argument '${args[4]}' for 'job resize'; expected: $usage") }
+            let cols = dimension(args[2], "cols", usage)?
+            let rows = dimension(args[3], "rows", usage)?
+            .JobResize { id, cols, rows }
+        }
+        _ => {
+            if args.len() > 2 { fail wrong("unexpected argument '${args[2]}' for 'job kill'; expected: $usage") }
+            .JobKill(id)
+        }
+    }
+}
+fn dimension(raw: str, name: str, usage: str) -> u16 fails { Usage } {
+    let n = whole(raw) ?? 0
+    if n == 0 || n > 32_767 { fail wrong("invalid $name value '$raw' (expected integer 1..=32767); usage: $usage") }
+    n.to_u16()
+}
+
+fn output_args(args: [str], id: str, usage: str) -> OutputAsk fails { Usage } {
+    let ask = OutputAsk { id: id.clone() }
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i].clone()
+        let (flag, inline) = split_flag(arg, ["--since-line", "--tail", "--wait-for", "--wait-ms", "--pattern"])
+        match flag {
+            "--since-line" => {
+                once(ask.since_line.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                let .Some(n) = whole(raw) else { fail wrong("invalid --since-line value '$raw' (expected non-negative integer); usage: $usage") }
+                ask.since_line = .Some(n)
+                i += step
+            }
+            "--tail" => {
+                if ask.tail.is_some() { fail wrong("duplicate tail count; usage: $usage") }
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                ask.tail = .Some(tail_count(raw, usage)?)
+                i += step
+            }
+            "--wait-for" => {
+                once(ask.wait_for.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                ask.wait_for = .Some(raw)
+                i += step
+            }
+            "--wait-ms" => {
+                once(ask.wait_ms.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                ask.wait_ms = .Some(wait_count(raw, usage)?)
+                i += step
+            }
+            "--pattern" => {
+                once(ask.pattern.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                ask.pattern = .Some(raw)
+                i += step
+            }
+            "-i" | "--ignore-case" => {
+                ask.ignore_case = true
+                i += 1
+            }
+            _ => {
+                if arg.starts_with("since_line=") {
+                    once(ask.since_line.is_some(), "--since-line", usage)?
+                    let raw = arg[11..].clone()
+                    let .Some(n) = whole(raw) else { fail wrong("invalid since_line value '$raw'; usage: $usage") }
+                    ask.since_line = .Some(n)
+                } else if !arg.starts_with("-") && ask.tail.is_none() {
+                    ask.tail = .Some(tail_count(arg, usage)?)
+                } else { fail wrong("unexpected argument '$arg' for 'job output'; expected: $usage") }
+                i += 1
+            }
+        }
+    }
+    if ask.since_line.is_some() && ask.tail.is_some() { fail wrong("cannot combine '--since-line' and '--tail'; pass only one; usage: $usage") }
+    ask
+}
+
+fn input_args(args: [str], id: str, usage: str) -> InputAsk fails { Usage } {
+    let ask = InputAsk { id: id.clone() }
+    let only_text = false
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i].clone()
+        let (flag, inline) = if only_text { ("", Option<str>.None) } else { split_flag(arg, ["--wait-for", "--wait-ms"]) }
+        match flag {
+            "--" => {
+                only_text = true
+                i += 1
+            }
+            "--eof" => {
+                ask.eof = true
+                i += 1
+            }
+            "--wait-for" => {
+                once(ask.wait_for.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                ask.wait_for = .Some(raw)
+                i += step
+            }
+            "--wait-ms" => {
+                once(ask.wait_ms.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                ask.wait_ms = .Some(wait_count(raw, usage)?)
+                i += step
+            }
+            _ => {
+                if ask.text.is_some() || (!only_text && arg.starts_with("-")) { fail wrong("unexpected argument '$arg' for 'job input'; expected: $usage") }
+                ask.text = .Some(arg)
+                i += 1
+            }
+        }
+    }
+    ask
+}
+
+fn line_range(raw: str, usage: str) -> (u64, Option<u64>) fails { Usage } {
+    let .Some(cut) = (try raw.find("..")).ok() else { fail wrong("invalid --lines range '$raw' (expected <start>..<end> or <start>.., e.g. 1..200 or 413..); usage: $usage") }
+    let not_whole = "invalid --lines range '$raw' (expected positive integers <start>..<end> or <start>..); usage: $usage"
+    let .Some(start) = whole(raw[..cut]) else { fail wrong(not_whole) }
+    if start == 0 { fail wrong("invalid --lines range '$raw' (expected 1 <= start); usage: $usage") }
+    if cut + 2 == raw.len() { return (start, .None) }
+    let .Some(end) = whole(raw[cut + 2..]) else { fail wrong(not_whole) }
+    if start > end { fail wrong("invalid --lines range '$raw' (expected 1 <= start <= end); usage: $usage") }
+    (start, .Some(end))
+}
+
+fn log_args(args: [str], usage: str) -> Action fails { Usage } {
+    let ask = LogAsk { run_id: "" }
+    let (named, ranged) = (false, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        let (flag, inline) = split_flag(arg, ["--lines", "--pattern"])
+        match flag {
+            "--lines" => {
+                once(ranged, flag, usage)?
+                if inline.is_none() && i + 1 >= args.len() { fail wrong("missing value for '--lines' (expected <start>..<end> or <start>..); usage: $usage") }
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                let (start, end) = line_range(raw, usage)?
+                ask.start = start
+                ask.end = end
+                ranged = true
+                i += step
+            }
+            "--pattern" => {
+                once(ask.pattern.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                ask.pattern = .Some(raw)
+                i += step
+            }
+            "-i" | "--ignore-case" => {
+                ask.ignore_case = true
+                i += 1
+            }
+            _ => {
+                if arg.starts_with("-") { fail wrong("unknown flag '$arg'; usage: $usage") }
+                if named { fail wrong("unexpected positional argument '$arg'; usage: $usage") }
+                ask.run_id = arg
+                named = true
+                i += 1
+            }
+        }
+    }
+    if !named { fail wrong(usage) }
+    .Log(ask)
+}
+
+fn bench_args(args: [str], usage: str) -> Action fails { Usage } {
+    if args.len() == 0 { return .Bench(20) }
+    if args.len() > 1 { fail wrong("unexpected argument '${args[1]}'; usage: $usage") }
+    let raw = args[0].clone()
+    if raw.starts_with("-") { fail wrong("unknown flag '$raw'; usage: $usage") }
+    let .Some(runs) = whole(raw) else { fail wrong("invalid iteration count '$raw' (expected positive integer); usage: $usage") }
+    if runs == 0 { fail wrong("invalid iteration count '0' (expected positive integer); usage: $usage") }
+    .Bench(runs)
+}
+
+/// `--mcp` at `i`: how many arguments it takes, or zero when the argument is another one. Alone it means `bare`.
+fn mcp_arg(args: [str], i: u64, mut chosen: Option<Clients>, move bare: Clients, usage: str) -> u64 fails { Usage } {
+    let (flag, inline) = split_flag(args[i], ["--mcp"])
+    if flag != "--mcp" { return 0 }
+    once(chosen.is_some(), flag, usage)?
+    if inline is .Some(raw) {
+        chosen = .Some(Clients.parse(raw) catch { e => fail wrong("${e.text}; usage: $usage") })
+        return 1
+    }
+    if i + 1 >= args.len() || args[i + 1].starts_with("-") {
+        chosen = .Some(move bare)
+        return 1
+    }
+    let next = args[i + 1].clone()
+    chosen = .Some(Clients.parse(next) catch { e => fail wrong("invalid or ambiguous argument '$next' after '--mcp' (${e.text}); use '--mcp=<clients>' to select MCP clients or '--dir <path>' (or '-- <path>') for target_dir; usage: $usage") })
+    2
+}
+/// `--dir` at `i`, as `mcp_arg`.
+fn dir_arg(args: [str], i: u64, mut dir: Option<str>, usage: str) -> u64 fails { Usage } {
+    let (flag, inline) = split_flag(args[i], ["--dir"])
+    if flag != "--dir" { return 0 }
+    if dir.is_some() { fail wrong("duplicate target directory ('--dir'); usage: $usage") }
+    let (value, step) = flag_value(args, i, inline, flag, usage)?
+    if value.is_empty() { fail wrong("empty value for '--dir'; usage: $usage") }
+    dir = .Some(value)
+    step
+}
+/// A folder without a flag before it.
+fn bare_dir(arg: str, mut dir: Option<str>, flags_end: bool, usage: str) fails { Usage } {
+    if !flags_end && arg.starts_with("-") { fail wrong("unknown flag '$arg'; usage: $usage") }
+    if dir.is_some() { fail wrong("unexpected argument '$arg'; usage: $usage") }
+    dir = .Some(arg.clone())
+}
+
+fn install_args(args: [str], usage: str) -> Action fails { Usage } {
+    let ask = InstallAsk {}
+    let (all, flags_end) = (false, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let step: u64 = 0
+        if !flags_end {
+            step = mcp_arg(args, i, mut ask.mcp, .Auto, usage)?
+            if step == 0 { step = dir_arg(args, i, mut ask.dir, usage)? }
+        }
+        if step == 0 {
+            step = 1
+            match if flags_end { "" } else { args[i].clone() } {
+                "--" => flags_end = true
+                "--shims" => ask.shims = true
+                "--all" => {
+                    all = true
+                    ask.shims = true
+                }
+                "--dry-run" => ask.dry_run = true
+                _ => bare_dir(args[i], mut ask.dir, flags_end, usage)?
+            }
+        }
+        i += step
+    }
+    if all && ask.mcp.is_none() { ask.mcp = .Some(.Auto) }
+    .Install(ask)
+}
+
+fn uninstall_args(args: [str], usage: str) -> Action fails { Usage } {
+    let ask = UninstallAsk {}
+    let (all, flags_end) = (false, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let step: u64 = 0
+        if !flags_end {
+            step = mcp_arg(args, i, mut ask.mcp, .All, usage)?
+            if step == 0 { step = dir_arg(args, i, mut ask.dir, usage)? }
+        }
+        if step == 0 {
+            step = 1
+            match if flags_end { "" } else { args[i].clone() } {
+                "--" => flags_end = true
+                "--hooks" => ask.hooks = true
+                "--shims" => ask.shims = true
+                "--binary" => ask.binary = true
+                "--all" => {
+                    all = true
+                    ask.hooks = true
+                    ask.shims = true
+                    ask.binary = true
+                }
+                "--dry-run" => ask.dry_run = true
+                _ => bare_dir(args[i], mut ask.dir, flags_end, usage)?
+            }
+        }
+        i += step
+    }
+    if ask.mcp.is_none() && !ask.hooks && !ask.shims && !ask.binary {
+        all = true
+        ask.hooks = true
+    }
+    if all && ask.mcp.is_none() { ask.mcp = .Some(.All) }
+    .Uninstall(ask)
+}
+
+fn shim_args(args: [str], usage: str) -> Action fails { Usage } {
+    if args.len() == 0 || args[0] != "install" { fail wrong(usage) }
+    if args.len() > 2 { fail wrong("unexpected argument '${args[2]}'; usage: $usage") }
+    if args.len() == 1 { return .Shim(.None) }
+    if args[1].starts_with("-") { fail wrong("unknown flag '${args[1]}'; usage: $usage") }
+    .Shim(.Some(args[1].clone()))
+}
+
+fn hook_args(args: [str], usage: str) -> Action fails { Usage } {
+    if args.len() == 0 || (args[0] != "claude" && args[0] != "uninstall") { fail wrong(usage) }
+    if args.len() > 1 { fail wrong("unexpected argument '${args[1]}' for 'hook ${args[0]}'; usage: $usage") }
+    if args[0] == "claude" { .HookClaude } else { .HookUninstall }
+}
+
+fn daemon_args(args: [str], usage: str) -> Action fails { Usage } {
+    let verb = if args.len() == 0 { "" } else { args[0].clone() }
+    match verb {
+        "status" | "start" => {
+            if args.len() > 1 { fail wrong("unexpected argument '${args[1]}' for 'daemon $verb'; usage: $usage") }
+            if verb == "status" { .DaemonStatus } else { .DaemonStart }
+        }
+        "stop" => {
+            let force = false
+            for arg in args[1..] {
+                if arg != "--force" && arg != "-f" { fail wrong("unexpected argument '$arg' for 'daemon stop'; usage: $usage") }
+                if force { fail wrong("duplicate '$arg' flag for 'daemon stop'; usage: $usage") }
+                force = true
+            }
+            .DaemonStop(force)
+        }
+        _ => fail wrong(usage)
+    }
+}
+
+fn config_args(args: [str], usage: str) -> Action fails { Usage } {
+    let verb = if args.len() == 0 { "" } else { args[0].clone() }
+    let most: u64 = match verb {
+        "get" => 2
+        "set" => 3
+        "reset" => 1
+        _ => fail wrong(usage)
+    }
+    if args.len() > most { fail wrong("unexpected argument '${args[most]}' for 'config $verb'; usage: $usage") }
+    if verb == "set" && args.len() < 3 { fail wrong(usage) }
+    if args.len() > 1 && args[1].starts_with("-") { fail wrong("unknown flag '${args[1]}' for 'config $verb'; usage: $usage") }
+    match verb {
+        "get" => .ConfigGet(if args.len() == 2 { .Some(args[1].clone()) } else { .None })
+        "set" => .ConfigSet { key: args[1].clone(), value: args[2].clone() }
+        _ => .ConfigReset
+    }
+}
+
+fn shell_args(args: [str]) -> Action fails { Usage } {
+    let (raw, no_daemon) = (false, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if is_help(arg) { return .Help(top_help()) }
+        let flag = std.text.ascii_lower_str(arg)
+        match flag {
+            "--raw" => raw = true
+            "--no-daemon" => no_daemon = true
+            "-c" | "/c" | "-command" => {
+                let powershell = flag == "-command"
+                if i + 1 >= args.len() { fail wrong("missing command after '$arg'; expected: axish [options] ${if powershell { "-Command <pwsh>" } else { "-c <command>" }}") }
+                return .Shell(ShellAsk { command: std.text.join(args[i + 1..].to_vec(), " "), powershell, raw, no_daemon })
+            }
+            "-noprofile" | "-noninteractive" | "-nologo" => ()
+            "-executionpolicy" => {
+                if i + 1 >= args.len() { fail wrong("missing policy value after '$arg'; run 'axish --help' for usage") }
+                i += 1
+            }
+            _ => fail wrong("unknown argument '$arg'; run 'axish --help' for usage")
+        }
+        i += 1
+    }
+    fail wrong("missing '-c <command>' or '-Command <pwsh>'; run 'axish --help' for usage")
+}

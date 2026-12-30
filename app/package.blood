@@ -3,6 +3,6 @@ Package {
     name: "axish"
     version: "1.0.0"
     entry: "axish.main"
-    deps: [Dep { name: "win", allow_ffi: true }, Dep { name: "core", allow_ffi: true }, Dep { name: "search", allow_ffi: true }, Dep { name: "tools", allow_ffi: true }, Dep { name: "shell", allow_ffi: true }, Dep { name: "daemon", allow_ffi: true }, Dep { name: "regex", source: .Blood }]
+    deps: [Dep { name: "win", allow_ffi: true }, Dep { name: "core", allow_ffi: true }, Dep { name: "search", allow_ffi: true }, Dep { name: "tools", allow_ffi: true }, Dep { name: "shell", allow_ffi: true }, Dep { name: "daemon", allow_ffi: true }, Dep { name: "regex", source: .Blood }, Dep { name: "toml", source: .Blood }]
     windows: Windows { product: "axish", description: "axish: Windows shell and MCP server for agents" }
 }

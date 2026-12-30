@@ -1,0 +1,230 @@
+/// The help texts and the usage lines of the command line.
+namespace axish
+
+pub const VERSION: str = "1.0.0"
+
+/// What `axish <name>` takes; none when there is no such command.
+fn usage_of(name: str) -> str {
+    match name {
+        "job" => "axish job [list | output <id> [options] | input <id> [text] [options] | resize <id> <cols> <rows> | kill <id|all>]"
+        "log" => "axish log <run_id> [--lines <start>..[<end>]] [--pattern <regex>] [-i|--ignore-case]"
+        "stats" => "axish stats"
+        "bench" => "axish bench [iterations]"
+        "install" => "axish install [--dir <path>] [target_dir] [--mcp[=<clients>] | --mcp <clients>] [--shims] [--all] [--dry-run]"
+        "uninstall" => "axish uninstall [--dir <path>] [target_dir] [--mcp[=<clients>] | --mcp <clients>] [--hooks] [--shims] [--binary] [--all] [--dry-run]"
+        "shim" => "axish shim install [target_dir]"
+        "hook" => "axish hook <claude | uninstall>"
+        "daemon" => "axish daemon <status | start | stop [--force]>"
+        "config" => "axish config <get [key] | set <key> <value> | reset>"
+        _ => ""
+    }
+}
+
+fn top_help() -> str {
+    """
+    axish $VERSION — Native agent-oriented Windows shell and MCP server
+
+    Usage:
+      axish [options] -c <command>
+      axish [options] -Command <pwsh>
+      axish <subcommand> [args]
+      axish help [subcommand]
+
+    Shell Options:
+      -c, /c <command>             Run a bash or PowerShell command (remaining args pass through); - reads it from stdin
+      -Command <pwsh>              Execute PowerShell command (remaining args pass through); - reads it from stdin
+      --raw                        Disable AXI output formatting and truncation
+      --no-daemon                  Run shell command directly in-process without axishd
+      -NoProfile                   PowerShell compatibility flag (accepted before -c / -Command)
+      -NonInteractive              PowerShell compatibility flag (accepted before -c / -Command)
+      -NoLogo                      PowerShell compatibility flag (accepted before -c / -Command)
+      -ExecutionPolicy <policy>    PowerShell compatibility flag (accepted before -c / -Command)
+
+    Control Options:
+      -h, --help                   Print help information
+      -V, --version                Print version information
+      --mcp                        Run MCP JSON-RPC server over stdio
+
+    Subcommands:
+      job                          Manage background jobs
+      log                          Read truncated spill logs by run ID
+      stats                        Show execution routes and token/byte savings
+      bench                        Run built-in latency benchmark suite
+      install                      Install axish binary and optional integrations
+      uninstall                    Remove axish MCP entries, hooks, shims, or binary
+      shim                         Install PATH shims for rg and python
+      hook                         Uninstall the retired Claude Code PreToolUse hook
+      daemon                       Control the resident axishd daemon
+      config                       Inspect or update persistent runtime configuration
+      help [subcommand]            Print help for axish or a specific subcommand
+
+    Run 'axish help <subcommand>' or 'axish <subcommand> --help' for details.
+
+    """
+}
+
+fn command_help(name: str) -> str {
+    let usage = usage_of(name)
+    match name {
+        "job" => """
+            axish job — Manage background jobs
+
+            Usage:
+              $usage
+
+            Arguments:
+              list                     List background jobs (default when omitted)
+              output <id> [tail]       Read output for job <id>, with optional wait or regex filter flags
+              input <id> [text]        Send text (or piped stdin) and optional --eof to an interactive job
+              resize <id> <cols> <rows> Resize the ConPTY terminal of a running tty=true job
+              kill <id|all>            Terminate a background job or all running jobs
+
+            Options:
+              --since-line <n>         For output: return lines after line <n> (cannot combine with --tail)
+              --tail <n>               For output: return the last <n> lines (default: 40; cannot combine with --since-line)
+              --wait-for <regex>       For output or input: wait until a new line matches <regex>
+              --wait-ms <ms>           For output or input: max milliseconds to wait for output, --wait-for, or exit
+              --pattern <regex>        For output: show only lines matching <regex>
+              -i, --ignore-case        For output: match --pattern and --wait-for case-insensitively
+              --eof                    For input: close the job's stdin pipe (send EOF) after writing any input
+              -h, --help               Print help information
+
+            """
+        "log" => """
+            axish log — Read truncated spill logs by run ID
+
+            Usage:
+              $usage
+
+            Arguments:
+              <run_id>                 Spill log identifier emitted in truncated AXI output
+
+            Options:
+              --lines <start>..[<end>] 1-based inclusive line range (<start>..<end>) or open-ended start (<start>..); default: 1..200
+              --pattern <regex>        Show only lines matching the regex
+              -i, --ignore-case        Match --pattern case-insensitively
+              -h, --help               Print help information
+
+            """
+        "stats" => """
+            axish stats — Show execution routes and token/byte savings
+
+            Usage:
+              $usage
+
+            Options:
+              -h, --help               Print help information
+
+            """
+        "bench" => """
+            axish bench — Run built-in latency benchmark suite
+
+            Usage:
+              $usage
+
+            Arguments:
+              [iterations]             Number of measured runs per case (positive integer, default: 20)
+
+            Options:
+              -h, --help               Print help information
+
+            """
+        "install" => """
+            axish install — Install axish binary and optional integrations
+
+            Usage:
+              $usage
+
+            Arguments:
+              [target_dir]             Destination directory (default: %LOCALAPPDATA%\\axish\\bin)
+
+            Options:
+              --dir <path>             Destination directory (default: %LOCALAPPDATA%\\axish\\bin)
+              --mcp [=<clients> | <clients>] Register MCP server (auto-detect clients, or claude,codex,gemini,antigravity,cursor,vscode,windsurf,claude-desktop,opencode,all)
+              --shims                  Install rg/python PATH shims
+              --all                    Install binary, MCP configs, and PATH shims
+              --dry-run                Preview planned changes without modifying files
+              -h, --help               Print help information
+
+            """
+        "uninstall" => """
+            axish uninstall — Remove axish MCP entries, hooks, shims, or binary
+
+            Usage:
+              $usage
+
+            Arguments:
+              [target_dir]             Installed binary directory (default: %LOCALAPPDATA%\\axish\\bin)
+
+            Options:
+              --dir <path>             Installed binary directory (default: %LOCALAPPDATA%\\axish\\bin)
+              --mcp [=<clients> | <clients>] Remove axish MCP server entries (all clients, or comma-separated subset)
+              --hooks                  Remove the retired Claude Code PreToolUse hook
+              --shims                  Remove rg/python PATH shims
+              --binary                 Stop axishd and remove installed axish.exe binary
+              --all                    Remove MCP entries, hooks, shims, and installed binary
+              --dry-run                Preview planned removals without modifying files
+              -h, --help               Print help information
+
+            """
+        "shim" => """
+            axish shim — Install PATH shims for rg and python
+
+            Usage:
+              $usage
+
+            Arguments:
+              install [target_dir]     Install rg/python shims (default: %LOCALAPPDATA%\\axish\\shims)
+
+            Options:
+              -h, --help               Print help information
+
+            """
+        "hook" => """
+            axish hook — Uninstall the retired Claude Code PreToolUse hook
+
+            Usage:
+              $usage
+
+            Arguments:
+              claude                   Retired: prints {} so that the Bash call runs unchanged
+              uninstall                Remove axish hook entries from ~/.claude/settings.json
+
+            Options:
+              -h, --help               Print help information
+
+            """
+        "daemon" => """
+            axish daemon — Control the resident axishd daemon
+
+            Usage:
+              $usage
+
+            Arguments:
+              status                   Check axishd health, active config path, PythonPool, and detected shells
+              start                    Start axishd if not already running
+              stop [--force]           Stop the running axishd instance (--force terminates active promoted jobs)
+
+            Options:
+              -f, --force              With stop: terminate active in-daemon promoted jobs and stop axishd
+              -h, --help               Print help information
+
+            """
+        "config" => """
+            axish config — Inspect or update persistent runtime configuration
+
+            Usage:
+              $usage
+
+            Arguments:
+              get [key]                Print the full active configuration or a single key
+              set <key> <value>        Validate, persist, and apply a configuration key
+              reset                    Reset config.json back to built-in defaults
+
+            Options:
+              -h, --help               Print help information
+
+            """
+        _ => ""
+    }
+}
