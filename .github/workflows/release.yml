@@ -60,6 +60,12 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Install ripgrep for parity tests
+        uses: ./.github/actions/install-ripgrep
+
+      - name: Run Git Bash parity suite on the binary that ships
+        run: python bench/git_bash_parity.py target/release/axish.exe
+
       - name: Package zip and SHA256SUMS
         shell: pwsh
         run: |

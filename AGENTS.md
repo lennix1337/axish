@@ -94,7 +94,7 @@ cargo test --workspace --locked
 cargo audit --file Cargo.lock
 cargo build --release --locked
 .\target\release\axish.exe bench
-python bench\git_bash_parity.py target\release\axish.exe   # after a change to the evaluator, a builtin or gitbash.rs (also run in CI on every PR)
+python bench\git_bash_parity.py target\release\axish.exe   # after a change to the evaluator, a builtin or gitbash.rs (also run in CI on every PR, without LTO, and by the Release workflow on the binary that ships)
 ```
 
 - Always benchmark `--release` binaries (never `debug`).

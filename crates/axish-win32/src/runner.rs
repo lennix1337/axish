@@ -20,7 +20,7 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::Console::HPCON;
+use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, HPCON};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
     GetProcessId, InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
@@ -1740,6 +1740,10 @@ fn spawn_conpty_cmdline_in_job(
         // Null standard handles make the child use the pseudoconsole. Without this it takes over
         // redirected handles of the parent and has no terminal.
         si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+
+        // `CREATE_NEW_PROCESS_GROUP` starts the daemon and the job host with Ctrl+C ignored, and a
+        // child inherits that: without this call a `\u0003` never interrupts the program.
+        SetConsoleCtrlHandler(None, 0);
 
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let ok = CreateProcessW(

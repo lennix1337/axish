@@ -1,0 +1,21 @@
+name: Install ripgrep
+description: >-
+  Windows x64 runners only. Downloads the prebuilt ripgrep zip from its release and verifies its
+  SHA-256. Chocolatey installs the same file, but takes about 11 s to start and register it.
+runs:
+  using: composite
+  steps:
+    - name: Install ripgrep
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = '16.0.0'
+        $sha256 = 'f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931'
+        $zip = Join-Path $env:RUNNER_TEMP 'ripgrep.zip'
+        $dir = Join-Path $env:RUNNER_TEMP 'ripgrep'
+        Invoke-WebRequest -Uri "https://github.com/BurntSushi/ripgrep/releases/download/$version/ripgrep-$version-x86_64-pc-windows-msvc.zip" -OutFile $zip
+        if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $sha256) { throw 'ripgrep checksum mismatch.' }
+        Expand-Archive -Path $zip -DestinationPath $dir -Force
+        $bin = Join-Path $dir "ripgrep-$version-x86_64-pc-windows-msvc"
+        if (-not (Test-Path (Join-Path $bin 'rg.exe'))) { throw 'rg.exe not found in the archive.' }
+        $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
