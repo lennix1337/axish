@@ -83,7 +83,7 @@ fn Core.config_error(c: Core) -> Option<str> needs { win.Sys } {
 
 fn Core.diagnostics(c: Core) -> core.Diagnostics needs { win.Sys } {
     c.world.with { w =>
-        let shells: Vec<(str, Option<str>)> = [("bash", w.git.root(w.programs))]
+        let shells: Vec<(str, Option<str>)> = [("bash", w.git.root(w.programs).map({ move root => shell.bash_exe(root) }))]
         for name in ["cmd", "powershell", "pwsh", "python", "rg"] { shells.push((name.clone(), w.programs.find(name))) }
         core.Diagnostics {
             build_id: c.build.clone(), config_path: core.config_path(), config_error: c.config_error(), pool_status: "ready"
@@ -311,9 +311,9 @@ fn Core.land(c: Core, key: Option<str>) needs { win.Sys } {
 fn Core.cancel(c: Core, move key: str) -> core.Response needs { win.Sys } {
     let now = win.now_ms()
     c.flights.with { mut all =>
-        // Cancellations whose command never came.
+        // Cancellations whose command never came. Another one can have got here first with a later time.
         let old: Vec<str> = []
-        all.for_each { k, f => if f.raised_ms != 0 && now - f.raised_ms > EARLY_CANCEL_MS { old.push(k.clone()) } }
+        all.for_each { k, f => if f.raised_ms != 0 && now.saturating_sub(f.raised_ms) > EARLY_CANCEL_MS { old.push(k.clone()) } }
         for k in old { if all.remove(k) is .Some(f) { win.close(f.event) } }
         let event = if all.get_view(key) is .Some(f) { f.event } else { win.event() }
         win.set(event)

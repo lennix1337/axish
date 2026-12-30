@@ -247,7 +247,7 @@ fn ended(c: FileCache, i: u64) needs { Sys } {
 fn count_move(c: FileCache) needs { Sys } {
     let now = now_ns()
     let many = c.held.with { mut h =>
-        if now - h.burst_from > BURST_NS {
+        if now.saturating_sub(h.burst_from) > BURST_NS {
             h.burst_from = now
             h.burst = 0
         }

@@ -411,7 +411,7 @@ fn close_unused(s: Store) needs { win.Sys } {
         let i = all.len_linear()
         while i > 0 {
             i -= 1
-            if now - all[i].used_ms >= WATCH_IDLE_MS { end_watch(s, mut all, i) }
+            if now.saturating_sub(all[i].used_ms) >= WATCH_IDLE_MS { end_watch(s, mut all, i) }
         }
     }
 }

@@ -45,7 +45,8 @@ fn is_windows_shell(s: str) -> bool {
 /// `postgres=#`, `postgres-#`, `mydb=>`, but not `(a, b) =>`.
 fn is_postgres(s: str) -> bool {
     if s.len() < 3 || !(s.ends_with("=#") || s.ends_with("-#") || s.ends_with("=>")) { return false }
-    for i in 0..s.len() - 2 { if !std.text.is_ascii_alnum(s.byte(i)) && !"_-.():/@*~!^".contains(s[i..i + 1]) { return false } }
+    let signs: [u8] = "_-.():/@*~!^"
+    for i in 0..s.len() - 2 { if !std.text.is_ascii_alnum(s.byte(i)) && std.bytes.find_byte(signs, 0, signs.len(), s.byte(i)) == signs.len() { return false } }
     true
 }
 
