@@ -4,7 +4,7 @@ namespace core
 /// `<<E`, `<<'E'`, `<<-"E"` or `<<\E`.
 @derive(Eq) pub struct HeredocSpec { pub delimiter: str, pub quoted: bool, pub strip_tabs: bool }
 
-fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+fn lossy(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
 fn has_at(b: [u8], at: u64, what: [u8]) -> bool { at <= b.len() && b.len() - at >= what.len() && b[at..at + what.len()].eq(what) }
 fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
 
@@ -37,7 +37,7 @@ pub fn heredoc_delimiter(text: [u8], at: u64) -> Option<(HeredocSpec, u64)> {
         let c = text[end]
         if !(c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == ')') { return .None }
     }
-    .Some((HeredocSpec { delimiter: text_of(text[from..i]), quoted, strip_tabs }, end))
+    .Some((HeredocSpec { delimiter: lossy(text[from..i]), quoted, strip_tabs }, end))
 }
 
 /// The body that starts at `at`, and where the text after the line of the delimiter starts. None when that line is missing.
@@ -50,7 +50,7 @@ pub fn heredoc_body(text: [u8], at: u64, spec: HeredocSpec) -> Option<(str, u64)
         let end = next
         if end > i && text[end - 1] == '\n' { end -= 1 }
         if end > i && text[end - 1] == '\r' { end -= 1 }
-        if text[i..end].eq(spec.delimiter) { return .Some((text_of(body), next)) }
+        if text[i..end].eq(spec.delimiter) { return .Some((lossy(body), next)) }
         body.push_bytes(text[i..next])
         i = next
     }
@@ -171,7 +171,7 @@ fn substitution_at(b: [u8], at: u64) -> Option<(str, u64)> {
         let end = parens_end(b, at + 2, 1, true, 0)
         // Not closed: all the rest counts as commands.
         let closed = end > at + 2 && b[end - 1] == ')'
-        return .Some((text_of(b[at + 2..if closed { end - 1 } else { end }]), end))
+        return .Some((lossy(b[at + 2..if closed { end - 1 } else { end }]), end))
     }
     if !has_at(b, at, "`") { return .None }
     let inner: Vec<u8> = []
@@ -191,7 +191,7 @@ fn substitution_at(b: [u8], at: u64) -> Option<(str, u64)> {
             i = end
         }
     }
-    .Some((text_of(inner), std.num.min(i + 1, b.len())))
+    .Some((lossy(inner), std.num.min(i + 1, b.len())))
 }
 
 /// The command without the bodies of its heredocs, which are data. The `$(..)` and backticks that bash runs in a body without quotes stay, each on a line. A heredoc without its end keeps all its lines.
@@ -199,7 +199,7 @@ pub fn without_heredoc_bodies(command: str) -> str { strip_heredocs(command, { _
 
 /// The bodies also stay when `keep` says yes to the line that opens them.
 fn strip_heredocs(b: [u8], keep: [u8] -> bool) -> str {
-    if b.find(0, b.len(), "<<") == b.len() { return text_of(b) }
+    if b.find(0, b.len(), "<<") == b.len() { return lossy(b) }
     let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
     let pending: Vec<HeredocSpec> = []
     let i: u64 = 0
@@ -243,7 +243,7 @@ fn strip_heredocs(b: [u8], keep: [u8] -> bool) -> str {
                 for doc in pending {
                     let .Some((body, after)) = heredoc_body(b, i, doc) else {
                         out.push_bytes(b[i..])
-                        return text_of(out)
+                        return lossy(out)
                     }
                     if !doc.quoted { for sub in body_substitutions(body) {
                         out.push_bytes(sub)
@@ -259,7 +259,7 @@ fn strip_heredocs(b: [u8], keep: [u8] -> bool) -> str {
         out.push_bytes(b[i..end])
         i = end
     }
-    text_of(out)
+    lossy(out)
 }
 fn starts_comment(before: u8) -> bool {
     match before { ' ' | '\t' | '\n' | '\r' | ';' | '(' | ')' | '&' | '|' | '{' | '}' | '`' | '<' | '>' => true, _ => false }
