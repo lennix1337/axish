@@ -9,9 +9,10 @@ Package {
             "DeleteFileW", "MoveFileExW", "CopyFileW", "CreateDirectoryW", "RemoveDirectoryW", "SetFileAttributesW", "GetFileAttributesW", "GetFileAttributesExW", "SetFileTime"
             "GetFileInformationByHandle", "GetFinalPathNameByHandleW", "GetFullPathNameW"
             "FindFirstFileExW", "FindNextFileW", "FindClose"
-            "GetCurrentDirectoryW", "GetTempPathW", "GetModuleFileNameW", "GetEnvironmentStringsW", "FreeEnvironmentStringsW", "lstrlenW"
+            "GetCurrentDirectoryW", "GetTempPathW", "GetModuleFileNameW", "GetEnvironmentStringsW", "FreeEnvironmentStringsW", "GetEnvironmentVariableW", "lstrlenW"
             "GetCurrentProcess", "GetCurrentProcessId", "GetTickCount64", "GetSystemTimeAsFileTime", "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "Sleep", "ExitProcess"
             "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject", "WaitForMultipleObjects"
+            "OpenProcess", "OpenProcessToken", "GetTokenInformation", "SetLastError"
         ]
     }
 }

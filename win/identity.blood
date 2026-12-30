@@ -1,0 +1,45 @@
+/// Who a process runs as. The daemon and its clients trust only the same user and level.
+namespace win
+
+shareable extern service Token {
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn open(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn info(token: u64, class: i32, @ptr mut into: [u8], size: u32, mut needed: u32) -> i32 = "GetTokenInformation"
+}
+
+/// `sid` as Windows writes it (`S-1-5-21-..`). `level` is 0x2000 for a normal program and 0x3000 for an elevated one.
+@derive(Eq) pub struct Identity { pub sid: str, pub level: u32 }
+
+/// Of this process.
+pub fn identity() -> Identity needs { Sys } fails { Error } { identity_in(Kernel.this_process())? }
+pub fn identity_of(pid: u32) -> Identity needs { Sys } fails { Error } {
+    // PROCESS_QUERY_LIMITED_INFORMATION
+    let p = Token.open_process(0x1000, 0, pid)
+    if p == 0 { fail last() }
+    defer close(p)
+    identity_in(p)?
+}
+fn identity_in(process: u64) -> Identity needs { Sys } fails { Error } {
+    let token: u64 = 0
+    // TOKEN_QUERY
+    if Token.open(process, 8, mut token) == 0 { fail last() }
+    defer close(token)
+    // TokenUser and TokenIntegrityLevel
+    let user = sid_parts(token, 1)?
+    let level = sid_parts(token, 25)?
+    if level.is_empty() { fail Error { code: ACCESS_DENIED } }
+    Identity { sid: "S-1-${std.text.join([std.text.show(p) for p in user], "-")}", level: level[level.len() - 1].to_u32() }
+}
+
+/// The authority of the SID and its parts. Both answers are a pointer and flags, 16 bytes, with the SID after them in the same buffer: revision, count of parts, authority in 6 bytes with the high one first, and the parts.
+fn sid_parts(token: u64, class: i32) -> Vec<u64> needs { Sys } fails { Error } {
+    let room: Vec<u8> = Vec.filled(256, 0)
+    let needed: u32 = 0
+    if Token.info(token, class, mut room, 256, mut needed) == 0 { fail last() }
+    let authority: u64 = 0
+    for i in 18u64..24 { authority = authority << 8 | room[i].to_u64() }
+    let out = [authority]
+    // At most 15 parts, so 84 bytes.
+    for i in 0u64..std.num.min(room[17], 15).to_u64() { out.push(u32_at(room, 24 + i * 4).to_u64()) }
+    out
+}

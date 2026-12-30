@@ -2,6 +2,12 @@
 namespace win
 
 pub fn pid() -> u32 needs { Sys } { Kernel.pid() }
+/// A copy that the compiler cannot see through, so a constant that something changes in the finished executable is read as it is there.
+pub fn as_built(data: [u8]) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = Vec.filled(data.len(), 0)
+    Kernel.copy_const(mut out, data, data.len())
+    out
+}
 /// Steady, for deadlines and durations.
 pub fn now_ns() -> u64 { std.perf.now_ns() }
 pub fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }

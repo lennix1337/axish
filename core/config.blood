@@ -1,0 +1,52 @@
+/// The settings: `config.json` in the data folder, also read and written by 0.7.0.
+namespace core
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000
+pub const DEFAULT_IDLE_SECS: u64 = 1800
+const SHELLS: str = "auto, bash, pwsh, powershell, cmd"
+/// What the CLI asks for with `-Command`: `pwsh`, else `powershell`, whatever `default_shell` says. Not a setting.
+pub const PWSH_AUTO: str = "pwsh-auto"
+
+/// Why a setting or a value cannot be used.
+@derive(Eq) pub enum ConfigError { PermissionDenied { why: str }, Invalid { why: str }, UnknownKey { why: str } }
+pub fn ConfigError.text(e: ConfigError) -> view str { match e { .PermissionDenied(why) => why, .Invalid(why) => why, .UnknownKey(why) => why } }
+/// With its mark, as the agent sees it.
+pub fn ConfigError.axi(e: ConfigError) -> str { if e is .PermissionDenied(why) { "[AXI: permission_denied] $why" } else { "[AXI: invalid_config] ${e.text()}" } }
+
+@derive(Copy, Eq) pub enum ShellKind { Auto, Bash, Pwsh, PowerShell, PwshAuto, Cmd }
+pub fn ShellKind.parse(raw: str) -> ShellKind fails { ConfigError } {
+    match trim_lower(raw) {
+        "auto" => .Auto
+        "bash" => .Bash
+        "pwsh" => .Pwsh
+        "powershell" => .PowerShell
+        "cmd" => .Cmd
+        _ => fail .Invalid("invalid shell '$raw'; expected one of: $SHELLS")
+    }
+}
+/// Of one request, which may also ask for `pwsh-auto`.
+pub fn ShellKind.parse_request(raw: str) -> ShellKind fails { ConfigError } { if trim_lower(raw) == PWSH_AUTO { .PwshAuto } else { ShellKind.parse(raw)? } }
+pub fn ShellKind.text(k: ShellKind) -> str {
+    match k { .Auto => "auto", .Bash => "bash", .Pwsh => "pwsh", .PowerShell => "powershell", .PwshAuto => PWSH_AUTO, .Cmd => "cmd" }
+}
+pub fn ShellKind.is_powershell(k: ShellKind) -> bool { k is .Pwsh | .PowerShell | .PwshAuto }
+
+@derive(Eq) pub struct Config {
+    pub max_lines: u64 = 180
+    pub head_lines: u64 = 60
+    pub tail_lines: u64 = 100
+    pub max_bytes: u64 = 16_384
+    pub default_timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    pub idle_secs: u64 = DEFAULT_IDLE_SECS
+    pub default_shell: ShellKind = .Auto
+    /// Lower case, without folder and `.exe`.
+    pub blocked_commands: Vec<str> = ["diskpart", "format", "bcdedit", "reg", "netsh", "sc", "shutdown", "takeown", "cipher"]
+    /// Empty allows all.
+    pub allowed_directories: Vec<str> = []
+    pub allow_mcp_security_edits: bool = false
+    pub env: EnvPolicy = EnvPolicy {}
+}
+
+/// `%LOCALAPPDATA%\axish`: settings, logs, statistics and jobs.
+pub fn data_dir() -> str needs { win.Sys } { win.join(win.env_var("LOCALAPPDATA") ?? win.temp_dir(), "axish") }
+pub fn config_path() -> str needs { win.Sys } { win.join(data_dir(), "config.json") }
