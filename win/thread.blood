@@ -5,7 +5,7 @@ pub struct Crew { priv threads: Mutex<Vec<std.sys.Thread<()>>> }
 
 pub fn Crew.new() -> Crew { Crew { threads: Mutex.new(Vec.new_linear<std.sys.Thread<()>>()) } }
 
-/// Runs `entry(arg)` on a thread of its own with 256 KiB of stack, or gives `arg` back when Windows has no thread left. `entry` captures nothing.
+/// Runs `entry(arg)` on a thread of its own, or gives `arg` back when Windows has no thread left. `entry` captures nothing.
 pub fn Crew.go<A: ?Discard + std.Portable>(c: Crew, move arg: A, entry: (move A) -> ()) -> Result<(), A> needs { Sys } {
     let made = thread(move arg, entry)
     match move made {
@@ -27,9 +27,12 @@ pub fn Crew.go<A: ?Discard + std.Portable>(c: Crew, move arg: A, entry: (move A)
     }
 }
 
+/// Only addresses: Windows takes memory for the part that is used.
+const STACK: u64 = 8_388_608
+
 /// A thread to `join` with `std.sys.Thread.join`.
 pub fn thread<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(move arg: A, entry: (move A) -> T) -> Result<std.sys.Thread<T>, A> needs { Sys } {
-    match move std.sys.Thread.spawn(move arg, std.sys.Thread.Options { stack_bytes: .Some(262_144) }, entry) {
+    match move std.sys.Thread.spawn(move arg, std.sys.Thread.Options { stack_bytes: .Some(STACK) }, entry) {
         .Ok(t) => .Ok(move t)
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg: back, .. } = move e

@@ -45,7 +45,7 @@ One package per folder; each file starts with a comment that says what it holds.
 - The version is pinned in `workspace.blood` and `build.ps1`; each release of the language breaks the last. The guide and the skill are in the folder of the compiler (`share/blood`).
 - Nothing has a destructor for Windows: every handle is closed by hand. `win.Running`, `win.Trees`, `Mutex` and `Shared` are linear, and the compiler asks for their end.
 - A trap ends the process, and the daemon serves all sessions: check indexes and slices of text at character bounds, and use `saturating_sub` where a length can be smaller.
-- A thread has 256 KiB of stack. Recursion over the input needs a limit.
+- A thread has 8 MiB of stack, of which only the used part takes memory. Recursion over the input still needs a limit.
 - `Out.kept()` holds output in memory and moves it to a file when it grows. Never collect output in a `Vec`.
 
 ## Verify

@@ -20,6 +20,8 @@ fn expand_glob(cwd: str, pattern: str, stop: win.Stop) -> Vec<str> needs { win.S
     for part in slashed.split("/") {
         if part.is_empty() || (part == "." && g.parts.is_empty()) { continue }
         if !is_glob(part) { return [pattern.clone()] }
+        // `**/**` finds what `**` finds, by many more ways.
+        if part == "**" && !g.parts.is_empty() && g.parts[g.parts.len() - 1] == "**" { continue }
         g.parts.push(part.clone())
     }
     if g.parts.is_empty() { return [pattern.clone()] }
