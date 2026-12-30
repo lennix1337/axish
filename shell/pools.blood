@@ -1,0 +1,345 @@
+/// Processes that started before their command came: python, Git Bash and pwsh.
+///
+/// Each one serves one command and ends. It waits in a folder that nobody deletes, in a job of its own, so it dies with this process. One thread keeps them all: it starts the replacements after the answer and never makes a command wait.
+namespace shell
+
+@derive(Copy, Eq) enum Kind { Python, Bash, Pwsh }
+
+/// How a worker starts, and so which commands it can serve.
+struct Recipe { kind: Kind, program: str, args: Vec<str>, env: win.Env }
+@derive(Copy, Eq) enum Phase { Starting, Settling(u64), Ready }
+struct Worker { run: win.Running, phase: Phase = .Starting, ready: u64, born: u64 }
+/// The workers of one recipe. `want` grows each time that a command finds none, so one agent keeps one worker and a burst more. `due` is when the missing ones start.
+struct Shelf { id: u64, recipe: Recipe, want: u64 = 0, due: u64 = NEVER, used: u64, workers: Vec<Worker> = [] }
+struct Shelves { all: Vec<Shelf> = [], dead: Vec<win.Running> = [], keeper: bool = false, next: u64 = 1 }
+
+/// The waiting processes. Nothing starts before the first command that can use one.
+pub struct Pools { priv on: bool, priv most_python: u64, priv idle_python: u64, priv wake: u64, priv shelves: Mutex<Shelves> }
+
+const NEVER: u64 = std.u64.MAX
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1_000 * MS
+/// Replacements start after the answer, or this long after the command began when it is a slow one.
+const LATE: u64 = 300 * MS
+/// Bash needs a moment between its `R` and its read. A thread that stops before the read only loses the gain.
+const SETTLE: u64 = 5 * MS
+/// A process that did not get ready in this time never will.
+const START_LIMIT: u64 = 60 * SECOND
+/// Environments to remember.
+const MOST_SHELVES: u64 = 16
+
+/// `resident`: this process serves many commands. Any other one has no use for waiting processes.
+pub fn Pools.new(resident: bool) -> Pools needs { win.Sys } {
+    Pools {
+        on: resident, most_python: std.num.clamp(number("AXISH_PYPOOL_SIZE", 5), 1, 32), idle_python: number("AXISH_PYPOOL_IDLE_SECS", 300).saturating_mul(SECOND)
+        wake: if resident { win.auto_event() } else { 0 }, shelves: Mutex.new(Shelves {})
+    }
+}
+fn number(name: str, other: u64) -> u64 needs { win.Sys } {
+    let .Some(v) = win.env_var(name) else { return other }
+    std.text.parse_u64(v) ?? other
+}
+
+/// How many workers one recipe can have, and all recipes of the kind together.
+fn Pools.most(p: Pools, k: Kind) -> (u64, u64) { match k { .Python => (p.most_python, p.most_python * 2), .Bash => (3, 9), .Pwsh => (1, 1) } }
+fn Pools.idle_limit(p: Pools, k: Kind) -> u64 { match k { .Python => p.idle_python, .Bash => 300 * SECOND, .Pwsh => 180 * SECOND } }
+
+/// The answer of a command is on its way: the replacements can start.
+pub fn Pools.answered(p: Pools) needs { win.Sys } {
+    if !p.on { return }
+    let any = p.shelves.with { mut s =>
+        let any = false
+        for f in mut s.all {
+            if f.due != NEVER {
+                f.due = 0
+                any = true
+            }
+        }
+        any
+    }
+    if any { win.set(p.wake) }
+}
+/// Ends all waiting processes and forgets their environments. The next command starts its own, as the first one did.
+pub fn Pools.release(p: Pools) needs { win.Sys } {
+    let all = p.shelves.with { mut s => std.mem.take(mut s.all) }
+    if all.is_empty() { return }
+    win.set(p.wake)
+    for f in move all { for w in move f.workers { w.run.close() } }
+}
+/// How many python, bash and pwsh wait now.
+pub fn Pools.warm(p: Pools) -> (u64, u64, u64) {
+    p.shelves.with { s =>
+        let n: [u64; 3] = [0; 3]
+        for f in s.all { for w in f.workers { if w.phase == .Ready { n[match f.recipe.kind { .Python => 0, .Bash => 1, .Pwsh => 2 }] += 1 } } }
+        (n[0], n[1], n[2])
+    }
+}
+
+fn waits(w: Shared<World>) -> bool { w.with { x => x.pools.on } }
+/// A folder that a waiting process can go to: one that is there, on a drive with a letter.
+fn on_drive(cwd: str) -> bool needs { win.Sys } {
+    let b: [u8] = cwd
+    b.len() >= 3 && b[1] == ':' && win.is_dir(cwd)
+}
+
+fn Recipe.serves(r: Recipe, kind: Kind, program: str, args: [str], env: win.Env) -> bool {
+    r.kind == kind && r.program == program && std.slice.eq(r.args.view_of(), args) && match kind {
+        .Python => covers(r.env, env) && covers(env, r.env)
+        .Pwsh => r.env == env
+        // The script is in a variable, and there each worker has its own.
+        .Bash => {
+            if r.env.len() != env.len() { return false }
+            for i in 0..env.len() { if r.env.name_at(i) != env.name_at(i) || (r.env.value_at(i) != env.value_at(i) && env.name_at(i) != SCRIPT_VAR) { return false } }
+            true
+        }
+    }
+}
+/// `b` has what python reads at its start in `a`, with the same values.
+fn covers(a: win.Env, b: win.Env) -> bool {
+    for i in 0..a.len() {
+        if !is_python_start(a.name_at(i)) { continue }
+        let .Some(v) = b.find(a.name_at(i)) else { return false }
+        if v != a.value_at(i) { return false }
+    }
+    true
+}
+
+/// What turns the environment that a worker started with into the one of its caller.
+struct Change { set: win.Env, unset: Vec<str> = [] }
+fn change(from: win.Env, to: win.Env) -> Change {
+    let c = Change { set: win.Env.new() }
+    for i in 0..to.len() {
+        let same = if from.get(to.name_at(i)) is .Some(v) { v == to.value_at(i) } else if from.find(to.name_at(i)) is .Some(v) { v == to.value_at(i) } else { false }
+        if !same { let _ = c.set.set(to.name_at(i).to_owned(), to.value_at(i).to_owned()) }
+    }
+    for i in 0..from.len() {
+        let name = from.name_at(i)
+        if to.has(name) || to.find(name).is_some() { continue }
+        // A normal start gives these to a caller that does not have them.
+        let plain = false
+        for p in win.PLAIN {
+            if std.text.eq_ignore_ascii_case(p.0, name) {
+                let _ = c.set.set(p.0.clone(), p.1.clone())
+                plain = true
+            }
+        }
+        if !plain { c.unset.push(name.to_owned()) }
+    }
+    c
+}
+
+fn Shelves.find(s: Shelves, kind: Kind, program: str, args: [str], env: win.Env) -> Option<u64> { s.all.find_index { f => f.recipe.serves(kind, program, args, env) } }
+/// Where the shelf for such a command is; a new one takes the place of the one that waited longest.
+fn Shelves.shelf(mut s: Shelves, kind: Kind, program: str, args: [str], env: win.Env, now: u64) -> u64 {
+    if s.find(kind, program, args, env) is .Some(i) { return i }
+    if s.all.len() >= MOST_SHELVES {
+        let old: u64 = 0
+        for i in 0..s.all.len() { if s.all[i].used < s.all[old].used { old = i } }
+        s.drop_shelf(old)
+    }
+    let own = env.clone()
+    if kind == .Bash { let _ = own.set(SCRIPT_VAR.clone(), BASH_BOOTSTRAP.clone()) }
+    s.all.push(Shelf { id: s.next, recipe: Recipe { kind, program: program.clone(), args: args.to_vec(), env: move own }, used: now })
+    s.next += 1
+    s.all.len() - 1
+}
+fn Shelves.drop_shelf(mut s: Shelves, i: u64) {
+    if s.all.try_remove(i) is .Some(f) { for w in move f.workers { s.dead.push(w.run) } }
+}
+
+/// A ready worker for the command, and for python the way to its environment. Asks for the replacement in any case.
+fn take(w: Shared<World>, kind: Kind, program: str, args: [str], env: win.Env) -> Option<(win.Running, Change)> needs { win.Sys } {
+    let now = win.now_ns()
+    let found: Option<(win.Running, Change)> = w.with { x =>
+        let most = x.pools.most(kind).0
+        x.pools.shelves.with { mut s =>
+            // The replacement of a pwsh starts after its script: see `refill_pwsh`.
+            if kind == .Pwsh && s.find(kind, program, args, env).is_none() { return .None }
+            let i = s.shelf(kind, program, args, env, now)
+            s.all[i].used = now
+            if kind != .Pwsh { s.all[i].due = std.num.min(s.all[i].due, now + LATE) }
+            while s.all[i].workers.find_index({ k => k.phase == .Ready }) is .Some(k) {
+                let .Some(one) = s.all[i].workers.try_remove(k) else { break }
+                if one.run.alive() {
+                    let c = if kind == .Python { change(s.all[i].recipe.env, env) } else { Change { set: win.Env.new() } }
+                    return .Some((one.run, c))
+                }
+                s.dead.push(one.run)
+            }
+            s.all[i].want = std.num.min(s.all[i].want + 1, most)
+            .None
+        }
+    }
+    wake(w)
+    found
+}
+/// Asks for a worker for the next command like this one.
+fn want(w: Shared<World>, kind: Kind, program: str, args: [str], env: win.Env) needs { win.Sys } {
+    let now = win.now_ns()
+    w.with { x => x.pools.shelves.with { mut s =>
+        let i = s.shelf(kind, program, args, env, now)
+        s.all[i].used = now
+        s.all[i].want = 1
+        s.all[i].due = now + LATE
+    } }
+    wake(w)
+}
+/// The first call starts the keeper.
+fn wake(w: Shared<World>) needs { win.Sys } {
+    w.with { x =>
+        win.set(x.pools.wake)
+        let kept = x.pools.shelves.with { mut s => std.mem.replace(mut s.keeper, true) }
+        if kept { return }
+        if move x.crew.go(w.share(), { move own => own.with { y => keep(y) }
+            win.let_go(move own) }) is .Err(own) {
+            win.let_go(move own)
+            x.pools.shelves.with { mut s => s.keeper = false }
+        }
+    }
+}
+
+/// Gives the request to a worker; with `last` nothing follows it. Only a program that never started may run again: none says so.
+fn begin(move run: win.Running, move request: Vec<u8>, last: bool, stop: win.Stop) -> Option<win.Running> needs { win.Sys } {
+    if run.begin(move request, stop) {
+        if last { run.end_input() }
+        return .Some(run)
+    }
+    run.close()
+    .None
+}
+
+/// What the keeper does next. `ms` is how long it can sleep when it starts nothing.
+struct Turn { dead: Vec<win.Running>, start: Option<(u64, u64, Recipe)> = .None, on: Vec<u64>, ms: u32 = 0 }
+
+fn keep(x: World) needs { win.Sys } {
+    let p: view Pools = x.pools
+    while true {
+        let turn = p.turn()
+        let Turn { dead, start, on, ms } = move turn
+        for d in move dead { d.close() }
+        let .Some((id, n, recipe)) = start else {
+            let _ = win.wait_any(on, ms)
+            continue
+        }
+        for _ in 0..n {
+            // A start that fails is not reported here: the next command starts its own and reports it.
+            let .Ok(run) = try start_worker(recipe, x.programs) else { break }
+            let ready = run.listen()
+            let one = Worker { run: move run, ready, born: win.now_ns() }
+            if move p.shelve(id, move one) is .Some(late) { late.run.close() }
+        }
+    }
+}
+
+/// Gives the worker back when its shelf was released meanwhile.
+fn Pools.shelve(p: Pools, id: u64, move one: Worker) -> Option<Worker> {
+    p.shelves.with { mut s => match s.all.find_index({ f => f.id == id }) {
+        .Some(i) => {
+            s.all[i].workers.push(move one)
+            .None
+        }
+        .None => .Some(move one)
+    } }
+}
+fn Pools.turn(p: Pools) -> Turn needs { win.Sys } { p.shelves.with { mut s => s.turn(p) } }
+
+fn Shelves.turn(mut s: Shelves, p: Pools) -> Turn needs { win.Sys } {
+    let now = win.now_ns()
+    let next = NEVER
+    let on: Vec<u64> = [p.wake]
+    let start: Option<(u64, u64, Recipe)> = .None
+    let i = s.all.len()
+    while i > 0 {
+        i -= 1
+        let end = s.all[i].used.saturating_add(p.idle_limit(s.all[i].recipe.kind))
+        if end <= now {
+            s.drop_shelf(i)
+            continue
+        }
+        next = std.num.min(next, end)
+        s.get_ready(i, now, mut next, mut on)
+        if s.all[i].due > now {
+            next = std.num.min(next, s.all[i].due)
+            continue
+        }
+        if start.is_some() {
+            next = now
+            continue
+        }
+        s.all[i].due = NEVER
+        let n = s.make_room(i, p)
+        if n > 0 { start = .Some((s.all[i].id, n, s.all[i].recipe.clone())) }
+    }
+    let ms: u32 = if next == NEVER { win.FOREVER } else { std.num.min((next.saturating_sub(now) + MS - 1) / MS, 0x7FFF_FFFF).to_u32() }
+    Turn { dead: std.mem.take(mut s.dead), start: move start, on: move on, ms }
+}
+/// Takes the workers of a shelf that start one step further.
+fn Shelves.get_ready(mut s: Shelves, i: u64, now: u64, mut next: u64, mut on: Vec<u64>) needs { win.Sys } {
+    let k = s.all[i].workers.len()
+    while k > 0 {
+        k -= 1
+        match s.all[i].workers[k].phase {
+            .Ready => ()
+            .Settling(until) => if until > now { next = std.num.min(next, until) } else {
+                let _ = s.all[i].workers[k].run.pause()
+                s.all[i].workers[k].phase = .Ready
+            }
+            .Starting => {
+                let (ready, end) = (s.all[i].workers[k].ready, s.all[i].workers[k].born + START_LIMIT)
+                if ready != 0 && !win.wait(ready, 0) && now < end {
+                    on.push(ready)
+                    next = std.num.min(next, end)
+                } else if s.all[i].workers[k].run.expect('R', win.Stop.after(0, 0)) {
+                    if s.all[i].recipe.kind == .Bash {
+                        s.all[i].workers[k].phase = .Settling(now + SETTLE)
+                        next = std.num.min(next, now + SETTLE)
+                    } else { s.all[i].workers[k].phase = .Ready }
+                } else if s.all[i].workers.try_remove(k) is .Some(w) { s.dead.push(w.run) }
+            }
+        }
+    }
+}
+/// How many workers the shelf lacks. When the kind has too many, the oldest ones of other shelves go.
+fn Shelves.make_room(mut s: Shelves, i: u64, p: Pools) -> u64 {
+    let kind = s.all[i].recipe.kind
+    let missing = s.all[i].want.saturating_sub(s.all[i].workers.len())
+    if missing == 0 { return 0 }
+    let count: u64 = 0
+    for f in s.all { if f.recipe.kind == kind { count += f.workers.len() } }
+    while count + missing > p.most(kind).1 {
+        let (from, at, born) = (0u64, 0u64, NEVER)
+        for a in 0..s.all.len() {
+            if a == i || s.all[a].recipe.kind != kind { continue }
+            for b in 0..s.all[a].workers.len() { if s.all[a].workers[b].born < born {
+                from = a
+                at = b
+                born = s.all[a].workers[b].born
+            } }
+        }
+        if born == NEVER { break }
+        if s.all[from].workers.try_remove(at) is .Some(w) { s.dead.push(w.run) }
+        count -= 1
+    }
+    missing
+}
+
+fn start_worker(r: Recipe, programs: win.Programs) -> win.Running needs { win.Sys } fails { win.Error } {
+    let args = r.args.clone()
+    // The folder of the program: nobody deletes it while the program runs.
+    let cwd = win.parent(r.program) ?? ""
+    let pipe = ""
+    match r.kind {
+        .Python => {
+            args.push("-c")
+            args.push(WORKER_PY.clone())
+        }
+        .Bash => ()
+        .Pwsh => {
+            pipe = "axish-ps-${win.pid()}-${std.sync.next_unique_id()}-${win.now_ns()}"
+            args.push(PWSH_BOOTSTRAP.replace("PIPE", pipe))
+            // The root of the system drive: there drive C: keeps the location that a process started elsewhere has for it.
+            cwd = "${r.env.find("SystemDrive") ?? "C:"}\\"
+        }
+    }
+    win.start(win.Launch { program: r.program.clone(), args: move args, cwd: move cwd }, r.env, win.Modes { keep_stdin: r.kind == .Python || r.kind == .Bash, request: move pipe }, programs)?
+}

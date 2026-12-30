@@ -1,0 +1,31 @@
+/// Git Bash processes that wait for one script each.
+///
+/// Cygwin reads the pipe of a Windows parent by polling on the system timer, so a waiting bash would see its script up to 16 ms late. The main thread of a waiting worker is suspended: the timer runs out meanwhile, and the read looks at the pipe as soon as the thread wakes. The other threads run on, so `ps` in another bash still gets its answers.
+namespace shell
+
+/// Writes `R`, reads the folder, the `PWD` and `OLDPWD` of the caller and the script, then restores what a bash started in that folder has. It writes `S` right before the script: without it nothing ran. It is one line, and it ends like the command line of a normal start, so that bash names the same lines and texts in its errors.
+const BASH_BOOTSTRAP: str = r#"builtin printf R; IFS= builtin read -r -d '' __d && IFS= builtin read -r -d '' __p && IFS= builtin read -r -d '' __o && IFS= builtin read -r -d '' __s || builtin exit 125; builtin cd -- "$__d" || builtin exit 125; if [[ $__p == /* && $__p -ef . ]]; then builtin cd -- "$__p"; fi; if [[ $__o && -d $__o ]]; then OLDPWD=$__o; else builtin unset OLDPWD; builtin declare -x OLDPWD; fi; SECONDS=0; builtin printf S; builtin exec </dev/null; AXISH_SCRIPT=$__s; builtin unset __d __p __o __s; eval "unset AXISH_SCRIPT; $AXISH_SCRIPT""#
+
+/// Bash does something with these when it starts that a waiting worker cannot do for a later call: the first run a file, the others change how the worker reads.
+const OWN_START: [str; 7] = ["BASH_ENV", "SSH_CLIENT", "SSH2_CLIENT", "SHELLOPTS", "BASHOPTS", "POSIXLY_CORRECT", "TMOUT"]
+fn needs_own_start(env: win.Env) -> bool {
+    for i in 0..env.len() { if env.name_at(i).starts_with("BASH_FUNC_") { return true } }
+    for name in OWN_START { if env.find(name).is_some() { return true } }
+    false
+}
+
+/// Hands the script to a waiting bash. It runs with an empty stdin: only `finish` it. None: nothing ran, so start a normal bash.
+pub fn take_bash(call: BashCall, cwd: str, stop: win.Stop, w: Shared<World>) -> Option<win.Running> needs { win.Sys } {
+    if !waits(w) || call.stdin.is_some() || !on_drive(cwd) || needs_own_start(call.env) { return .None }
+    let .Some(script) = call.env.get(SCRIPT_VAR) else { return .None }
+    let request: Vec<u8> = Vec.with_capacity<u8>(script.len() + 512)
+    let fields: Vec<view str> = [cwd, call.env.get("PWD") ?? "", call.env.get("OLDPWD") ?? "", script]
+    for field in fields {
+        if field.contains("\0") { return .None }
+        request.push_bytes(field)
+        request.push(0)
+    }
+    let .Some(found) = take(w, .Bash, call.program, call.args, call.env) else { return .None }
+    let (run, _) = move found
+    begin(move run, move request, true, stop)
+}

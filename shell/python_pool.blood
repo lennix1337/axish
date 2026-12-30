@@ -1,0 +1,194 @@
+/// Python processes that wait for one program each.
+namespace shell
+
+/// Runs one program and exits, exactly as `python` would. It starts with the interpreter flags of the call, imports common modules, writes `R` and waits for a length, a JSON job and the stdin of the program. It writes `S` right before the program starts: without that byte nothing ran.
+/// From there the process belongs to the program: its stdout, stderr, stdin and exit code are the real ones, and the interpreter shuts down normally, so threads finish and `atexit` runs.
+const WORKER_PY: str = r#"import sys
+
+_USUAL = frozenset(sys.modules)
+import json
+import os
+
+# Modules that most agent scripts import. Loading them is most of the start-up time.
+import collections, csv, glob, hashlib, itertools, pathlib, re, shutil, struct, subprocess, tempfile  # noqa: E401,F401
+
+
+_EARLY = {name for name in sys.modules if "." not in name} - _USUAL
+
+
+def _hides_a_module(job):
+    """True when the folder of the program has a module with the name of one that is loaded only here."""
+    if sys.flags.isolated or getattr(sys.flags, "safe_path", False):
+        return False
+    folder = job["cwd"]
+    if job["mode"] == "file":
+        folder = os.path.dirname(os.path.join(folder, job["target"]))
+    for entry in os.listdir(folder):
+        name, _, kind = entry.partition(".")
+        if name in _EARLY and (kind.endswith(("py", "pyd", "pyc", "pyw")) or os.path.isfile(os.path.join(folder, name, "__init__.py"))):
+            return True
+    return False
+
+
+def _read(size):
+    data = b""
+    while len(data) < size:
+        chunk = os.read(0, size - len(data))
+        if not chunk:
+            os._exit(0)  # The daemon dropped this worker.
+        data += chunk
+    return data
+
+
+def _prepare(job):
+    """Applies the job to the process. Returns the source, its file name and its namespace."""
+    import types
+
+    os.chdir(job["cwd"])
+    for key in job["env_unset"]:
+        os.environ.pop(key, None)
+    os.environ.update(job["env_set"])
+    if not job["stdin"]:
+        # A normal start without input has NUL here, and `isatty` tells it from a pipe.
+        nul = os.open("NUL", os.O_RDONLY)
+        os.dup2(nul, 0)
+        os.close(nul)
+
+    main = types.ModuleType("__main__")
+    main.__builtins__ = __builtins__
+    mode, target = job["mode"], job["target"]
+    folder = ""
+    if mode == "file":
+        name = os.path.abspath(target)
+        folder = os.path.dirname(name)
+        main.__file__ = name
+        with open(name, "rb") as script:
+            source = script.read()
+    elif mode == "stdin":
+        name, source = "<stdin>", sys.stdin.buffer.read()
+        if job["argv"][0] == "-":
+            folder = os.getcwd()
+    else:
+        name, source = "<string>", target
+        if sys.version_info >= (3, 14):
+            import textwrap
+
+            source = textwrap.dedent(source)
+
+    sys.argv = job["argv"]
+    # Python puts the folder of the program first, unless `-I` or `-P` forbids it.
+    if not (sys.flags.isolated or getattr(sys.flags, "safe_path", False)):
+        sys.path[0] = folder
+    sys.modules["__main__"] = main
+    return source, name, main.__dict__
+
+
+def _run():
+    os.write(1, b"R")
+    job = json.loads(_read(int.from_bytes(_read(4), "little")))
+    if _hides_a_module(job):
+        os._exit(0)  # Without `S` a normal python runs the program.
+    os.write(1, b"S")
+    source, name, namespace = _prepare(job)
+    try:
+        code = compile(source, name, "exec", dont_inherit=True)
+        if job["mode"] == "code" and sys.version_info >= (3, 13):
+            import linecache
+
+            linecache._register_code(code, source, name)  # Tracebacks show the lines of `-c`.
+        exec(code, namespace)
+    except SystemExit:
+        raise
+    except BaseException as error:
+        # Show the traceback of the program, without the frames of this file.
+        trace = error.__traceback__
+        while trace is not None and trace.tb_frame.f_globals is globals():
+            trace = trace.tb_next
+        sys.excepthook(type(error), error.with_traceback(trace), trace)
+        # Python ends with STATUS_CONTROL_C_EXIT when nothing catches the interrupt.
+        status = -1073741510 if isinstance(error, KeyboardInterrupt) else 1
+        del error, trace
+        sys.exit(status)
+
+
+_run()
+"#
+
+/// `python -c "..."`, `python script.py`, or a program on stdin.
+pub enum PythonProgram { Code(str), File(str), Stdin }
+/// `python` is the interpreter as typed. A worker starts with the `flags`, so they mean what they mean in a normal run.
+pub struct PythonJob { pub python: str, pub flags: Vec<str>, pub program: PythonProgram, pub argv: Vec<str>, pub has_stdin: bool }
+
+/// Reads the arguments of python; none when a normal python must run them.
+pub fn python_job(python: str, args: Vec<str>, has_stdin: bool) -> Option<PythonJob> {
+    let n: u64 = 0
+    while n < args.len() && is_plain_flag(args[n]) { n += 1 }
+    let first: view str = if n < args.len() { args[n] } else { "" }
+    let (program, argv): (PythonProgram, Vec<str>) = if n == args.len() {
+        if !has_stdin { return .None }
+        (.Stdin, [""])
+    } else if first == "-c" {
+        if n + 1 == args.len() { return .None }
+        let argv: Vec<str> = ["-c"]
+        for a in args.view_of()[n + 2..] { argv.push(a.clone()) }
+        (.Code(args[n + 1].clone()), move argv)
+    } else if first == "-" {
+        if !has_stdin { return .None }
+        (.Stdin, args.slice(n, args.len()))
+    } else if first.starts_with("-") { return .None } else { (.File(first.to_owned()), args.slice(n, args.len())) }
+    .Some(PythonJob { python: python.clone(), flags: args.slice(0, n), program: move program, argv: move argv, has_stdin })
+}
+fn is_plain_flag(a: str) -> bool {
+    let b: [u8] = a
+    b.len() > 1 && b[0] == '-' && b[1..].all { c => match c { 'I' | 'B' | 'u' | 'E' | 's' | 'S' => true, _ => false } }
+}
+
+/// The interpreter reads these when it starts, so a worker serves only callers that have the same.
+fn is_python_start(name: str) -> bool {
+    let n = std.text.ascii_upper_str(name)
+    n.starts_with("PYTHON") || n == "VIRTUAL_ENV" || n == "APPDATA" || n == "TZ"
+}
+
+/// Hands the job to a waiting python. The program began. When the job has a stdin, `give` it and `end_input`; then `finish`. None: nothing ran, so start a normal python.
+pub fn take_python(job: PythonJob, cwd: str, env: win.Env, stop: win.Stop, w: Shared<World>) -> Option<win.Running> needs { win.Sys } {
+    let (mode, target): (str, view str) = match job.program {
+        .Code(code) => ("code", code)
+        // Python itself reports a missing script, and it also runs folders and archives.
+        .File(path) => if win.is_file(win.join(cwd, path)) && !path.ends_with(".pyz") { ("file", path) } else { return .None }
+        .Stdin => ("stdin", "")
+    }
+    if !waits(w) { return .None }
+    let .Some(exe) = w.with({ x => win.resolve(job.python, cwd, env, x.programs) }) else { return .None }
+    let .Some(found) = take(w, .Python, exe, job.flags, env) else { return .None }
+    let (run, change) = move found
+    let out = std.bytes.Bytes.with_capacity(target.len() + 256)
+    out.push_u32_le(0)
+    out.push_str(if job.has_stdin { "{\"stdin\":true,\"mode\":" } else { "{\"stdin\":false,\"mode\":" })
+    std.json.push_str(mut out, mode)
+    out.push_str(",\"target\":")
+    std.json.push_str(mut out, target)
+    out.push_str(",\"cwd\":")
+    std.json.push_str(mut out, cwd)
+    out.push_str(",\"argv\":")
+    push_list(mut out, job.argv)
+    out.push_str(",\"env_unset\":")
+    push_list(mut out, change.unset)
+    out.push_str(",\"env_set\":{")
+    for i in 0..change.set.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, change.set.name_at(i))
+        out.push_byte(':')
+        std.json.push_str(mut out, change.set.value_at(i))
+    }
+    out.push_str("}}")
+    out.put_u32_le(0, (out.len() - 4).to_u32())
+    begin(move run, std.bytes.Bytes.into_vec(move out), !job.has_stdin, stop)
+}
+fn push_list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
