@@ -126,7 +126,7 @@ fn parse_count(raw: str) -> Option<u64> {
 /// A reader never sees half of the file.
 pub fn Config.save(c: Config, path: str) needs { win.Sys } fails { win.Error } {
     if win.parent(path) is .Some(dir) { win.create_dir_all(dir)? }
-    win.replace_file(path, c.json(0))?
+    win.replace_file(path, c.to_json())?
 }
 
 /// The value of each key, as it is in the file with `indent` spaces before the key.
@@ -155,8 +155,9 @@ pub fn Config.json(c: Config, indent: u64) -> str {
     for i in 0..KEYS.len() { items.push("\"${KEYS[i]}\": ${c.shown(i, indent + 2)}") }
     json_block("{", items, "}", indent)
 }
+pub fn Config.to_json(c: Config) -> str { c.json(0) }
 /// One setting as JSON.
-pub fn Config.get(c: Config, key: str) -> str fails { ConfigError } {
+pub fn Config.get_key(c: Config, key: str) -> str fails { ConfigError } {
     let .Some(i) = key_index(key) else { fail unknown_key(key) }
     c.shown(i, 0)
 }
@@ -200,7 +201,7 @@ fn tidy_list(items: Vec<str>, same: (str, str) -> bool) -> Vec<str> {
     out
 }
 
-/// What `axish config set` got, as the JSON that `Config.set` takes: numbers, `yes`, and lists with commas are easier to type.
+/// What `axish config set` got, as the JSON that `Config.set_key` takes: numbers, `yes`, and lists with commas are easier to type.
 pub fn cli_value(key: str, raw: str) -> str fails { ConfigError } {
     let text = trimmed(raw).to_owned()
     match key {
@@ -246,7 +247,7 @@ fn read_json(text: [u8]) -> Json fails { JsonError } {
 }
 
 /// Changes one setting when the caller may and the result is valid; else nothing changes. `value` is JSON.
-pub fn Config.set(mut c: Config, key: str, value: str, caller: Caller) fails { ConfigError } {
+pub fn Config.set_key(mut c: Config, key: str, value: str, caller: Caller) fails { ConfigError } {
     let .Some(i) = key_index(key) else { fail unknown_key(key) }
     if caller is .Mcp && is_security_key(key) && !c.allow_mcp_security_edits { fail .PermissionDenied("MCP cannot modify security key '$key' while allow_mcp_security_edits is false; edit it locally with 'axish config set $key <value>'") }
     let v = read_json(value) catch { e => fail json_error(e, value) }
