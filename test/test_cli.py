@@ -1,0 +1,201 @@
+"""Help, exit codes, strict flags, configuration, installation and shell passthrough of the CLI."""
+import json
+import os
+import unittest
+
+from .harness import Sandbox
+
+SUBCOMMANDS = ["job", "log", "stats", "bench", "install", "uninstall", "shim", "hook", "daemon", "config"]
+
+
+def read(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+
+
+class Cli(unittest.TestCase):
+    maxDiff = None
+
+    def sandbox(self, tag):
+        return self.enterContext(Sandbox(tag))
+
+    def test_top_level_help_exits_zero_and_lists_all_public_commands(self):
+        sb = self.sandbox("tophelp")
+        for flag in ("-h", "--help", "help"):
+            code, out, err = sb.run([flag])
+            self.assertEqual((code, err), (0, ""), flag)
+            for token in ["-c", "/c", "-Command", "--raw", "--no-daemon", "--version", "-V", "--mcp", *SUBCOMMANDS]:
+                self.assertIn(token, out)
+
+    def test_every_subcommand_help_exits_zero_on_stdout_without_side_effects(self):
+        sb = self.sandbox("subhelp")
+        for sub in SUBCOMMANDS:
+            for args in ([sub, "--help"], [sub, "-h"], ["help", sub]):
+                code, out, err = sb.run(args)
+                self.assertEqual((code, err), (0, ""), args)
+                self.assertIn(f"axish {sub}", out)
+        self.assertEqual(sb.run(["daemon", "status"])[0], 1, "help started a daemon")
+        self.assertFalse(os.path.exists(os.path.join(sb.data, "axish", "logs")))
+
+    def test_invalid_flags_and_arguments_exit_two_with_axi_usage(self):
+        sb = self.sandbox("invalid")
+        for args in ([], ["bench", "notanumber"], ["bench", "0"], ["log", "abc", "--lines", "bad"],
+                     ["log", "abc", "--lines", "10..5"], ["stats", "--unknown"], ["--unknown", "-c", "echo hi"],
+                     ["help", "unknown"]):
+            code, _, err = sb.run(args)
+            self.assertEqual(code, 2, args)
+            self.assertIn("[AXI: usage]", err, args)
+        self.assertEqual(sb.run(["daemon", "status"])[0], 1, "a refused bench started a daemon")
+
+    def test_shell_invocation_forwards_help_flags_to_inner_command(self):
+        sb = self.sandbox("shellpass")
+        for flag in ("-c", "-Command"):
+            code, out, _ = sb.run(["--no-daemon", flag, "echo --help"])
+            self.assertEqual((code, out.strip()), (0, "--help"), flag)
+
+    def test_config_cli_persists_and_blocklist_rejects_before_spawn(self):
+        sb = self.sandbox("cfg")
+        code, out, _ = sb.run(["config", "get"])
+        self.assertEqual(code, 0)
+        values = json.loads(out)
+        self.assertEqual((values["max_lines"], values["allow_mcp_security_edits"]), (180, False))
+
+        for args in (["--no-daemon", "-c", "diskpart /?"],
+                     ["-Command", "reg /?"]):
+            code, _, err = sb.run(args)
+            self.assertNotEqual(code, 0, args)
+            self.assertIn("[AXI: blocked_command]", err, args)
+
+        self.assertEqual(sb.run(["config", "set", "max_lines", "300"])[0], 0)
+        self.assertEqual(sb.run(["config", "get", "max_lines"])[1].strip(), "300")
+        self.assertEqual(sb.run(["config", "reset"])[0], 0)
+        self.assertEqual(sb.run(["config", "get", "max_lines"])[1].strip(), "180")
+
+        # A file that cannot be loaded is reported and never overwritten.
+        path = os.path.join(sb.data, "axish", "config.json")
+        broken = '{"max_lines": 250,}'
+        write(path, broken)
+        _, out, get_err = sb.run(["config", "get", "max_lines"])
+        self.assertEqual(out.strip(), "180")
+        code, _, set_err = sb.run(["config", "set", "max_lines", "300"])
+        self.assertEqual(code, 1)
+        for err in (get_err, set_err):
+            self.assertIn("[AXI: config_load_error]", err)
+        self.assertEqual(read(path), broken)
+
+    def test_config_file_fixed_under_a_running_daemon_is_still_reported_and_kept(self):
+        sb = self.sandbox("cfgfix")
+        path = os.path.join(sb.data, "axish", "config.json")
+        write(path, r'{"allowed_directories": ["C:\\work"],}')
+        self.assertEqual(sb.run(["daemon", "start"])[0], 0)
+        fixed = r'{"allowed_directories": ["C:\\work"]}'
+        write(path, fixed)
+
+        self.assertIn("[AXI: config_load_error]", sb.run(["daemon", "status"])[1])
+        get = sb.run(["config", "get"])
+        change = sb.run(["config", "set", "max_lines", "300"])
+        self.assertNotEqual(change[0], 0)
+        for reply in (get, change):
+            self.assertIn("[AXI: config_load_error]", reply[2])
+        self.assertEqual(read(path), fixed)
+
+    def test_install_mcp_dry_run_and_full_lifecycle_with_uninstall_all(self):
+        sb = self.sandbox("mcplife")
+        codex = os.path.join(sb.home, ".codex", "config.toml")
+        write(codex, '# User codex comment\n[mcp_servers.other]\ncommand = "other"\nargs = []\n')
+        installed = os.path.join(sb.data, "axish", "bin", "axish.exe")
+        shim = os.path.join(sb.data, "axish", "shims", "rg.exe")
+
+        self.assertEqual(sb.run(["install", "--mcp=all", "--shims", "--dry-run"])[0], 0)
+        self.assertFalse(os.path.exists(installed))
+        for name in (".claude.json", ".gemini", ".claude"):
+            self.assertFalse(os.path.exists(os.path.join(sb.home, name)), name)
+
+        settings = os.path.join(sb.home, ".claude", "settings.json")
+        write(settings, '{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command",'
+                        '"command":"\\"C:/axish/bin/axish.exe\\" hook claude"}]}]}}')
+        code, out, err = sb.run(["install", "--mcp=claude,codex,gemini,antigravity", "--shims"])
+        self.assertEqual(code, 0, out + err)
+        for path in (installed, shim, os.path.join(sb.home, ".claude.json"),
+                     os.path.join(sb.home, ".gemini", "settings.json"),
+                     os.path.join(sb.home, ".gemini", "config", "mcp_config.json")):
+            self.assertTrue(os.path.isfile(path), path)
+        self.assertEqual(json.loads(read(settings)), {"model": "x"}, "the hook of older versions stays")
+        after = read(codex)
+        for part in ("# User codex comment", "[mcp_servers.other]", "[mcp_servers.axish]"):
+            self.assertIn(part, after)
+
+        code, out, _ = sb.run(["install", "--mcp=all"])
+        self.assertEqual(code, 0)
+        self.assertIn("already up to date", out)
+
+        self.assertEqual(sb.run(["uninstall", "--all", "--dry-run"])[0], 0)
+        self.assertTrue(os.path.isfile(installed))
+        self.assertIn("[mcp_servers.axish]", read(codex))
+
+        code, out, err = sb.run(["uninstall", "--all"])
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(installed))
+        self.assertFalse(os.path.exists(shim))
+        final = read(codex)
+        self.assertIn("# User codex comment", final)
+        self.assertIn("[mcp_servers.other]", final)
+        self.assertNotIn("axish", final)
+
+    def test_invalid_mcp_config_causes_nonzero_exit_and_leaves_file_untouched(self):
+        sb = self.sandbox("mcpcorrupt")
+        path = os.path.join(sb.home, ".claude.json")
+        write(path, "{ invalid json")
+        code, _, err = sb.run(["install", "--mcp=claude", "--dry-run"])
+        self.assertNotEqual(code, 0)
+        self.assertIn(".claude.json", err)
+        self.assertEqual(read(path), "{ invalid json")
+
+    def test_command_falls_back_to_windows_powershell_when_pwsh_is_absent(self):
+        sb = self.sandbox("psfallback")
+        folder = os.path.join(os.environ["SystemRoot"], r"System32\WindowsPowerShell\v1.0")
+        self.assertTrue(os.path.isfile(os.path.join(folder, "powershell.exe")))
+        self.assertFalse(os.path.exists(os.path.join(folder, "pwsh.exe")))
+        code, out, err = sb.run(["-Command", "$x = 'ps_fallback_ok'; Write-Output $x"], env={"PATH": folder})
+        self.assertEqual((code, out.strip()), (0, "ps_fallback_ok"), err)
+        self.assertEqual(sb.run(["daemon", "status"])[0], 0, "-Command did not go through the daemon")
+
+        empty = os.path.join(sb.data, "empty-path")
+        os.makedirs(empty)
+        for extra in ([], ["--no-daemon"]):
+            code, _, err = sb.run([*extra, "-Command", "$x = 'missing'; Write-Output $x"], env={"PATH": empty})
+            self.assertEqual(code, 127, extra)
+            self.assertIn("[AXI: shell_not_found]", err, extra)
+
+        # bench finds out before it starts a daemon.
+        bench = self.sandbox("benchmissing")
+        code, _, err = bench.run(["bench", "1"], env={"PATH": empty})
+        self.assertEqual(code, 1)
+        self.assertIn("[AXI: bench_error]", err)
+        self.assertEqual(bench.run(["daemon", "status"])[0], 1)
+
+    def test_command_honors_no_daemon_timeout_and_overrides_default_shell(self):
+        limit = {"AXISH_TIMEOUT_MS": "250"}
+        local = self.sandbox("pwshlocal")
+        code, out, err = local.run(["--no-daemon", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                    "$v = 2 + 3; Write-Output $v"])
+        self.assertEqual((code, out.strip()), (0, "5"), err)
+        self.assertEqual(local.run(["daemon", "status"])[0], 1, "--no-daemon started a daemon")
+        code, _, err = local.run(["--no-daemon", "-Command", "Start-Sleep -Seconds 5"], env=limit)
+        self.assertNotEqual(code, 0)
+        self.assertIn("[AXI: timeout", err)
+
+        served = self.sandbox("pwshdaemon")
+        self.assertEqual(served.run(["config", "set", "default_shell", "cmd"])[0], 0)
+        code, out, err = served.run(["-Command", "$v = 'from_pwsh'; Write-Output $v"])
+        self.assertEqual((code, out.strip()), (0, "from_pwsh"), err)
+        self.assertEqual(served.run(["daemon", "status"])[0], 0)
+        code, _, err = served.run(["-Command", "Start-Sleep -Seconds 5"], env=limit)
+        self.assertNotEqual(code, 0)
+        self.assertIn("[AXI: timeout", err)

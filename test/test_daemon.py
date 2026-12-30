@@ -1,0 +1,158 @@
+"""A command sent to the daemon runs exactly once, whatever happens to that daemon: an upgrade,
+`axish daemon stop` or a crash."""
+import os
+import subprocess
+import unittest
+
+from .harness import AXISH, Sandbox, build_id, copy_with_build_id, text, wait_until
+
+# Records each execution, then keeps running for about 5 s.
+SLOW = "echo run >> runs.txt && ping -n 6 127.0.0.1 && echo finished"
+
+
+class Daemon(unittest.TestCase):
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls):
+        with Sandbox("id") as sb:
+            cls.build = build_id(sb)
+
+    def sandbox(self, tag):
+        sb = self.enterContext(Sandbox(tag))
+        # `install` writes to the profile of the sandbox only.
+        sb.env.update(USERPROFILE=sb.data, APPDATA=sb.data)
+        return sb
+
+    def other_build(self, sb, tag, name):
+        path = os.path.join(sb.data, name)
+        identity = copy_with_build_id(self.build, tag, path)
+        sb.exes.append(path)
+        return path, identity
+
+    def wait(self, what, ready):
+        self.assertTrue(wait_until(15, ready, 0.02), "timed out: " + what)
+
+    def runs(self, sb):
+        try:
+            with open(os.path.join(sb.work, "runs.txt")) as f:
+                return len(f.readlines())
+        except OSError:
+            return 0
+
+    def start_slow(self, sb, exe=AXISH):
+        slow = sb.popen(["-c", SLOW], exe=exe)
+        self.wait("slow command started", lambda: self.runs(sb) > 0)
+        return slow
+
+    def assert_finished_once(self, sb, slow):
+        out, err = map(text, slow.communicate(timeout=30))
+        self.assertEqual(self.runs(sb), 1, "the command ran more than once: " + out + err)
+        self.assertEqual(slow.returncode, 0, out + err)
+        self.assertIn("finished", out)
+
+    def start_daemon(self, sb):
+        daemon = sb.popen(["--daemon"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.wait("daemon ready", lambda: sb.run(["daemon", "status"])[0] == 0)
+        return daemon
+
+    def stop_daemon(self, sb, exe):
+        code, out, err = sb.run(["daemon", "stop"], exe=exe)
+        self.assertEqual(code, 0, out + err)
+
+    def install(self, sb, exe):
+        code, out, err = sb.run(["install"], exe=exe)
+        self.assertEqual(code, 0, out + err)
+
+    def assert_alive(self, session, when):
+        output, is_error = session.call("exec", command="echo alive")
+        self.assertFalse(is_error, when + ": " + output)
+
+    def test_upgrade_lets_running_commands_finish_and_serves_new_ones_from_the_new_build(self):
+        sb = self.sandbox("upgrade")
+        previous, previous_id = self.other_build(sb, "old", "previous.exe")
+        slow = self.start_slow(sb, previous)
+        self.assertIn(previous_id, sb.run(["daemon", "status"], exe=previous)[1])
+        self.assertEqual(sb.run(["-c", "echo new"])[1].strip(), "new")
+        self.assertIsNone(slow.poll(), "the new command waited for the old one")
+        self.assertIn(self.build, sb.run(["daemon", "status"])[1])
+        self.assert_finished_once(sb, slow)
+
+    def test_daemon_stop_waits_for_the_running_command(self):
+        sb = self.sandbox("stop")
+        slow = self.start_slow(sb)
+        code, _, err = sb.run(["daemon", "stop"])
+        self.assert_finished_once(sb, slow)
+        self.assertEqual(code, 1)
+        self.assertIn("commands are still running", err)
+        self.wait("daemon exits after its last command",
+                  lambda: "axishd stopped" in sb.run(["daemon", "status"])[1])
+
+    def test_cli_command_cut_by_a_dead_daemon_is_reported_and_not_repeated(self):
+        sb = self.sandbox("cut")
+        daemon = self.start_daemon(sb)
+        slow = self.start_slow(sb)
+        daemon.kill()
+        daemon.wait()
+        _, err = slow.communicate(timeout=30)
+        self.assertEqual(self.runs(sb), 1, "the command ran more than once")
+        self.assertEqual(slow.returncode, 1)
+        self.assertIn("was not run again", text(err))
+
+    def test_mcp_command_cut_by_a_dead_daemon_is_reported_and_not_repeated(self):
+        sb = self.sandbox("mcpcut")
+        daemon = self.start_daemon(sb)
+        session = sb.mcp()
+        # The first call leaves an idle pipe connection, which the second one reuses.
+        self.assert_alive(session, "warm")
+        call = session.start("exec", command=SLOW)
+        self.wait("slow command started", lambda: self.runs(sb) > 0)
+        daemon.kill()
+        daemon.wait()
+        result = session.result(call)
+        self.assertEqual(self.runs(sb), 1, "the command ran more than once")
+        self.assertIs(result["isError"], True)
+        self.assertIn("was not run again", result["content"][0]["text"])
+
+    def test_mcp_session_keeps_working_after_two_upgrades(self):
+        sb = self.sandbox("keeps")
+        previous, previous_id = self.other_build(sb, "old", "previous.exe")
+        following, _ = self.other_build(sb, "new", "next.exe")
+        self.install(sb, previous)
+        installed = os.path.join(sb.data, "axish", "bin", "axish.exe")
+        session = sb.mcp(exe=installed)
+        self.assert_alive(session, "before the upgrade")
+
+        for upgrade, build in (("first", AXISH), ("second", following)):
+            self.install(sb, build)
+            self.stop_daemon(sb, previous)
+            self.assert_alive(session, upgrade)
+            self.assertIn(previous_id, sb.run(["daemon", "status"], exe=previous)[1])
+
+        # Once nothing runs the old binaries, the next install removes them.
+        session.close()
+        for exe in (previous, AXISH, following):
+            self.stop_daemon(sb, exe)
+
+        def only_the_new_one():
+            self.install(sb, following)
+            return len(os.listdir(os.path.dirname(installed))) == 1
+
+        self.wait("old binaries are removed", only_the_new_one)
+
+    def test_mcp_session_asks_for_a_restart_when_its_binary_is_gone(self):
+        sb = self.sandbox("gone")
+        previous, _ = self.other_build(sb, "old", "previous.exe")
+        # Windows deletes a running image only while the file keeps another name.
+        other_name = os.path.join(sb.data, "keep.exe")
+        os.link(previous, other_name)
+        session = sb.mcp(exe=previous)
+        self.assert_alive(session, "before the binary is gone")
+        os.remove(previous)
+        self.stop_daemon(sb, other_name)
+
+        message, is_error = session.call("exec", command="echo alive")
+        self.assertTrue(is_error, message)
+        self.assertIn("restart this session", message)
+        self.assertIn("cannot start", message)
+        self.assertIn("axishd stopped", sb.run(["daemon", "status"], exe=other_name)[1])
