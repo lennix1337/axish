@@ -14,6 +14,8 @@ pub fn Crew.go<A: ?Discard + std.Portable>(c: Crew, move arg: A, entry: (move A)
             let over: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
             c.threads.with { mut all =>
                 let live: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+                // Not a small block: the first one takes 1 MiB of the process.
+                live.reserve(16)
                 while (try all.pop_linear()) is .Ok(old) { if old.is_finished() { over.push_linear(move old) } else { live.push_linear(move old) } }
                 live.push_linear(move t)
                 let none = std.mem.replace(mut all, move live)

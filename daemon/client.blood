@@ -17,16 +17,30 @@ pub fn RpcError.text(e: RpcError) -> str {
 @derive(Copy) struct Link { pipe: u64, knows_env: bool = false }
 
 /// Shared by the threads that ask. Each request borrows an open pipe, or opens one, and gives it back.
-pub struct Client { priv caller: core.Caller, priv build: str, priv pipe: str, priv idle: Mutex<Vec<Link>> }
+///
+/// Nothing here takes a small block of memory (24 to 64 bytes) that stays: the first one takes 1 MiB, in a process that is idle most of its life.
+pub struct Client { priv caller: core.Caller, priv daemon: Mutex<Option<Daemon>>, priv idle: Mutex<Vec<Link>> }
+/// The build id and the pipe of the daemon that is ours.
+struct Daemon { build: str, pipe: str }
 
-pub fn Client.new(caller: core.Caller) -> Client needs { win.Sys } {
-    // With room from the start: one small block takes 1 MiB of a process that is idle most of its life.
-    Client { caller, build: core.build_id(), pipe: core.pipe_name(), idle: Mutex.new(Vec.with_capacity<Link>(16)) }
+pub fn Client.new(caller: core.Caller) -> Client { Client { caller, daemon: Mutex.new(.None), idle: Mutex.new(Vec.with_capacity<Link>(16)) } }
+
+/// Found out by the first request.
+fn Client.target(c: Client) -> Daemon needs { win.Sys } {
+    c.daemon.with { mut known =>
+        if known is .None {
+            let build = core.build_id()
+            build.reserve(100)
+            known = .Some(Daemon { build: move build, pipe: core.pipe_name() })
+        }
+        known.clone() ?? Daemon { build: "", pipe: "" }
+    }
 }
 
 /// Runs `request` in the daemon. It fills `env` with the variables of this process, which travel once on each pipe. After a failure the request is as before, except for `env`.
 pub fn Client.send(c: Client, mut request: core.Request) -> core.Response needs { win.Sys } fails { RpcError } {
-    let message = core.Envelope { build_id: c.build.clone(), caller: c.caller, request: std.mem.replace(mut request, core.Request.Ping) }
+    let ours = c.target()
+    let message = core.Envelope { build_id: ours.build.clone(), caller: c.caller, request: std.mem.replace(mut request, core.Request.Ping) }
     defer request = std.mem.replace(mut message.request, core.Request.Ping)
     while (c.idle.with { mut all => (try all.pop()).ok() }) is .Some(kept) {
         let link = kept
@@ -39,8 +53,8 @@ pub fn Client.send(c: Client, mut request: core.Request) -> core.Response needs 
     let link = Link { pipe: 0 }
     let end = win.now_ms() + 1_500
     while true {
-        link = Link { pipe: win.connect_once(c.pipe, 50) catch { e => {
-            if e.code == win.ACCESS_DENIED { fail .NotStarted("refusing to connect to daemon pipe ${c.pipe}: ${e.text()}") }
+        link = Link { pipe: win.connect_once(ours.pipe, 50) catch { e => {
+            if e.code == win.ACCESS_DENIED { fail .NotStarted("refusing to connect to daemon pipe ${ours.pipe}: ${e.text()}") }
             break
         } } }
         return c.ask(mut link, mut message) catch {
@@ -52,8 +66,8 @@ pub fn Client.send(c: Client, mut request: core.Request) -> core.Response needs 
             e => fail e
         }
     }
-    if start_daemon() is .Some(why) { fail .NotStarted("axishd ${c.build} cannot start ($why); restart this session") }
-    link = Link { pipe: win.connect(c.pipe, 1_500) catch { e => fail .NotStarted("axishd ${c.build} is not available (${e.text()}); if axish was upgraded, restart this session") } }
+    if start_daemon() is .Some(why) { fail .NotStarted("axishd ${ours.build} cannot start ($why); restart this session") }
+    link = Link { pipe: win.connect(ours.pipe, 1_500) catch { e => fail .NotStarted("axishd ${ours.build} is not available (${e.text()}); if axish was upgraded, restart this session") } }
     c.ask(mut link, mut message)?
 }
 
