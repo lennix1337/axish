@@ -62,8 +62,8 @@ pub fn ParseError.text(e: ParseError) -> str { if e.snippet is .Some(s) { "${e.m
 /// `left`: how many bytes of the text stand after the place, for the line number.
 struct Refusal { message: str, snippet: str, left: u64 }
 
-/// Lists inside lists. Nobody writes so many, and each level takes stack: the line goes to bash.
-const MAX_DEPTH: u64 = 48
+/// Lists inside lists. A line with more goes to bash: each level takes up to 16 KiB of the 256 KiB of a thread when it runs, and a full stack ends the process.
+const MAX_DEPTH: u64 = 8
 
 /// Reads `s[at..end]`. `literal` has the `{` with its `}` that were tried and are plain text, so that no text is tried twice for each brace around it.
 struct Reader { s: [u8], at: u64, end: u64, depth: u64, literal: Vec<(u64, u64)> }
