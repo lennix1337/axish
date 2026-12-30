@@ -716,8 +716,9 @@ pub fn start_detached(exe: str, args: [str], env: Option<Env>) needs { Sys } fai
     let flags: u32 = 0x208 | if env.is_some() { 0x400 } else { 0 }
     for more in [0x0100_0000u32, 0] {
         let made = ProcessMade {}
-        let (wide_exe, wide_line) = (wide(exe), wide(line))
-        if Procs.create_process(.Some(wide_exe.view_of()), mut wide_line, 0, 0, 0, flags | more, if env.is_some() { .Some(block.view_of()) } else { .None }, .None, info[0..14], mut made) != 0 {
+        // Its folder is the one of the program: that of the caller could not be renamed or deleted while it lives.
+        let (wide_exe, wide_line, wide_dir) = (wide(exe), wide(line), wide(parent(exe) ?? exe))
+        if Procs.create_process(.Some(wide_exe.view_of()), mut wide_line, 0, 0, 0, flags | more, if env.is_some() { .Some(block.view_of()) } else { .None }, .Some(wide_dir.view_of()), info[0..14], mut made) != 0 {
             close(made.thread)
             close(made.process)
             return
