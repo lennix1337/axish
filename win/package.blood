@@ -1,0 +1,17 @@
+/// Everything that talks to Windows. No other package declares an `extern service`.
+Package {
+    name: "win"
+    ffi: Ffi {
+        symbols: [
+            "CloseHandle", "GetLastError", "FormatMessageW", "LocalFree", "RtlMoveMemory"
+            "CreateFileW", "ReadFile", "WriteFile", "FlushFileBuffers", "SetFilePointerEx", "SetEndOfFile", "GetFileSizeEx", "GetFileType"
+            "DuplicateHandle", "GetStdHandle", "SetHandleInformation", "GetConsoleMode"
+            "DeleteFileW", "MoveFileExW", "CopyFileW", "CreateDirectoryW", "RemoveDirectoryW", "SetFileAttributesW", "GetFileAttributesW", "GetFileAttributesExW", "SetFileTime"
+            "GetFileInformationByHandle", "GetFinalPathNameByHandleW", "GetFullPathNameW"
+            "FindFirstFileExW", "FindNextFileW", "FindClose"
+            "GetCurrentDirectoryW", "GetTempPathW", "GetModuleFileNameW", "GetEnvironmentStringsW", "FreeEnvironmentStringsW", "lstrlenW"
+            "GetCurrentProcess", "GetCurrentProcessId", "GetTickCount64", "GetSystemTimeAsFileTime", "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "Sleep", "ExitProcess"
+            "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject", "WaitForMultipleObjects"
+        ]
+    }
+}

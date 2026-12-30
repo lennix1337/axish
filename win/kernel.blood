@@ -1,0 +1,70 @@
+/// kernel32 as the other files of this package call it. A handle or an address is a `u64`; zero is null.
+namespace win
+
+shareable extern service Kernel {
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+    fn format_message(flags: u32, source: u64, code: u32, lang: u32, @ptr mut into: [u16], size: u32, args: u64) -> u32 = "FormatMessageW"
+    /// Copies raw memory that Windows owns into a buffer of ours.
+    fn copy_out(@ptr mut into: [u8], from: u64, size: u64) = "RtlMoveMemory"
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read(handle: u64, @ptr mut into: [u8], size: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write(handle: u64, @ptr from: [u8], size: u32, mut sent: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn flush(handle: u64) -> i32 = "FlushFileBuffers"
+    fn seek(handle: u64, to: i64, mut at: i64, method: u32) -> i32 = "SetFilePointerEx"
+    fn cut(handle: u64) -> i32 = "SetEndOfFile"
+    fn size(handle: u64, mut size: i64) -> i32 = "GetFileSizeEx"
+    fn file_type(handle: u64) -> u32 = "GetFileType"
+    fn duplicate(from_process: u64, from: u64, to_process: u64, mut made: u64, access: u32, inherit: i32, options: u32) -> i32 = "DuplicateHandle"
+    fn std_handle(which: u32) -> u64 = "GetStdHandle"
+    fn set_handle(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn console_mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode"
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn copy_file(@ptr from: [u16], @ptr to: [u16], fail_if_exists: i32) -> i32 = "CopyFileW"
+    fn create_dir(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
+    fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
+    fn set_attributes(@ptr path: [u16], attributes: u32) -> i32 = "SetFileAttributesW"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn attributes_ex(@ptr path: [u16], level: i32, mut data: FileData) -> i32 = "GetFileAttributesExW"
+    fn set_times(handle: u64, created: u64, accessed: u64, mut written: u64) -> i32 = "SetFileTime"
+    fn by_handle(handle: u64, mut data: HandleData) -> i32 = "GetFileInformationByHandle"
+    fn final_path(handle: u64, @ptr mut into: [u16], size: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    fn full_path(@ptr path: [u16], size: u32, @ptr mut into: [u16], part: u64) -> u32 = "GetFullPathNameW"
+    fn find_first(@ptr pattern: [u16], level: i32, @ptr mut data: [u8], op: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn find_next(find: u64, @ptr mut data: [u8]) -> i32 = "FindNextFileW"
+    fn find_close(find: u64) -> i32 = "FindClose"
+    fn current_dir(size: u32, @ptr mut into: [u16]) -> u32 = "GetCurrentDirectoryW"
+    fn temp_path(size: u32, @ptr mut into: [u16]) -> u32 = "GetTempPathW"
+    fn module_name(module: u64, @ptr mut into: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+    fn environment() -> u64 = "GetEnvironmentStringsW"
+    fn free_environment(block: u64) -> i32 = "FreeEnvironmentStringsW"
+    fn wide_len(at: u64) -> i32 = "lstrlenW"
+    fn this_process() -> u64 = "GetCurrentProcess"
+    fn pid() -> u32 = "GetCurrentProcessId"
+    fn ticks() -> u64 = "GetTickCount64"
+    fn system_time(mut now: u64) = "GetSystemTimeAsFileTime"
+    fn split_time(mut time: u64, mut into: SystemTime) -> i32 = "FileTimeToSystemTime"
+    fn to_local(zone: u64, mut universal: SystemTime, mut local: SystemTime) -> i32 = "SystemTimeToTzSpecificLocalTime"
+    fn sleep(ms: u32) = "Sleep"
+    fn exit(code: u32) = "ExitProcess"
+    fn create_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(event: u64) -> i32 = "SetEvent"
+    fn reset_event(event: u64) -> i32 = "ResetEvent"
+    fn wait_one(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn wait_many(count: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+}
+
+/// What a function that touches Windows asks for: `needs { win.Sys }`.
+pub bundle Sys = { Kernel, std.sys.Threads }
+/// What `main` provides, once.
+pub bundle Live = { Kernel, std.sys.Threads.Live }
+
+/// WIN32_FILE_ATTRIBUTE_DATA, 36 bytes.
+@repr(C) @derive(Copy) struct FileData { attributes: u32 = 0, created: [u32; 2] = [0; 2], accessed: [u32; 2] = [0; 2], written: [u32; 2] = [0; 2], size_high: u32 = 0, size_low: u32 = 0 }
+/// BY_HANDLE_FILE_INFORMATION, 52 bytes.
+@repr(C) @derive(Copy) struct HandleData { attributes: u32 = 0, created: [u32; 2] = [0; 2], accessed: [u32; 2] = [0; 2], written: [u32; 2] = [0; 2], volume: u32 = 0, size_high: u32 = 0, size_low: u32 = 0, links: u32 = 0, index_high: u32 = 0, index_low: u32 = 0 }
+/// SYSTEMTIME, 16 bytes.
+@repr(C) @derive(Copy) pub struct SystemTime { pub year: u16 = 0, pub month: u16 = 0, pub weekday: u16 = 0, pub day: u16 = 0, pub hour: u16 = 0, pub minute: u16 = 0, pub second: u16 = 0, pub ms: u16 = 0 }
+
+const INVALID: u64 = std.u64.MAX

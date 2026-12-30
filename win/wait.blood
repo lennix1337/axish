@@ -1,0 +1,32 @@
+namespace win
+
+pub const FOREVER: u32 = 0xFFFF_FFFF
+
+/// A manual event: once set, every wait on it returns until `reset`.
+pub fn event() -> u64 needs { Sys } { Kernel.create_event(0, 1, 0, 0) }
+pub fn auto_event() -> u64 needs { Sys } { Kernel.create_event(0, 0, 0, 0) }
+pub fn set(event: u64) needs { Sys } { let _ = Kernel.set_event(event) }
+pub fn reset(event: u64) needs { Sys } { let _ = Kernel.reset_event(event) }
+/// True when the handle is signalled within `ms`.
+pub fn wait(handle: u64, ms: u32) -> bool needs { Sys } { Kernel.wait_one(handle, ms) == 0 }
+/// Which of up to 64 handles is signalled first; none after `ms`. A handle that is not one fails like a timeout.
+pub fn wait_any(handles: [u64], ms: u32) -> Option<u64> needs { Sys } {
+    let r = Kernel.wait_many(handles.len().to_u32(), handles, 0, ms)
+    if r.to_u64() < handles.len() { .Some(r.to_u64()) } else { .None }
+}
+
+/// When a command must end: its deadline, and an event that the caller sets to cancel it. Copies share both.
+@derive(Copy) pub struct Stop { pub deadline_ns: u64 = std.u64.MAX, pub cancel: u64 = 0 }
+
+pub fn Stop.never() -> Stop { Stop {} }
+pub fn Stop.after(ms: u64, cancel: u64) -> Stop { Stop { deadline_ns: std.perf.now_ns().saturating_add(ms.saturating_mul(1_000_000)), cancel } }
+pub fn Stop.cancelled(s: Stop) -> bool needs { Sys } { s.cancel != 0 && wait(s.cancel, 0) }
+pub fn Stop.expired(s: Stop) -> bool { s.deadline_ns != std.u64.MAX && std.perf.now_ns() >= s.deadline_ns }
+/// For loops: ask it every few hundred lines, not on each.
+pub fn Stop.hit(s: Stop) -> bool needs { Sys } { s.expired() || s.cancelled() }
+/// Milliseconds left, rounded up, for the waits of Windows.
+pub fn Stop.left_ms(s: Stop) -> u32 {
+    if s.deadline_ns == std.u64.MAX { return FOREVER }
+    let now = std.perf.now_ns()
+    if now >= s.deadline_ns { 0 } else { std.num.min((s.deadline_ns - now + 999_999) / 1_000_000, 0xFFFF_FFFE).to_u32() }
+}

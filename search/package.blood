@@ -1,0 +1,5 @@
+/// The rg, find and folder walks, and what the daemon remembers of a tree.
+Package {
+    name: "search"
+    deps: [Dep { name: "win", allow_ffi: true }, Dep { name: "core", allow_ffi: true }, Dep { name: "regex", source: .Blood }]
+}

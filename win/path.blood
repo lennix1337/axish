@@ -1,0 +1,144 @@
+namespace win
+
+// Paths are text with `\`. `/` is accepted and becomes `\` in `join` and `native`.
+
+pub fn native(path: str) -> str { path.replace("/", "\\") }
+pub fn with_slashes(path: str) -> str { path.replace("\\", "/") }
+
+fn is_separator(b: u8) -> bool { b == '\\' || b == '/' }
+fn has_drive(path: str) -> bool {
+    path.len() >= 2 && path.byte(1) == ':' && ((path.byte(0) | 32) >= 'a' && (path.byte(0) | 32) <= 'z')
+}
+
+/// How many bytes name the drive or the share, with the separator after it: `C:\`, `\\server\share\`, `\\?\C:\`, `\`, or zero.
+pub fn root_len(path: str) -> u64 {
+    let n = path.len()
+    if path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\") {
+        let rest: view str = path[4..]
+        if has_drive(rest) { return if n > 6 { 7 } else { 6 } }
+        return 4
+    }
+    if n >= 2 && is_separator(path.byte(0)) && is_separator(path.byte(1)) {
+        let seen: u64 = 0
+        let i: u64 = 2
+        while i < n {
+            if is_separator(path.byte(i)) {
+                seen += 1
+                if seen == 2 { return i + 1 }
+            }
+            i += 1
+        }
+        return n
+    }
+    if has_drive(path) { return if n > 2 && is_separator(path.byte(2)) { 3 } else { 2 } }
+    if n > 0 && is_separator(path.byte(0)) { 1 } else { 0 }
+}
+
+/// Starts at a drive or a share, so the current folder has no part in it.
+pub fn is_absolute(path: str) -> bool {
+    let r = root_len(path)
+    r >= 3 || (r == 2 && path.byte(1) != ':')
+}
+
+/// `name` inside `dir`; an absolute `name` stands alone and `\name` keeps only the drive of `dir`.
+pub fn join(dir: str, name: str) -> str {
+    let part = native(name)
+    if part.is_empty() { return dir.clone() }
+    if is_absolute(part) || has_drive(part) { return part }
+    if part.starts_with("\\") {
+        let r = root_len(dir)
+        let drive: view str = dir[0..if r > 0 && is_separator(dir.byte(r - 1)) { r - 1 } else { r }]
+        return "$drive$part"
+    }
+    if dir.is_empty() || is_separator(dir.byte(dir.len() - 1)) { "$dir$part" } else { "$dir\\$part" }
+}
+
+fn last_separator(path: str) -> Option<u64> {
+    let i = path.len()
+    let floor = root_len(path)
+    while i > floor {
+        i -= 1
+        if is_separator(path.byte(i)) { return .Some(i) }
+    }
+    .None
+}
+
+/// None at a root and for a bare name's empty parent it is `""`, as in Rust.
+pub fn parent(path: str) -> Option<str> {
+    let end = path.len()
+    let floor = root_len(path)
+    while end > floor && is_separator(path.byte(end - 1)) { end -= 1 }
+    if end <= floor { return .None }
+    let body: view str = path[0..end]
+    if last_separator(body) is .Some(at) { return .Some(path[0..at].clone()) }
+    .Some(path[0..floor].clone())
+}
+
+/// The last part; empty for a root.
+pub fn file_name(path: str) -> str {
+    let end = path.len()
+    let floor = root_len(path)
+    while end > floor && is_separator(path.byte(end - 1)) { end -= 1 }
+    let body: view str = path[0..end]
+    if last_separator(body) is .Some(at) { return path[at + 1..end].clone() }
+    path[floor..end].clone()
+}
+
+/// Without the dot; empty when there is none. `.gitignore` has none.
+pub fn extension(path: str) -> str {
+    let name = file_name(path)
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == '.' { return name[i + 1..].clone() }
+    }
+    ""
+}
+
+/// The name without its last extension.
+pub fn stem(path: str) -> str {
+    let name = file_name(path)
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == '.' { return name[0..i].clone() }
+    }
+    name
+}
+
+/// Resolves `.`, `..` and `/` in the text alone, without the disk.
+pub fn normalize(path: str) -> str {
+    let p = native(path)
+    let floor = root_len(p)
+    let parts: Vec<str> = []
+    let body: str = p[floor..].clone()
+    for part in body.split("\\") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && !parts.is_empty() && parts[parts.len() - 1] != ".." {
+            parts.truncate(parts.len() - 1)
+            continue
+        }
+        if part == ".." && floor > 0 { continue }
+        parts.push(part.clone())
+    }
+    let root: view str = p[0..floor]
+    let kept = std.text.join(parts, "\\")
+    if floor == 0 && kept.is_empty() { "." } else { "$root$kept" }
+}
+
+/// Paths of this length and more need `\\?\`, which turns off every rewriting by Windows.
+const LONG: u64 = 240
+
+/// What the file calls get.
+pub fn wide_path(path: str) -> Vec<u16> {
+    if path.len() < LONG || path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\") || !is_absolute(path) { return wide(path) }
+    let full = normalize(path)
+    if full.starts_with("\\\\") { wide("\\\\?\\UNC\\${full[2..].clone()}") } else { wide("\\\\?\\$full") }
+}
+
+/// `\\?\C:\x` as `C:\x` and `\\?\UNC\s\x` as `\\s\x`.
+pub fn strip_verbatim(path: str) -> str {
+    if path.starts_with("\\\\?\\UNC\\") { return "\\\\${path[8..].clone()}" }
+    if path.starts_with("\\\\?\\") && has_drive(path[4..].clone()) { return path[4..].clone() }
+    path.clone()
+}

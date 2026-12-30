@@ -1,0 +1,52 @@
+/// This process: its folder, its environment, its handles and the clock.
+namespace win
+
+pub fn pid() -> u32 needs { Sys } { Kernel.pid() }
+/// Steady, for deadlines and durations.
+pub fn now_ns() -> u64 { std.perf.now_ns() }
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+/// FILETIME now: 100 ns since 1601, in UTC.
+pub fn file_time() -> u64 needs { Sys } {
+    let t: u64 = 0
+    Kernel.system_time(mut t)
+    t
+}
+/// FILETIME of 1970-01-01.
+pub const UNIX_EPOCH: u64 = 116_444_736_000_000_000
+pub fn unix_ms() -> u64 needs { Sys } { (file_time() - UNIX_EPOCH) / 10_000 }
+pub fn local_time(time: u64) -> SystemTime needs { Sys } {
+    let t = time
+    let (universal, local) = (SystemTime {}, SystemTime {})
+    let _ = Kernel.split_time(mut t, mut universal)
+    let _ = Kernel.to_local(0, mut universal, mut local)
+    local
+}
+pub fn sleep_ms(ms: u64) needs { Sys } { Kernel.sleep(std.num.min(ms, 0x7FFF_FFFF).to_u32()) }
+/// Ends the process now: threads blocked in a read do not hold it.
+pub fn exit(code: i32) needs { Sys } { Kernel.exit(code.to_u32()) }
+
+fn grown(ask: (u32, mut [u16]) -> u32) -> str {
+    let room: Vec<u16> = Vec.filled(32_768, 0)
+    let n = ask(32_768, mut room.view_of_mut()).to_u64()
+    if n == 0 || n >= 32_768 { "" } else { from_wide(room.view_of()[0..n]) }
+}
+pub fn current_dir() -> str needs { Sys } { grown({ size, mut into => Kernel.current_dir(size, mut into) }) }
+/// The path this program started from.
+pub fn current_exe() -> str needs { Sys } { grown({ size, mut into => Kernel.module_name(0, mut into, size) }) }
+/// Without the final `\`.
+pub fn temp_dir() -> str needs { Sys } {
+    let t = grown({ size, mut into => Kernel.temp_path(size, mut into) })
+    if t.len() > 3 && t.ends_with("\\") { t[0..t.len() - 1].clone() } else { t }
+}
+
+pub fn std_in() -> u64 needs { Sys } { Kernel.std_handle(0xFFFF_FFF6) }
+pub fn std_out() -> u64 needs { Sys } { Kernel.std_handle(0xFFFF_FFF5) }
+pub fn std_err() -> u64 needs { Sys } { Kernel.std_handle(0xFFFF_FFF4) }
+pub fn is_console(handle: u64) -> bool needs { Sys } {
+    let mode: u32 = 0
+    Kernel.console_mode(handle, mut mode) != 0
+}
+/// Writes text, ignoring a reader that left.
+pub fn print(s: str) needs { Sys } { write_all(std_out(), std.bytes.of_str(s)) ?? () }
+pub fn print_line(s: str) needs { Sys } { print("$s\n") }
+pub fn warn(s: str) needs { Sys } { write_all(std_err(), std.bytes.of_str("$s\n")) ?? () }

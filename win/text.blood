@@ -1,0 +1,30 @@
+namespace win
+
+/// UTF-16 with the final zero, as Windows wants its text.
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+/// UTF-16 that Windows gave, without a final zero. Half of a pair becomes U+FFFD.
+pub fn from_wide(units: [u16]) -> str {
+    if (try std.sys.utf16_slice_to_utf8(units)).ok() is .Some(s) { return s }
+    let fixed: Vec<u16> = Vec.with_capacity<u16>(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < units.len() && units[i + 1] >= 0xDC00 && units[i + 1] < 0xE000 {
+            fixed.push(u)
+            fixed.push(units[i + 1])
+            i += 2
+            continue
+        }
+        fixed.push(if u >= 0xD800 && u < 0xE000 { 0xFFFDu16 } else { u })
+        i += 1
+    }
+    std.sys.utf16_slice_to_utf8(fixed) ?? ""
+}
+
+/// The text up to the first zero.
+pub fn from_wide_nul(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    from_wide(units[0..n])
+}

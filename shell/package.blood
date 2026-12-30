@@ -1,0 +1,5 @@
+/// Reads a command line and runs it: here, in Git Bash, in PowerShell or as a program.
+Package {
+    name: "shell"
+    deps: [Dep { name: "win", allow_ffi: true }, Dep { name: "core", allow_ffi: true }, Dep { name: "search", allow_ffi: true }, Dep { name: "tools", allow_ffi: true }, Dep { name: "regex", source: .Blood }]
+}

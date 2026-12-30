@@ -1,0 +1,31 @@
+namespace axish
+struct World { n: Mutex<u64>, crew: win.Crew }
+fn deeper(w: World, k: u64) needs { win.Sys } { w.n.with { mut n => n += k } }
+pub fn main() -> u8 {
+    provide { win.Live } {
+        let w = Shared.new(World { n: Mutex.new(0), crew: win.Crew.new() })
+        for i in 0u64..10 {
+            w.with { x =>
+                match move x.crew.go((w.share(), i), { move a =>
+                    let (s, k) = move a
+                    s.with { y => deeper(y, k) }
+                    win.sleep_ms(1000)
+                    win.let_go(move s)
+                }) { .Ok(_) => (), .Err(a) => { let (s, _) = move a
+                    win.let_go(move s) } }
+            }
+        }
+        win.sleep_ms(300)
+        let o = win.Out.kept()
+        for i in 0u64..20_000 { let _ = o.text("line $i\n") }
+        let s = o.finish()
+        win.print_line("${s.len()} ${s.in_memory() is .None} ${s.bytes(12).to_str() ?? "?"} ${w.with { x => x.n.with { mut n => n } }}")
+        let more = win.Spill.of_text("abc")
+        more.take_in(move s)
+        win.print_line("${more.len()} ${more.text().len()} ${more.strip_leading('a')} ${more.bytes(5).to_str() ?? "?"}")
+        more.close()
+        win.exit(0)
+        win.let_go(move w)
+        0
+    }
+}

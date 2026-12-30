@@ -10,3 +10,7 @@ npm/vendor/
 *.tgz
 .DS_Store
 Thumbs.db
+
+# Blood
+.blood/
+/axish.exe
