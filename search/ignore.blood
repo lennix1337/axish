@@ -436,16 +436,15 @@ fn type_rules(types: Vec<str>, not: Vec<str>) -> Rules fails { BadPattern } {
 
 // The ignore file of the user, which Git names.
 
-fn env_or_empty(e: win.Env, name: str) -> str { if e.find(name) is .Some(v) { v.to_owned() } else { "" } }
+fn env_or_empty(name: str) -> str needs { win.Sys } { win.env_var(name) ?? "" }
 
 /// Where the ignore rules of the user are.
 pub fn global_excludes() -> Option<str> needs { win.Sys } {
-    let env = win.process_env()
-    let home = env_or_empty(env, "USERPROFILE")
-    let xdg = env_or_empty(env, "XDG_CONFIG_HOME")
+    let home = env_or_empty("USERPROFILE")
+    let xdg = env_or_empty("XDG_CONFIG_HOME")
     if xdg.is_empty() && !home.is_empty() { xdg = "$home\\.config" }
-    let system = env_or_empty(env, "GIT_CONFIG_SYSTEM")
-    let files: Vec<str> = [env_or_empty(env, "GIT_CONFIG_GLOBAL"), if home.is_empty() { "" } else { "$home\\.gitconfig" }, if xdg.is_empty() { "" } else { "$xdg\\git\\config" }, if system.is_empty() { "\\etc\\gitconfig" } else { system }]
+    let system = env_or_empty("GIT_CONFIG_SYSTEM")
+    let files: Vec<str> = [env_or_empty("GIT_CONFIG_GLOBAL"), if home.is_empty() { "" } else { "$home\\.gitconfig" }, if xdg.is_empty() { "" } else { "$xdg\\git\\config" }, if system.is_empty() { "\\etc\\gitconfig" } else { system }]
     for f in files {
         if f.is_empty() { continue }
         if (try win.read_file(f)).ok() is .Some(data) { if excludes_file(data) is .Some(p) {
