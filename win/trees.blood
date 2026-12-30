@@ -116,8 +116,8 @@ fn Trees.turn(mut t: Trees) needs { Sys } {
         let open = t.all[i].run.open_ends()
         t.all[i].run.write_more()
         // A tree that relays waits for the one after it.
-        if !t.all[i].relays || i + 1 >= t.all.len() || t.all[i + 1].run.feed.is_empty() { t.all[i].run.out.read(PIECE) }
-        t.all[i].run.err.read(PIECE)
+        if !t.all[i].relays || i + 1 >= t.all.len() || t.all[i + 1].run.feed.is_empty() { t.all[i].run.out.read(OUTPUT_PIECE) }
+        t.all[i].run.err.read(OUTPUT_PIECE)
         // An end that closed at once sets no event, and somebody waits for just that.
         if t.all[i].run.open_ends() != open { left = 0 }
         let r = t.all[i].run
