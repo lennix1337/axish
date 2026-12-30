@@ -116,8 +116,24 @@ pub fn replace_file(path: str, data: [u8]) needs { Sys } fails { Error } {
 }
 
 pub fn delete_file(path: str) needs { Sys } fails { Error } { if Kernel.delete_file(wide_path(path)) == 0 { fail last() } }
-/// Renames, over an existing file too.
-pub fn rename(from: str, to: str) needs { Sys } fails { Error } { if Kernel.move_file(wide_path(from), wide_path(to), 1) == 0 { fail last() } }
+/// Renames, over an existing file too, even one that somebody has open for reading.
+pub fn rename(from: str, to: str) needs { Sys } fails { Error } {
+    if Kernel.move_file(wide_path(from), wide_path(to), 1) != 0 { return }
+    let e = last()
+    // MoveFileExW does not replace an open file. The rename with POSIX rules does, when all its handles share deletion.
+    if e.code != ACCESS_DENIED { fail e }
+    let h = open(from, DELETE, SHARE_ALL, OPEN_EXISTING, FLAG_BACKUP | FLAG_REPARSE) catch { _ => fail e }
+    defer close(h)
+    let name = wide_path(full_path(to)?)
+    // FILE_RENAME_INFO: flags at 0 (REPLACE_IF_EXISTS | POSIX_SEMANTICS), no folder at 8, the length of the name in bytes at 16, the name at 20.
+    let info: Vec<u8> = Vec.with_capacity<u8>(22 + name.len() * 2)
+    info.push_u64_le(3)
+    info.push_u64_le(0)
+    info.push_u32_le((name.len() * 2 - 2).to_u32())
+    for u in name { info.push_u16_le(u) }
+    // FileRenameInfoEx
+    if Kernel.set_info(h, 22, info, info.len().to_u32()) == 0 { fail e }
+}
 /// Renames or, across drives, copies and deletes.
 pub fn move_path(from: str, to: str) needs { Sys } fails { Error } { if Kernel.move_file(wide_path(from), wide_path(to), 3) == 0 { fail last() } }
 pub fn copy_file(from: str, to: str) needs { Sys } fails { Error } { if Kernel.copy_file(wide_path(from), wide_path(to), 0) == 0 { fail last() } }

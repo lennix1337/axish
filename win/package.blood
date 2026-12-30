@@ -22,6 +22,7 @@ Package {
             "RmStartSession", "RmRegisterResources", "RmGetList", "RmEndSession"
             "GetProcessHeap", "HeapSetInformation", "HeapCompact", "SetProcessWorkingSetSizeEx"
             "GetFileInformationByHandleEx", "SetFileInformationByHandle", "RtlGetLastNtStatus"
+            "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification"
         ]
         windows: Link { libs: ["advapi32", "rstrtmgr", "ntdll"] }
     }

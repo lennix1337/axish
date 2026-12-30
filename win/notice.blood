@@ -1,0 +1,24 @@
+/// Word of a change in a folder, as a handle that a wait takes together with others.
+namespace win
+
+shareable extern service Notices {
+    fn first(@ptr folder: [u16], below: i32, filter: u32) -> u64 = "FindFirstChangeNotificationW"
+    fn next(notice: u64) -> i32 = "FindNextChangeNotification"
+    fn close(notice: u64) -> i32 = "FindCloseChangeNotification"
+}
+
+/// Files made, removed or renamed.
+pub const FILE_NAMES: u32 = 1
+
+/// Set when something of `filter` changes in `folder`, not below it. End it with `close_notice`.
+pub fn notice(folder: str, filter: u32) -> u64 needs { Sys } fails { Error } {
+    let h = Notices.first(wide_path(folder), 0, filter)
+    if h == INVALID { fail last() }
+    h
+}
+/// Resets it. A change since it was set sets it again, so look at the folder after this call.
+pub fn next_notice(notice: u64) needs { Sys } { let _ = Notices.next(notice) }
+pub fn close_notice(notice: u64) needs { Sys } { if notice != 0 { let _ = Notices.close(notice) } }
+
+/// NTFS tells of a write only when some handle of the file closes. Who keeps one open calls this for those who wait.
+pub fn tell_written(path: str) needs { Sys } { close(open(path, 0, SHARE_ALL, OPEN_EXISTING, 0) ?? 0) }
