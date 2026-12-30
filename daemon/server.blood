@@ -1,0 +1,533 @@
+/// The resident process: one pipe, one thread per client, and the state that all requests share.
+namespace daemon
+
+/// How long searched contents, and waiting workers, stay without a request.
+const CACHES_IDLE_MS: u64 = 5_000
+const WORKERS_IDLE_MS: u64 = 45_000
+/// How long a cancellation waits for the command it names.
+const EARLY_CANCEL_MS: u64 = 60_000
+
+/// The event that stops one request. `raised_ms` is zero until somebody cancels.
+@derive(Copy) struct Flight { event: u64, raised_ms: u64 }
+
+struct Settings { config: core.Config, startup_error: Option<str>, idle_ms: Option<u64> }
+
+pub struct Core {
+    priv build: str
+    priv log_dir: str
+    priv settings: Mutex<Settings>
+    priv stats: Mutex<core.Stats>
+    priv last_ms: Atomic<u64>
+    /// Requests from before their first byte until after their answer. None once the daemon decided to end: from then on no request starts.
+    priv active: Mutex<Option<u64>>
+    /// A client asked for the end; it comes when `active` is zero.
+    priv stopping: Atomic<bool>
+    /// Set when `active` became none.
+    priv closed: u64
+    /// By request key. A cancellation can come before its command, on another connection: then it leaves its event here, already set.
+    priv flights: Mutex<Map<str, Flight>>
+    priv world: Shared<shell.World>
+    priv formatted: core.Formatted
+    priv jobs: Jobs
+    priv crew: win.Crew
+}
+
+fn Core.new() -> Core needs { win.Sys } {
+    let path = core.config_path()
+    let loaded = try core.Config.try_load(path)
+    let (config, startup_error): (core.Config, Option<str>) = match move loaded {
+        .Ok(c) => (move c, .None)
+        .Err(e) => (core.Config {}, .Some(e.text().to_owned()))
+    }
+    config.from_env()
+    let c = Core {
+        build: core.build_id(), log_dir: win.join(core.data_dir(), "logs")
+        settings: Mutex.new(Settings { config: move config, startup_error: move startup_error, idle_ms: .None })
+        stats: Mutex.new(core.Stats.load(core.stats_path())), last_ms: Atomic.new(win.now_ms())
+        active: Mutex.new(.Some(0)), stopping: Atomic.new(false), closed: win.event(), flights: Mutex.new(Map.new())
+        world: shell.World.new(true), formatted: core.Formatted.new(), jobs: Jobs.new(win.join(core.data_dir(), "jobs")), crew: win.Crew.new()
+    }
+    c.formatted.sweep(c.log_dir)
+    c
+}
+
+fn Core.config(c: Core) -> core.Config { c.settings.with { mut s => s.config.clone() } }
+fn Core.touch(c: Core) { c.last_ms.store(win.now_ms(), .SeqCst) }
+fn Core.is_closed(c: Core) -> bool { c.active.with { mut a => a.is_none() } }
+fn Core.is_idle(c: Core) -> bool { c.active.with { mut a => a == .Some(0) } && c.jobs.in_daemon_count() == 0 }
+
+/// False when the daemon is ending.
+fn Core.begin(c: Core) -> bool {
+    c.active.with { mut a =>
+        if a is .Some(n) { a = .Some(n + 1) }
+        a.is_some()
+    }
+}
+fn Core.end(c: Core) needs { win.Sys } {
+    c.active.with { mut a => if a is .Some(n) { a = .Some(n - 1) } }
+    if c.stopping.load(.SeqCst) { c.try_close() }
+}
+/// Takes no more requests, unless one runs or a promoted job lives in this process.
+fn Core.try_close(c: Core) needs { win.Sys } {
+    if c.jobs.in_daemon_count() > 0 { return }
+    c.active.with { mut a => if a == .Some(0) { a = .None } }
+    if c.is_closed() { win.set(c.closed) }
+}
+fn Core.save_stats(c: Core) needs { win.Sys } { c.stats.with { mut s => s.save(core.stats_path()) ?? () } }
+
+/// Why this daemon does not run on `config.json`, if so. Saving then would replace settings that the user wrote and the daemon never read.
+fn Core.config_error(c: Core) -> Option<str> needs { win.Sys } {
+    if (try core.Config.try_load(core.config_path())).err() is .Some(e) { return .Some(e.text().to_owned()) }
+    if c.settings.with({ mut s => s.startup_error.clone() }) is .Some(e) { .Some("the daemon started with defaults because of: $e") } else { .None }
+}
+
+fn Core.diagnostics(c: Core) -> core.Diagnostics needs { win.Sys } {
+    c.world.with { w =>
+        let shells: Vec<(str, Option<str>)> = [("bash", w.git.root(w.programs))]
+        for name in ["cmd", "powershell", "pwsh", "python", "rg"] { shells.push((name.clone(), w.programs.find(name))) }
+        core.Diagnostics {
+            build_id: c.build.clone(), config_path: core.config_path(), config_error: c.config_error(), pool_status: "ready"
+            warm_workers: w.pools.warm().0, active_jobs: c.jobs.live_count(), shells
+        }
+    }
+}
+
+/// Gives back what is only kept to answer the next request sooner, and ends the daemon after its idle time.
+fn keep_house(c: Core, idle_ms: u64) needs { win.Sys } {
+    let (caches, workers): (u64, u64) = (0, 0)
+    while !win.wait(c.closed, 1_000) {
+        if c.stopping.load(.SeqCst) {
+            c.try_close()
+            continue
+        }
+        if !c.is_idle() { continue }
+        let last = c.last_ms.load(.SeqCst)
+        let quiet = win.now_ms().saturating_sub(last)
+        let gave = false
+        if caches != last && quiet >= CACHES_IDLE_MS {
+            caches = last
+            gave = true
+            c.world.with { w => w.caches.release() }
+            c.formatted.release()
+        }
+        if workers != last && quiet >= WORKERS_IDLE_MS {
+            workers = last
+            gave = true
+            c.world.with { w => w.pools.release() }
+        }
+        if gave { win.release_memory() }
+        if quiet >= (c.settings.with({ mut s => s.idle_ms }) ?? idle_ms) { c.try_close() }
+    }
+}
+
+/// Serves until a client asks for the end or nobody comes for the idle time. Fails with `ACCESS_DENIED` when another daemon of this build has the pipe.
+pub fn serve() needs { win.Sys } fails { win.Error } {
+    let name = core.pipe_name()
+    // The pipe first: clients that wait for this start connect at once.
+    let now = win.create_pipe(name, true)?
+    let next = win.create_pipe(name, false)?
+    let shared = Shared.new(Core.new())
+    let idle_ms = shared.with { c => c.config().idle_secs.saturating_mul(1_000) }
+    shared.with { c =>
+        let _ = c.crew.go((shared.share(), idle_ms), { move a =>
+            let (s, ms) = move a
+            s.with { x => keep_house(x, ms) }
+            win.let_go(move s)
+        }).map_err({ move a => win.let_go(move a.0) })
+    }
+    while true {
+        let came = shared.with { c => try win.accept_client(now, c.closed) }
+        if shared.with({ c => c.is_closed() }) {
+            win.close(now)
+            win.close(next)
+            break
+        }
+        let pipe = now
+        // Always one more instance than clients, so that nobody finds the name free.
+        now = next
+        next = 0
+        for _ in 0..100 {
+            next = win.create_pipe(name, false) ?? 0
+            if next != 0 { break }
+            win.sleep_ms(50)
+        }
+        if next == 0 {
+            win.close(pipe)
+            break
+        }
+        if came.is_err() {
+            win.close(pipe)
+            continue
+        }
+        shared.with { c =>
+            match move c.crew.go((shared.share(), pipe), { move a =>
+                let (s, p) = move a
+                s.with { x => talk(x, p) }
+                win.close(p)
+                win.let_go(move s)
+            }) {
+                .Ok(_) => ()
+                .Err(a) => {
+                    let (s, p) = move a
+                    win.close(p)
+                    win.let_go(move s)
+                }
+            }
+        }
+    }
+    shared.with { c =>
+        c.save_stats()
+        c.world.with { w => w.pools.release() }
+    }
+    win.let_go(move shared)
+}
+
+/// One client: requests one after the other until it hangs up.
+fn talk(c: Core, pipe: u64) needs { win.Sys } {
+    win.check_client(pipe) catch { _ => return }
+    let env = win.Env.new()
+    while true {
+        let said = core.receive<core.Envelope>(pipe) catch { _ => return }
+        // Hanging up without the first byte tells the client to go to another daemon.
+        if !c.begin() { return }
+        c.touch()
+        c.world.with { w => w.caches.begin() }
+        let sent = (try win.write_pipe(pipe, [core.REQUEST_STARTED])).is_ok()
+        if sent {
+            let answer = c.answer(move said, mut env)
+            answer.build_id = c.build.clone()
+            sent = (try core.send(pipe, answer)).is_ok()
+        }
+        c.touch()
+        // What only serves later commands starts when the answer is on its way.
+        c.world.with { w =>
+            w.pools.answered()
+            w.caches.end()
+        }
+        c.end()
+        if !sent { return }
+    }
+}
+
+fn Core.answer(c: Core, move said: core.Envelope, mut env: win.Env) -> core.Response needs { win.Sys } {
+    let caller = said.caller
+    let other = said.build_id != c.build
+    match move said.request {
+        .Shutdown(force) => c.shut_down(force)
+        _ if other => core.Response { route: core.OTHER_BUILD }
+        .ExecShell(call) => {
+            if !said.same_env { env = std.mem.replace(mut call.env, win.Env.new()) }
+            c.exec(move call, env, caller)
+        }
+        .Ping => core.Response.ok("ping", "pong")
+        .Stats => core.Response.ok("stats", c.stats.with { mut s => std.json.encode_pretty(s) })
+        .GetConfig => core.Response.ok("config", core.snapshot_json(c.config(), c.diagnostics()))
+        .SetConfig { key, value } => c.set_config(key, value, caller)
+        .ResetConfig => c.reset_config(caller)
+        .Diagnostics => core.Response.ok("diagnostics", c.diagnostics().json(0))
+        .Cancel(request_key) => c.cancel(move request_key)
+        .JobStart(call) => c.start_job(move call, caller)
+        .JobOutput(call) => c.job_output(call, caller)
+        .JobInput(call) => {
+            if budget_problem(call.output_budget, false) is .Some(r) { return r }
+            job_answer(try c.jobs.input(call, win.Stop.never(), caller))
+        }
+        .JobResize { id, cols, rows } => job_answer(try c.jobs.resize(id, cols, rows, caller))
+        .JobKill(id) => job_answer(try c.jobs.kill(id, caller))
+        .JobList => core.Response.ok("job", c.jobs.list())
+        .ExecRg(call) => c.exec_rg(call, caller)
+        .ExecPython(call) => c.exec_python(move call, caller)
+    }
+}
+
+fn config_error(text: str) -> core.Response { core.Response.error("config", "$text\n") }
+fn invalid(text: str) -> core.Response { config_error("[AXI: invalid_config] $text") }
+fn blocked(move text: str) -> core.Response { core.Response { exit_code: 126, stderr: move text, route: "blocked" } }
+fn job_answer(done: Result<str, JobError>) -> core.Response {
+    match done { .Ok(text) => core.Response.ok("job", text.clone()), .Err(e) => core.Response.error("job", "[AXI: job_error] ${e.why}\n") }
+}
+fn budget_problem(b: Option<core.Budget>, raw: bool) -> Option<core.Response> {
+    let .Some(budget) = b else { return .None }
+    if budget.problem() is .Some(why) { return .Some(config_error(why)) }
+    if raw && (budget.max_lines.is_some() || budget.max_bytes.is_some()) { return .Some(invalid("max_output_lines and max_output_bytes cannot be used with raw=true")) }
+    .None
+}
+
+fn Core.shut_down(c: Core, force: bool) -> core.Response needs { win.Sys } {
+    let here = c.jobs.in_daemon_count()
+    if here > 0 && !force {
+        let away = c.jobs.live_count().saturating_sub(here)
+        let more = if away > 0 { " ($away detached background job(s) also running and will outlive the daemon)" } else { "" }
+        return core.Response.error("shutdown", "$here promoted job(s) are still supervised by axishd and keep it alive$more; wait for them to finish, stop them with 'axish job list' / 'axish job kill all', or run 'axish daemon stop --force' to terminate promoted jobs and stop axishd\n")
+    }
+    if here > 0 && !c.jobs.stop_in_daemon(5_000) {
+        return core.Response.error("shutdown", "timed out waiting for ${c.jobs.in_daemon_count()} promoted job(s) to terminate; retry 'axish daemon stop --force'\n")
+    }
+    c.save_stats()
+    c.stopping.store(true, .SeqCst)
+    core.Response.ok("shutdown", "ok")
+}
+
+fn Core.set_config(c: Core, key: str, value: str, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let path = core.config_path()
+    let broken = c.config_error()
+    c.settings.with { mut s =>
+        let wanted = s.config.clone()
+        if (try wanted.set_key(key, value, caller)).err() is .Some(e) { return config_error(e.axi()) }
+        if broken is .Some(why) { return core.Response.error("config", core.config_load_error(path, why)) }
+        if (try wanted.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
+        if key == "idle_secs" { s.idle_ms = .Some(wanted.idle_secs.saturating_mul(1_000)) }
+        s.config = move wanted
+        core.Response.ok("config", s.config.json(0))
+    }
+}
+fn Core.reset_config(c: Core, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let path = core.config_path()
+    c.settings.with { mut s =>
+        if caller is .Mcp && !s.config.allow_mcp_security_edits { return config_error("[AXI: permission_denied] MCP cannot reset config while allow_mcp_security_edits is false; run 'axish config reset' locally") }
+        let fresh = core.Config {}
+        if (try fresh.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
+        s.config = move fresh
+        s.startup_error = .None
+        core.Response.ok("config", s.config.json(0))
+    }
+}
+
+/// The event of one request, which a `Cancel` with its key sets.
+fn Core.board(c: Core, key: Option<str>) -> u64 needs { win.Sys } {
+    let .Some(k) = key else { return 0 }
+    c.flights.with { mut all =>
+        if all.get_view(k) is .Some(f) { return f.event }
+        let event = win.event()
+        all.insert(k.clone(), Flight { event, raised_ms: 0 })
+        event
+    }
+}
+fn Core.land(c: Core, key: Option<str>) needs { win.Sys } {
+    let .Some(k) = key else { return }
+    c.flights.with { mut all => if all.remove(k) is .Some(f) { win.close(f.event) } }
+}
+fn Core.cancel(c: Core, move key: str) -> core.Response needs { win.Sys } {
+    let now = win.now_ms()
+    c.flights.with { mut all =>
+        // Cancellations whose command never came.
+        let old: Vec<str> = []
+        all.for_each { k, f => if f.raised_ms != 0 && now - f.raised_ms > EARLY_CANCEL_MS { old.push(k.clone()) } }
+        for k in old { if all.remove(k) is .Some(f) { win.close(f.event) } }
+        let event = if all.get_view(key) is .Some(f) { f.event } else { win.event() }
+        win.set(event)
+        all.insert(move key, Flight { event, raised_ms: std.num.max(now, 1) })
+    }
+    core.Response.ok("cancel", "cancelled")
+}
+
+/// How long to wait in the foreground, what happens then, and the limit of the whole command.
+@derive(Copy) struct Timing { wait_ms: u64, detach: bool, limit_ms: Option<u64> }
+fn timing(call: core.ExecShell, default_ms: u64) -> Timing fails { core.ConfigError } {
+    let policy = call.on_timeout ?? (if call.yield_ms.is_some() { core.TimeoutPolicy.Detach } else { core.TimeoutPolicy.Kill })
+    let total = std.num.max(if call.timeout_ms == 0 { default_ms } else { call.timeout_ms }, 1)
+    match (policy, call.yield_ms) {
+        (.Detach, .Some(y)) => {
+            if call.timeout_ms > 0 && y >= call.timeout_ms { fail .Invalid("'yield_ms' ($y) must be less than 'timeout_ms' (${call.timeout_ms}) when on_timeout=\"detach\"") }
+            Timing { wait_ms: y, detach: true, limit_ms: if call.timeout_ms > 0 { .Some(call.timeout_ms) } else { .None } }
+        }
+        (.Detach, .None) => Timing { wait_ms: total, detach: true, limit_ms: .None }
+        (.Kill, .Some(y)) => Timing { wait_ms: std.num.min(y, total), detach: false, limit_ms: .None }
+        (.Kill, .None) => Timing { wait_ms: total, detach: false, limit_ms: .None }
+    }
+}
+fn shell_of(asked: Option<str>, config: core.Config) -> core.ShellKind fails { core.ConfigError } {
+    if asked is .Some(raw) { core.ShellKind.parse_request(raw)? } else { config.default_shell }
+}
+
+fn Core.exec(c: Core, move call: core.ExecShell, env: win.Env, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let began_ns = win.now_ns()
+    let began = began_ns / 1_000_000
+    if budget_problem(call.output_budget, call.raw_output) is .Some(r) { return r }
+    if !call.tty && (call.cols.is_some() || call.rows.is_some()) { return invalid("'cols' and 'rows' require tty=true") }
+    let config = c.config()
+    let kind = shell_of(call.shell, config) catch { e => return config_error(e.axi()) }
+    // `cmd &` asks for a background process. PowerShell gets its script whole.
+    if !(kind is .PwshAuto) && shell.strip_single_async(call.command) is .Some(alone) {
+        let clash: Vec<str> = []
+        if call.yield_ms.is_some() { clash.push("yield_ms") }
+        if call.on_timeout.is_some() { clash.push("on_timeout") }
+        if call.output_budget is .Some(b) {
+            if b.max_lines.is_some() { clash.push("max_output_lines") }
+            if b.max_bytes.is_some() { clash.push("max_output_bytes") }
+        }
+        if !clash.is_empty() { return invalid("${std.text.join(clash, ", ")} cannot be used with a trailing '&' background command") }
+        return c.start_job(core.JobStart {
+            command: alone, cwd: call.cwd.clone(), env: env.clone(), env_overrides: call.env_overrides.clone(), wait_ms: JOB_WAIT_MS
+            owner_pid: call.owner_pid, interactive: call.interactive, tty: call.tty, cols: call.cols, rows: call.rows, shell: call.shell.clone()
+        }, caller)
+    }
+    if (try core.check_env(call.env_overrides)).err() is .Some(e) { return config_error(e.axi()) }
+    let tty: Option<(u16, u16)> = if call.tty { .Some((call.cols ?? core.TTY_COLS, call.rows ?? core.TTY_ROWS)) } else { .None }
+    if tty is .Some(size) && win.size_error(size.0, size.1) is .Some(why) { return invalid(why) }
+    if call.yield_ms == .Some(0) { return invalid("'yield_ms' expects a positive integer (milliseconds)") }
+    let times = timing(call, config.default_timeout_ms) catch { e => return config_error(e.axi()) }
+    let keeps_stdin = times.detach && (call.interactive || call.tty)
+    let outcome = shell.eval(
+        call.command, call.cwd, config.env.apply(env, call.env_overrides), win.Stop.after(times.wait_ms, c.board(call.request_key)), config, kind
+        shell.Options { detach: times.detach, interactive: keeps_stdin, tty }, c.world,
+    )
+    c.land(call.request_key)
+    let ms = win.now_ms() - began
+    match move outcome {
+        .Done(done) => c.finish(move done, .None, call.raw_output, ms, call.output_budget, config, caller)
+        .Yielded { live, out, err, .. } => {
+            let size: (Option<u16>, Option<u16>) = if tty is .Some(t) { (.Some(t.0), .Some(t.1)) } else { (.None, .None) }
+            let answer = job_answer(try c.jobs.promote(Promotion {
+                command: call.command.clone(), cwd: call.cwd.clone(), owner_pid: call.owner_pid, interactive: keeps_stdin, cols: size.0, rows: size.1, after_ms: ms
+                ceiling: if times.limit_ms is .Some(most) { .Some(Ceiling { deadline_ns: began_ns + most * 1_000_000, total_ms: most }) } else { .None }, budget: call.output_budget
+            }, move live, move out, move err, caller))
+            answer.duration_ms = ms
+            answer
+        }
+    }
+}
+
+/// Formats what a command wrote and counts it.
+fn Core.finish(c: Core, move done: shell.Done, mode: Option<core.RgMode>, raw: bool, ms: u64, budget: Option<core.Budget>, config: core.Config, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let shell.Done { code, out, err, timed_out, cancelled, route } = move done
+    let answer = core.Response { exit_code: code, timed_out, cancelled, route: route.clone(), duration_ms: ms }
+    let (wrote, gave, cut): (u64, u64, bool) = (0, 0, false)
+    if raw {
+        answer.stdout = out.text()
+        answer.stderr = err.text()
+        out.close()
+        err.close()
+        wrote = answer.stdout.len() + answer.stderr.len()
+        gave = wrote
+    } else {
+        let policy = core.Policy { max_lines: config.max_lines, head_lines: config.head_lines, tail_lines: config.tail_lines, max_bytes: config.max_bytes, log_dir: c.log_dir.clone() }
+        if budget is .Some(b) { policy = policy.within(b) }
+        // Results of rg get its own summary.
+        let how: Option<core.RgMode> = if route == "rg-inproc" { .Some(mode ?? core.RgMode.Content) } else { .None }
+        let shown = c.formatted.format(move out, how, policy, caller, true)
+        let said = c.formatted.format(move err, .None, policy, caller, false)
+        wrote = shown.raw_bytes + said.raw_bytes
+        gave = shown.text.len() + said.text.len()
+        cut = shown.truncated || said.truncated
+        answer.stdout = move shown.text
+        answer.stderr = move said.text
+    }
+    answer.bytes_saved = wrote.saturating_sub(gave)
+    c.stats.with { mut s =>
+        s.record(route, wrote, gave, cut)
+        if s.total_calls % 10 == 0 { s.save(core.stats_path()) ?? () }
+    }
+    answer
+}
+
+fn Core.start_job(c: Core, move call: core.JobStart, caller: core.Caller) -> core.Response needs { win.Sys } {
+    if (try core.check_env(call.env_overrides)).err() is .Some(e) { return config_error(e.axi()) }
+    let config = c.config()
+    if config.refuses_directory(call.cwd) is .Some(why) { return blocked(why) }
+    let kind = shell_of(call.shell, config) catch { e => return config_error(e.axi()) }
+    if shell.guardrails(config, call.command, kind) is .Some(why) { return blocked(why) }
+    let env = config.env.apply(call.env, call.env_overrides)
+    let plan = match move shell.plan_background(call.command, call.cwd, move env, kind, c.world) {
+        .Ok(p) => move p
+        .Err(why) => return core.Response { exit_code: 127, route: if why.contains("[AXI: shell_not_found]") { "shell-not-found" } else { "job" }, stderr: move why }
+    }
+    if config.refuses_directory(plan.launch.cwd) is .Some(why) { return blocked(why) }
+    if config.blocked_in(plan.launch.program, plan.launch.args) is .Some(name) { return blocked(core.blocked_command_text(name)) }
+    job_answer(try c.jobs.start(call, plan.launch, plan.env, win.Stop.never(), caller))
+}
+
+fn Core.job_output(c: Core, call: core.JobOutput, caller: core.Caller) -> core.Response needs { win.Sys } {
+    if budget_problem(call.output_budget, false) is .Some(r) { return r }
+    let waits = call.wait_for.is_some() || (call.wait_ms ?? 0) > 0
+    let key = if waits { call.request_key.clone() } else { Option<str>.None }
+    let got = try c.jobs.output(call, win.Stop { cancel: c.board(key) }, caller)
+    c.land(key)
+    match got {
+        .Ok(r) => core.Response { stdout: r.text.clone(), cancelled: r.cancelled, route: "job" }
+        .Err(e) => core.Response.error("job", "[AXI: job_error] ${e.why}\n")
+    }
+}
+
+fn Core.exec_rg(c: Core, call: core.ExecRg, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let began = win.now_ms()
+    if budget_problem(call.output_budget, call.raw_output) is .Some(r) { return r }
+    let config = c.config()
+    if config.refuses_directory(call.cwd) is .Some(why) { return blocked(why) }
+    if config.blocked_in("rg", []) is .Some(name) { return blocked(core.blocked_command_text(name)) }
+    let (input, out, err) = (win.In.empty(), win.Out.kept(), win.Out.kept())
+    let code = c.world.with { w => search.rg(call.args, call.cwd, mut input, mut out, mut err, win.Stop.after(120_000, 0), w.caches) }
+    if code is .Some(n) {
+        let done = shell.Done { code: n, out: out.finish(), err: err.finish(), route: "rg-inproc" }
+        return c.finish(move done, .Some(rg_mode(call.args)), call.raw_output, win.now_ms() - began, call.output_budget, config, caller)
+    }
+    let ran = c.world.with { w => try win.run(win.Launch { program: "rg", args: call.args.clone(), cwd: call.cwd.clone() }, win.process_env(), .None, win.Stop.after(120_000, 0), win.Modes {}, w.programs) }
+    c.ended(move ran, "[AXI: rg_fallback_error]", 2, call.raw_output, began, call.output_budget, config, caller)
+}
+
+/// The answer for a program that was run to its end.
+fn Core.ended(c: Core, move ran: Result<win.Ran, win.Error>, tag: str, code: i32, raw: bool, began: u64, budget: Option<core.Budget>, config: core.Config, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let ms = win.now_ms() - began
+    match move ran {
+        .Ok(.Finished(f)) => c.finish(shell.Done { code: f.code, out: move f.out, err: move f.err, timed_out: f.timed_out, cancelled: f.cancelled, route: "fallback" }, .None, raw, ms, budget, config, caller)
+        // Without `detach` nothing is left running.
+        .Ok(.Running(r)) => {
+            r.close()
+            core.Response { exit_code: code, route: "fallback", duration_ms: ms }
+        }
+        .Err(e) => core.Response { exit_code: code, stderr: "$tag ${e.text()}\n", route: "fallback", duration_ms: ms }
+    }
+}
+
+fn Core.exec_python(c: Core, move call: core.ExecPython, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let began = win.now_ms()
+    let config = c.config()
+    if config.refuses_directory(call.cwd) is .Some(why) { return blocked(why) }
+    if config.blocked_in("python", []) is .Some(name) { return blocked(core.blocked_command_text(name)) }
+    let env = config.env.apply(call.env, win.Env.new())
+    let stop = win.Stop.after(std.num.max(if call.timeout_ms == 0 { config.default_timeout_ms } else { call.timeout_ms }, 1), 0)
+    if shell.python_job("python", call.args, call.stdin.is_some()) is .Some(job) {
+        if shell.take_python(job, call.cwd, env, stop, c.world) is .Some(warm) {
+            if call.stdin is .Some(data) { warm.give(data.clone()) }
+            warm.end_input()
+            if warm.finish(stop, false) is .Finished(f) {
+                return c.finish(shell.Done { code: f.code, out: f.out, err: f.err, timed_out: f.timed_out, route: "python-warm" }, .None, call.raw_output, win.now_ms() - began, .None, config, caller)
+            }
+        }
+    }
+    let ran = c.world.with { w => try win.run(win.Launch { program: "python", args: call.args.clone(), cwd: call.cwd.clone() }, env, call.stdin.clone(), stop, win.Modes {}, w.programs) }
+    c.ended(move ran, "[AXI: python_fallback_error]", 1, call.raw_output, began, .None, config, caller)
+}
+
+/// What the lines of this rg are. Values of flags are skipped, so that a pattern is never read as a flag.
+fn rg_mode(args: Vec<str>) -> core.RgMode {
+    let (files, count) = (false, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { break }
+        if a.starts_with("--") {
+            match a {
+                "--files" | "--files-with-matches" => files = true
+                "--count" => count = true
+                "--regexp" | "--file" | "--glob" | "--iglob" | "--type" | "--type-not" | "--max-count" | "--after-context" | "--before-context" | "--context" | "--color" => i += 1
+                _ => ()
+            }
+            continue
+        }
+        if !a.starts_with("-") { continue }
+        for j in 1..a.len() {
+            match a.byte(j) {
+                'l' => files = true
+                'c' => count = true
+                'e' | 'f' | 'g' | 't' | 'T' | 'm' | 'A' | 'B' | 'C' => {
+                    if j + 1 == a.len() { i += 1 }
+                    break
+                }
+                _ => ()
+            }
+        }
+    }
+    if files { .Files } else if count { .Count } else { .Content }
+}

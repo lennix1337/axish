@@ -8,15 +8,16 @@ shareable extern service Procs {
     fn end_attributes(list: u64) = "DeleteProcThreadAttributeList"
     fn resume(thread: u64) -> u32 = "ResumeThread"
     fn suspend(thread: u64) -> u32 = "SuspendThread"
+    fn terminate(process: u64, code: u32) -> i32 = "TerminateProcess"
     fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
     fn image_name(process: u64, flags: u32, @ptr mut into: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW"
     fn create_job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
     fn set_job(job: u64, class: i32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject"
+    fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
     fn terminate_job(job: u64, code: u32) -> i32 = "TerminateJobObject"
     fn create_pipe(@ptr name: [u16], open: u32, mode: u32, most: u32, out_room: u32, in_room: u32, ms: u32, security: u64) -> u64 = "CreateNamedPipeW"
     fn read_into(handle: u64, into: u64, size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
     fn write_from(handle: u64, from: u64, size: u32, sent: u64, overlapped: u64) -> i32 = "WriteFile"
-    fn write_now(handle: u64, from: u64, size: u32, mut sent: u32, overlapped: u64) -> i32 = "WriteFile"
     fn poke_words(to: u64, @ptr from: [u64], size: u64) = "RtlMoveMemory"
     fn create_console(size: u32, input: u64, output: u64, flags: u32, mut made: u64) -> i32 = "CreatePseudoConsole"
     fn resize_console(console: u64, size: u32) -> i32 = "ResizePseudoConsole"
@@ -41,10 +42,8 @@ pub enum Ran { Finished(Finished), Running(Running) }
 pub const TIMED_OUT: i32 = 124
 pub const CANCELLED: i32 = 130
 
-/// One write takes this much.
+/// One read takes this much, and so does one write.
 const PIECE: u32 = 65_536
-/// One read, and what a pipe keeps for it: with less, 100 MB take 10% more time. Memory that no output touched costs nothing.
-const OUTPUT_PIECE: u32 = 262_144
 /// An empty pipe takes this much without a reader.
 const PIPE_TAKES: u64 = 32_768
 
@@ -116,10 +115,16 @@ fn Running.open(mut r: Running, l: Launch, env: Env, modes: Modes, p: Programs) 
             lent.push(std[2])
         }
     }
-    let made = create(app, line, l.cwd, env.block(), std, r.console, r.job)?
+    let made = create(app, line, l.cwd, env.block(), std, r.console)?
     r.process = made.process
     r.thread = made.thread
     r.pid = made.pid
+    if Procs.assign(r.job, r.process) == 0 {
+        let e = last()
+        let _ = Procs.terminate(r.process, 1)
+        fail e
+    }
+    let _ = Procs.resume(r.thread)
 }
 
 fn close_all(handles: [u64]) needs { Sys } { for h in handles { close(h) } }
@@ -139,27 +144,23 @@ fn tree_job() -> u64 needs { Sys } fails { Error } {
     job
 }
 
-/// Windows puts the process in its job while it makes it. To assign it later leaves a moment when our death would leave it outside, alive for ever. It inherits only the handles of `std`, whatever other threads start at the same time.
-fn create(app: str, line: str, cwd: str, env: Vec<u16>, std: [u64; 3], console: u64, job: u64) -> ProcessMade needs { Sys } fails { Error } {
+/// Creates the process suspended, so that it enters its job before it can start another one. It inherits only the handles of `std`, whatever other threads start at the same time.
+fn create(app: str, line: str, cwd: str, env: Vec<u16>, std: [u64; 3], console: u64) -> ProcessMade needs { Sys } fails { Error } {
     let size: u64 = 0
-    let _ = Procs.init_attributes(0, 2, 0, mut size)
-    // The job and the list of handles stay after the attributes: Windows keeps their addresses until the list ends.
-    let list = Async.alloc(0, size + 32)
+    let _ = Procs.init_attributes(0, 1, 0, mut size)
+    // The list of handles stays after the attributes: Windows keeps its address until the list ends.
+    let list = Async.alloc(0, size + 24)
     if list == 0 { fail Error { code: 8 } }
     defer { let _ = Async.free(list) }
-    if Procs.init_attributes(list, 2, 0, mut size) == 0 { fail last() }
+    if Procs.init_attributes(list, 1, 0, mut size) == 0 { fail last() }
     defer Procs.end_attributes(list)
-    let jobs: [u64; 1] = [job]
-    Procs.poke_words(list + size, jobs[0..1], 8)
-    // JOB_LIST
-    if Procs.set_attribute(list, 0, 0x2_000D, list + size, 8, 0, 0) == 0 { fail last() }
     // STARTUPINFOEXW: size at 0, flags at 60 (USESTDHANDLES), the handles at 80, 88 and 96, the list at 104.
     let info: [u64; 14] = [0; 14]
     info[0] = 112
     info[7] = 0x100u64 << 32
     info[13] = list
-    // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
-    let flags: u32 = 0x8_0400
+    // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+    let flags: u32 = 0x8_0404
     if console != 0 {
         // PSEUDOCONSOLE takes the handle itself. The null handles above make the program use the pseudoconsole: without them it takes ours.
         if Procs.set_attribute(list, 0, 0x2_0016, console, 8, 0, 0) == 0 { fail last() }
@@ -173,8 +174,8 @@ fn create(app: str, line: str, cwd: str, env: Vec<u16>, std: [u64; 3], console: 
             if Kernel.set_handle(std[i], 1, 1) == 0 { fail last() }
             if !given.contains(std[i]) { given.push(std[i]) }
         }
-        Procs.poke_words(list + size + 8, given, given.len() * 8)
-        if Procs.set_attribute(list, 0, 0x2_0002, list + size + 8, given.len() * 8, 0, 0) == 0 { fail last() }
+        Procs.poke_words(list + size, given, given.len() * 8)
+        if Procs.set_attribute(list, 0, 0x2_0002, list + size, given.len() * 8, 0, 0) == 0 { fail last() }
         // CREATE_NO_WINDOW
         flags |= 0x0800_0000
     }
@@ -246,7 +247,7 @@ pub fn Running.expect(mut r: Running, want: u8, stop: Stop) -> bool needs { Sys 
         r.input_moved()
         if r.out.moved() is .Some(n) {
             if n == 0 { continue }
-            r.need_room(1)
+            r.need_room()
             Kernel.copy_out(mut r.room, r.out.block + HEAD, 1)
             return r.room[0] == want
         }
@@ -281,8 +282,8 @@ pub fn Running.pump(mut r: Running, ms: u32, also: [u64]) -> Woke needs { Sys } 
     r.write_more()
     // The caller must hear at once that the program takes no more input.
     if open && r.input.handle == 0 { return .Moved }
-    r.out.read(OUTPUT_PIECE)
-    r.err.read(OUTPUT_PIECE)
+    r.out.read(PIECE)
+    r.err.read(PIECE)
     let on: Vec<u64> = Vec.with_capacity<u64>(8)
     if r.process != 0 { on.push(r.process) }
     for h in also { if h != 0 { on.push(h) } }
@@ -312,13 +313,11 @@ pub fn Running.send_to(mut r: Running, out: u64, err: u64) {
 /// What the program writes to stderr counts as stdout: for one that started without `Modes.joined`.
 pub fn Running.join_outputs(mut r: Running) { r.caught.joined = true }
 
-fn Running.need_room(mut r: Running, n: u64) { if r.room.len() < n { r.room = Vec.filled(std.num.max(n, 4096), 0) } }
+fn Running.need_room(mut r: Running) { if r.room.is_empty() { r.room = Vec.filled(PIECE.to_u64(), 0) } }
 fn Running.take(mut r: Running, n: u32, is_err: bool) needs { Sys } {
     if n == 0 { return }
-    let from = if is_err { r.err.block } else { r.out.block } + HEAD
-    if n > PIECE / 4 && r.caught.store(is_err, from, n) { return }
-    r.need_room(n.to_u64())
-    Kernel.copy_out(mut r.room, from, n.to_u64())
+    r.need_room()
+    Kernel.copy_out(mut r.room, if is_err { r.err.block } else { r.out.block } + HEAD, n.to_u64())
     r.caught.push(is_err, r.room.view_of()[0..n.to_u64()])
     if r.caught.failed.is_some() { if is_err { r.err.end() } else { r.out.end() } }
 }
@@ -459,24 +458,14 @@ fn Caught.push(mut c: Caught, from_err: bool, data: [u8]) needs { Sys } {
         c.written += n
         return
     }
-    c.count(is_err, data.len().to_u32())
-    if is_err { c.err.push(data) } else { c.out.push(data) }
-}
-fn Caught.count(mut c: Caught, is_err: bool, n: u32) needs { Sys } {
     if is_err != c.on_err || c.turn > 0x7FFF_FFFF {
         c.end_turn()
         // A turn that is too long for its number goes on after an empty one of the other stream.
         if is_err == c.on_err { c.end_turn() }
         c.on_err = is_err
     }
-    c.turn += n
-}
-/// A large piece goes to the file of its stream straight from `from`, without a copy on the way. False when it did not go.
-fn Caught.store(mut c: Caught, from_err: bool, from: u64, n: u32) -> bool needs { Sys } {
-    let is_err = from_err && !c.joined
-    if c.log != 0 || if is_err { c.err_file } else { c.out_file } != 0 || !(if is_err { c.err.store(from, n) } else { c.out.store(from, n) }) { return false }
-    c.count(is_err, n)
-    true
+    c.turn += data.len().to_u32()
+    if is_err { c.err.push(data) } else { c.out.push(data) }
 }
 fn Caught.end_turn(mut c: Caught) needs { Sys } {
     let n: Vec<u8> = []
@@ -538,7 +527,7 @@ fn Ahead.next(mut a: Ahead, s: Spill, most: u64, mut into: Vec<u8>) -> u64 needs
 fn Wire.pipe(mut w: Wire, to_child: bool) -> u64 needs { Sys } fails { Error } {
     let name = wide("\\\\.\\pipe\\axish-io-${pid()}-${std.sync.next_unique_id()}-${now_ns()}")
     // FIRST_PIPE_INSTANCE and one instance: nobody else can own the name or take our place in it. Bytes, no clients from the network.
-    w.handle = Procs.create_pipe(name, FLAG_OVERLAPPED | 0x8_0000 | if to_child { 2 } else { 1 }, 8, 1, PIECE, OUTPUT_PIECE, 0, 0)
+    w.handle = Procs.create_pipe(name, FLAG_OVERLAPPED | 0x8_0000 | if to_child { 2 } else { 1 }, 8, 1, PIECE, PIECE, 0, 0)
     if w.handle == INVALID {
         w.handle = 0
         fail last()

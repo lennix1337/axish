@@ -63,16 +63,6 @@ fn Spill.drain(mut s: Spill, more: [u8]) -> bool needs { Sys } {
     false
 }
 
-/// Writes `n` bytes of memory of Windows straight to the file. False when there is no file yet or the disk refuses: nothing was added then.
-fn Spill.store(mut s: Spill, from: u64, n: u32) -> bool needs { Sys } {
-    if s.file == 0 || (!s.memory.is_empty() && !s.drain([])) { return false }
-    seek(s.file, s.len) catch { _ => return false }
-    let sent: u32 = 0
-    if Procs.write_now(s.file, from, n, mut sent, 0) == 0 || sent != n { return false }
-    s.len += n.to_u64()
-    true
-}
-
 fn read_at(h: u64, from: u64, mut into: [u8]) -> u64 needs { Sys } {
     seek(h, from) catch { _ => return 0 }
     let at: u64 = 0

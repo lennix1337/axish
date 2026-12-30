@@ -235,7 +235,7 @@ pub fn unframe<T: bind.Pack>(body: [u8]) -> T fails { FrameError } {
 
 /// One write for the frame: each write wakes the reader.
 pub fn send<T: bind.Pack>(pipe: u64, message: T) needs { win.Sys } fails { FrameError } {
-    win.write_all(pipe, frame(message)) catch { e => fail .Os(e) }
+    win.write_pipe(pipe, frame(message)) catch { e => fail .Os(e) }
 }
 pub fn receive<T: bind.Pack>(pipe: u64) -> T needs { win.Sys } fails { FrameError } {
     let head: Vec<u8> = Vec.filled(4, 0)
@@ -247,10 +247,5 @@ pub fn receive<T: bind.Pack>(pipe: u64) -> T needs { win.Sys } fails { FrameErro
     unframe<T>(body)?
 }
 fn fill(pipe: u64, mut into: [u8]) needs { win.Sys } fails { FrameError } {
-    let at: u64 = 0
-    while at < into.len() {
-        let n = win.read(pipe, mut into[at..]) catch { e => fail .Os(e) }
-        if n == 0 { fail .Closed }
-        at += n
-    }
+    win.read_exact(pipe, mut into) catch { e => if e.code == win.CUT_SHORT { fail .Closed } else { fail .Os(e) } }
 }
