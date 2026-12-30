@@ -52,7 +52,7 @@ fn Lines.next(mut l: Lines, mut input: win.In, mut out: win.Out, stop: win.Stop)
     .Some((from, l.end))
 }
 
-/// What Rust calls `NotFound`: also a drive or a server that is not there.
+/// The file is not there, or its folder, drive or server is not.
 fn is_absent(e: win.Error) -> bool { e.is_missing() || e.code == 15 || e.code == 53 || e.code == 67 }
 
 /// Opens a file to read it.

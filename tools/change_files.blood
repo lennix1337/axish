@@ -1,7 +1,7 @@
 /// `mkdir`, `touch`, `rm`, `cp` and `mv`. A wrong delete is the worst that this program can do: what is not certain goes to the real tool or is refused.
 namespace tools
 
-/// The last part as Rust reads a path: `.` and empty parts at the end do not count, and `..` is no name.
+/// The name of what a path leads to: `.` and empty parts at the end do not count, and `..` is no name.
 fn base_name(path: str) -> Option<str> {
     let floor = win.root_len(path)
     let end = path.len()
