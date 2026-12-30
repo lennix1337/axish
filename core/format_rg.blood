@@ -116,7 +116,7 @@ fn Reading.sum_up_rg(r: Reading, mode: RgMode, caller: Caller) -> Vec<u8> {
             let f = r.found.files.values_view()[i]
             let title = " (${f.count} matches):\n"
             // One endless line can look like a name.
-            let name = if names[i].len() > p.max_bytes { std.bytes.of_str(clip(std.text.from_utf8_lossy(names[i]), p.max_bytes)) } else { names[i].clone() }
+            let name = if names[i].len() > std.num.max(p.max_bytes, 1_024) { std.bytes.of_str(clip(std.text.from_utf8_lossy(names[i]), p.max_bytes)) } else { names[i].clone() }
             let size = name.len() + title.len()
             if shown > 0 && (lines + 1 > p.max_lines || bytes + size > p.max_bytes) { break }
             out.push_bytes(name)
