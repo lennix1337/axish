@@ -16,6 +16,9 @@ pub fn RpcError.text(e: RpcError) -> str {
 /// An open pipe. `knows_env`: its daemon side holds the environment of this process.
 @derive(Copy) struct Link { pipe: u64, knows_env: bool = false }
 
+/// Pipes kept for the next requests. Each one holds a thread and about 1 MB of the daemon, and opening another takes less than a tenth of a millisecond.
+const MOST_IDLE: u64 = 3
+
 /// Shared by the threads that ask. Each request borrows an open pipe, or opens one, and gives it back.
 ///
 /// Nothing here takes a small block of memory (24 to 64 bytes) that stays: the first one takes 1 MiB, in a process that is idle most of its life.
@@ -81,7 +84,12 @@ fn Client.ask(c: Client, mut link: Link, mut message: core.Envelope) -> core.Res
         link.knows_env = link.knows_env || message.request is .ExecShell(_)
     }
     let answer = exchange(link.pipe, message)?
-    c.idle.with { mut all => all.push(link) }
+    let kept = c.idle.with { mut all =>
+        let room = all.len() < MOST_IDLE
+        if room { all.push(link) }
+        room
+    }
+    if !kept { win.close(link.pipe) }
     answer
 }
 
