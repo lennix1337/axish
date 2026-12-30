@@ -9,7 +9,7 @@ const OUTPUT_WAIT_MS: u64 = 30_000
 const QUIET_MS: u64 = 150
 /// A supervisor of 0.7.0 does not tell of its writes, so a wait looks this often without word.
 const LOOK_MS: u64 = 250
-/// And never sooner than this again, however much other jobs write.
+/// And not sooner than this again, however much other jobs write, but for a few times after a rest.
 const LEAST_LOOK_MS: u64 = 10
 const KILL_WAIT_MS: u64 = 5000
 const MOST_FINISHED: u64 = 32
@@ -24,6 +24,8 @@ pub struct Jobs {
     /// The last number given, zero before the first.
     priv last: Mutex<u64>
     priv indexes: Mutex<Map<str, LogIndex>>
+    /// Records that change no more, with the times of their files.
+    priv ended: Mutex<Map<str, (Record, u64)>>
     /// Jobs whose supervisor is a thread of this process.
     priv inside: Shared<Atomic<u64>>
     priv stopping: u64
@@ -31,7 +33,7 @@ pub struct Jobs {
 }
 
 pub fn Jobs.new(dir: str) -> Jobs needs { win.Sys } {
-    Jobs { dir: dir.clone(), last: Mutex.new(0), indexes: Mutex.new(Map.new()), inside: Shared.new_atomic<u64>(0), stopping: win.event(), crew: win.Crew.new() }
+    Jobs { dir: dir.clone(), last: Mutex.new(0), indexes: Mutex.new(Map.new()), ended: Mutex.new(Map.new()), inside: Shared.new_atomic<u64>(0), stopping: win.event(), crew: win.Crew.new() }
 }
 
 /// Jobs that end with this process.
@@ -46,14 +48,14 @@ pub fn Jobs.stop_in_daemon(j: Jobs, ms: u64) -> bool needs { win.Sys } {
 /// Jobs with a live supervisor, of any process.
 pub fn Jobs.live_count(j: Jobs) -> u64 needs { win.Sys } {
     let n: u64 = 0
-    for id in job_ids(j.dir) { if current_record(j.dir, id) is .Some(r) { if r.status.is_live() { n += 1 } } }
+    for id in job_ids(j.dir) { if j.record(id) is .Some(r) { if r.status.is_live() { n += 1 } } }
     n
 }
 
 pub fn Jobs.list(j: Jobs) -> str needs { win.Sys } {
     let out = ""
     for id in job_ids(j.dir) {
-        let .Some(r) = current_record(j.dir, id) else { continue }
+        let .Some(r) = j.record(id) else { continue }
         let (lines, prompt) = j.lines_of(r)
         out.push("${r.header(lines, prompt)} cwd=${r.cwd}\n")
     }
@@ -84,10 +86,29 @@ fn Jobs.index(j: Jobs, id: str) -> LogIndex needs { win.Sys } {
     x
 }
 
-/// The record of a job as it is now. `id` can have spaces around it.
+/// The record of a job as it is now.
+fn Jobs.record(j: Jobs, id: str) -> Option<Record> needs { win.Sys } {
+    let path = job_file(j.dir, id, "json")
+    let written = if (try win.link_meta(path)).ok() is .Some(m) { m.written } else {
+        j.forget(id)
+        return .None
+    }
+    let known = j.ended.with { mut all => all.get_cloned_str(id) }
+    if known is .Some(k) { if k.1 == written { return .Some(k.0.clone()) } }
+    let now = current_record(j.dir, id)
+    // `Lost` is a guess: a slow supervisor can still come.
+    if now is .Some(r) { if !r.status.is_live() && !(r.status is .Lost) { j.ended.with { mut all => all.insert(id.clone(), (r.clone(), written)) } } }
+    now
+}
+fn Jobs.forget(j: Jobs, id: str) {
+    j.indexes.with { mut all => { let _ = all.remove(id) } }
+    j.ended.with { mut all => { let _ = all.remove(id) } }
+}
+
+/// The record of a job by the name that a caller gives. `id` can have spaces around it.
 fn Jobs.find(j: Jobs, id: str) -> Record needs { win.Sys } fails { JobError } {
     let name: str = core.trimmed(id).to_owned()
-    if job_number(name).is_some() { if current_record(j.dir, name) is .Some(r) { return r } }
+    if job_number(name).is_some() { if j.record(name) is .Some(r) { return r } }
     fail JobError { why: "unknown job id: $name (see job list)" }
 }
 
@@ -118,7 +139,7 @@ fn Jobs.claim(j: Jobs, move r: Record) -> Record needs { win.Sys } fails { JobEr
 fn Jobs.sweep(j: Jobs) needs { win.Sys } {
     let over: Vec<(u64, str)> = []
     for id in job_ids(j.dir) {
-        let .Some(r) = current_record(j.dir, id) else { continue }
+        let .Some(r) = j.record(id) else { continue }
         if !r.status.is_live() { over.push((r.ended_ms ?? r.started_ms, r.id.clone())) }
     }
     // The order of the numbers stays among those that ended at the same time.
@@ -132,7 +153,7 @@ fn Jobs.sweep(j: Jobs) needs { win.Sys } {
         let (ended, id) = over[order[i]]
         if order.len() - i <= MOST_FINISHED && now.saturating_sub(ended) <= FINISHED_AGE_MS { break }
         for ext in ["log", "kill", "lock", "spec.json", "json.tmp", "json"] { win.delete_file(job_file(j.dir, id, ext)) ?? () }
-        j.indexes.with { mut all => { let _ = all.remove(id) } }
+        j.forget(id)
     }
 }
 
@@ -308,11 +329,14 @@ fn Jobs.wait(j: Jobs, move w: JobWait) -> (str, bool) needs { win.Sys } {
     defer win.close_notice(word)
     let end = win.now_ms().saturating_add(w.ms)
     let moved_at: Option<u64> = .None
+    let (looked, at_once): (u64, u64) = (0, 0)
     while true {
         if w.cancel != 0 && win.wait(w.cancel, 0) { return ("", true) }
-        let looked = win.now_ms()
+        let before = looked
+        looked = win.now_ms()
+        at_once = if looked >= before + REST_MS { AT_ONCE } else { at_once.saturating_sub(1) }
         // The state before the log: after the end nothing more comes.
-        let live = if current_record(j.dir, w.id) is .Some(r) { r.status.is_live() } else { false }
+        let live = if j.record(w.id) is .Some(r) { r.status.is_live() } else { false }
         let x = j.index(w.id)
         if j.matching_line(mut w, x) is .Some(line) { return ("[AXI: ready — matched: ${first_of(line, 160)}]\n", false) }
         if !live { return ("", false) }
@@ -331,8 +355,7 @@ fn Jobs.wait(j: Jobs, move w: JobWait) -> (str, bool) needs { win.Sys } {
         let until = std.num.min(end, now + LOOK_MS)
         if moved_at is .Some(at) { until = std.num.min(until, at + QUIET_MS) }
         if word_within(word, w.cancel, until) {
-            let again = std.num.min(looked + LEAST_LOOK_MS, until)
-            let _ = word_within(0, w.cancel, again)
+            if at_once == 0 { let _ = word_within(0, w.cancel, std.num.min(looked + LEAST_LOOK_MS, until)) }
             win.next_notice(word)
         }
     }
@@ -447,7 +470,7 @@ pub fn Jobs.resize(j: Jobs, id: str, cols: u16, rows: u16, caller: core.Caller) 
 /// Sends one frame to the supervisor and waits for its answer. The last four are words for the errors.
 fn Jobs.ask(j: Jobs, r: Record, f: JobFrame, pipe: str, sent: str, acked: str, refused: str) needs { win.Sys } fails { JobError } {
     let h = win.connect(core.job_pipe_name(r.id, r.started_ms), 2000) catch { e => {
-        let state = if current_record(j.dir, r.id) is .Some(now) { now.state_text() } else { "unavailable" }
+        let state = if j.record(r.id) is .Some(now) { now.state_text() } else { "unavailable" }
         fail JobError { why: "connect to job ${r.id} $pipe pipe ($state): ${e.text()}" }
     } }
     defer win.close(h)
@@ -460,20 +483,27 @@ fn Jobs.ask(j: Jobs, r: Record, f: JobFrame, pipe: str, sent: str, acked: str, r
 /// Ends a job, or with `all` every live one, and waits until its supervisor confirms it.
 pub fn Jobs.kill(j: Jobs, id: str, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
     if core.trimmed(id) == "all" {
-        let out = ""
+        let asked: Vec<str> = []
         for one in job_ids(j.dir) {
-            let .Some(r) = current_record(j.dir, one) else { continue }
+            let .Some(r) = j.record(one) else { continue }
             if !r.status.is_live() { continue }
-            let said = j.kill(one, caller)?
+            j.ask_end(one)?
+            asked.push(one.clone())
+        }
+        let out = ""
+        for one in asked {
+            let said = j.see_end(one, caller)?
             out.push(said[0..(try said.find("\n")).ok() ?? said.len()])
             out.push("\n")
         }
         return if out.is_empty() { "(no running jobs)\n" } else { out }
     }
     let r = j.find(id)?
-    if r.status.is_live() {
-        win.write_file(job_file(j.dir, r.id, "kill"), []) catch { e => fail JobError { why: "request kill: ${e.text()}" } }
-        let _ = j.wait(JobWait { id: r.id.clone(), ms: KILL_WAIT_MS, mode: .End })
-    }
-    j.render(r.id, .None, 10, .None, caller)?.0
+    if r.status.is_live() { j.ask_end(r.id)? }
+    j.see_end(r.id, caller)?
+}
+fn Jobs.ask_end(j: Jobs, id: str) needs { win.Sys } fails { JobError } { win.write_file(job_file(j.dir, id, "kill"), []) catch { e => fail JobError { why: "request kill: ${e.text()}" } } }
+fn Jobs.see_end(j: Jobs, id: str, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+    let _ = j.wait(JobWait { id: id.clone(), ms: KILL_WAIT_MS, mode: .End })
+    j.render(id, .None, 10, .None, caller)?.0
 }

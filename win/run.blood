@@ -278,7 +278,10 @@ pub fn Running.alive(r: Running) -> bool needs { Sys } { r.process != 0 && !wait
 
 /// One turn: starts the reads and the write that are due, waits for one of them, for the end of the main process or for a handle of `also` (zero is none), and takes in what came. The caller's handles go first, so it must reset what it saw.
 pub fn Running.pump(mut r: Running, ms: u32, also: [u64]) -> Woke needs { Sys } {
+    let open = r.input.handle != 0
     r.write_more()
+    // The caller must hear at once that the program takes no more input.
+    if open && r.input.handle == 0 { return .Moved }
     r.out.read(PIECE)
     r.err.read(PIECE)
     let on: Vec<u64> = Vec.with_capacity<u64>(8)
@@ -327,7 +330,10 @@ fn Running.write_more(mut r: Running) needs { Sys } {
     if r.input.pending || (r.input.alone && !r.input.meet()) { return }
     if r.fed < r.feed.len() {
         let end = std.num.min(r.feed.len(), r.fed + PIECE.to_u64())
-        if r.input.write(r.feed.view_of()[r.fed..end]) is .Some(e) { r.input_error = .Some(e) }
+        if r.input.write(r.feed.view_of()[r.fed..end]) is .Some(e) {
+            r.input_error = .Some(e)
+            r.feed.clear()
+        }
     } else if r.input_ends { r.input.end() }
 }
 fn Running.input_moved(mut r: Running) needs { Sys } {

@@ -3,8 +3,10 @@ namespace daemon
 
 /// A log stops at this size. The job goes on and what it writes is lost.
 const MOST_LOG: u64 = 67_108_864
-/// How often those who wait hear of output that does not stop.
+/// How often those who wait hear of output that does not stop. After a rest they hear of the first few writes at once: an answer and its prompt come one right after the other.
 const TELL_MS: u64 = 15
+const REST_MS: u64 = 100
+const AT_ONCE: u64 = 4
 
 /// From the daemon to the supervisor of an interactive job, in JSON as 0.7.0 has it. `resize` is columns and rows.
 @derive(std.Json) struct JobFrame { data: Vec<u8> = [], eof: bool = false, resize: Option<Vec<u16>> = .None }
@@ -35,7 +37,7 @@ fn supervise(dir: str, move w: Watched) needs { win.Sys } {
     let kill_path = job_file(dir, w.rec.id, "kill")
     let log_path = job_file(dir, w.rec.id, "log")
     let names = win.notice(dir, win.FILE_NAMES) ?? 0
-    let (told, told_at): (u64, u64) = (0, 0)
+    let (told, told_at, at_once): (u64, u64, u64) = (0, 0, 0)
     let look = true
     let code: i32 = 1
     w.rec.status = .Killed
@@ -55,7 +57,9 @@ fn supervise(dir: str, move w: Watched) needs { win.Sys } {
         let size = win.file_size(w.log) ?? told
         if size > told {
             let now = win.now_ms()
-            if now >= told_at + TELL_MS {
+            if now >= told_at + REST_MS { at_once = AT_ONCE }
+            if at_once > 0 || now >= told_at + TELL_MS {
+                at_once = at_once.saturating_sub(1)
                 win.tell_written(log_path)
                 told = size
                 told_at = now
@@ -171,8 +175,8 @@ pub fn run_job_host(dir: str, id: str) -> i32 needs { win.Sys } {
     let tty: Option<(u16, u16)> = if rec.tty { .Some((rec.cols ?? core.TTY_COLS, rec.rows ?? core.TTY_ROWS)) } else { .None }
     let name = program.clone()
     let programs = win.Programs.new()
-    let started = try win.start(win.Launch { program, args, cwd, verbatim }, win.process_env(), win.Modes { keep_stdin: rec.interactive, tty }, programs)
-    win.leak(move programs)
+    let started = try win.start(win.Launch { program, args, cwd, verbatim }, win.process_env(), win.Modes { keep_stdin: rec.interactive, tty, joined: true }, programs)
+    programs.close()
     let run = match move started {
         .Ok(r) => r
         .Err(e) => {
@@ -191,6 +195,8 @@ pub fn run_job_host(dir: str, id: str) -> i32 needs { win.Sys } {
         rec.end(dir)
         return 0
     } }
+    // What the start needed is over, and this process can live for days.
+    win.release_memory()
     supervise(dir, move w)
     0
 }

@@ -29,6 +29,11 @@ pub fn Programs.new() -> Programs needs { Sys } {
 }
 fn env_or(env: Env, name: str, other: str) -> str { if env.find(name) is .Some(v) { v.to_owned() } else { other.clone() } }
 
+/// For a process that starts one program and stays: `leak` would keep a table of 4 MiB.
+pub fn Programs.close(move p: Programs) {
+    let Programs { known, .. } = move p
+    let _ = Mutex.into_inner(move known)
+}
 /// The program that a command means: `name` on the PATH of its environment, or a path from its folder. The PATH and the folder of this process belong to another session.
 pub fn resolve(name: str, cwd: str, env: Env, p: Programs) -> Option<str> needs { Sys } {
     if !name.contains("/") && !name.contains("\\") {
