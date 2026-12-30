@@ -60,9 +60,9 @@ shareable extern service Kernel {
 }
 
 /// What a function that touches Windows asks for: `needs { win.Sys }`.
-pub bundle Sys = { Kernel, Token, Pipes, Async, Ports, Procs, Plain, Locks, Memory, Named, Notices, std.sys.Threads }
+pub bundle Sys = { Kernel, Links, Token, Pipes, Async, Ports, Procs, Plain, Locks, Memory, Named, Notices, std.sys.Threads }
 /// What `main` provides, once.
-pub bundle Live = { Kernel, Token, Pipes, Async, Ports, Procs, Plain, Locks, Memory, Named, Notices, std.sys.Threads.Live }
+pub bundle Live = { Kernel, Links, Token, Pipes, Async, Ports, Procs, Plain, Locks, Memory, Named, Notices, std.sys.Threads.Live }
 
 /// WIN32_FILE_ATTRIBUTE_DATA, 36 bytes.
 @repr(C) @derive(Copy) struct FileData { attributes: u32 = 0, created: [u32; 2] = [0; 2], accessed: [u32; 2] = [0; 2], written: [u32; 2] = [0; 2], size_high: u32 = 0, size_low: u32 = 0 }

@@ -1,0 +1,75 @@
+/// The retired `PreToolUse` hook of Claude Code. It only added a process to each call, so an install takes it out of the settings and `axish hook claude` answers `{}` where they still name it.
+namespace axish
+
+fn hook_settings(home: str) -> str { win.join(home, ".claude\\settings.json") }
+
+/// The settings and their tree. Claude Code reads strict JSON, so anything else is refused.
+fn read_settings(path: str) -> (str, JsonNode) needs { win.Sys } fails { Failure } {
+    let text = read_config(path)?
+    if json_fault(text) is .Some(why) { fail Failure { text: "parse $path: $why" } }
+    let root = parse_config(path, text)?
+    (text, root)
+}
+
+/// The text without the first entry of axish, with the lists and objects that this leaves empty; none when there is no such entry.
+fn without_hook(text: str, root: JsonNode) -> Option<str> {
+    let .Object(top) = root.kind else { return .None }
+    let h = member_at(top, "hooks") ?? return .None
+    let .Object(hooks) = top[h].value.kind else { return .None }
+    let p = member_at(hooks, "PreToolUse") ?? return .None
+    let .List(entries) = hooks[p].value.kind else { return .None }
+    for e in 0..entries.len() {
+        let .Object(entry) = entries[e].value.kind else { continue }
+        let .Some(i) = member_at(entry, "hooks") else { continue }
+        let .List(commands) = entry[i].value.kind else { continue }
+        for c in 0..commands.len() {
+            let .Object(command) = commands[c].value.kind else { continue }
+            let .Some(k) = member_at(command, "command") else { continue }
+            let .Text(line) = command[k].value.kind else { continue }
+            if !line.contains("hook claude") || !std.text.ascii_lower_str(line).contains("axish") { continue }
+            return .Some(if commands.len() > 1 { remove_member(text, commands, c) } else if entries.len() > 1 { remove_member(text, entries, e) } else if hooks.len() > 1 { remove_member(text, hooks, p) } else { remove_member(text, top, h) })
+        }
+    }
+    .None
+}
+
+/// False also when the settings cannot be read: they are not ours, and an install must not fail because of them.
+pub fn has_claude_hook(home: str) -> bool needs { win.Sys } {
+    let path = hook_settings(home)
+    if !win.exists(path) { return false }
+    let (text, root) = read_settings(path) catch { _ => return false }
+    without_hook(text, root).is_some()
+}
+
+/// Takes every entry of the hook out, and says what it did.
+pub fn remove_claude_hook(home: str, dry_run: bool) -> str needs { win.Sys } fails { Failure } {
+    let path = hook_settings(home)
+    let head = if dry_run { "[dry-run] " } else { "" }
+    if !win.exists(path) { return "${head}No hook to remove: $path not found" }
+    let (text, root) = read_settings(path)?
+    let now: Option<str> = .None
+    while without_hook(text, root) is .Some(less) {
+        text = less.clone()
+        root = parse_config(path, text)?
+        now = .Some(less)
+    }
+    let .Some(left) = now else { return "${head}No axish hook in $path" }
+    if dry_run { return "[dry-run] Claude Code PreToolUse hook would be removed from $path" }
+    write_config(path, left)?
+    "Claude Code PreToolUse hook removed from $path"
+}
+
+/// `axish hook uninstall`: the exit code.
+pub fn run_hook_uninstall() -> i32 needs { win.Sys } {
+    let .Some(home) = win.env_var("USERPROFILE") else {
+        win.warn("[AXI: hook_error] USERPROFILE not set")
+        return 1
+    }
+    try {
+        win.print_line(remove_claude_hook(home, false)?)
+        0
+    } catch { Failure { text } => {
+        win.warn("[AXI: hook_error] $text")
+        1
+    } }
+}

@@ -1,0 +1,230 @@
+/// `axish install`, `uninstall` and `shim`. The program is replaced by a rename: servers that run keep the old file, and the next install deletes it.
+namespace axish
+
+const EXE: str = "axish.exe"
+const SHIMS: [str; 3] = ["rg.exe", "python.exe", "python3.exe"]
+/// Marks a folder of shims, which a search for the real programs skips.
+const SHIM_MARK: str = ".axish-shim-dir"
+
+fn bin_dir_of(dir: Option<str>) -> str needs { win.Sys } { if dir is .Some(d) { d.clone() } else { win.join(core.data_dir(), "bin") } }
+fn shim_dir() -> str needs { win.Sys } { win.join(core.data_dir(), "shims") }
+
+/// Prints the steps and counts them.
+fn show_steps(steps: Steps, tag: str, mut good: u64, mut bad: u64) needs { win.Sys } {
+    for m in steps.done { win.print_line(m) }
+    for e in steps.failed { win.warn("[AXI: $tag] $e") }
+    good += steps.done.len()
+    bad += steps.failed.len()
+}
+/// The exit code after all steps.
+fn verdict(tag: str, good: u64, bad: u64) -> i32 needs { win.Sys } {
+    if bad == 0 { return 0 }
+    if good > 0 { win.warn("[AXI: $tag] Completed with partial failures ($good succeeded, $bad failed). Review the errors above and re-run.") }
+    1
+}
+
+/// `stop_daemon` says whether it stopped one, or why it could not. The exit code comes back.
+pub fn run_install(ask: InstallAsk, stop_daemon: () -> Result<bool, str>) -> i32 needs { win.Sys } {
+    let dir = bin_dir_of(ask.dir)
+    let exe = win.join(dir, EXE)
+    let from = win.current_exe()
+    if from.is_empty() {
+        win.warn("[AXI: install_error] cannot resolve current_exe")
+        return 1
+    }
+    let (good, bad): (u64, u64) = (0, 0)
+    if ask.dry_run {
+        win.print_line(if same_file(from, exe) { "[dry-run] Binary already installed at $exe" } else { "[dry-run] Would install $from -> $exe" })
+    } else {
+        if stop_daemon() is .Err(why) { win.warn("[AXI: install_warn] stop daemon: $why") }
+        let said = install_binary(from, dir, ["--version"]) catch { Failure { text } => {
+            win.warn("[AXI: install_error] $text")
+            return 1
+        } }
+        win.print_line(said)
+    }
+    good += 1
+
+    let roots = Roots.of_user()
+    if ask.mcp is .Some(clients) {
+        if roots is .Some(r) { show_steps(register_clients(r, exe, clients, ask.dry_run), "install_error", mut good, mut bad) } else {
+            win.warn("[AXI: install_error] USERPROFILE not set; cannot locate user config directory")
+            bad += 1
+        }
+    }
+    if roots is .Some(r) {
+        if has_claude_hook(r.home) {
+            try {
+                win.print_line(remove_claude_hook(r.home, ask.dry_run)?)
+                good += 1
+            } catch { Failure { text } => win.warn("[AXI: install_warn] remove retired hook: $text") }
+        }
+    }
+    if ask.shims {
+        let shims = shim_dir()
+        let steps = if ask.dry_run { Steps { done: ["[dry-run] Would install shims (rg.exe, python.exe, python3.exe) in $shims"] } } else { install_shims(exe, shims) }
+        show_steps(steps, "shim_error", mut good, mut bad)
+    }
+    if ask.mcp.is_none() && !ask.shims {
+        win.print_line("Optional integrations: 'axish install --mcp' (MCP clients) | 'axish install --shims' (rg/python PATH shims) | '--all'")
+    }
+    verdict("install_error", good, bad)
+}
+
+pub fn run_uninstall(ask: UninstallAsk, stop_daemon: () -> Result<bool, str>) -> i32 needs { win.Sys } {
+    let (good, bad): (u64, u64) = (0, 0)
+    if ask.mcp.is_some() || ask.hooks {
+        if Roots.of_user() is .Some(roots) {
+            if ask.mcp is .Some(clients) { show_steps(unregister_clients(roots, clients, ask.dry_run), "uninstall_error", mut good, mut bad) }
+            if ask.hooks {
+                let steps = Steps {}
+                try { steps.done.push(remove_claude_hook(roots.home, ask.dry_run)?) } catch { Failure { text } => steps.failed.push(text) }
+                show_steps(steps, "uninstall_error", mut good, mut bad)
+            }
+        } else {
+            win.warn("[AXI: uninstall_error] USERPROFILE not set; cannot locate user config directory")
+            bad += 1
+        }
+    }
+    if ask.shims { show_steps(uninstall_shims(shim_dir(), ask.dry_run), "uninstall_error", mut good, mut bad) }
+    if ask.binary { show_steps(uninstall_binary(bin_dir_of(ask.dir), ask.dry_run, stop_daemon), "uninstall_error", mut good, mut bad) }
+    verdict("uninstall_error", good, bad)
+}
+
+pub fn run_shim(dir: Option<str>) -> i32 needs { win.Sys } {
+    let from = win.current_exe()
+    if from.is_empty() {
+        win.warn("[AXI: shim_error] cannot resolve current_exe")
+        return 1
+    }
+    let (good, bad): (u64, u64) = (0, 0)
+    show_steps(install_shims(from, if dir is .Some(d) { d.clone() } else { shim_dir() }), "shim_error", mut good, mut bad)
+    verdict("shim_error", good, bad)
+}
+
+fn same_file(a: str, b: str) -> bool needs { win.Sys } {
+    let one = win.canonical(a) catch { _ => return false }
+    let other = win.canonical(b) catch { _ => return false }
+    one == other
+}
+
+/// Deletes what earlier installs moved aside, except what still runs.
+fn delete_old_binaries(dir: str) needs { win.Sys } {
+    let entries = win.list_dir(dir) catch { _ => return }
+    for e in entries { if e.name.starts_with("$EXE.old") { win.delete_file(win.join(dir, e.name)) ?? () } }
+}
+
+/// Windows lets a program that runs be renamed, not written over.
+fn move_aside(exe: str, dir: str) needs { win.Sys } fails { Failure } {
+    let old = win.join(dir, "$EXE.old")
+    if !win.exists(old) && (try win.rename(exe, old)).is_ok() { return }
+    let other = win.join(dir, "$EXE.old.${win.pid()}")
+    win.rename(exe, other) catch { e => fail failed("rename locked", "$exe to $other", e) }
+}
+
+/// Puts `from` in the folder and runs it with `check` to see that it works. Says what it did.
+pub fn install_binary(from: str, dir: str, check: [str]) -> str needs { win.Sys } fails { Failure } {
+    win.create_dir_all(dir) catch { e => fail failed("create", dir, e) }
+    delete_old_binaries(dir)
+    let exe = win.join(dir, EXE)
+    if same_file(from, exe) { return "Already running from $exe" }
+    if (try win.copy_file(from, exe)).is_err() {
+        if win.exists(exe) { move_aside(exe, dir)? }
+        win.copy_file(from, exe) catch { e => fail failed("copy to", exe, e) }
+    }
+    let ran = win.run(win.Launch { program: exe.clone(), args: check.to_vec() }, win.process_env(), .None, win.Stop.never(), win.Modes {}, win.Programs.new()) catch { e => fail failed("validate", exe, e) }
+    let .Finished(end) = ran else { fail Failure { text: "validation failed" } }
+    let said = end.out.text()
+    end.out.close()
+    end.err.close()
+    if end.code != 0 { fail Failure { text: "validation failed with status exit code: ${if end.code < 0 { hex_code(end.code.to_u32()) } else { "${end.code}" }}" } }
+    let lines = said.lines()
+    "Installed $exe (${if lines.is_empty() { "" } else { lines[0].trim() }})"
+}
+
+fn uninstall_binary(dir: str, dry_run: bool, stop_daemon: () -> Result<bool, str>) -> Steps needs { win.Sys } {
+    let steps = Steps {}
+    let exe = win.join(dir, EXE)
+    if dry_run {
+        steps.done.push(if win.exists(exe) { "[dry-run] Binary: would stop axishd and remove $exe" } else { "[dry-run] Binary: not found at $exe" })
+        return steps
+    }
+    match stop_daemon() {
+        .Ok(stopped) => if stopped { steps.done.push("axishd stopped") }
+        .Err(why) => win.warn("[AXI: uninstall_warn] stop daemon: $why")
+    }
+    delete_old_binaries(dir)
+    if !win.exists(exe) {
+        steps.done.push("Binary: not found at $exe")
+        return steps
+    }
+    try {
+        win.delete_file(exe)?
+        steps.done.push("Binary: removed $exe")
+        win.remove_dir(dir) ?? ()
+    } catch { e => steps.failed.push("Could not remove $exe (file may be locked by an active MCP client or this process): ${e.text()}. Close active MCP clients and retry or remove it manually.") }
+    steps
+}
+
+/// Hard links to `exe`, or copies on another drive.
+pub fn install_shims(exe: str, dir: str) -> Steps needs { win.Sys } {
+    let steps = Steps {}
+    win.create_dir_all(dir) catch { e => {
+        steps.failed.push("create $dir: ${e.text()}")
+        return steps
+    } }
+    win.write_file(win.join(dir, SHIM_MARK), "axish-shims\n") ?? ()
+    let made: Vec<str> = []
+    for name in SHIMS {
+        let shim = win.join(dir, name)
+        win.delete_file(shim) ?? ()
+        if (try win.hard_link(exe, shim)).is_err() {
+            win.copy_file(exe, shim) catch { e => {
+                steps.failed.push("$shim: ${e.text()}")
+                continue
+            } }
+        }
+        made.push(shim)
+    }
+    if steps.failed.is_empty() { steps.done.push("Shims installed in $dir") } else { for m in made { steps.done.push("Shims: installed $m") } }
+    if !made.is_empty() { steps.done.push("Prepend to PATH: $$env:PATH = \"$dir;$$env:PATH\"") }
+    steps
+}
+
+fn uninstall_shims(dir: str, dry_run: bool) -> Steps needs { win.Sys } {
+    let steps = Steps {}
+    let head = if dry_run { "[dry-run] " } else { "" }
+    let found: Vec<str> = []
+    for name in SHIMS { if win.exists(win.join(dir, name)) { found.push(win.join(dir, name)) } }
+    let mark = win.join(dir, SHIM_MARK)
+    let marked = win.exists(mark)
+    let count = found.len() + if marked { 1 } else { 0 }
+    if count == 0 || dry_run {
+        steps.done.push(if count == 0 { "${head}Shims: none found in $dir" } else { "[dry-run] Shims: would remove $count file(s) from $dir" })
+        return steps
+    }
+    let removed: Vec<str> = []
+    for shim in found {
+        try {
+            win.delete_file(shim)?
+            removed.push(shim.clone())
+        } catch { e => steps.failed.push("remove $shim (file may be locked by an active process): ${e.text()}. Close active clients/shells using this shim and retry.") }
+    }
+    // The mark stays while a shim does.
+    if marked && steps.failed.is_empty() {
+        try {
+            win.delete_file(mark)?
+            removed.push(mark.clone())
+        } catch { e => steps.failed.push("remove $mark: ${e.text()}") }
+    }
+    if steps.failed.is_empty() {
+        win.remove_dir(dir) ?? ()
+        steps.done.push("Shims: removed ${removed.len()} file(s) from $dir")
+    } else { for r in removed { steps.done.push("Shims: removed $r") } }
+    steps
+}
+fn hex_code(code: u32) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(code.to_u64(), 8, .Lower)
+    "0x${std.bytes.to_str(out) ?? ""}"
+}
