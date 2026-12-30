@@ -1,0 +1,217 @@
+/// Which file a command name means, and the command line that starts it.
+namespace win
+
+/// What the process knows about programs: the cache of the names it resolved, and itself, because it never answers with its own shims or copies.
+pub struct Programs {
+    priv exe: str, priv dir: str, priv size: u64
+    priv path: str, priv extensions: Vec<str>, priv known: Mutex<Known>
+}
+/// For each PATH that a caller had, the names and what they were. The callers have few.
+struct Known { paths: Vec<Folders> = [], count: u64 = 0 }
+struct Folders { path: str, names: Map<str, Answer> }
+fn Known.at(k: Known, path: str) -> Option<u64> { k.paths.find_index { f => f.path == path } }
+struct Answer { file: Option<str>, until_ns: u64 }
+
+const MOST_KNOWN: u64 = 512
+/// A program that was found can be removed, so it is looked at on each use. One that was not found can appear at any moment.
+const FOUND_NS: u64 = 30_000_000_000
+const MISSING_NS: u64 = 1_000_000_000
+
+pub fn Programs.new() -> Programs needs { Sys } {
+    let env = process_env()
+    let exe = canonical(current_exe()) ?? ""
+    let extensions: Vec<str> = []
+    for e in env_or(env, "PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") { if !e.is_empty() { extensions.push(e.clone()) } }
+    Programs {
+        dir: parent(exe) ?? "", size: if (try meta(exe)).ok() is .Some(m) { m.size } else { 0 }, exe
+        path: env_or(env, "PATH", ""), extensions, known: Mutex.new(Known {})
+    }
+}
+fn env_or(env: Env, name: str, other: str) -> str { if env.find(name) is .Some(v) { v.to_owned() } else { other.clone() } }
+
+/// The program that a command means: `name` on the PATH of its environment, or a path from its folder. The PATH and the folder of this process belong to another session.
+pub fn resolve(name: str, cwd: str, env: Env, p: Programs) -> Option<str> needs { Sys } {
+    if !name.contains("/") && !name.contains("\\") {
+        return p.on_path(name, env_or(env, "PATH", p.path))
+    }
+    let full = join(cwd, name)
+    let file = full.clone()
+    if extension(full).is_empty() {
+        for e in p.extensions {
+            let more = "$full${std.text.ascii_lower_str(e)}"
+            if is_file(more) {
+                file = more
+                break
+            }
+        }
+    }
+    let .Ok(real) = try canonical(file) else { return .None }
+    if p.is_self(real) { .None } else { .Some(file) }
+}
+/// Like `resolve` for a bare name, on the PATH of this process.
+pub fn Programs.find(p: Programs, name: str) -> Option<str> needs { Sys } { p.on_path(name, p.path) }
+
+fn Programs.on_path(p: Programs, name: str, path: str) -> Option<str> needs { Sys } {
+    let key = std.text.ascii_lower_str(name)
+    let hit: Option<Option<str>> = p.known.with { mut k =>
+        if k.at(path) is .Some(i) && k.paths[i].names.get_view(key) is .Some(a) && std.perf.now_ns() < a.until_ns { .Some(a.file.clone()) } else { .None }
+    }
+    if hit is .Some(file) {
+        let .Some(f) = file else { return .None }
+        if is_file(f) { return .Some(f.clone()) }
+    }
+    let file = p.search(name, path)
+    let a = Answer { until_ns: std.perf.now_ns() + if file.is_some() { FOUND_NS } else { MISSING_NS }, file: file.clone() }
+    p.known.with { mut k =>
+        if k.count >= MOST_KNOWN { k = Known {} }
+        k.count += 1
+        if k.at(path).is_none() { k.paths.push(Folders { path: path.clone(), names: Map.new() }) }
+        if k.at(path) is .Some(i) { k.paths[i].names.insert(move key, move a) }
+    }
+    file
+}
+
+fn Programs.search(p: Programs, name: str, path: str) -> Option<str> needs { Sys } {
+    let whole = !extension(name).is_empty()
+    for dir in path_folders(path) {
+        // Our folders are asked about only when they have the name: most folders do not.
+        let known_ours: Option<bool> = .None
+        for i in 0..if whole { 1 } else { p.extensions.len() } {
+            let file = join(dir, if whole { name.clone() } else { "$name${p.extensions[i]}" })
+            if !is_file(file) { continue }
+            if known_ours.is_none() { known_ours = .Some(p.is_ours(dir)) }
+            if known_ours == .Some(true) { break }
+            // The answer is the name on the PATH and not the file behind a link: programs like rustup look at the name that started them.
+            if (try canonical(file)).ok() is .Some(real) { if p.is_self(real) { continue } }
+            return .Some(file)
+        }
+    }
+    .None
+}
+fn Programs.is_ours(p: Programs, dir: str) -> bool needs { Sys } {
+    if std.text.ascii_lower_str(dir).ends_with("axish\\shims") || is_file(join(dir, ".axish-shim-dir")) { return true }
+    if (try canonical(dir)).ok() is .Some(real) { !p.dir.is_empty() && real == p.dir } else { false }
+}
+/// This program, or a copy of it with another name.
+fn Programs.is_self(p: Programs, real: str) -> bool needs { Sys } {
+    if p.exe.is_empty() { return false }
+    if real == p.exe { return true }
+    let .Ok(m) = try meta(real) else { return false }
+    if m.is_dir() || m.size != p.size { return false }
+    let (.Ok(ours), .Ok(theirs)) = (try read_file(p.exe), try read_file(real)) else { return false }
+    ours == theirs
+}
+
+/// The folders of a PATH. `"` keeps a `;` inside a folder. An empty one would mean the current folder of this process, so it is left out.
+fn path_folders(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !path.contains("\"") {
+        for d in path.split(";") { if !d.is_empty() { out.push(d.clone()) } }
+        return out
+    }
+    let (now, quoted) = (std.bytes.Bytes.new(), false)
+    let bytes: [u8] = path
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || (bytes[i] == ';' && !quoted) {
+            if !now.is_empty() { out.push(now.to_str() ?? "") }
+            now.clear()
+        } else if bytes[i] == '"' { quoted = !quoted } else { now.push_byte(bytes[i]) }
+    }
+    out
+}
+
+/// The file for CreateProcessW, empty when it must search itself, and the command line.
+fn command_line(l: Launch, env: Env, p: Programs) -> (str, str) needs { Sys } fails { Error } {
+    if l.verbatim is .Some(text) {
+        if text.contains("\0") { fail Error { code: BAD_CMD_TEXT } }
+        // With /S cmd takes away the first and the last quote and runs what is between them as it is.
+        return (l.program.clone(), "${quoted(l.program)} /D /S /C \"$text\"")
+    }
+    let found = resolve(l.program, l.cwd, env, p)
+    let target = found.clone() ?? l.program.clone()
+    let ext = extension(target)
+    if !std.text.eq_ignore_ascii_case(ext, "cmd") && !std.text.eq_ignore_ascii_case(ext, "bat") { return (found ?? "", plain_line(target, l.args)) }
+    let cmd = p.find("cmd") ?? "C:\\Windows\\System32\\cmd.exe"
+    if target.is_empty() || has_any(target, "\r\n\0\"") { fail Error { code: BAD_BATCH_PATH } }
+    let inner = batch_quoted(target)?
+    for a in l.args {
+        inner.push(" ")
+        inner.push(batch_quoted(a)?)
+    }
+    let line = "${quoted(cmd)} /D /S /C \"$inner\""
+    (move cmd, move line)
+}
+fn plain_line(program: str, args: [str]) -> str {
+    let line = quoted(program)
+    for a in args {
+        line.push(" ")
+        line.push(quoted(a))
+    }
+    line
+}
+fn has_any(s: str, set: str) -> bool {
+    let b: [u8] = s
+    let wanted: [u8] = set
+    for x in b { for w in wanted { if x == w { return true } } }
+    false
+}
+fn slashes(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte('\\') } }
+
+/// One argument as `CommandLineToArgvW` reads it back.
+fn quoted(arg: str) -> str {
+    if !arg.is_empty() && !has_any(arg, " \t\"\n\r") { return arg.clone() }
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 8)
+    let bytes: [u8] = arg
+    let behind: u64 = 0
+    out.push_byte('"')
+    for b in bytes {
+        if b == '\\' {
+            behind += 1
+            continue
+        }
+        // Backslashes count double only before a quote.
+        slashes(mut out, if b == '"' { behind * 2 + 1 } else { behind })
+        out.push_byte(b)
+        behind = 0
+    }
+    slashes(mut out, behind * 2)
+    out.push_byte('"')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// One argument for a batch file, inside `cmd /D /S /C "..."`. cmd reads the line before the program does, so an argument could start another command. Everything stays inside quotes, a quote is doubled, and `%` stands outside as `^%`, where cmd expands no variable. Nothing protects a line end or a zero: they are refused.
+fn batch_quoted(arg: str) -> str fails { Error } {
+    if has_any(arg, "\r\n\0") { fail Error { code: BAD_BATCH_ARGUMENT } }
+    if !arg.is_empty() && !has_any(arg, " \t\"&|<>()^%!,;=") { return arg.clone() }
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 8)
+    let bytes: [u8] = arg
+    let (behind, inside): (u64, bool) = (0, false)
+    for b in bytes {
+        if b == '%' {
+            if inside {
+                slashes(mut out, behind * 2)
+                out.push_byte('"')
+                inside = false
+                behind = 0
+            }
+            out.push_str("^%")
+            continue
+        }
+        if !inside {
+            out.push_byte('"')
+            inside = true
+        }
+        if b == '\\' {
+            behind += 1
+            continue
+        }
+        slashes(mut out, if b == '"' { behind * 2 } else { behind })
+        if b == '"' { out.push_str("\"\"") } else { out.push_byte(b) }
+        behind = 0
+    }
+    if inside {
+        slashes(mut out, behind * 2)
+        out.push_byte('"')
+    } else if out.is_empty() { out.push_str("\"\"") }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

@@ -1,0 +1,58 @@
+/// Who holds a file, and giving memory back.
+namespace win
+
+shareable extern service Locks {
+    fn start(mut session: u32, flags: u32, @ptr mut key: [u16]) -> u32 = "RmStartSession"
+    fn add(session: u32, files: u32, names: u64, processes: u32, process: u64, services: u32, service: u64) -> u32 = "RmRegisterResources"
+    fn list(session: u32, mut needed: u32, mut count: u32, @ptr mut into: Option<[u8]>, mut reasons: u32) -> u32 = "RmGetList"
+    fn end(session: u32) -> u32 = "RmEndSession"
+}
+shareable extern service Memory {
+    fn set_heap(heap: u64, class: i32, @ptr information: [u32], size: u64) -> i32 = "HeapSetInformation"
+    fn heap() -> u64 = "GetProcessHeap"
+    fn compact(heap: u64, flags: u32) -> u64 = "HeapCompact"
+    fn working_set(process: u64, least: u64, most: u64, flags: u32) -> i32 = "SetProcessWorkingSetSizeEx"
+}
+
+/// The programs that have the file open, as `name (PID n), name (PID n)`; none when Windows knows of none.
+pub fn locked_by(path: str) -> Option<str> needs { Sys } {
+    let session: u32 = 0
+    let key: Vec<u16> = Vec.filled(33, 0)
+    if Locks.start(mut session, 0, mut key) != 0 { return .None }
+    defer { let _ = Locks.end(session) }
+    // A list of one address, and the name that it points to.
+    let name = wide(path)
+    let list = Async.alloc(0, 8 + name.len() * 2)
+    if list == 0 { return .None }
+    defer { let _ = Async.free(list) }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(name.len() * 2)
+    for u in name { bytes.push_u16_le(u) }
+    Procs.poke_words(list, [list + 8], 8)
+    Async.copy_in(list + 8, bytes, bytes.len())
+    if Locks.add(session, 1, list, 0, 0, 0, 0) != 0 { return .None }
+    let (needed, count, reasons): (u32, u32, u32) = (0, 0, 0)
+    // ERROR_MORE_DATA
+    if Locks.list(session, mut needed, mut count, mut Option<[u8]>.None, mut reasons) != 234 || needed == 0 { return .None }
+    let found: Vec<u8> = Vec.filled(needed.to_u64() * PROCESS_INFO, 0)
+    count = needed
+    let into: Option<[u8]> = .Some(found.view_of_mut())
+    if Locks.list(session, mut needed, mut count, mut into, mut reasons) != 0 { return .None }
+    let out: Vec<str> = []
+    for i in 0..count.to_u64() {
+        let one = found.view_of()[i * PROCESS_INFO..(i + 1) * PROCESS_INFO]
+        let units: Vec<u16> = []
+        for k in 0u64..256 { units.push(one[12 + k * 2].to_u16() | one[13 + k * 2].to_u16() << 8) }
+        out.push("${from_wide_nul(units)} (PID ${u32_at(one, 0)})")
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, ", ")) }
+}
+/// RM_PROCESS_INFO: the PID at 0, the name at 12 (256 units).
+const PROCESS_INFO: u64 = 668
+
+/// For a process that goes idle: the heaps give back what they keep, and the pages leave the working set until something touches them.
+pub fn release_memory() needs { Sys } {
+    // HeapOptimizeResources, version 1, for all heaps.
+    let _ = Memory.set_heap(0, 3, [1, 0], 8)
+    let _ = Memory.compact(Memory.heap(), 0)
+    let _ = Memory.working_set(Kernel.this_process(), std.u64.MAX, std.u64.MAX, 0)
+}

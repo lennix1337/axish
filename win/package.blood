@@ -16,7 +16,13 @@ Package {
             "CreateNamedPipeW", "ConnectNamedPipe", "WaitNamedPipeW", "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "ConvertStringSecurityDescriptorToSecurityDescriptorW"
             "ReadDirectoryChangesW", "CancelIoEx", "GetOverlappedResult", "LocalAlloc"
             "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus", "DeviceIoControl"
+            "CreateProcessW", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList", "ResumeThread", "SuspendThread", "TerminateProcess", "GetExitCodeProcess", "QueryFullProcessImageNameW"
+            "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject", "TerminateJobObject"
+            "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole", "SetConsoleCtrlHandler"
+            "RmStartSession", "RmRegisterResources", "RmGetList", "RmEndSession"
+            "GetProcessHeap", "HeapSetInformation", "HeapCompact", "SetProcessWorkingSetSizeEx"
         ]
-        windows: Link { libs: ["advapi32"] }
+        // Few runs ask who holds a file, and the DLL brings others with it.
+        windows: Link { libs: ["advapi32", "rstrtmgr"], ld_flags: ["-Wl,/DELAYLOAD:rstrtmgr.dll"] }
     }
 }
