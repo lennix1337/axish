@@ -1,0 +1,278 @@
+/// Heredocs, and where the quotes and substitutions of bash end. All of it works on bytes: what has a meaning is ASCII, and a step never ends inside a character.
+namespace core
+
+/// `<<E`, `<<'E'`, `<<-"E"` or `<<\E`.
+@derive(Eq) pub struct HeredocSpec { pub delimiter: str, pub quoted: bool, pub strip_tabs: bool }
+
+fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+fn has_at(b: [u8], at: u64, what: [u8]) -> bool { at <= b.len() && b.len() - at >= what.len() && b[at..at + what.len()].eq(what) }
+fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// Reads the operator at `at`. The number is where it ends.
+pub fn heredoc_delimiter(text: [u8], at: u64) -> Option<(HeredocSpec, u64)> {
+    if !has_at(text, at, "<<") { return .None }
+    let i = at + 2
+    let strip_tabs = has_at(text, i, "-")
+    if strip_tabs { i += 1 }
+    while i < text.len() && (text[i] == ' ' || text[i] == '\t') { i += 1 }
+    if i >= text.len() { return .None }
+    let open = text[i]
+    let quoted = open == '\'' || open == '"' || open == '\\'
+    if quoted { i += 1 }
+    let from = i
+    let end: u64 = 0
+    if quoted && open != '\\' {
+        while i < text.len() && text[i] != open {
+            if text[i] == '\n' || text[i] == '\r' { return .None }
+            i += 1
+        }
+        if i >= text.len() { return .None }
+        end = i + 1
+    } else {
+        while i < text.len() && is_name_byte(text[i]) { i += 1 }
+        end = i
+    }
+    if i == from { return .None }
+    if end < text.len() && space_at(text, end) == 0 {
+        let c = text[end]
+        if !(c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == ')') { return .None }
+    }
+    .Some((HeredocSpec { delimiter: text_of(text[from..i]), quoted, strip_tabs }, end))
+}
+
+/// The body that starts at `at`, and where the text after the line of the delimiter starts. None when that line is missing.
+pub fn heredoc_body(text: [u8], at: u64, spec: HeredocSpec) -> Option<(str, u64)> {
+    let body: Vec<u8> = []
+    let i = at
+    while i < text.len() {
+        let next = std.num.min(text.find_byte(i, text.len(), '\n') + 1, text.len())
+        while spec.strip_tabs && i < next && text[i] == '\t' { i += 1 }
+        let end = next
+        if end > i && text[end - 1] == '\n' { end -= 1 }
+        if end > i && text[end - 1] == '\r' { end -= 1 }
+        if text[i..end].eq(spec.delimiter) { return .Some((text_of(body), next)) }
+        body.push_bytes(text[i..next])
+        i = next
+    }
+    .None
+}
+
+/// More nesting than any real command has. What is deeper counts as not closed, so the stack has a limit.
+const MOST_NESTED: u64 = 40
+
+/// After the character that a backslash at `i` escapes.
+fn after_escape(b: [u8], i: u64) -> u64 { i + 1 + char_len(b, i + 1) }
+
+/// Where `$'..'` at `at` ends.
+fn ansi_c_end(b: [u8], at: u64) -> Option<u64> {
+    let i = at + 2
+    while i < b.len() {
+        if b[i] == '\'' { return .Some(i + 1) }
+        i = if b[i] == '\\' { after_escape(b, i) } else { i + 1 }
+    }
+    .None
+}
+/// Whether the `$` at `at` starts its own expansion: in `\$'` and `$$'` the quote is a plain one.
+fn dollar_is_active(b: [u8], at: u64) -> bool {
+    let i = at
+    while i > 0 && b[i - 1] == '$' { i -= 1 }
+    let dollars = at - i
+    let slashes: u64 = 0
+    while i > slashes && b[i - slashes - 1] == '\\' { slashes += 1 }
+    // After an odd number of backslashes the first `$` of the run is plain text; it is this one when there is no run.
+    if slashes % 2 == 1 { dollars % 2 == 1 } else { dollars % 2 == 0 }
+}
+fn is_ansi_c(b: [u8], at: u64) -> bool { has_at(b, at, "$'") && dollar_is_active(b, at) }
+
+fn single_end(b: [u8], at: u64) -> u64 { std.num.min(b.find_byte(at + 1, b.len(), '\'') + 1, b.len()) }
+
+/// Where the `".."` at `at` ends, with the quotes that substitutions inside have of their own. These functions answer the end of the text when nothing closes.
+fn double_end(b: [u8], at: u64, depth: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { return i + 1 }
+        i = if c == '\\' { after_escape(b, i) } else if c == '$' || c == '`' { expansion_end(b, i, true, depth) } else { i + 1 }
+    }
+    b.len()
+}
+/// The end of what starts at `i` with `$` or a backtick, or the next byte when that is plain text.
+fn expansion_end(b: [u8], i: u64, in_double: bool, depth: u64) -> u64 {
+    if b[i] == '`' { return backtick_end(b, i) }
+    if depth >= MOST_NESTED && i + 1 < b.len() && (b[i + 1] == '(' || b[i + 1] == '{' || b[i + 1] == '[') { return b.len() }
+    if has_at(b, i, "$((") { return parens_end(b, i + 3, 2, false, depth + 1) }
+    if has_at(b, i, "$(") { return parens_end(b, i + 2, 1, true, depth + 1) }
+    if has_at(b, i, "$${") { return bracket_end(b, i + 2, '{', '}', in_double, depth + 1) }
+    if has_at(b, i, "$[") { return bracket_end(b, i + 2, '[', ']', in_double, depth + 1) }
+    i + 1
+}
+fn backtick_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() {
+        if b[i] == '`' { return i + 1 }
+        i = if b[i] == '\\' { after_escape(b, i) } else { i + 1 }
+    }
+    b.len()
+}
+/// After the parenthesis that closes the `open` ones before `from`. `comments` is for commands; arithmetic has none.
+fn parens_end(b: [u8], from: u64, open: u64, comments: bool, depth: u64) -> u64 {
+    let i = from
+    let left = open
+    let word_start = true
+    while i < b.len() {
+        let c = b[i]
+        let starts = word_start
+        word_start = false
+        if c == '\\' {
+            i = after_escape(b, i)
+        } else if is_ansi_c(b, i) {
+            // Not closed: go on after the quote, so that what follows is read as commands.
+            i = ansi_c_end(b, i) ?? i + 2
+        } else if c == '\'' {
+            i = single_end(b, i)
+        } else if c == '"' {
+            i = double_end(b, i, depth)
+        } else if c == '#' && comments && starts {
+            i = std.num.min(b.find_byte(i, b.len(), '\n') + 1, b.len())
+            word_start = true
+        } else if c == '`' || (c == '$' && i + 1 < b.len() && (b[i + 1] == '{' || b[i + 1] == '[')) {
+            i = expansion_end(b, i, false, depth)
+        } else {
+            if c == '(' { left += 1 }
+            if c == ')' {
+                left -= 1
+                if left == 0 { return i + 1 }
+            }
+            word_start = c == ' ' || (c >= 9 && c <= 13) || c == ';' || c == '&' || c == '|' || c == '{' || c == '}' || c == '(' || c == ')'
+            i += 1
+        }
+    }
+    b.len()
+}
+/// The end of `${..}` or `$[..]`. Inside double quotes a single quote is plain text.
+fn bracket_end(b: [u8], from: u64, open: u8, shut: u8, in_double: bool, depth: u64) -> u64 {
+    let i = from
+    let left: u64 = 1
+    while i < b.len() {
+        let c = b[i]
+        if c == shut {
+            left -= 1
+            if left == 0 { return i + 1 }
+        }
+        if c == open { left += 1 }
+        i = if c == '\\' { after_escape(b, i) } else if c == '\'' && !in_double { single_end(b, i) } else if c == '"' { double_end(b, i, depth) } else if c == '$' || c == '`' { expansion_end(b, i, in_double, depth) } else { i + 1 }
+    }
+    b.len()
+}
+
+/// The commands of the `$(..)` or backticks at `at`, and where they end.
+fn substitution_at(b: [u8], at: u64) -> Option<(str, u64)> {
+    if has_at(b, at, "$(") {
+        let end = parens_end(b, at + 2, 1, true, 0)
+        // Not closed: all the rest counts as commands.
+        let closed = end > at + 2 && b[end - 1] == ')'
+        return .Some((text_of(b[at + 2..if closed { end - 1 } else { end }]), end))
+    }
+    if !has_at(b, at, "`") { return .None }
+    let inner: Vec<u8> = []
+    let i = at + 1
+    while i < b.len() && b[i] != '`' {
+        if b[i] != '\\' || i + 1 >= b.len() {
+            inner.push(b[i])
+            i += 1
+        } else if b[i + 1] == '\n' {
+            i += 2
+        } else if has_at(b, i, "\\\r\n") {
+            i += 3
+        } else {
+            let end = after_escape(b, i)
+            let plain = b[i + 1] == '`' || b[i + 1] == '$' || b[i + 1] == '\\'
+            inner.push_bytes(b[if plain { i + 1 } else { i }..end])
+            i = end
+        }
+    }
+    .Some((text_of(inner), std.num.min(i + 1, b.len())))
+}
+
+/// The command without the bodies of its heredocs, which are data. The `$(..)` and backticks that bash runs in a body without quotes stay, each on a line. A heredoc without its end keeps all its lines.
+pub fn without_heredoc_bodies(command: str) -> str { strip_heredocs(command, { _ => false }) }
+
+/// The bodies also stay when `keep` says yes to the line that opens them.
+fn strip_heredocs(b: [u8], keep: [u8] -> bool) -> str {
+    if b.find(0, b.len(), "<<") == b.len() { return text_of(b) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    let pending: Vec<HeredocSpec> = []
+    let i: u64 = 0
+    let line: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let end = i + 1
+        if c == '\\' {
+            end = if has_at(b, i, "\\\r\n") { i + 3 } else { after_escape(b, i) }
+        } else if c == '\'' {
+            end = single_end(b, i)
+        } else if c == '"' {
+            end = double_end(b, i, 0)
+        } else if c == '#' && (i == 0 || starts_comment(b[i - 1])) {
+            end = b.find_byte(i, b.len(), '\n')
+        } else if is_ansi_c(b, i) {
+            end = ansi_c_end(b, i) ?? b.len()
+        } else if has_at(b, i, "$((") || has_at(b, i, "$${") || has_at(b, i, "$[") {
+            // `<<` in here is a shift or plain text.
+            end = expansion_end(b, i, false, 0)
+        } else if has_at(b, i, "((") {
+            end = parens_end(b, i + 2, 2, false, 0)
+        } else if c == '[' && i > 0 && is_name_byte(b[i - 1]) {
+            let shut = b.find_byte(i, b.find_byte(i, b.len(), '\n'), ']')
+            if shut < b.len() && b[shut] == ']' { end = shut + 1 }
+        } else if has_at(b, i, "<<<") {
+            end = i + 3
+        } else if has_at(b, i, "<<") {
+            end = i + 2
+            if heredoc_delimiter(b, i) is .Some(found) {
+                end = found.1
+                pending.push(found.0.clone())
+            }
+        } else if c == '\n' {
+            let opened = b[line..i]
+            line = i + 1
+            if !pending.is_empty() && keep(opened) { pending.clear() }
+            if !pending.is_empty() {
+                out.push('\n')
+                i += 1
+                for doc in pending {
+                    let .Some((body, after)) = heredoc_body(b, i, doc) else {
+                        out.push_bytes(b[i..])
+                        return text_of(out)
+                    }
+                    if !doc.quoted { for sub in body_substitutions(body) {
+                        out.push_bytes(sub)
+                        out.push('\n')
+                    } }
+                    i = after
+                }
+                pending.clear()
+                line = i
+                continue
+            }
+        }
+        out.push_bytes(b[i..end])
+        i = end
+    }
+    text_of(out)
+}
+fn starts_comment(before: u8) -> bool {
+    match before { ' ' | '\t' | '\n' | '\r' | ';' | '(' | ')' | '&' | '|' | '{' | '}' | '`' | '<' | '>' => true, _ => false }
+}
+/// In a body without quotes, `'` and `"` are plain text and a backslash escapes.
+fn body_substitutions(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' { i = after_escape(b, i) } else if substitution_at(b, i) is .Some(found) {
+            if !trimmed(found.0).is_empty() { out.push(found.0.clone()) }
+            i = found.1
+        } else { i += 1 }
+    }
+    out
+}
