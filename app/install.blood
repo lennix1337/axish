@@ -132,8 +132,17 @@ pub fn install_binary(from: str, dir: str, check: [str]) -> str needs { win.Sys 
         if win.exists(exe) { move_aside(exe, dir)? }
         win.copy_file(from, exe) catch { e => fail failed("copy to", exe, e) }
     }
-    let ran = win.run(win.Launch { program: exe.clone(), args: check.to_vec() }, win.process_env(), .None, win.Stop.never(), win.Modes {}, win.Programs.new()) catch { e => fail failed("validate", exe, e) }
-    let .Finished(end) = ran else { fail Failure { text: "validation failed" } }
+    let programs = Shared.new(win.Programs.new())
+    let ran = programs.with { p => try win.run(win.Launch { program: exe.clone(), args: check.to_vec() }, win.process_env(), .None, win.Stop.never(), win.Modes {}, p) }
+    win.let_go(move programs)
+    let end = match move ran {
+        .Err(e) => fail failed("validate", exe, e)
+        .Ok(.Finished(f)) => f
+        .Ok(.Running(r)) => {
+            r.close()
+            fail Failure { text: "validation did not end" }
+        }
+    }
     let said = end.out.text()
     end.out.close()
     end.err.close()

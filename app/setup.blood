@@ -167,7 +167,7 @@ fn members_of(path: str, node: JsonNode, what: str) -> [JsonMember] from { node 
     members.view_of()
 }
 
-enum Change { Installed, Updated, None }
+@derive(Copy, Eq) enum Change { Installed, Updated, None }
 
 fn json_register(path: str, key: str, fields: [(str, JsonNew)], dry_run: bool) -> Change needs { win.Sys } fails { Failure } {
     if !win.exists(path) {
