@@ -22,7 +22,7 @@ enum Step {
 struct Stages { commands: Vec<Vec<Vec<Piece>>> }
 
 /// The text of a line while it is cut into tokens.
-struct Scan { s: [u8], at: u64 = 0 }
+@derive(Copy) struct Scan { s: [u8], at: u64 = 0 }
 fn Scan.peek(c: Scan) -> Option<u8> { if c.at < c.s.len() { .Some(c.s[c.at]) } else { .None } }
 fn Scan.next_is(c: Scan, set: str) -> bool { c.at < c.s.len() && is_one_of(c.s[c.at], set) }
 fn Scan.skip(mut c: Scan, b: u8) -> bool {
@@ -519,7 +519,7 @@ fn Run.rg(l: Run, args: Vec<str>) -> Option<(Vec<u8>, i32)> needs { win.Sys } {
 fn Run.awk(l: Run, program: str, file: str) -> Option<Vec<u8>> needs { win.Sys } {
     let whole = core.trimmed(program).to_owned()
     if !whole.starts_with("/") || file.contains("=") { return .None }
-    let close = whole.find_from("/", 1) catch { _ => return .None }
+    let close = whole.find_from("/", 1) catch { std.NotFound { .. } => return .None }
     if close == 1 { return .None }
     let literal: str = whole[1..close].clone()
     for i in 0..literal.len() { if !std.text.is_ascii_alnum(literal.byte(i)) && !is_one_of(literal.byte(i), " _:;,<>@#%&-") { return .None } }
@@ -599,7 +599,7 @@ fn Run.jq(l: Run, words: Vec<str>) -> Option<Vec<u8>> needs { win.Sys } {
     let .Some(data) = l.read(words[i + 1]) else { return .None }
     // jq refuses half of a surrogate pair, and the reader below does not.
     if has_half_pair(data) { return .None }
-    let value = std.json.decode_value_bytes(data, 100) catch { _ => return .None }
+    let value = std.json.decode_value_bytes(data, 100) catch { std.json.Bad { .. } => return .None }
     for k in keys {
         if value.is_null() { break }
         if !value.is_object() { return .None }
@@ -702,11 +702,11 @@ fn count_each(cwd: str, names: [str], stop: win.Stop) -> Option<Vec<(u64, u64)>>
     let room: Vec<u8> = Vec.filled(32_768, 0)
     for name in names {
         if stop.hit() { return .None }
-        let h = win.open(win.join(cwd, name), win.READ, win.SHARE_ALL, win.OPEN_EXISTING, win.FLAG_SEQUENTIAL) catch { _ => return .None }
+        let h = win.open(win.join(cwd, name), win.READ, win.SHARE_ALL, win.OPEN_EXISTING, win.FLAG_SEQUENTIAL) catch { win.Error { .. } => return .None }
         defer win.close(h)
         let (lines, size): (u64, u64) = (0, 0)
         while true {
-            let n = win.read(h, mut room) catch { _ => return .None }
+            let n = win.read(h, mut room) catch { win.Error { .. } => return .None }
             if n == 0 { break }
             lines += room.view_of()[..n].count_byte('\n')
             size += n
@@ -746,7 +746,7 @@ fn lines_of(input: [u8]) -> Option<Vec<(u64, u64)>> {
 }
 
 /// Sign, whole digits and digits after the point of the number at the start of a line, as `sort -n` reads it.
-struct Number { sign: i8, whole: [u8], fraction: [u8] }
+@derive(Copy) struct Number { sign: i8, whole: [u8], fraction: [u8] }
 fn number_of(line: [u8]) -> Number {
     let i: u64 = 0
     while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }

@@ -119,7 +119,7 @@ fn blank_len(r: Reader, at: u64) -> u64 {
     if at >= r.end { return 0 }
     let b = r.s[at]
     if b < 0x80 { return if b == ' ' || (b >= 9 && b <= 13) { 1 } else { 0 } }
-    let d = std.bytes.decode_utf8_at(r.s, at) catch { _ => return 0 }
+    let d = std.bytes.decode_utf8_at(r.s, at) catch { std.Malformed { .. } => return 0 }
     if std.text.is_whitespace(d.c) { d.len } else { 0 }
 }
 /// Length of `\` and the new line after it, which bash erases.
@@ -236,7 +236,7 @@ fn read_sequence(mut r: Reader) -> Option<Sequence> fails { Refusal } {
     let arguments = read_arguments(mut r)?
     if arguments.words.is_empty() {
         if env_vars.len() > 1 { fail refusal(r, from, "Cannot set multiple environment variables when there is no following command.") }
-        let one = env_vars.pop() catch { _ => return .None }
+        let one = env_vars.pop() catch { std.NotFound { .. } => return .None }
         return .Some(.ShellVar(move one))
     }
     let first = finish_simple(mut r, move env_vars, move arguments)?
@@ -688,7 +688,7 @@ fn brace_range(body: str) -> Option<Vec<Word>> {
         (.Some(a), .Some(b)) => {
             let step: u64 = 1
             if parts.len() == 3 {
-                let n = std.num.parse_i64(parts[2]) catch { _ => return .None }
+                let n = std.num.parse_i64(parts[2]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
                 if n == 0 { return .None }
                 step = magnitude(n)
             }
