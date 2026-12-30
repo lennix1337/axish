@@ -1,7 +1,8 @@
 ## Lines of the kind that agents send, for bench/side_by_side.py --folder. All of them only read; what
 ## a line keeps for itself goes to $TEMP, which the ruler puts in its throwaway folder (never to /tmp: all
 ## bash processes of a user share the one of the first). A `⏎` is a new line.
-## Never add one that prints the environment, the time or a list of processes, or that installs something.
+## Never add one that prints the environment, the time or a list of processes, or that installs something. `fd` prints in
+## any order: sort it.
 ## git
 git status
 git status --short
@@ -220,11 +221,11 @@ stat -c '%s' LICENSE
 file LICENSE
 du -s crates 2>/dev/null | wc -l
 tree -L 1 2>/dev/null | tail -1
-fd -e toml
-fd -t d -d 1
-fd "test_.*query" | head -5
-fd README
-fd . django/apps | head
+fd -e toml | sort
+fd -t d -d 1 | sort
+fd "test_.*query" | sort | head -5
+fd README | sort
+fd . django/apps | sort | head
 ## cd, chains, conditions
 cd django && ls | head -5
 cd django && rg -n "def setup" __init__.py
@@ -268,7 +269,6 @@ set -o pipefail; false | true; echo $?
 echo a | tee "$TEMP/axish-real.txt" && cat "$TEMP/axish-real.txt" && rm "$TEMP/axish-real.txt"
 rg --files > "$TEMP/axish-real2.txt"; wc -l < "$TEMP/axish-real2.txt"; rm "$TEMP/axish-real2.txt"
 mkdir -p "$TEMP/axish-real3" && touch "$TEMP/axish-real3/a" && ls "$TEMP/axish-real3" && rm -r "$TEMP/axish-real3"
-time true 2>/dev/null
 { echo a; echo b; } | wc -l
 echo {1..5}
 echo "multi⏎line" | wc -l
