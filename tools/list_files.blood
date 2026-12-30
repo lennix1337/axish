@@ -1,4 +1,4 @@
-/// `ls`, `stat`, `which` and `fd`.
+/// `ls`, `stat` and `which`.
 namespace tools
 
 /// `2026-12-19 15:27`, in the time zone of the user.
