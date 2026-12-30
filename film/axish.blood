@@ -1,0 +1,277 @@
+/// axish 1.0: a shell for agents, now in Blood. Ink, black paper and one drop.
+/// Stage: 960 x 540 points, 120 beats per minute.
+namespace bloodshot.axish
+
+priv const ANTON: u8 = 20
+priv const BOLD: u8 = 21
+priv const TEXT: u8 = 22
+priv const PAPER: ui.Color = ui.Color.srgb(10u8, 10u8, 10u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(220u8, 31u8, 58u8, 1.0)
+priv const INK: ui.Color = ui.Color.srgb(9u8, 9u8, 9u8, 1.0)
+priv const BONE: ui.Color = ui.Color.srgb(237u8, 236u8, 231u8, 1.0)
+priv const ASH: ui.Color = ui.Color.srgb(150u8, 147u8, 141u8, 1.0)
+priv const COAL: ui.Color = ui.Color.srgb(70u8, 68u8, 66u8, 1.0)
+
+/// What was measured, old against new. `share` is the length of the new bar when the old one is 1.
+struct Row { what: str, old: str, new: str, share: f32 }
+
+priv fn rows() -> Vec<Row> {
+    [
+        Row { what: "start of a session", old: "7.4 ms", new: "3.9 ms", share: 0.53 }
+        Row { what: "regex search, 7,000 files", old: "7.0 ms", new: "0.7 ms", share: 0.1 }
+        Row { what: "memory at work", old: "139 MB", new: "79 MB", share: 0.57 }
+        Row { what: "program size", old: "5.2 MB", new: "4.0 MB", share: 0.77 }
+    ]
+}
+priv const TOOLS: [str; 4] = ["EXEC", "SEARCH", "JOB", "READ_LOG"]
+priv const SAYS: [str; 4] = ["runs it. bash or powershell.", "finds it. ripgrep rules.", "keeps it alive. dev servers, repls.", "shows the rest. nothing is lost."]
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
+priv fn beat(n: f32) -> u64 { (n.to_f64() * 500_000_000.0).to_u64() }
+
+// Shots start at these beats.
+priv const DROP: f32 = 8.0
+priv const HIT: f32 = 10.0
+priv const BLOOD: f32 = 16.0
+priv const PROOF: f32 = 21.0
+priv const TOOLBOX: f32 = 33.0
+priv const LAST: f32 = 42.0
+priv const END: f32 = 50.0
+
+/// Seconds since a beat.
+priv fn since(s: f32, b: f32) -> f32 { s - b * 0.5 }
+
+priv fn noise(seed: u32, i: u64) -> f32 {
+    let h = (seed.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+    let m = (h ^ (h >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    ((m >> 40) & 0xFFFF).to_f32() / 65535.0 * 2.0 - 1.0
+}
+
+/// A plate of ink with worn edges, rolled on from the left up to `u`.
+priv fn plate(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, seed: u32, u: f32, ink: ui.Color) {
+    if u <= 0.0 { return }
+    let n: u64 = std.num.clamp<u64>((w / 7.0).to_u64(), 6, 90)
+    let wear = std.num.min<f32>(h * 0.045, 2.4)
+    let edge = x + w * std.num.min<f32>(u, 1.0)
+    let last = 0.0
+    for i in 0..n {
+        let x0 = x + w * i.to_f32() / n.to_f32()
+        if x0 >= edge { break }
+        let x1 = std.num.min<f32>(x + w * (i + 1).to_f32() / n.to_f32(), edge)
+        let top0 = y + wear * noise(seed, i / 2 + 7)
+        let top1 = y + wear * noise(seed, (i + 1) / 2 + 7)
+        let low0 = y + h + wear * noise(seed + 9, i / 3 + 90)
+        let low1 = y + h + wear * noise(seed + 9, (i + 1) / 3 + 90)
+        let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+        st.tri(ui.engine.tri_solid(x0, top0, x1, top1, x1, low1, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA | ui.engine.TRI_SHARP_BC))
+        st.tri(ui.engine.tri_solid(x0, top0, x1, low1, x0, low0, ink, 1.0, ui.engine.NO_CLIP, sharp))
+        last = x1
+    }
+}
+
+/// A drop with its tip up; `r` is the radius of its belly, centred on (x, y).
+priv fn drop(mut st: bloodshot.Stage, x: f32, y: f32, r: f32, tall: f32, ink: ui.Color) {
+    let n: u64 = 40
+    let pts: Vec<ui.canvas.Pt> = []
+    for i in 0..n {
+        let a = 6.2831853 * i.to_f32() / n.to_f32()
+        let (s, c) = (std.f32.sin(a), std.f32.cos(a))
+        // Above the belly the sides close into the tip.
+        let up = std.num.max<f32>(-c, 0.0)
+        let side = s * r * (1.0 - 0.62 * up * up)
+        let rise = if c < 0.0 { c * r * (1.0 + tall * up * up) } else { c * r }
+        pts.push(ui.canvas.Pt.new(x + side, y + rise))
+    }
+    // Left and right points at the same height pair up into slices, from the belly to the tip.
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+    for i in 0..n / 2 {
+        let (a, b, c, d) = (pts[i], pts[i + 1], pts[(n - i - 1) % n], pts[(n - i) % n])
+        st.tri(ui.engine.tri_solid(a.x, a.y, b.x, b.y, c.x, c.y, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        st.tri(ui.engine.tri_solid(a.x, a.y, c.x, c.y, d.x, d.y, ink, 1.0, ui.engine.NO_CLIP, sharp))
+    }
+}
+
+/// Droplets thrown by a hit, falling.
+priv fn splash(mut st: bloodshot.Stage, x: f32, y: f32, t: f32, count: u64, force: f32, seed: u32) {
+    if t <= 0.0 || t > 1.6 { return }
+    for i in 0..count {
+        let a = 3.1415927 * (1.0 + (i.to_f32() + 0.5 + 0.4 * noise(seed, i)) / count.to_f32())
+        let v = force * (0.45 + 0.55 * noise(seed + 1, i).abs())
+        let px = x + std.f32.cos(a) * v * t * 1.5
+        let py = y + std.f32.sin(a) * v * t + 620.0 * t * t
+        let r = (2.0 + 5.5 * noise(seed + 2, i).abs()) * (1.0 - t / 1.6)
+        if r < 0.4 || px < r || px > 960.0 - r || py > 540.0 - r || py < r * 2.5 { continue }
+        drop(mut st, px, py, r, 0.35, RED)
+    }
+}
+
+struct Words { text: str, stamped: bool }
+
+@derive(Copy) struct Place { x: f32, y: f32, size: f32, at: u64, step: u64 }
+
+pub struct Film { name: bloodshot.DisplayLine, one: bloodshot.DisplayLine, blood: bloodshot.DisplayLine, small: bloodshot.DisplayLine, rows: Vec<Row>, cell: f32 }
+
+/// One line of mono text; the stamped words get ink under them and turn black.
+priv fn line(f: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, words: [Words], p: Place, t: u64) {
+    let x = p.x
+    for i in 0..words.len {
+        let w = words[i]
+        let from = p.at + p.step * i
+        let wide = f.cell * p.size * w.text.len().to_f32()
+        let u = bloodshot.ramp(t, from, bloodshot.ms(150))
+        if w.stamped {
+            let pad = p.size * 0.24
+            plate(mut st, x - pad, p.y - p.size * 0.08, wide + pad * 2.0, p.size * 1.32, 31 + i.to_u32() * 17 + p.y.to_u32(), bloodshot.smoother(u), RED)
+        }
+        if u > 0.0 {
+            let ink = if w.stamped { INK } else { BONE }
+            bloodshot.draw_text(mut v, mut st, "$key$i", w.text, bloodshot.TextSpec { x, y: p.y, size_pt: p.size, face: if w.stamped { BOLD } else { TEXT }, ink: bloodshot.with_alpha(ink, bloodshot.smoother(u)) })
+        }
+        x += wide + f.cell * p.size
+    }
+}
+priv fn plain(s: str) -> Words { Words { text: s.clone(), stamped: false } }
+priv fn stamp(s: str) -> Words { Words { text: s.clone(), stamped: true } }
+
+/// Big letters under a worn-ink warp.
+priv fn poster(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, l: bloodshot.DisplayLine, x: f32, y: f32, hit: f32, align: f32) {
+    if hit < 0.0 { return }
+    let k = bloodshot.type_spring(hit, 0.22, 0.72)
+    let zoom = 1.0 + (1.0 - k) * 0.48
+    let worn = l.face.size_pt / 300.0
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: x, anchor_y: y - l.cap_pt * 0.5, sx: zoom, sy: zoom, opacity: ui.clamp01(hit * 24.0) })
+    l.draw(mut st, bloodshot.DisplaySpot { x, y, align, ink: RED })
+    st.layer_effect(bloodshot.gpu.LayerEffect.turbulent_displace(bloodshot.gpu.NoiseField { scale_x_px: 88.0 * worn, scale_y_px: 66.0 * worn, seed: 3, octaves: 3 }, 15.0 * worn, 15.0 * worn, .Transparent))
+    st.layer_end(v)
+}
+
+impl bloodshot.Painter for Film {
+    fn draw(f: Film, sample: bloodshot.Sample, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let s = bloodshot.secs(t)
+        let root = v.style(ui.Style { bg: .Some(PAPER) })
+        v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if t < beat(DROP) {
+                line(f, mut v, mut st, "a", [plain("every command"), plain("your agent runs")], Place { x: 96.0, y: 178.0, size: 34.0, at: beat(0.5), step: beat(1.0) }, t)
+                line(f, mut v, mut st, "b", [plain("on windows"), stamp("PAYS FOR A SHELL")], Place { x: 96.0, y: 234.0, size: 34.0, at: beat(2.5), step: beat(1.5) }, t)
+                if t >= beat(5.5) {
+                    line(f, mut v, mut st, "c", [plain("again.")], Place { x: 96.0, y: 290.0, size: 34.0, at: beat(5.5), step: 0 }, t)
+                    line(f, mut v, mut st, "d", [plain("and again.")], Place { x: 96.0 + f.cell * 34.0 * 7.0, y: 290.0, size: 34.0, at: beat(6.5), step: 0 }, t)
+                }
+            } else if t < beat(BLOOD) {
+                let fall = ui.clamp01(since(s, DROP) / ((HIT - DROP) * 0.5))
+                if t < beat(HIT) { drop(mut st, 480.0, 60.0 + 300.0 * fall * fall, 15.0, 0.9 + 1.1 * fall, RED) }
+                poster(mut st, v, f.name, 480.0, 372.0, since(s, HIT), 0.5)
+                splash(mut st, 480.0, 366.0, since(s, HIT), 34, 560.0, 5)
+                if t >= beat(HIT + 2.0) { line(f, mut v, mut st, "one", [plain("a fast windows shell for"), stamp("AI AGENTS")], Place { x: 480.0 - f.cell * 26.0 * 17.0, y: 418.0, size: 26.0, at: beat(HIT + 2.0), step: beat(1.0) }, t) }
+            } else if t < beat(PROOF) {
+                line(f, mut v, mut st, "w", [plain("version 1.0. rewritten in")], Place { x: 96.0, y: 66.0, size: 30.0, at: beat(BLOOD), step: 0 }, t)
+                poster(mut st, v, f.blood, 88.0, 428.0, since(s, BLOOD + 1.0), 0.0)
+            } else if t < beat(TOOLBOX) {
+                line(f, mut v, mut st, "p", [plain("same machine, same commands."), stamp("0.7 vs 1.0")], Place { x: 72.0, y: 48.0, size: 30.0, at: beat(PROOF), step: beat(1.0) }, t)
+                for i in 0..f.rows.len() {
+                    let r = f.rows[i]
+                    let at = PROOF + 2.0 + 1.5 * i.to_f32()
+                    if t < beat(at) { break }
+                    let y = 118.0 + 100.0 * i.to_f32()
+                    let grow = bloodshot.smoother(bloodshot.ramp(t, beat(at), bloodshot.ms(320)))
+                    let cut = bloodshot.smoother(bloodshot.ramp(t, beat(at + 0.75), bloodshot.ms(260)))
+                    bloodshot.draw_text(mut v, mut st, "r$i", r.what, bloodshot.TextSpec { x: 72.0, y, size_pt: 25.0, face: TEXT, ink: bloodshot.with_alpha(ASH, grow) })
+                    plate(mut st, 72.0, y + 38.0, 620.0, 10.0, 70 + i.to_u32(), grow, COAL)
+                    plate(mut st, 72.0, y + 53.0, 620.0 * r.share, 22.0, 90 + i.to_u32(), cut, RED)
+                    bloodshot.draw_text(mut v, mut st, "o$i", r.old, bloodshot.TextSpec { x: 716.0, y: y + 14.0, size_pt: 24.0, face: TEXT, ink: bloodshot.with_alpha(ASH, grow) })
+                    bloodshot.draw_text(mut v, mut st, "n$i", r.new, bloodshot.TextSpec { x: 716.0, y: y + 43.0, size_pt: 38.0, face: BOLD, ink: bloodshot.with_alpha(BONE, cut) })
+                }
+            } else if t < beat(LAST) {
+                for i in 0u64..4 {
+                    let at = TOOLBOX + 0.5 + 2.0 * i.to_f32()
+                    if t < beat(at) { break }
+                    line(f, mut v, mut st, "t$i", [stamp(TOOLS[i]), plain(SAYS[i])], Place { x: 72.0, y: 112.0 + 92.0 * i.to_f32(), size: 33.0, at: beat(at), step: beat(0.5) }, t)
+                }
+            } else {
+                let k = bloodshot.type_spring(since(s, LAST), 0.3, 0.8)
+                drop(mut st, 134.0, 176.0 - 20.0 * (1.0 - k), 38.0 * k, 0.75, RED)
+                poster(mut st, v, f.small, 196.0, 214.0, since(s, LAST), 0.0)
+                line(f, mut v, mut st, "e", [plain("npm i -g"), stamp("@lennix1337/axish")], Place { x: 96.0, y: 282.0, size: 30.0, at: beat(LAST + 1.0), step: beat(1.0) }, t)
+                if t >= beat(LAST + 3.0) {
+                    let u = bloodshot.ramp(t, beat(LAST + 3.0), bloodshot.ms(300))
+                    bloodshot.draw_text(mut v, mut st, "u", "github.com/lennix1337/axish", bloodshot.TextSpec { x: 96.0, y: 344.0, size_pt: 25.0, face: TEXT, ink: bloodshot.with_alpha(BONE, u) })
+                    bloodshot.draw_text(mut v, mut st, "n", "independent project, written in Blood. film made with Bloodshot.", bloodshot.TextSpec { x: 96.0, y: 446.0, size_pt: 17.0, face: TEXT, ink: bloodshot.with_alpha(ASH, u) })
+                }
+            }
+        }
+    }
+}
+
+priv fn music(path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.phrygian(4), beat(END))
+    let kit = audio.Rack.braun_kit().punch(0.9).grit(0.5)
+    let sub = audio.Rack.warm_analog_sub().grit(0.55)
+    // Bars of four beats; the hit is the third beat of bar 3.
+    sc.bass(sub, 1, 2, "1.......1.......", "5.......4.......", 1, 20.0)
+    sc.swell(audio.SwellCue { len_ns: beat(2.0), midi: 52.0, gain_db: -7.0 }.ending(beat(HIT)))
+    sc.boom(audio.BoomSpec { midi: 28.0, vel: 1.15, decay_ms: 1500.0 }.at(beat(HIT)))
+    sc.boom(audio.BoomSpec { midi: 28.0, vel: 1.0, decay_ms: 1100.0 }.at(beat(BLOOD + 1.0)))
+    sc.boom(audio.BoomSpec { midi: 28.0, vel: 1.0, decay_ms: 1600.0 }.at(beat(LAST)))
+    sc.drums(kit, .Kick, 5, 10, "x...x...x...x...", "9...7...9...7...")
+    sc.drums(kit, .ClosedHat, 6, 10, "..x...x...x...x.", "..5...4...5...4.")
+    sc.drums(kit, .Clap, 6, 10, "....x.......x...", "....7.......7...")
+    sc.bass(sub, 5, 10, "1..1..1.2..1..5.", "8..6..7.8..6..7.", 1, 25.0)
+    sc.pluck(audio.Rack.glass_fm_pluck(), 6, 10, "1...5...2...5.3.", "4...3...4...3.3.", 4)
+    let bed = sc.bounce_raw(audio.KitBank.empty())
+    let tr = audio.sfx.Track.new(beat(END), 48000)
+    tr.mix_buffer(bed, 0, -3.0)
+    for b in [4.0f32, 13.0, 22.0, LAST + 2.0] { tr.stamp_thunk(beat(b), 0.1, 0.9) }
+    for i in 0u64..4 {
+        tr.stamp_thunk(beat(TOOLBOX + 0.5 + 2.0 * i.to_f32()), -0.2, 0.8)
+        tr.wipe_zip(beat(PROOF + 2.75 + 1.5 * i.to_f32()), 240.0, 0.2, 0.5)
+    }
+    bloodshot.write_wav_i16(path, tr.master_clean(-15.0, -1.5))?
+}
+
+priv fn build_scene(sound: Option<str>) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let faces: [(str, u8); 3] = [("assets/fonts/anton.ttf", ANTON), ("assets/fonts/openmono-brand-700.ttf", BOLD), ("assets/fonts/openmono-kinky-400.ttf", TEXT)]
+    let fonts: Vec<bloodshot.FontSpec> = []
+    for x in faces {
+        let _ = bloodshot.register_font_file(x.0, x.1)
+        fonts.push(bloodshot.FontSpec { slot: x.1, spec: x.0.clone() })
+    }
+    let seq = bloodshot.Seq.new()
+    seq.seek(beat(END))
+    let clips: Vec<bloodshot.AudioClip> = []
+    if sound is .Some(p) {
+        music(p)?
+        clips.push(bloodshot.AudioClip.single(p))
+    }
+    let big = bloodshot.DisplayFace { slot: ANTON, size_pt: 300.0, tracking_em: 0.012 }
+    bloodshot.Scene<Film> {
+        title: "axish 1.0", duration_ns: beat(END), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(8u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Film {
+            name: bloodshot.DisplayLine.shape("AXISH", big)?
+            one: bloodshot.DisplayLine.shape("1.0", big)?
+            blood: bloodshot.DisplayLine.shape("BLOOD", bloodshot.DisplayFace { size_pt: 330.0, ..big })?
+            small: bloodshot.DisplayLine.shape("AXISH 1.0", bloodshot.DisplayFace { size_pt: 112.0, ..big })?
+            rows: rows()
+            cell: bloodshot.exact_advance("mmmmmmmmmm", 100.0, TEXT) / 1000.0
+        }
+        audio: move clips, fonts: move fonts
+        cuts: [beat(DROP), beat(BLOOD), beat(PROOF), beat(TOOLBOX), beat(LAST)]
+        holds: [bloodshot.Span { start_ns: 0, end_ns: beat(END) }]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            if !opts.uses_audio() { return bloodshot.run_scene_cli(build_scene(.None)?, opts) }
+            bloodshot.run_scene_cli(build_scene(.Some("target/axish.wav"))?, opts)
+        } catch { e => {
+            std.sys.Stdio.eprintln("axish: ${e.detail}")
+            1u8
+        } }
+    }
+}
