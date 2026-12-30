@@ -1,0 +1,402 @@
+/// The files of a tree that rg, find and fd show, read by several threads and put in the order of one.
+namespace search
+
+/// What a walk needs to know.
+struct Walk {
+    /// Absolute, with the separators that were typed.
+    root: str
+    /// The folder of the command: `-g` and the rules of the user are relative to it.
+    cwd: str
+    hidden: bool = false
+    no_ignore: bool = false
+    globs: Rules = Rules {}
+    types: Rules = Rules {}
+    /// The ignore file of the user, from `global_excludes`; empty for none.
+    excludes: str = ""
+    /// The ignore files that only this program knows.
+    own: str = ".rgignore"
+    /// For fd: the folders and the links too, with their marks.
+    all: bool = false
+    /// For find: every name down to this depth, in the order of Windows. Zero for the others.
+    depth: u64 = 0
+}
+/// The marks of a list.
+const IS_FILE: u8 = 0
+const IS_FOLDER: u8 = 1
+const IS_LINK: u8 = 2
+
+/// The rules of one folder. `cut` is where a path inside it starts, in the full path.
+struct WalkNode { cut: u64, own: Rules = Rules {}, plain: Rules = Rules {}, git: Rules = Rules {}, exclude: Rules = Rules {}, has_git: bool = false }
+
+struct WalkJob { id: u64, depth: u64, path: str, inside: str, chain: Vec<u64> }
+/// `child` is the folder with that name, NONE for a file, NOT_READ for a folder too deep, LINK for a link.
+@derive(Copy) struct WalkName { from: u32, to: u32, child: u64 }
+struct WalkFolder { path: str = "", names: Vec<u8> = [], items: Vec<WalkName> = [] }
+
+struct WalkQueue { waiting: Vec<WalkJob>, busy: u64, folders: Vec<WalkFolder>, nodes: Vec<WalkNode>, rules: Vec<Rule>, complete: bool }
+struct WalkState { w: Walk, full: str, near: str, global: Rules, stop: win.Stop, queue: Mutex<WalkQueue>, ready: std.sync.Semaphore }
+
+const WALK_THREADS: u64 = 16
+const NOT_READ: u64 = NONE - 1
+const LINK: u64 = NONE - 2
+
+fn is_slash(b: u8) -> bool { b == '\\' || b == '/' }
+/// What is left of `path` after the parts of `base`; `.None` when it is not below it. As in Rust, `.` between two separators is no part.
+fn strip_base(path: str, base: str) -> Option<view str> from { path } {
+    let p: [u8] = path
+    let b: [u8] = base
+    let (i, k): (u64, u64) = (0, 0)
+    let first = true
+    while true {
+        k = skip_slashes(b, k)
+        if k >= b.len() { break }
+        i = skip_slashes(p, i)
+        let (from, was) = (i, k)
+        while i < p.len() && !is_slash(p[i]) { i += 1 }
+        while k < b.len() && !is_slash(b[k]) { k += 1 }
+        let same = if first { std.text.eq_ignore_ascii_case(path[from..i], base[was..k]) } else { p[from..i].eq(b[was..k]) }
+        if !same || i == from { return .None }
+        first = false
+    }
+    .Some(path[skip_slashes(p, i)..])
+}
+/// Over separators and the parts that are only `.`.
+fn skip_slashes(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if is_slash(b[i]) { i += 1 } else if b[i] == '.' && i > 0 && is_slash(b[i - 1]) && (i + 1 == b.len() || is_slash(b[i + 1])) { i += 1 } else { break }
+    }
+    i
+}
+/// `name` in `dir`, both as they were typed.
+fn join_typed(dir: str, name: str) -> str {
+    if win.is_absolute(name) { return name.clone() }
+    let r = win.root_len(name)
+    if r > 0 { return win.join(dir, name) }
+    if dir.is_empty() || is_slash(dir.byte(dir.len() - 1)) { "$dir$name" } else { "$dir\\$name" }
+}
+
+/// What is below a folder, each path beginning with the root as it was given. The order is that of `rg --sort path`.
+fn walk_tree(w: Walk, stop: win.Stop) -> Walked needs { win.Sys } {
+    let out = Walked {}
+    // The root without links, with `/`: rules above it see it like this.
+    let real = win.with_slashes((try win.canonical(w.root)).ok() ?? w.root)
+    while real.ends_with("/") { real = real[0..real.len() - 1].clone() }
+    let nodes: Vec<WalkNode> = []
+    let chain: Vec<u64> = []
+    let global = Rules {}
+    if !w.no_ignore {
+        // From the drive down.
+        for end in 2..real.len() {
+            if real.byte(end) != '/' { continue }
+            let folder: str = real[0..end].clone()
+            if folder.starts_with("//") && win.root_len(folder) >= folder.len() { continue }
+            if end == 2 { folder.push("/") }
+            let node = WalkNode { cut: end + 1 }
+            if !node.read(w.own, folder, .None, mut out.rules) { out.complete = false }
+            chain.push(nodes.len())
+            nodes.push(move node)
+        }
+        if !w.excludes.is_empty() {
+            let (bytes, ok) = read_rule(w.excludes, mut out.rules)
+            global.add_file(bytes)
+            out.complete = out.complete && ok
+        }
+    }
+    let near = win.with_slashes(w.root)
+    if strip_base(w.root, w.cwd) is .Some(rest) { near = win.with_slashes(rest.to_owned()) }
+    if !near.is_empty() && !near.ends_with("/") { near.push("/") }
+    let first = WalkJob { id: 0, depth: 1, path: w.root.clone(), inside: "", chain }
+    let queue = WalkQueue { waiting: [first], busy: 0, folders: [WalkFolder {}], nodes, rules: std.mem.take(mut out.rules), complete: out.complete }
+    let state = Shared.new(WalkState { w: w.clone(), full: move real, near, global, stop, queue: Mutex.new(move queue), ready: std.sync.Semaphore.new(1) })
+    let team: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let started = false
+    let hand = WalkHand {}
+    while state.with({ s => walk_step(s, mut hand) }) {
+        if started { continue }
+        // Threads cost more than a small tree.
+        let more = std.num.min(state.with { s => s.queue.with { mut q => q.waiting.len() } }, WALK_THREADS)
+        if more < 4 { continue }
+        started = true
+        for _ in 1..more {
+            match move win.thread(state.share(), { move s =>
+                let mine = WalkHand {}
+                while s.with({ x => walk_step(x, mut mine) }) {}
+                s.release_with { move x => end_walk(move x) }
+            }) {
+                .Ok(t) => team.push_linear(move t)
+                .Err(s) => s.release_with { move x => end_walk(move x) }
+            }
+        }
+    }
+    team.drain_with { move t => std.sys.Thread.join(move t) }
+    match move state.try_unwrap() {
+        .Ok(s) => {
+            let WalkState { queue, .. } = move s
+            let q = Mutex.into_inner(move queue)
+            out.complete = q.complete
+            out.rules = std.mem.take(mut q.rules)
+            gather(q.folders, 0, w.all || w.depth > 0, mut out)
+        }
+        .Err(s) => {
+            s.release_with { move x => end_walk(move x) }
+            out.complete = false
+        }
+    }
+    out
+}
+fn end_walk(move s: WalkState) {
+    let WalkState { queue, .. } = move s
+    let _ = Mutex.into_inner(move queue)
+}
+
+fn gather(folders: Vec<WalkFolder>, id: u64, all: bool, mut out: Walked) {
+    let f: view WalkFolder = folders[id]
+    let base = if f.path.ends_with("\\") || f.path.ends_with("/") { f.path.clone() } else { "${f.path}\\" }
+    for n in f.items {
+        let name = std.text.from_utf8_slice(f.names.view_of()[n.from.to_u64()..n.to.to_u64()]) catch { _ => continue }
+        if all || n.child == NONE { out.files.push("$base$name") }
+        if all { out.marks.push(if n.child == NONE { IS_FILE } else if n.child == LINK { IS_LINK } else { IS_FOLDER }) }
+        if n.child < LINK { gather(folders, n.child, all, mut out) }
+    }
+}
+
+/// What a thread keeps between folders.
+struct WalkHand { listing: win.Listing = win.Listing.new(), nodes: Vec<Option<WalkNode>> = [], full: Vec<u8> = [], near: Vec<u8> = [] }
+
+/// Reads one folder. False when there is nothing left to do.
+fn walk_step(s: WalkState, mut hand: WalkHand) -> bool needs { win.Sys } {
+    s.ready.acquire(1)
+    let taken = s.queue.with { mut q =>
+        let job = q.waiting.try_pop()
+        if job is .Some(j) {
+            q.busy += 1
+            for id in j.chain {
+                while hand.nodes.len() <= id { hand.nodes.push(.None) }
+                if hand.nodes[id] is .None { hand.nodes[id] = .Some(q.nodes[id].clone()) }
+            }
+        }
+        job
+    }
+    let .Some(job) = taken else {
+        // The last folder is done: wake the others, one by one.
+        s.ready.release(1)
+        return false
+    }
+    let below: Vec<WalkJob> = []
+    let folder = WalkFolder { path: job.path.clone() }
+    let made: Option<WalkNode> = .None
+    let rules: Vec<Rule> = []
+    let ok = !s.stop.hit() && walk_folder(s, job, mut hand, mut folder, mut below, mut made, mut rules)
+    let more = s.queue.with { mut q =>
+        q.complete = q.complete && ok
+        q.rules.append_move(move rules)
+        let node = q.nodes.len()
+        let has_node = made.is_some()
+        if made is .Some(n) { q.nodes.push(n.clone()) }
+        let id = q.folders.len()
+        for i in 0..below.len() {
+            below[i].id = id + i
+            if has_node { below[i].chain.push(node) }
+            q.folders.push(WalkFolder {})
+        }
+        for i in 0..folder.items.len() { if folder.items[i].child < LINK { folder.items[i].child += id } }
+        q.folders[job.id] = move folder
+        let n = below.len()
+        while below.try_pop() is .Some(b) { q.waiting.push(b) }
+        q.busy -= 1
+        if n == 0 && q.busy == 0 && q.waiting.is_empty() { NONE } else { n }
+    }
+    s.ready.release(if more == NONE { 1 } else { more })
+    true
+}
+
+fn names_have(l: win.Listing, name: str) -> bool {
+    for i in 0..l.items.len() { if l.name(i).eq(name) { return true } }
+    false
+}
+
+fn there(l: Option<view win.Listing>, name: str) -> bool { if l is .Some(x) { names_have(x, name) } else { true } }
+
+/// The bytes of an ignore file, which `rules` notes. False when it is there and cannot be read.
+fn read_rule(path: str, mut rules: Vec<Rule>) -> (Vec<u8>, bool) needs { win.Sys } {
+    let bytes = win.read_file(path) catch { _ => return ([], win.attributes(path) == win.NO_ATTRIBUTES) }
+    rules.push(Rule { path: path.clone(), bytes: bytes.clone() })
+    (bytes, true)
+}
+
+/// Reads the ignore files of one folder. With a listing, only those that it names. False when what they say could change with nobody seeing it.
+fn WalkNode.read(mut n: WalkNode, own: str, dir: str, l: Option<view win.Listing>, mut rules: Vec<Rule>) -> bool needs { win.Sys } {
+    let ok = true
+    for name in [own.clone(), ".ignore", ".gitignore"] {
+        if !there(l, name) { continue }
+        let (bytes, good) = read_rule(win.join(dir, name), mut rules)
+        ok = ok && good
+        if name == ".gitignore" { n.git.add_file(bytes) } else if name == ".ignore" { n.plain.add_file(bytes) } else { n.own.add_file(bytes) }
+    }
+    let git = win.join(dir, ".git")
+    let git_is: Option<win.Meta> = if there(l, ".git") { (try win.meta(git)).ok() } else { .None }
+    if git_is is .Some(m) {
+        n.has_git = true
+        if common_git(git, m, mut rules) is .Some(home) {
+            let path = win.join(home, "info\\exclude")
+            let (bytes, good) = read_rule(path, mut rules)
+            n.exclude.add_file(bytes)
+            // Of a linked worktree the exclude file is elsewhere, and one that is not there yet has nobody who looks at it.
+            ok = ok && good && (m.is_dir() || win.is_file(path))
+        }
+    } else { n.has_git = there(l, ".jj") && win.exists(win.join(dir, ".jj")) }
+    ok
+}
+
+/// Where `info/exclude` is: a linked worktree has the one of its repository.
+fn common_git(git: str, m: win.Meta, mut rules: Vec<Rule>) -> Option<str> needs { win.Sys } {
+    if m.is_dir() { return .Some(git.clone()) }
+    let link = first_line(read_rule(git, mut rules).0)?
+    if !link.starts_with("gitdir: ") { return .None }
+    let home: str = link[8..].clone()
+    let line = first_line(read_rule(win.join(home, "commondir"), mut rules).0)?
+    .Some(if line.starts_with(".") { win.join(home, line) } else { line })
+}
+fn first_line(data: [u8]) -> Option<str> {
+    if data.is_empty() { return .None }
+    let line = without_feed(data[0..line_end(data, 0)])
+    (try std.text.from_utf8_slice(if line.ends_with(b"\r") { line[0..line.len() - 1] } else { line })).ok()
+}
+
+fn walk_folder(s: WalkState, job: WalkJob, mut hand: WalkHand, mut folder: WalkFolder, mut below: Vec<WalkJob>, mut made: Option<WalkNode>, mut rules: Vec<Rule>) -> bool needs { win.Sys } {
+    hand.listing.fill(job.path) catch { _ => return false }
+    if s.w.depth > 0 { return find_folder(s.w.depth, job, hand.listing, mut folder, mut below) }
+    let n = hand.listing.items.len()
+    hand.full.clear()
+    hand.full.push_str(s.full)
+    hand.full.push('/')
+    hand.full.push_str(job.inside)
+    let ok = true
+    if !s.w.no_ignore {
+        let special = false
+        for i in 0..n {
+            let name = hand.listing.name(i)
+            if name.len() > 2 && name[0] == '.' && (name.eq(b".git") || name.eq(b".gitignore") || name.eq(b".ignore") || name.eq(s.w.own) || name.eq(b".jj")) {
+                special = true
+                // A write to what a link stands for is seen by nobody.
+                if hand.listing.items[i].is_link() { ok = false }
+            }
+        }
+        if special {
+            let node = WalkNode { cut: hand.full.len() }
+            let read = node.read(s.w.own, job.path, .Some(hand.listing), mut rules)
+            ok = ok && read
+            made = .Some(move node)
+        }
+    }
+    let any_git = false
+    if made is .Some(m) { any_git = m.has_git }
+    for id in job.chain { if hand.nodes[id] is .Some(m) { any_git = any_git || m.has_git } }
+    hand.near.clear()
+    hand.near.push_str(s.near)
+    hand.near.push_str(job.inside)
+    let (full_base, near_base) = (hand.full.len(), hand.near.len())
+    for i in 0..n {
+        let e = hand.listing.items[i]
+        let name = hand.listing.name(i)
+        let is_dir = e.is_dir()
+        hand.full.truncate(full_base)
+        hand.full.push_bytes(name)
+        hand.near.truncate(near_base)
+        hand.near.push_bytes(name)
+        if skipped(s, job.chain, hand.nodes, made, hand.full, hand.near, name, is_dir, e.is_hidden(), any_git) { continue }
+        // A link is not followed.
+        if e.is_link() && !s.w.all { continue }
+        let from = folder.names.len()
+        folder.names.push_bytes(name)
+        let child = if e.is_link() { LINK } else { NONE }
+        if is_dir && !e.is_link() {
+            child = below.len()
+            let text = std.text.from_utf8_lossy(name)
+            let ends = is_slash(job.path.byte(job.path.len() - 1))
+            below.push(WalkJob { id: 0, depth: job.depth + 1, path: if ends { "${job.path}$text" } else { "${job.path}\\$text" }, inside: "${job.inside}$text/", chain: job.chain.clone() })
+        }
+        folder.items.push(WalkName { from: from.to_u32(), to: folder.names.len().to_u32(), child })
+    }
+    let names: [u8] = folder.names
+    folder.items.sort_by { a, b => std.bytes.cmp(names[a.from.to_u64()..a.to.to_u64()], names[b.from.to_u64()..b.to.to_u64()]) }
+    ok
+}
+
+/// The names of a folder for `find`. False when Git Bash could show it in another way: links, system files, and names that Windows changes.
+fn find_folder(depth: u64, job: WalkJob, l: win.Listing, mut folder: WalkFolder, mut below: Vec<WalkJob>) -> bool {
+    for i in 0..l.items.len() {
+        let e = l.items[i]
+        let name = l.name(i)
+        let is_dir = e.attributes & win.ATTR_DIRECTORY != 0
+        let end = name[name.len() - 1]
+        // System, and a read-only shortcut, are how Cygwin writes its own links.
+        if e.attributes & win.ATTR_REPARSE != 0 || (!is_dir && e.attributes & 4 != 0) || end == '.' || end == ' ' { return false }
+        if e.attributes & win.ATTR_READONLY != 0 && name.len() >= 4 && std.bytes.eq_ignore_ascii_case(name, name.len() - 4, name.len(), ".lnk") { return false }
+        // U+F000 to U+F0FF stand for characters that Windows does not take, and U+FFFD for half of a pair.
+        for k in 0..name.len() {
+            if name[k] == 0xEF && k + 2 < name.len() && (name[k + 1] == 0x80 || name[k + 1] == 0x81 || name[k + 1] == 0x82 || name[k + 1] == 0x83 || (name[k + 1] == 0xBF && name[k + 2] == 0xBD)) { return false }
+        }
+        let from = folder.names.len()
+        folder.names.push_bytes(name)
+        let child = NONE
+        if is_dir {
+            child = NOT_READ
+            if job.depth < depth {
+                child = below.len()
+                let text = std.text.from_utf8_lossy(name)
+                below.push(WalkJob { id: 0, depth: job.depth + 1, path: if is_slash(job.path.byte(job.path.len() - 1)) { "${job.path}$text" } else { "${job.path}\\$text" }, inside: "", chain: [] })
+            }
+        }
+        folder.items.push(WalkName { from: from.to_u32(), to: folder.names.len().to_u32(), child })
+    }
+    true
+}
+
+/// The order of what decides: `-g`, the ignore files from the folder up, the types, and at last whether it is hidden.
+fn skipped(s: WalkState, chain: Vec<u64>, nodes: Vec<Option<WalkNode>>, made: Option<WalkNode>, full: [u8], near: [u8], name: [u8], is_dir: bool, attribute: bool, any_git: bool) -> bool {
+    if !s.w.globs.is_empty() {
+        // In `-g` the rules are turned around: without `!` they keep.
+        let v = s.w.globs.decide(near, is_dir)
+        if v == .Ignore { return false }
+        if v == .Keep || (s.w.globs.takes && !is_dir) { return true }
+    }
+    let kept = false
+    if !s.w.no_ignore {
+        let found = [Verdict.None, Verdict.None, Verdict.None, Verdict.None]
+        let saw_git = false
+        let i = chain.len() + 1
+        while i > 0 {
+            i -= 1
+            let at: Option<view WalkNode> = if i == chain.len() { if made is .Some(m) { .Some(m) } else { .None } } else if nodes[chain[i]] is .Some(m) { .Some(m) } else { .None }
+            let .Some(m) = at else { continue }
+            let path = full[m.cut..]
+            if found[0] == .None { found[0] = m.own.decide(path, is_dir) }
+            if found[1] == .None { found[1] = m.plain.decide(path, is_dir) }
+            if any_git && !saw_git {
+                if found[2] == .None { found[2] = m.git.decide(path, is_dir) }
+                if found[3] == .None { found[3] = m.exclude.decide(path, is_dir) }
+            }
+            saw_git = saw_git || m.has_git
+        }
+        let v: Verdict = .None
+        for f in found { if v == .None { v = f } }
+        if v == .None && any_git { v = s.global.decide(near, is_dir) }
+        if v == .Ignore { return true }
+        kept = v == .Keep
+    }
+    if !s.w.types.is_empty() && !is_dir {
+        let v = s.w.types.decide(name, false)
+        if v == .Keep || (v == .None && s.w.types.takes) { return true }
+        kept = kept || v == .Ignore
+    }
+    !kept && !s.w.hidden && (attribute || name[0] == '.')
+}
+
+/// What fd shows below a folder: its list has the folders and the links too, and `marks` says which is which.
+pub fn fd_tree(root: str, cwd: str, hidden: bool, no_ignore: bool, stop: win.Stop, c: Caches) -> Tree needs { win.Sys } {
+    let excludes = if no_ignore { "" } else { global_excludes() ?? "" }
+    let w = Walk { root: root.clone(), cwd: cwd.clone(), hidden, no_ignore, excludes: excludes.clone(), own: ".fdignore", all: true }
+    c.tree(Asked { root: root.clone(), key: "fd|$hidden|$no_ignore|$cwd", hidden, ignores: !no_ignore, excludes: move excludes }) { => walk_tree(w, stop) }
+}

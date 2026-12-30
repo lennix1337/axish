@@ -37,7 +37,7 @@ const RX_NONE: u64 = std.u64.MAX
 /// Copies of an atom that counted repetitions may ask for. rg refuses a program above 100 MiB, far from here.
 const RX_MOST: u64 = 20_000
 
-@derive(Copy) struct RxFlags { i: bool = false, m: bool = false, s: bool = false, swap: bool = false, x: bool = false }
+@derive(Copy) struct RxFlags { i: Option<bool> = .None, m: bool = false, s: bool = false, swap: bool = false, x: bool = false }
 /// An open group: what was before it.
 @derive(Copy) struct RxGroup { from: u64, to: u64, out: u64, cost: u64, flags: RxFlags }
 
@@ -260,7 +260,7 @@ fn rx_is_upper(c: u32) -> bool {
 fn Rx.put_class(mut p: Rx, from: u64, text: str, negated: bool, feed: bool, cost: u64) {
     let strip = !p.rules.single
     if feed != negated { p.feeds = true }
-    if text.is_empty() {
+    if text.is_empty() && !negated {
         // Only a line feed was in it.
         p.literal_feed = true
         p.out.push_str("\\n")
@@ -309,14 +309,15 @@ fn Rx.open_group(mut p: Rx) fails { PatternError } {
         p.out.push_str("(?:")
     } else if p.bump_if("?") {
         if p.eof() { fail p.bad(from, to, "unclosed group") }
-        let flags = p.flags
+        // Of `i` only what is written here: `-i` and `-S` are outside the pattern.
+        let flags = RxFlags { i: .None, ..p.flags }
         let any = p.read_flags(mut flags)?
         let end = p.char()
         let _ = p.bump()
         if end == ')' {
             if !any { fail p.bad(inner, inner, "repetition operator missing expression") }
-            if flags.i != before.i {
-                p.out.push_str(if flags.i { "(?i)" } else { "(?-i)" })
+            if flags.i is .Some(on) {
+                p.out.push_str(if on { "(?i)" } else { "(?-i)" })
                 p.plain = false
             }
             p.flags = flags
@@ -324,8 +325,10 @@ fn Rx.open_group(mut p: Rx) fails { PatternError } {
             return
         }
         p.flags = flags
-        if flags.i != before.i { p.plain = false }
-        p.out.push_str(if flags.i == before.i { "(?:" } else if flags.i { "(?i:" } else { "(?-i:" })
+        if flags.i is .Some(on) {
+            p.plain = false
+            p.out.push_str(if on { "(?i:" } else { "(?-i:" })
+        } else { p.out.push_str("(?:") }
     } else { p.out.push_str("(?:") }
     p.groups.push(RxGroup { from, to, out: start, cost: p.cost, flags: before })
     p.atom = RX_NONE
@@ -379,7 +382,7 @@ fn Rx.read_flags(mut p: Rx, mut flags: RxFlags) -> bool fails { PatternError } {
         } else {
             dangling = false
             match c {
-                'i' => flags.i = on
+                'i' => flags.i = .Some(on)
                 'm' => flags.m = on
                 's' => flags.s = on
                 'U' => flags.swap = on
@@ -452,7 +455,8 @@ fn Rx.repeat_counted(mut p: Rx) fails { PatternError } {
     let (n, m) = (low ?? 0, high ?? 0)
     if !open && n > m { fail p.bad(from, p.at, "invalid repetition count range, the start must be <= the end") }
     let most = p.atom_cost.saturating_mul(std.num.max(std.num.max(n, m), 1))
-    if most > RX_MOST { fail .Declined }
+    // What is repeated zero times is gone for rg, with its line feed.
+    if most > RX_MOST || (!open && m == 0 && p.literal_feed) { fail .Declined }
     p.cost = p.cost - p.atom_cost + most
     p.atom_cost = most
     p.wrap()

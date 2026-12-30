@@ -7,7 +7,7 @@ Package {
             "CreateFileW", "ReadFile", "WriteFile", "FlushFileBuffers", "SetFilePointerEx", "SetEndOfFile", "GetFileSizeEx", "GetFileType"
             "DuplicateHandle", "GetStdHandle", "SetHandleInformation", "GetConsoleMode"
             "DeleteFileW", "MoveFileExW", "CopyFileW", "CreateDirectoryW", "RemoveDirectoryW", "SetFileAttributesW", "GetFileAttributesW", "GetFileAttributesExW", "SetFileTime"
-            "GetFileInformationByHandle", "GetFinalPathNameByHandleW", "GetFullPathNameW", "CreateHardLinkW"
+            "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFinalPathNameByHandleW", "GetFullPathNameW", "CreateHardLinkW"
             "FindFirstFileExW", "FindNextFileW", "FindClose"
             "GetCurrentDirectoryW", "GetTempPathW", "GetModuleFileNameW", "GetEnvironmentStringsW", "FreeEnvironmentStringsW", "GetEnvironmentVariableW", "lstrlenW"
             "GetCurrentProcess", "GetCurrentProcessId", "GetTickCount64", "GetSystemTimeAsFileTime", "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "Sleep", "ExitProcess"

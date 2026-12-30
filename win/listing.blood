@@ -1,0 +1,71 @@
+namespace win
+
+shareable extern service Listings {
+    fn query(handle: u64, class: i32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
+}
+
+/// One name of a folder: `from..to` in the names of its `Listing`.
+@derive(Copy) pub struct Listed { pub from: u32, pub to: u32, pub attributes: u32, pub tag: u32 }
+pub fn Listed.is_dir(e: Listed) -> bool { e.attributes & ATTR_DIRECTORY != 0 && !e.is_link() }
+/// A symbolic link or a junction, which stands for another place. Other reparse points, such as files of OneDrive, are what they seem.
+pub fn Listed.is_link(e: Listed) -> bool { e.attributes & ATTR_REPARSE != 0 && e.tag & 0x2000_0000 != 0 }
+pub fn Listed.is_hidden(e: Listed) -> bool { e.attributes & ATTR_HIDDEN != 0 }
+
+/// The names of one folder, all in one text. Fill the same one again and again: it keeps its room.
+pub struct Listing { priv room: Vec<u8> = [], pub names: Vec<u8> = [], pub items: Vec<Listed> = [] }
+pub fn Listing.new() -> Listing { Listing {} }
+pub fn Listing.name(l: Listing, i: u64) -> [u8] from { l } { l.names.view_of()[l.items[i].from.to_u64()..l.items[i].to.to_u64()] }
+
+/// Reads a folder, in the order of Windows and without `.` and `..`.
+pub fn Listing.fill(mut l: Listing, dir: str) needs { Sys } fails { Error } {
+    l.names.clear()
+    l.items.clear()
+    if l.room.is_empty() { l.room = Vec.zeroed_u8(65_536) }
+    // FILE_LIST_DIRECTORY
+    let h = open(dir, 1, SHARE_ALL, OPEN_EXISTING, FLAG_BACKUP)?
+    defer close(h)
+    while true {
+        // FileFullDirectoryInfo
+        if Listings.query(h, 14, mut l.room, 65_536) == 0 {
+            let e = last()
+            // ERROR_NO_MORE_FILES, and an empty root says that there is no file.
+            if e.code == 18 || e.code == NOT_FOUND { return }
+            fail e
+        }
+        let at: u64 = 0
+        while true {
+            let next = u32_at(l.room, at).to_u64()
+            let size = u32_at(l.room, at + 60).to_u64()
+            let from = l.names.len()
+            push_wide(mut l.names, l.room.view_of()[at + 68..at + 68 + size])
+            let name = l.names.view_of()[from..]
+            if name.eq(b".") || name.eq(b"..") { l.names.truncate(from) } else {
+                l.items.push(Listed { from: from.to_u32(), to: l.names.len().to_u32(), attributes: u32_at(l.room, at + 56), tag: u32_at(l.room, at + 64) })
+            }
+            if next == 0 { break }
+            at += next
+        }
+    }
+}
+
+/// Adds UTF-16 bytes as UTF-8. Half of a pair becomes U+FFFD.
+fn push_wide(mut into: Vec<u8>, b: [u8]) {
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let u = b[i].to_u32() | b[i + 1].to_u32() << 8
+        i += 2
+        if u < 128 {
+            into.push(u.to_u8())
+            continue
+        }
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < b.len() {
+            let v = b[i].to_u32() | b[i + 1].to_u32() << 8
+            if v >= 0xDC00 && v < 0xE000 {
+                i += 2
+                let _ = into.push_scalar(0x1_0000 + ((u - 0xD800) << 10) + (v - 0xDC00))
+                continue
+            }
+        }
+        let _ = into.push_scalar(if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u })
+    }
+}

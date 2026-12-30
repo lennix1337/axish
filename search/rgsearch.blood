@@ -1,0 +1,427 @@
+/// The search of one file or stream: the matching lines, the lines around them, and how they are printed.
+namespace search
+
+const NL: u8 = '\n'
+/// What rg reads at a time. A NUL byte stops the search at the piece that has it, so the size shows in the output.
+const PIECE: u64 = 65_536
+
+@derive(Copy, Eq) enum Shows { Lines, Spans, Count, First }
+
+/// What stays the same for all files of a command.
+@derive(Copy) struct SearchPlan {
+    shows: Shows
+    numbers: bool
+    before: u64
+    after: u64
+    /// NONE for all.
+    max: u64
+}
+
+/// The state of the search of one file.
+struct Search {
+    plan: SearchPlan
+    f: Finder
+    /// What goes before each line; empty without a path.
+    label: Vec<u8> = []
+    out: Vec<u8> = []
+    pos: u64 = 0
+    line: u64 = 1
+    counted: u64 = 0
+    visited: u64 = 0
+    after_left: u64 = 0
+    sunk: bool = false
+    matches: u64 = 0
+    shown: u64 = 0
+}
+
+fn Search.start(mut s: Search) {
+    s.out.clear()
+    s.pos = 0
+    s.line = 1
+    s.counted = 0
+    s.visited = 0
+    s.after_left = 0
+    s.sunk = false
+    s.matches = 0
+    s.shown = 0
+}
+
+fn line_end(d: [u8], from: u64) -> u64 {
+    let at = std.bytes.find_byte(d, from, d.len(), NL)
+    if at == d.len() { at } else { at + 1 }
+}
+fn line_start(d: [u8], at: u64) -> u64 { if std.bytes.rfind_byte(d[0..at], NL) is .Some(i) { i + 1 } else { 0 } }
+fn without_feed(line: [u8]) -> [u8] { if line.len() > 0 && line[line.len() - 1] == NL { line[0..line.len() - 1] } else { line } }
+/// The start of the line that is `count` lines before the last one.
+fn preceding(d: [u8], count: u64) -> u64 {
+    let pos = d.len()
+    let left = count
+    if pos == 0 { return 0 }
+    if d[pos - 1] == NL { pos -= 1 }
+    while true {
+        let .Some(i) = std.bytes.rfind_byte(d[0..pos], NL) else { return 0 }
+        if left == 0 { return i + 1 }
+        if i == 0 { return 0 }
+        left -= 1
+        pos = i
+    }
+    0
+}
+
+fn Search.full(s: Search) -> bool { s.matches >= s.plan.max }
+
+/// Every function below that gives a `bool` says whether to go on.
+fn Search.by_line(mut s: Search, d: [u8]) -> bool {
+    if s.f.slow && s.plan.max != NONE && s.plan.after > 0 { return s.by_line_slow(d) }
+    while s.pos < d.len() {
+        let from = s.next_line(d)
+        if from == NONE { break }
+        let to = line_end(d, from)
+        s.matches += 1
+        if s.plan.before > 0 || s.plan.after > 0 {
+            if !s.after_context(d, from) || !s.before_context(d, from) { return false }
+        }
+        s.pos = to
+        if !s.sink(d, from, to, true) { return false }
+    }
+    if !s.after_context(d, d.len()) { return false }
+    if s.full() && s.after_left == 0 { return false }
+    s.pos = d.len()
+    true
+}
+
+/// A line that matches after the limit of `-m` is only context here, and a match above.
+fn Search.by_line_slow(mut s: Search, d: [u8]) -> bool {
+    while s.pos < d.len() {
+        let from = s.pos
+        let to = line_end(d, from)
+        if s.full() && s.after_left == 0 { return false }
+        let hit = !s.full() && s.f.holds(without_feed(d[from..to]))
+        s.pos = to
+        if hit {
+            s.matches += 1
+            if !s.before_context(d, from) || !s.sink(d, from, to, true) { return false }
+        } else if s.after_left > 0 {
+            if !s.sink(d, from, to, false) { return false }
+            s.after_left -= 1
+        }
+    }
+    true
+}
+
+/// The start of the next line that matches.
+fn Search.next_line(mut s: Search, d: [u8]) -> u64 {
+    let pos = s.pos
+    while pos < d.len() {
+        if s.full() { return NONE }
+        let at = s.f.next(d, pos)
+        // An empty match after the last line is in no line.
+        if at == NONE || (at == d.len() && d[at - 1] == NL) { return NONE }
+        let from = std.num.max(line_start(d, at), pos)
+        if !s.f.crosses { return from }
+        let to = line_end(d, at)
+        if s.f.holds(without_feed(d[from..to])) { return from }
+        pos = to
+    }
+    NONE
+}
+
+fn Search.before_context(mut s: Search, d: [u8], upto: u64) -> bool {
+    if s.plan.before == 0 || s.visited >= upto { return true }
+    let at = s.visited + preceding(d[s.visited..upto], s.plan.before - 1)
+    while at < upto {
+        let to = std.num.min(line_end(d, at), upto)
+        if !s.sink(d, at, to, false) { return false }
+        at = to
+    }
+    true
+}
+fn Search.after_context(mut s: Search, d: [u8], upto: u64) -> bool {
+    if s.after_left == 0 { return true }
+    let full = s.full()
+    let at = s.visited
+    while at < upto {
+        let to = std.num.min(line_end(d, at), upto)
+        let left = s.after_left
+        if full && s.f.holds(without_feed(d[at..to])) {
+            s.pos = to
+            if !s.sink(d, at, to, true) { return false }
+        } else if !s.sink(d, at, to, false) { return false }
+        s.after_left = left - 1
+        if s.after_left == 0 { break }
+        at = to
+    }
+    true
+}
+
+fn Search.count_lines(mut s: Search, d: [u8], upto: u64) {
+    if s.plan.numbers && s.counted < upto {
+        s.line += std.bytes.count_byte(d[s.counted..upto], NL)
+        s.counted = upto
+    }
+}
+
+fn Search.prelude(mut s: Search, mark: u8) {
+    if !s.label.is_empty() {
+        s.out.push_bytes(s.label)
+        s.out.push(mark)
+    }
+    if s.plan.numbers {
+        s.out.push_u64(s.line)
+        s.out.push(mark)
+    }
+}
+
+/// One line: a match, or one around it.
+fn Search.sink(mut s: Search, d: [u8], from: u64, to: u64, hit: bool) -> bool {
+    let line = d[from..to]
+    match s.plan.shows {
+        .Count | .First => {
+            if hit {
+                // The counters of axish end at a line that is not UTF-8.
+                if !line.is_valid_utf8() { return false }
+                s.shown += 1
+                if s.plan.shows == .First || s.shown >= s.plan.max { return false }
+            }
+        }
+        _ => {
+            if (s.plan.before > 0 || s.plan.after > 0) && s.sunk && s.visited < from { s.out.push_str("--\n") }
+            s.count_lines(d, from)
+            if hit { s.shown += 1 }
+            let whole = true
+            if s.plan.shows == .Spans {
+                let text = without_feed(line)
+                let spans = s.f.spans(text)
+                for i in 0..spans.len() {
+                    let x = spans.get(i)
+                    // At the end of a text without a final line feed there is no place for an empty match.
+                    if x.lo == x.hi && x.lo == line.len() { continue }
+                    whole = false
+                    s.prelude(':')
+                    s.out.push_bytes(text[x.lo..x.hi])
+                    s.out.push(NL)
+                }
+            }
+            if whole {
+                s.prelude(if hit { ':' } else { '-' })
+                s.out.push_bytes(line)
+                if line[line.len() - 1] != NL { s.out.push(NL) }
+            }
+        }
+    }
+    s.visited = to
+    if hit { s.after_left = s.plan.after }
+    s.sunk = true
+    true
+}
+
+fn Search.binary_note(mut s: Search, at: u64) {
+    if s.shown == 0 || s.plan.shows == .Count || s.plan.shows == .First { return }
+    if !s.label.is_empty() {
+        s.out.push_bytes(s.label)
+        s.out.push_str(": ")
+    }
+    s.out.push_str("WARNING: stopped searching binary file after match (found \"\\0\" byte around offset $at)\n")
+}
+
+/// A text that is all in memory and has no NUL byte and no mark of UTF-16 or UTF-8 at its start.
+fn Search.slice(mut s: Search, d: [u8]) { while s.pos < d.len() && s.by_line(d) {} }
+
+/// Where the bytes come from: first `data`, in pieces that end at `cuts`, then `rest`.
+struct Source { data: Vec<u8> = [], at: u64 = 0, cuts: Vec<u64> = [], cut: u64 = 0, rest: win.In = win.In.empty() }
+
+fn Source.read(mut r: Source, mut into: [u8]) -> u64 needs { win.Sys } {
+    if r.at < r.data.len() {
+        while r.cut < r.cuts.len() && r.cuts[r.cut] <= r.at { r.cut += 1 }
+        let end = if r.cut < r.cuts.len() { std.num.min(r.cuts[r.cut], r.data.len()) } else { r.data.len() }
+        let n = std.num.min(end - r.at, into.len())
+        let _ = std.slice.copy_bytes(mut into[0..n], r.data.view_of()[r.at..r.at + n])
+        r.at += n
+        return n
+    }
+    r.rest.read(mut into)
+}
+
+/// A buffer of whole lines that moves over the source, with the sizes of rg.
+/// `size` is what is used of the room: a long line makes it grow, and the next file starts small again.
+struct Rolling { room: Vec<u8>, size: u64 = PIECE, from: u64 = 0, upto: u64 = 0, end: u64 = 0, before: u64 = 0, nul: u64 = NONE }
+
+fn Rolling.new() -> Rolling { Rolling { room: Vec.zeroed_u8(PIECE) } }
+
+/// False at the end, or when a NUL byte came: nothing of that piece is searched.
+fn Rolling.fill(mut b: Rolling, mut from: Source) -> bool needs { win.Sys } {
+    if b.from > 0 {
+        std.slice.copy_within(mut b.room.view_of_mut(), 0, b.from, b.end - b.from)
+        b.end -= b.from
+        b.upto = b.end
+        b.from = 0
+    }
+    while true {
+        if b.end == b.size {
+            b.size *= 3
+            if b.room.len() < b.size { b.room.resize_u8(b.size, 0) }
+        }
+        let n = from.read(mut b.room.items.slice_mut(b.end, b.size))
+        let old = b.end
+        if n == 0 {
+            b.upto = b.end
+            return b.end > 0
+        }
+        b.end += n
+        let nul = std.bytes.find_byte(b.room, old, b.end, 0)
+        if nul < b.end {
+            b.nul = b.before + nul
+            return false
+        }
+        if std.bytes.rfind_byte(b.room.view_of()[old..b.end], NL) is .Some(i) {
+            b.upto = old + i + 1
+            return true
+        }
+    }
+    false
+}
+
+/// Searches a source in pieces. With `live`, what is found goes out after each piece; false when its reader is gone.
+fn Search.stream(mut s: Search, mut from: Source, mut b: Rolling, stop: win.Stop, live: bool, mut out: win.Out) -> bool needs { win.Sys } {
+    if b.room.len() > WHOLE { b.room = Vec.zeroed_u8(PIECE) }
+    b.size = PIECE
+    b.from = 0
+    b.upto = 0
+    b.end = 0
+    b.before = 0
+    b.nul = NONE
+    while !stop.hit() {
+        // Lines that may still be shown before a match stay.
+        let kept = b.upto - b.from
+        let used = kept
+        if s.plan.before > 0 || s.plan.after > 0 { used = std.num.max(preceding(b.room.view_of()[b.from..b.upto], s.plan.before), s.visited) }
+        s.count_lines(b.room.view_of()[b.from..b.upto], used)
+        s.counted = 0
+        s.visited = 0
+        s.pos = kept - used
+        b.from += used
+        b.before += used
+        if !b.fill(mut from) {
+            if b.nul != NONE { s.binary_note(b.nul) }
+            break
+        }
+        if used == 0 && kept == b.upto - b.from { break }
+        if !s.by_line(b.room.view_of()[b.from..b.upto]) { break }
+        if live && !s.out.is_empty() {
+            let ok = out.push(s.out)
+            s.out.clear()
+            if !ok { return false }
+        }
+    }
+    if live && !s.out.is_empty() {
+        let ok = out.push(s.out)
+        s.out.clear()
+        return ok
+    }
+    true
+}
+
+// The marks at the start of a text.
+
+fn has_mark(d: [u8]) -> bool { d.starts_with(b"\xEF\xBB\xBF") || is_utf16(d) }
+fn is_utf16(d: [u8]) -> bool { d.len() >= 2 && ((d[0] == 0xFF && d[1] == 0xFE) || (d[0] == 0xFE && d[1] == 0xFF)) }
+
+fn unit_at(d: [u8], i: u64, big: bool) -> u32 { if big { d[i].to_u32() << 8 | d[i + 1].to_u32() } else { d[i + 1].to_u32() << 8 | d[i].to_u32() } }
+
+/// The source that rg makes of a whole text: the mark is gone, UTF-16 is UTF-8, and the pieces end where those of rg do.
+fn source_of(move d: Vec<u8>) -> Source {
+    if d.view_of().starts_with(b"\xEF\xBB\xBF") {
+        d.consume(3)
+        return Source { data: move d }
+    }
+    if !is_utf16(d) { return Source { data: move d, cuts: [3] } }
+    let big = d[0] == 0xFE
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    let cuts: Vec<u64> = []
+    if d.len() < 4 {
+        // rg looks for the mark in three bytes and gives up when there are fewer.
+        if d.len() == 3 { let _ = out.push_scalar(0xFFFD) }
+        return Source { data: move out }
+    }
+    let i: u64 = 2
+    let next: u64 = 3 + 8192
+    while i + 1 < d.len() {
+        if i + 1 >= next {
+            cuts.push(out.len())
+            next += 8192
+        }
+        let u = unit_at(d, i, big)
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < d.len() {
+            let v = unit_at(d, i, big)
+            if v >= 0xDC00 && v < 0xE000 {
+                i += 2
+                let _ = out.push_scalar(0x1_0000 + ((u - 0xD800) << 10) + (v - 0xDC00))
+                continue
+            }
+        }
+        let _ = out.push_scalar(if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u })
+    }
+    if i < d.len() { let _ = out.push_scalar(0xFFFD) }
+    Source { data: move out, cuts: move cuts }
+}
+
+/// Files up to this size are read whole.
+const WHOLE: u64 = 1_048_576
+
+/// Searches one file from the disk. A file that cannot be read has no match, as in axish.
+fn Search.file(mut s: Search, path: str, mut b: Rolling, mut room: Vec<u8>, stop: win.Stop, live: bool, mut out: win.Out) -> bool needs { win.Sys } {
+    s.start()
+    let h = win.open(path, win.READ, win.SHARE_ALL, win.OPEN_EXISTING, 0) catch { _ => return true }
+    defer win.close(h)
+    // The room is one byte more than what is taken, so that a short read tells the end of the file.
+    if room.is_empty() { room.resize_u8(WHOLE + 1, 0) }
+    let n: u64 = 0
+    while n < room.len() {
+        let got = win.read(h, mut room.items.slice_mut(n, room.len())) ?? 0
+        if got == 0 { break }
+        n += got
+        if n < WHOLE { break }
+    }
+    let d = room.view_of()[0..n]
+    if n <= WHOLE && !has_mark(d) && std.bytes.find_byte(d, 0, n, 0) == n {
+        s.slice(d)
+        if live && !s.out.is_empty() { return out.push(s.out) }
+        return true
+    }
+    win.seek(h, 0) ?? ()
+    let from = source_from(win.In.from(h))
+    s.stream(mut from, mut b, stop, live, mut out)
+}
+
+/// The source that rg makes of a stream: it looks for the mark in the first three bytes.
+fn source_from(move i: win.In) -> Source needs { win.Sys } {
+    let head: Vec<u8> = Vec.zeroed_u8(3)
+    let n: u64 = 0
+    while n < 3 {
+        let got = i.read(mut head.items.slice_mut(n, 3))
+        if got == 0 { break }
+        n += got
+    }
+    head.truncate(n)
+    if is_utf16(head) {
+        head.push_bytes(i.read_all())
+        return source_of(move head)
+    }
+    if head.view_of().eq(b"\xEF\xBB\xBF") { head.clear() }
+    Source { data: move head, rest: move i }
+}
+
+/// Searches bytes that somebody keeps.
+fn Search.kept(mut s: Search, d: [u8], has_nul: bool, mut b: Rolling, stop: win.Stop, live: bool, mut out: win.Out) -> bool needs { win.Sys } {
+    s.start()
+    if !has_nul && !has_mark(d) {
+        s.slice(d)
+        if live && !s.out.is_empty() { return out.push(s.out) }
+        return true
+    }
+    // Nothing after a NUL byte is read, but one of UTF-16 is half of a character.
+    let end = if has_nul && !is_utf16(d) { std.num.min(std.bytes.find_byte(d, 0, d.len(), 0) + 1, d.len()) } else { d.len() }
+    let from = source_of(d[0..end].to_vec())
+    s.stream(mut from, mut b, stop, live, mut out)
+}

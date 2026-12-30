@@ -1,0 +1,476 @@
+/// Globs and the rules of `.gitignore`, `-g` and `-t`, as the crates `globset` and `ignore` read them.
+namespace search
+
+/// One step of a glob. A path is bytes with `/`.
+enum GlobStep {
+    Text(Vec<u8>)
+    /// One byte that is not `/`.
+    Any
+    /// Bytes that are not `/`.
+    Star
+    /// `**/` at the start.
+    Lead
+    /// `/**` at the end.
+    Tail
+    /// `/**/`.
+    Middle
+    /// 256 bits, one for each byte.
+    Class([u64; 4])
+    Either(Vec<Vec<GlobStep>>)
+}
+
+/// The forms that need no walk over the steps.
+@derive(Copy, Eq) enum GlobKind { Name, NameEnd, Path, Steps }
+/// A glob without alternatives. `text` is the name, its end or the path; for `Steps`, the end that every match has.
+struct FlatGlob { kind: GlobKind, text: Vec<u8>, steps: Vec<GlobStep> }
+
+struct GlobRule { flats: Vec<FlatGlob>, not: bool, only_dir: bool }
+
+/// Rules in the order of their file: the last one that matches decides.
+struct Rules { rules: Vec<GlobRule> = [], takes: bool = false }
+@derive(Copy, Eq) enum Verdict { None, Ignore, Keep }
+
+fn Rules.is_empty(r: Rules) -> bool { r.rules.is_empty() }
+/// `path` is relative to the folder of the rules.
+fn Rules.decide(r: Rules, path: [u8], is_dir: bool) -> Verdict {
+    let i = r.rules.len()
+    if i == 0 { return .None }
+    let name = path[line_start_of(path)..]
+    while i > 0 {
+        i -= 1
+        let g: view GlobRule = r.rules[i]
+        if g.only_dir && !is_dir { continue }
+        for f in g.flats { if f.holds(path, name) { return if g.not { .Keep } else { .Ignore } } }
+    }
+    .None
+}
+fn line_start_of(path: [u8]) -> u64 { if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 } }
+
+fn FlatGlob.holds(g: FlatGlob, path: [u8], name: [u8]) -> bool {
+    match g.kind {
+        .Name => name.eq(g.text)
+        .NameEnd => name.ends_with(g.text)
+        .Path => path.eq(g.text)
+        .Steps => path.ends_with(g.text) && steps_hold(g.steps, path)
+    }
+}
+
+/// Keeps every place of the path that the steps so far can reach, so no glob takes long.
+fn steps_hold(steps: Vec<GlobStep>, path: [u8]) -> bool {
+    let n = path.len()
+    let now: Vec<u8> = Vec.zeroed_u8(n + 1)
+    now[0] = 1
+    for s in steps {
+        let next: Vec<u8> = Vec.zeroed_u8(n + 1)
+        let any = false
+        // A place reached by a step that goes on over the path.
+        let on = false
+        let free = false
+        for i in 0..n + 1 {
+            let here = now[i] == 1
+            let byte: u8 = if i < n { path[i] } else { 0 }
+            match s {
+                .Text(t) => {
+                    if here && i + t.len() <= n && path[i..i + t.len()].eq(t) {
+                        next[i + t.len()] = 1
+                        any = true
+                    }
+                }
+                .Any => {
+                    if here && i < n && byte != '/' {
+                        next[i + 1] = 1
+                        any = true
+                    }
+                }
+                .Class(set) => {
+                    if here && i < n && set[(byte >> 6).to_u64()] >> (byte & 63).to_u64() & 1 != 0 {
+                        next[i + 1] = 1
+                        any = true
+                    }
+                }
+                .Star => {
+                    on = on || here
+                    if on {
+                        next[i] = 1
+                        any = true
+                    }
+                    if i < n && byte == '/' { on = false }
+                }
+                .Lead => {
+                    if here || (free && i > 0 && path[i - 1] == '/') {
+                        next[i] = 1
+                        any = true
+                    }
+                    free = free || here
+                }
+                .Tail => {
+                    if free {
+                        next[i] = 1
+                        any = true
+                    }
+                    if here && i < n && byte == '/' { free = true }
+                }
+                .Middle => {
+                    // `/`, or `/`, anything and `/`.
+                    if free && i > 0 && path[i - 1] == '/' {
+                        next[i] = 1
+                        any = true
+                    }
+                    if here && i < n && byte == '/' { free = true }
+                }
+                .Either(_) => ()
+            }
+        }
+        if !any { return false }
+        now = move next
+    }
+    now[n] == 1
+}
+
+// Reading a glob.
+
+struct GlobReader { c: Vec<u32>, at: u64 = 0, branches: Vec<Vec<GlobStep>>, open: Vec<u64> = [], escapes: bool, lone_bracket: bool, bracket_seen: bool = false }
+
+fn glob_separator(c: u32) -> bool { c == '/' || c == '\\' }
+fn push_step(mut g: GlobReader, move s: GlobStep) {
+    let last = g.branches.len() - 1
+    g.branches[last].push(move s)
+}
+fn push_glob_char(mut g: GlobReader, c: u32) {
+    let t: Vec<u8> = []
+    let _ = t.push_scalar(c)
+    push_step(mut g, .Text(move t))
+}
+/// The steps of a glob, or what is wrong with it.
+fn read_glob(glob: str, escapes: bool, lone_bracket: bool) -> Vec<GlobStep> fails { BadPattern } {
+    let c: Vec<u32> = []
+    for x in glob.chars() {
+        let u: u32 = x
+        c.push(u)
+    }
+    let g = GlobReader { c: move c, branches: [[]], escapes, lone_bracket }
+    while g.at < g.c.len() {
+        let x = g.c[g.at]
+        g.at += 1
+        match x {
+            '?' => push_step(mut g, .Any)
+            '*' => read_star(mut g)
+            '{' => {
+                if g.open.len() >= 100 { fail BadPattern { text: "alternate groups nested too deeply" } }
+                g.open.push(g.branches.len())
+                g.branches.push([])
+            }
+            '}' => {
+                let .Some(from) = g.open.try_pop() else { fail BadPattern { text: "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)" } }
+                let parts: Vec<Vec<GlobStep>> = []
+                while g.branches.len() > from { if g.branches.try_pop() is .Some(b) { parts.push(b) } }
+                parts.reverse()
+                push_step(mut g, .Either(move parts))
+            }
+            ',' => if g.open.is_empty() { push_glob_char(mut g, ',') } else { g.branches.push([]) }
+            '\\' => {
+                if !g.escapes { push_glob_char(mut g, '/') } else {
+                    if g.at >= g.c.len() { fail BadPattern { text: "dangling '\\'" } }
+                    push_glob_char(mut g, g.c[g.at])
+                    g.at += 1
+                }
+            }
+            '[' if !g.bracket_seen => read_glob_class(mut g)?
+            _ => push_glob_char(mut g, x)
+        }
+    }
+    if g.branches.len() > 1 { fail BadPattern { text: "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)" } }
+    g.branches.try_pop() ?? []
+}
+
+/// After a `*`.
+fn read_star(mut g: GlobReader) {
+    let before: u32 = if g.at >= 2 { g.c[g.at - 2] } else { 0 }
+    if g.at >= g.c.len() || g.c[g.at] != '*' { return push_step(mut g, .Star) }
+    g.at += 1
+    let ends = g.at >= g.c.len()
+    let after: u32 = if ends { 0 } else { g.c[g.at] }
+    if g.branches[g.branches.len() - 1].is_empty() {
+        if !ends && !glob_separator(after) {
+            push_step(mut g, .Star)
+            return push_step(mut g, .Star)
+        }
+        if !ends { g.at += 1 }
+        return push_step(mut g, .Lead)
+    }
+    let inside = g.branches.len() > 1
+    let closes = !ends && inside && (after == ',' || after == '}')
+    if (!glob_separator(before) && !(inside && (before == ',' || before == '{'))) || !(ends || closes || glob_separator(after)) {
+        push_step(mut g, .Star)
+        return push_step(mut g, .Star)
+    }
+    if !ends && !closes { g.at += 1 }
+    let last = g.branches.len() - 1
+    let was = g.branches[last].try_pop()
+    let step: GlobStep = if was is .Some(.Lead) { .Lead } else if was is .Some(.Tail) || ends || closes { .Tail } else { .Middle }
+    push_step(mut g, move step)
+}
+
+fn glob_posix(name: str) -> Option<Vec<(u32, u32)>> {
+    match name {
+        "alnum" => .Some([('0', '9'), ('A', 'Z'), ('a', 'z')])
+        "alpha" => .Some([('A', 'Z'), ('a', 'z')])
+        "blank" => .Some([(9, 9), (32, 32)])
+        "cntrl" => .Some([(0, 31), (127, 127)])
+        "digit" => .Some([('0', '9')])
+        "graph" => .Some([(33, 126)])
+        "lower" => .Some([('a', 'z')])
+        "print" => .Some([(32, 126)])
+        "punct" => .Some([(33, 47), (58, 64), (91, 96), (123, 126)])
+        "space" => .Some([(9, 13), (32, 32)])
+        "upper" => .Some([('A', 'Z')])
+        "xdigit" => .Some([('0', '9'), ('A', 'F'), ('a', 'f')])
+        _ => .None
+    }
+}
+
+/// After a `[`.
+fn read_glob_class(mut g: GlobReader) fails { BadPattern } {
+    let start = g.at
+    let ranges: Vec<(u32, u32)> = []
+    let not = g.at < g.c.len() && (g.c[g.at] == '!' || g.c[g.at] == '^')
+    if not { g.at += 1 }
+    let first = true
+    let in_range = false
+    while true {
+        if g.at >= g.c.len() {
+            if !g.lone_bracket { fail BadPattern { text: "unclosed character class; missing ']'" } }
+            g.at = start
+            g.bracket_seen = true
+            return push_glob_char(mut g, '[')
+        }
+        let x = g.c[g.at]
+        g.at += 1
+        if x == ']' && !first { break }
+        if x == '-' && !first && !in_range {
+            in_range = true
+            continue
+        }
+        if x == '[' && !in_range && g.at < g.c.len() && g.c[g.at] == ':' {
+            let i = g.at + 1
+            let name = ""
+            while i < g.c.len() && g.c[i] >= 'a' && g.c[i] <= 'z' && name.len() < 8 {
+                name.push_scalar(g.c[i])
+                i += 1
+            }
+            if i + 1 < g.c.len() && g.c[i] == ':' && g.c[i + 1] == ']' {
+                // The crate skips a name that it does not know and keeps its bracket.
+                g.at = i + 2
+                if glob_posix(name) is .Some(known) {
+                    for r in known { ranges.push(r) }
+                    first = false
+                    continue
+                }
+            }
+            ranges.push(('[', '['))
+            first = false
+            continue
+        }
+        if in_range {
+            let last = ranges.len() - 1
+            let lo = ranges[last].0
+            ranges[last].1 = x
+            if x < lo { fail BadPattern { text: "invalid range; '${std.text.from_scalar(lo)}' > '${std.text.from_scalar(x)}'" } }
+            in_range = false
+        } else { ranges.push((x, x)) }
+        first = false
+    }
+    if in_range { ranges.push(('-', '-')) }
+    let set: [u64; 4] = [0; 4]
+    for r in ranges {
+        // The crate gives the bytes of each character to a set of bytes.
+        let (lo, hi): (Vec<u8>, Vec<u8>) = ([], [])
+        let _ = lo.push_scalar(r.0)
+        let _ = hi.push_scalar(r.1)
+        for b in lo { set[(b >> 6).to_u64()] |= 1u64 << (b & 63).to_u64() }
+        for b in hi { set[(b >> 6).to_u64()] |= 1u64 << (b & 63).to_u64() }
+        let b = lo[lo.len() - 1].to_u64()
+        while r.0 != r.1 && b < hi[0].to_u64() {
+            set[b >> 6] |= 1u64 << (b & 63)
+            b += 1
+        }
+    }
+    let slash: u64 = 1u64 << 47
+    if not { for i in 0..4 { set[i] = ~set[i] } }
+    set[0] &= ~slash
+    push_step(mut g, .Class(set))
+}
+
+/// The globs without alternatives that mean the same as `steps`. An empty alternative is left out, as in the crate.
+fn flatten(steps: Vec<GlobStep>) -> Vec<Vec<GlobStep>> {
+    let done: Vec<Vec<GlobStep>> = [[]]
+    for s in steps {
+        if s is .Either(parts) {
+            let ways: Vec<Vec<GlobStep>> = []
+            for p in parts { for w in flatten(p) { if !w.is_empty() { ways.push(w.clone()) } } }
+            if ways.is_empty() { continue }
+            let more: Vec<Vec<GlobStep>> = []
+            for d in done { for w in ways {
+                // So many alternatives are not from a person.
+                if more.len() >= 4096 { break }
+                let both = d.clone()
+                for x in w { add_step(mut both, x) }
+                more.push(move both)
+            } }
+            done = move more
+        } else { for i in 0..done.len() { add_step(mut done[i], s) } }
+    }
+    done
+}
+/// Texts side by side become one.
+fn add_step(mut to: Vec<GlobStep>, s: GlobStep) {
+    if s is .Text(more) && !to.is_empty() {
+        let last = to.len() - 1
+        if to[last] is .Text(was) {
+            let both = was.clone()
+            both.push_bytes(more)
+            to[last] = .Text(move both)
+            return
+        }
+    }
+    to.push(s.clone())
+}
+
+fn flat_glob(move steps: Vec<GlobStep>) -> FlatGlob {
+    let n = steps.len()
+    let end: Vec<u8> = if n > 0 && steps[n - 1] is .Text(t) { t.clone() } else { [] }
+    let named = !end.is_empty() && std.bytes.find_byte(end, 0, end.len(), '/') == end.len()
+    let kind: GlobKind = if n == 1 && !end.is_empty() { .Path } else if named && n == 2 && steps[0] is .Lead { .Name } else if named && n == 3 && steps[0] is .Lead && steps[1] is .Star { .NameEnd } else { .Steps }
+    // `**` alone is everything.
+    if n == 1 && steps[0] is .Lead { return FlatGlob { kind: .NameEnd, text: [], steps: [] } }
+    FlatGlob { kind, text: move end, steps: if kind == .Steps { move steps } else { [] } }
+}
+
+fn glob_rule(glob: str, escapes: bool, lone_bracket: bool, not: bool, only_dir: bool) -> GlobRule fails { BadPattern } {
+    let flats: Vec<FlatGlob> = []
+    for steps in move flatten(read_glob(glob, escapes, lone_bracket)?) { flats.push(flat_glob(move steps)) }
+    GlobRule { flats, not, only_dir }
+}
+
+/// Adds one line of an ignore file, or one `-g`.
+fn Rules.add(mut r: Rules, text: str, lone_bracket: bool) fails { BadPattern } {
+    if text.starts_with("#") { return }
+    let b: [u8] = text
+    // Spaces at the end count only after a backslash.
+    let end = b.len()
+    let i: u64 = 0
+    let space = NONE
+    while i < b.len() {
+        if b[i] == '\\' {
+            space = NONE
+            if i + 1 >= b.len() { break }
+            i += 2
+        } else {
+            if b[i] == ' ' { if space == NONE { space = i } } else { space = NONE }
+            i += 1
+        }
+    }
+    if space != NONE { end = space }
+    let whole: str = text[0..end].clone()
+    let from: u64 = 0
+    let (not, rooted, only_dir) = (false, false, false)
+    if whole.starts_with("\\!") || whole.starts_with("\\#") { from = 1 } else {
+        if whole.starts_with("!") {
+            not = true
+            from = 1
+        }
+        if b[from..end].starts_with("/") {
+            from += 1
+            rooted = true
+        }
+    }
+    if from >= end { return }
+    if b[end - 1] == '/' {
+        only_dir = true
+        end -= 1
+        if end > from && b[end - 1] == '\\' { end -= 1 }
+    }
+    let glob: str = text[from..end].clone()
+    if !rooted && !glob.contains("/") && !glob.starts_with("**/") && glob != "**" { glob = "**/$glob" }
+    if glob.ends_with("/**") { glob.push("/*") }
+    let rule = glob_rule(glob, true, lone_bracket, not, only_dir) catch { e => fail BadPattern { text: "error parsing glob '$whole': ${e.text}" } }
+    if !not { r.takes = true }
+    r.rules.push(move rule)
+}
+
+/// Adds the lines of an ignore file. A line that is wrong is left out.
+fn Rules.add_file(mut r: Rules, data: [u8]) {
+    let at: u64 = 0
+    let first = true
+    while at < data.len() {
+        let end = line_end(data, at)
+        let to = end
+        if data[to - 1] == NL {
+            to -= 1
+            if to > at && data[to - 1] == '\r' { to -= 1 }
+        }
+        let from = at
+        while first && data[from..to].starts_with(b"\xEF\xBB\xBF") { from += 3 }
+        first = false
+        at = end
+        let line = std.text.from_utf8_slice(data[from..to]) catch { _ => continue }
+        r.add(line, true) catch { _ => () }
+    }
+}
+
+/// `-t` and `-T`.
+fn type_rules(types: Vec<str>, not: Vec<str>) -> Rules fails { BadPattern } {
+    let r = Rules {}
+    for i in 0..types.len() + not.len() {
+        let negated = i >= types.len()
+        let name: view str = if negated { not[i - types.len()] } else { types[i] }
+        let globs: Vec<str> = []
+        if name == "all" { for row in RG_TYPES { for g in row.split("|")[1].split(" ") { globs.push(g.clone()) } } } else { globs = type_globs(name) }
+        if globs.is_empty() { fail BadPattern { text: "unrecognized file type: $name" } }
+        // `Ignore` stands for a type that was asked for.
+        for g in globs { r.rules.push(glob_rule(g, false, false, negated, false)?) }
+        if !negated { r.takes = true }
+    }
+    r
+}
+
+// The ignore file of the user, which Git names.
+
+fn env_or_empty(e: win.Env, name: str) -> str { if e.find(name) is .Some(v) { v.to_owned() } else { "" } }
+
+/// Where the ignore rules of the user are.
+pub fn global_excludes() -> Option<str> needs { win.Sys } {
+    let env = win.process_env()
+    let home = env_or_empty(env, "USERPROFILE")
+    let xdg = env_or_empty(env, "XDG_CONFIG_HOME")
+    if xdg.is_empty() && !home.is_empty() { xdg = "$home\\.config" }
+    let system = env_or_empty(env, "GIT_CONFIG_SYSTEM")
+    let files: Vec<str> = [env_or_empty(env, "GIT_CONFIG_GLOBAL"), if home.is_empty() { "" } else { "$home\\.gitconfig" }, if xdg.is_empty() { "" } else { "$xdg\\git\\config" }, if system.is_empty() { "\\etc\\gitconfig" } else { system }]
+    for f in files {
+        if f.is_empty() { continue }
+        if (try win.read_file(f)).ok() is .Some(data) { if excludes_file(data) is .Some(p) {
+            if p == "~" || p.starts_with("~/") || p.starts_with("~\\") { return .Some("$home${p[1..].clone()}") }
+            return .Some(p)
+        } }
+    }
+    if xdg.is_empty() { .None } else { .Some("$xdg\\git\\ignore") }
+}
+
+/// The value of the first `excludesfile = ...`.
+fn excludes_file(data: [u8]) -> Option<str> {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = line_end(data, at)
+        let line = (std.text.from_utf8_slice(without_feed(data[at..end])) ?? "").trim()
+        at = end
+        if line.len() < 12 || !std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(std.bytes.of_str(line)[0..12]), "excludesfile") { continue }
+        let rest = line[12..].clone().trim()
+        if !rest.starts_with("=") { continue }
+        let value = rest[1..].clone().trim()
+        if value.starts_with("\"") { value = value[1..].clone().trim() }
+        if value.ends_with("\"") { value = value[0..value.len() - 1].clone().trim() }
+        if value.is_empty() || value.contains(" ") || value.contains("\t") { continue }
+        return .Some(value)
+    }
+    .None
+}

@@ -21,7 +21,115 @@ pub fn find_supports(args: [str]) -> bool { find_plan(args).is_some() }
 
 /// `find` in this process. `.None`: nothing was written, and GNU find must run.
 pub fn find(args: Vec<str>, cwd: str, mut out: win.Out, mut err: win.Out, stop: win.Stop, c: Caches) -> Option<i32> needs { win.Sys } {
-    .None
+    let p = find_plan(args)?
+    let trees: Vec<Tree> = Vec.new_linear<Tree>()
+    let cuts: Vec<u64> = []
+    // Every tree is read before the first line, so GNU find can still take over.
+    let ok = true
+    for start in p.starts {
+        let root = win.normalize(join_typed(cwd, start))
+        let m = win.link_meta(root) catch { _ => {
+            ok = false
+            break
+        } }
+        if !m.is_dir() || m.is_link() {
+            ok = false
+            break
+        }
+        cuts.push(if root.ends_with("\\") { root.len() } else { root.len() + 1 })
+        let w = Walk { root: root.clone(), cwd: cwd.clone(), no_ignore: true, depth: p.max_depth }
+        let t = c.tree(Asked { root, key: "find|${p.max_depth}", hidden: true }) { =>
+            let seen = if p.max_depth == 0 { Walked {} } else { walk_tree(w, stop) }
+            ok = ok && seen.complete
+            seen
+        }
+        trees.push_linear(move t)
+        if !ok { break }
+    }
+    if ok { p.print(trees.view_linear(), cuts, mut out, stop) }
+    trees.drain_with { move t => t.close() }
+    if ok { .Some(0) } else { .None }
+}
+
+/// `cuts`: where the paths of each tree go on after its root.
+fn FindPlan.print(p: FindPlan, trees: [Tree], cuts: Vec<u64>, mut out: win.Out, stop: win.Stop) needs { win.Sys } {
+    let text: Vec<u8> = Vec.with_capacity<u8>(8192)
+    for k in 0..trees.len() {
+        let start: view str = p.starts[k]
+        let end = start.len()
+        while end > 0 && start.byte(end - 1) == '/' { end -= 1 }
+        let b: [u8] = start
+        let lead = b[0..end]
+        if p.takes(lead[line_start_of(lead)..], true, 0) {
+            text.push_str(start)
+            text.push(NL)
+        }
+        let going = trees[k].with { l =>
+            for i in 0..l.walked.files.len() {
+                let path: [u8] = l.walked.files.at(i)
+                let name = path[cuts[k]..]
+                let from: u64 = 0
+                let depth: u64 = 1
+                for j in 0..name.len() { if name[j] == '\\' {
+                    depth += 1
+                    from = j + 1
+                } }
+                if !p.takes(name[from..], l.walked.marks[i] == IS_FOLDER, depth) { continue }
+                text.push_str(start)
+                if end == b.len() { text.push('/') }
+                for x in name { text.push(if x == '\\' { '/' } else { x }) }
+                text.push(NL)
+                if text.len() >= 8000 {
+                    if stop.hit() || !out.push(text) { return false }
+                    text.clear()
+                }
+            }
+            true
+        }
+        if !going { return }
+    }
+    let _ = out.push(text)
+}
+
+fn FindPlan.takes(p: FindPlan, name: [u8], folder: bool, depth: u64) -> bool {
+    if depth < p.min_depth { return false }
+    for all in p.any {
+        let holds = true
+        for t in all {
+            let yes = match t.1 {
+                .Name { pattern, any_case } => star_holds(pattern, name, any_case)
+                .Folder(wanted) => wanted == folder
+            }
+            if yes == t.0 {
+                holds = false
+                break
+            }
+        }
+        if holds { return true }
+    }
+    false
+}
+
+/// `*` as `fnmatch` reads it; a leading dot is like any character, as in GNU find.
+fn star_holds(pattern: [u8], name: [u8], any_case: bool) -> bool {
+    let (p, n): (u64, u64) = (0, 0)
+    let (star, matched) = (NONE, 0u64)
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = p
+            matched = n
+            p += 1
+        } else if p < pattern.len() && (pattern[p] == name[n] || (any_case && std.text.ascii_lower(pattern[p]) == std.text.ascii_lower(name[n]))) {
+            p += 1
+            n += 1
+        } else if star != NONE {
+            matched += 1
+            p = star + 1
+            n = matched
+        } else { return false }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
 }
 
 /// A start folder that GNU find would read as the same folder and print as typed.

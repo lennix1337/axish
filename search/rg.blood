@@ -1,6 +1,479 @@
+/// `rg` for the flags that agents use, with the output of rg 15.1 sorted by path. Any other flag goes to rg.exe.
 namespace search
+
+struct RgPlan {
+    patterns: Vec<str> = []
+    paths: Vec<str> = []
+    /// The only path is `.`, which shows in what is printed.
+    dot: bool = false
+    numbers: bool = false
+    names: Option<bool> = .None
+    rules: PatternRules = PatternRules {}
+    files: bool = false
+    list: bool = false
+    count: bool = false
+    quiet: bool = false
+    hidden: bool = false
+    no_ignore: bool = false
+    before: u64 = 0
+    after: u64 = 0
+    max: u64 = NONE
+    globs: Vec<str> = []
+    types: Vec<str> = []
+    types_not: Vec<str> = []
+}
+
+/// `.None`: only rg.exe knows a flag. `.Some(.Err(..))`: what is wrong, without `rg: `.
+fn rg_plan(args: Vec<str>) -> Option<Result<RgPlan, str>> {
+    let p = RgPlan {}
+    let words: Vec<str> = []
+    let only_words = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: view str = args[i]
+        i += 1
+        if only_words || !a.starts_with("-") || a.len() == 1 {
+            words.push(a.to_owned())
+            continue
+        }
+        if a == "--" {
+            only_words = true
+            continue
+        }
+        if a.starts_with("--") {
+            let cut = std.bytes.find_byte(std.bytes.of_str(a), 0, a.len(), '=')
+            let flag: str = a[0..cut].clone()
+            match flag {
+                "--line-number" => p.numbers = true
+                "--no-line-number" => p.numbers = false
+                "--with-filename" => p.names = .Some(true)
+                "--no-filename" => p.names = .Some(false)
+                "--ignore-case" => p.rules.ignore_case = true
+                "--case-sensitive" => {
+                    p.rules.ignore_case = false
+                    p.rules.smart_case = false
+                }
+                "--smart-case" => p.rules.smart_case = true
+                "--fixed-strings" => p.rules.fixed = true
+                "--word-regexp" => p.rules.word = true
+                "--files-with-matches" => p.list = true
+                "--count" => p.count = true
+                "--files" => p.files = true
+                "--quiet" => p.quiet = true
+                "--only-matching" => p.rules.spans = true
+                "--hidden" => p.hidden = true
+                "--no-ignore" => p.no_ignore = true
+                "--no-heading" => ()
+                "--color" | "--context" | "--after-context" | "--before-context" | "--max-count" | "--glob" | "--type" | "--type-not" | "--regexp" => {
+                    let value = ""
+                    if cut < a.len() { value = a[cut + 1..].clone() } else {
+                        if i >= args.len() { return .None }
+                        value = args[i].clone()
+                        i += 1
+                    }
+                    if flag == "--color" {
+                        if value != "never" && value != "auto" { return .None }
+                    } else if !p.set(flag[2..].clone(), value) { return .Some(.Err("invalid $flag value: $value")) }
+                }
+                _ => return .None
+            }
+            continue
+        }
+        // Short flags side by side; one that takes a value takes the rest of the word.
+        let j: u64 = 1
+        while j < a.len() {
+            match a.byte(j) {
+                'n' => p.numbers = true
+                'N' => p.numbers = false
+                'H' => p.names = .Some(true)
+                'I' => p.names = .Some(false)
+                'i' => p.rules.ignore_case = true
+                's' => {
+                    p.rules.ignore_case = false
+                    p.rules.smart_case = false
+                }
+                'S' => p.rules.smart_case = true
+                'F' => p.rules.fixed = true
+                'w' => p.rules.word = true
+                'l' => p.list = true
+                'c' => p.count = true
+                'q' => p.quiet = true
+                'o' => p.rules.spans = true
+                '.' => p.hidden = true
+                'u' => p.no_ignore = true
+                'C' | 'A' | 'B' | 'm' | 'g' | 't' | 'T' | 'e' => {
+                    let value: str = a[j + 1..].clone()
+                    if value.is_empty() {
+                        if i >= args.len() { return .None }
+                        value = args[i].clone()
+                        i += 1
+                    }
+                    let flag: str = a[j..j + 1].clone()
+                    let long = match flag {
+                        "C" => "context"
+                        "A" => "after-context"
+                        "B" => "before-context"
+                        "m" => "max-count"
+                        "g" => "glob"
+                        "t" => "type"
+                        "T" => "type-not"
+                        _ => "regexp"
+                    }
+                    if !p.set(long, value) { return .Some(.Err("invalid -$flag value: $value")) }
+                    break
+                }
+                _ => return .None
+            }
+            j += 1
+        }
+    }
+    let from: u64 = 0
+    if !p.files && p.patterns.is_empty() {
+        if words.is_empty() { return .None }
+        p.patterns.push(words[0].clone())
+        from = 1
+    }
+    for k in from..words.len() { p.paths.push(words[k].clone()) }
+    // rg counts matches with `-o -c` and trims the lines around them with `-o -C`.
+    if p.rules.spans && (p.count || p.before > 0 || p.after > 0) { return .None }
+    p.dot = p.paths.len() == 1 && is_dot(p.paths[0])
+    .Some(.Ok(move p))
+}
+/// `.`, `./` and `./.` are one path.
+fn is_dot(path: str) -> bool { path.starts_with(".") && (path.len() == 1 || is_slash(path.byte(1))) && skip_slashes(path, 1) == path.len() }
+
+/// False for a number that is none.
+fn RgPlan.set(mut p: RgPlan, name: str, value: str) -> bool {
+    match name {
+        "glob" => p.globs.push(value.clone())
+        "type" => p.types.push(value.clone())
+        "type-not" => p.types_not.push(value.clone())
+        "regexp" => p.patterns.push(value.clone())
+        _ => {
+            let digits: str = if value.starts_with("+") { value[1..].clone() } else { value.clone() }
+            let b: [u8] = digits
+            for c in b { if c < '0' || c > '9' { return false } }
+            let .Some(n) = (try std.num.parse_u64(digits)).ok() else { return false }
+            if name == "max-count" { p.max = n } else {
+                if name != "before-context" { p.after = n }
+                if name != "after-context" { p.before = n }
+            }
+        }
+    }
+    true
+}
+
+/// How the paths of a list are printed: without the folder of the command. For one folder all begin with it, and `lead` stands for its `cut` bytes.
+struct RgPaths { cwd: str, dot: bool, cut: u64 = 0, lead: str = "" }
+fn RgPaths.shown(p: RgPaths, path: str) -> str {
+    if strip_base(path, p.cwd) is .Some(rest) { return if p.dot { ".\\$rest" } else { rest.to_owned() } }
+    path.clone()
+}
+fn RgPaths.show(p: RgPaths, path: str, mut into: Vec<u8>) {
+    if p.cut == 0 { into.push_str(p.shown(path)) } else {
+        into.push_str(p.lead)
+        into.push_str(path[p.cut..])
+    }
+}
+
+fn walk_all(w: Walk, roots: Vec<str>, once: bool, stop: win.Stop) -> Walked needs { win.Sys } {
+    let all = Walked { complete: false }
+    let seen: Set<str> = Set.new()
+    for r in roots {
+        let walked = Walked {}
+        if win.is_dir(r) {
+            let x = w.clone()
+            x.root = r.clone()
+            walked = walk_tree(x, stop)
+        } else if win.exists(r) { walked.files.push(r) }
+        for i in 0..walked.files.len() {
+            // `-l` names a file once, however many roots lead to it.
+            if once && !seen.insert(win.normalize(walked.files.at(i))) { continue }
+            all.files.push(walked.files.at(i))
+        }
+    }
+    all
+}
 
 /// `rg` in this process. `.None`: nothing was read or written, and rg.exe must run.
 pub fn rg(args: Vec<str>, cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop, c: Caches) -> Option<i32> needs { win.Sys } {
-    .None
+    let p = match move rg_plan(args)? {
+        .Err(why) => {
+            let _ = err.text("rg: $why\n")
+            return .Some(2)
+        }
+        .Ok(p) => p
+    }
+    let from_input = (p.paths.is_empty() && input.given && !p.files) || (p.paths.len() == 1 && p.paths[0] == "-")
+    // Everything that rg.exe may have to answer is known before the first output.
+    let finder: Option<Finder> = .None
+    let wrong: Option<str> = .None
+    if !p.files {
+        match try read_pattern(p.patterns, p.rules) {
+            .Ok(x) => finder = .Some(Finder.new(x)?)
+            .Err(PatternError.Bad(text)) => wrong = .Some("rg: regex error: $text\n")
+            .Err(PatternError.Declined) => return .None
+        }
+    }
+    if p.paths.is_empty() { p.paths.push(".") }
+    let roots: Vec<str> = []
+    let missing = ""
+    for path in p.paths {
+        let full = join_typed(cwd, path)
+        if from_input || win.exists(full) { roots.push(move full) } else { missing.push("rg: $full: No such file or directory\n") }
+    }
+    if roots.is_empty() {
+        let _ = err.text(missing)
+        return .Some(2)
+    }
+    roots.sort_by { a, b => cmp_paths(a, b) }
+    let folders = false
+    if !from_input { for r in roots { folders = folders || win.is_dir(r) } }
+    let names = p.names ?? (p.paths.len() > 1 || folders)
+    let globs = Rules {}
+    for g in p.globs {
+        globs.add(g, false) catch { e => {
+            let _ = err.text("rg: invalid glob '$g': ${e.text}\n")
+            return .Some(2)
+        } }
+    }
+    let types = type_rules(p.types, p.types_not) catch { e => {
+        let _ = err.text("rg: type error: ${e.text}\n")
+        return .Some(2)
+    } }
+    if wrong is .Some(text) {
+        let _ = err.text(text)
+        return .Some(2)
+    }
+    let plan = SearchPlan {
+        shows: if p.quiet || (p.list && !p.count) { .First } else if p.count { .Count } else if p.rules.spans { .Spans } else { .Lines }
+        numbers: p.numbers || p.before > 0 || p.after > 0
+        before: p.before, after: p.after, max: p.max
+    }
+    if from_input {
+        let .Some(f) = move finder else { return .None }
+        return .Some(rg_input(p, move plan, move f, mut input, mut out, stop))
+    }
+    // The list of one folder can be kept.
+    let one = roots.len() == 1 && win.is_dir(roots[0])
+    let excludes = if p.no_ignore { "" } else { global_excludes() ?? "" }
+    let walk = Walk { root: roots[0].clone(), cwd: cwd.clone(), hidden: p.hidden, no_ignore: p.no_ignore, globs: move globs, types: move types, excludes: excludes.clone() }
+    let asked = Asked {
+        root: roots[0].clone(), key: "rg|${p.hidden}|${p.no_ignore}|${std.text.join(p.globs, "\0")}|${std.text.join(p.types, "\0")}|${std.text.join(p.types_not, "\0")}|$cwd"
+        hidden: p.hidden || !p.globs.is_empty(), ignores: !p.no_ignore, excludes: move excludes, contents: !p.files
+    }
+    let paths = RgPaths { cwd: cwd.clone(), dot: p.dot }
+    let tree = if one {
+        let base = roots[0].clone()
+        if !is_slash(base.byte(base.len() - 1)) { base.push("\\") }
+        paths.cut = base.len()
+        paths.lead = paths.shown(base)
+        if p.dot && paths.lead.is_empty() { paths.lead = ".\\" }
+        c.tree(asked) { => walk_tree(walk, stop) }
+    } else {
+        let off = Caches.off()
+        let t = off.tree(asked) { => walk_all(walk, roots, p.list && !p.files, stop) }
+        off.close()
+        move t
+    }
+    let any = false
+    if p.files {
+        any = tree.with { l => rg_files(l.walked.files, paths, mut out, stop) }
+        tree.close()
+    } else if move finder is .Some(f) {
+        let count = tree.with { l => l.walked.files.len() }
+        any = rg_search(RgJob { tree: move tree, count, paths: move paths, names, list: p.list, quiet: p.quiet, plan: move plan }, move f, mut out, stop)
+    } else { tree.close() }
+    if any && p.quiet { return .Some(0) }
+    let _ = err.text(missing)
+    .Some(if !missing.is_empty() { 2 } else if any { 0 } else { 1 })
+}
+
+/// Part by part, as Rust compares paths: `..` goes before every name.
+fn cmp_paths(a: str, b: str) -> Ordering {
+    let (x, y): (Vec<str>, Vec<str>) = (path_parts(a), path_parts(b))
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] == y[i] { continue }
+        if x[i] == ".." { return .Less }
+        if y[i] == ".." { return .Greater }
+        return std.bytes.cmp(x[i], y[i])
+    }
+    x.len().cmp(y.len())
+}
+fn path_parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = path
+    let i = skip_slashes(b, 0)
+    while i < b.len() {
+        let from = i
+        while i < b.len() && !is_slash(b[i]) { i += 1 }
+        out.push(path[from..i].clone())
+        i = skip_slashes(b, i)
+    }
+    out
+}
+
+fn rg_files(files: PathList, paths: RgPaths, mut out: win.Out, stop: win.Stop) -> bool needs { win.Sys } {
+    let block: Vec<u8> = Vec.with_capacity<u8>(8192)
+    for i in 0..files.len() {
+        if i % 256 == 0 && stop.hit() { break }
+        paths.show(files.at(i), mut block)
+        block.push(NL)
+        if block.len() >= 8000 {
+            if !out.push(block) { return true }
+            block.clear()
+        }
+    }
+    let _ = out.push(block)
+    files.len() > 0
+}
+
+/// The search of what comes through the pipe, printed as it comes.
+fn rg_input(p: RgPlan, move plan: SearchPlan, move f: Finder, mut input: win.In, mut out: win.Out, stop: win.Stop) -> i32 needs { win.Sys } {
+    let named = p.names == .Some(true)
+    let s = Search { plan: move plan, f: move f, label: if named { std.bytes.of_str("<stdin>") } else { [] } }
+    let from = source_from(std.mem.replace(mut input, win.In.empty()))
+    let b = Rolling.new()
+    let _ = s.stream(mut from, mut b, stop, true, mut out)
+    if s.shown == 0 { return 1 }
+    if p.quiet { return 0 }
+    if p.list { let _ = out.text("<stdin>\n") } else if p.count { let _ = out.text(if named { "<stdin>:${s.shown}\n" } else { "${s.shown}\n" }) }
+    0
+}
+
+/// What all threads of a search share.
+struct RgJob { tree: Tree, count: u64, paths: RgPaths, names: bool, list: bool, quiet: bool, plan: SearchPlan }
+
+/// Room of one thread.
+struct RgHand { s: Search, b: Rolling, room: Vec<u8> = [], none: win.Out }
+
+/// Searches files `from..to` and adds what they have to say to `text`. True when one has a match.
+fn RgJob.some(j: RgJob, from: u64, to: u64, mut h: RgHand, mut text: Vec<u8>, stop: win.Stop) -> bool needs { win.Sys } {
+    let any = false
+    j.tree.with { l => j.tree.contents { k => for i in from..to {
+        if stop.hit() { break }
+        let path: view str = l.walked.files.at(i)
+        h.s.label.clear()
+        if j.names && (j.plan.shows == .Lines || j.plan.shows == .Spans) { j.paths.show(path, mut h.s.label) }
+        let seen = k.with(i) { x => h.s.kept(x.bytes, x.has_nul, mut h.b, stop, false, mut h.none) }
+        if seen is .None { let _ = h.s.file(path, mut h.b, mut h.room, stop, false, mut h.none) }
+        if h.s.shown == 0 { continue }
+        any = true
+        if j.quiet { break }
+        if j.list {
+            j.paths.show(path, mut text)
+            text.push(NL)
+        } else if j.plan.shows == .Count {
+            if j.names {
+                j.paths.show(path, mut text)
+                text.push(':')
+            }
+            text.push_u64(h.s.shown)
+            text.push(NL)
+        } else { text.push_bytes(h.s.out) }
+    } } }
+    any
+}
+
+const RG_THREADS: u64 = 8
+const RG_BATCH: u64 = 8
+/// Batches that may wait for the output: few until the output has taken the first one, so that a closed pipe stops the search early.
+const RG_WINDOW: u64 = 16
+/// Up to this many files, one thread is enough.
+const RG_FEW: u64 = 32
+
+struct RgBatch { text: Vec<u8> = [], any: bool = false }
+struct RgPool { job: RgJob, stop: win.Stop, next: std.sync.Atomic<u64>, quit: std.sync.Atomic<bool>, room: std.sync.Semaphore, done: std.sync.Semaphore, made: Mutex<Vec<Option<RgBatch>>> }
+
+fn rg_search(move job: RgJob, move f: Finder, mut out: win.Out, stop: win.Stop) -> bool needs { win.Sys } {
+    let n = job.count
+    let any = false
+    let text: Vec<u8> = []
+    if n <= RG_FEW {
+        let h = RgHand { s: Search { plan: job.plan.clone(), f: move f }, b: Rolling.new(), none: win.Out.kept() }
+        for i in 0..n {
+            if stop.hit() { break }
+            if !job.some(i, i + 1, mut h, mut text, stop) { continue }
+            any = true
+            if job.quiet || !out.push(text) { break }
+            text.clear()
+        }
+        end_job(move job)
+        return any
+    }
+    let batches = (n + RG_BATCH - 1) / RG_BATCH
+    let made: Vec<Option<RgBatch>> = Vec.with_capacity(batches)
+    for _ in 0..batches { made.push(.None) }
+    let pool = Shared.new(RgPool { job: move job, stop, next: std.sync.Atomic.new(0u64), quit: std.sync.Atomic.new(false), room: std.sync.Semaphore.new(RG_WINDOW), done: std.sync.Semaphore.new(0), made: Mutex.new(move made) })
+    let team: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..std.num.min(RG_THREADS, batches) {
+        match move win.thread((pool.share(), f.clone()), { move a =>
+            let (p, mine) = move a
+            p.with { x => rg_worker(x, mine) }
+            p.release_with { move x => end_pool(move x) }
+        }) {
+            .Ok(t) => team.push_linear(move t)
+            .Err(a) => {
+                let (p, _) = move a
+                p.release_with { move x => end_pool(move x) }
+            }
+        }
+    }
+    let alone = team.is_empty_linear()
+    if alone {
+        pool.with { x =>
+            x.room.release(batches)
+            rg_worker(x, f)
+        }
+    }
+    let at: u64 = 0
+    pool.with { x =>
+        while at < batches {
+            if !x.done.acquire_timeout(1, std.time.millis(25)) {
+                if stop.hit() { break }
+                continue
+            }
+            let going = true
+            while going && at < batches {
+                let ready: Option<RgBatch> = x.made.with { mut m => std.mem.replace(mut m[at], Option<RgBatch>.None) }
+                let .Some(b) = ready else { break }
+                at += 1
+                any = any || b.any
+                if (b.any && x.job.quiet) || !out.push(b.text) || stop.hit() {
+                    at = batches
+                    going = false
+                }
+                x.room.release(if at == 1 { RG_WINDOW * 15 + 1 } else { 1 })
+            }
+        }
+        x.quit.store(true, .Release)
+        x.room.release(RG_THREADS)
+    }
+    team.drain_with { move t => std.sys.Thread.join(move t) }
+    pool.release_with { move x => end_pool(move x) }
+    any
+}
+fn end_pool(move p: RgPool) {
+    let RgPool { made, job, .. } = move p
+    let _ = Mutex.into_inner(move made)
+    end_job(move job)
+}
+fn end_job(move j: RgJob) {
+    let RgJob { tree, .. } = move j
+    tree.close()
+}
+
+fn rg_worker(p: RgPool, f: Finder) needs { win.Sys } {
+    let h = RgHand { s: Search { plan: p.job.plan.clone(), f: f.clone() }, b: Rolling.new(), none: win.Out.kept() }
+    let n = p.job.count
+    while true {
+        p.room.acquire(1)
+        let k = p.next.fetch_add(1, .Relaxed)
+        let from = k * RG_BATCH
+        if from >= n || p.quit.load(.Acquire) { return }
+        let b = RgBatch {}
+        b.any = p.job.some(from, std.num.min(from + RG_BATCH, n), mut h, mut b.text, p.stop)
+        p.made.with { mut m => m[k] = .Some(move b) }
+        p.done.release(1)
+    }
 }
