@@ -26,8 +26,6 @@ struct Store {
     /// Set when the loader has something to do.
     wake: u64
     answering: Atomic<u64>
-    /// Since when the loader has seen no pause between commands; zero after one.
-    busy_since: Atomic<u64>
     next_root: Atomic<u64>
     crew: win.Crew
 }
@@ -37,7 +35,7 @@ const WATCH_IDLE_MS: u64 = 60_000
 const MOST_ROOTS: u64 = 16
 const MOST_LISTS: u64 = 32
 const MOST_FOUND: u64 = 1_000_000
-/// The loader waits for a command that is being answered, but not longer than this.
+/// How long one job of the loader waits, in all, for commands that are being answered. Without an end, commands in a row would keep the contents away for seconds.
 const YIELD_MS: u64 = 500
 /// More touched files than this, and every list is made again instead of asking about each.
 const MOST_TOUCHED: u64 = 16
@@ -86,7 +84,7 @@ pub fn Caches.start() -> Caches needs { win.Sys } {
         .Some(f) => {
             let s = Shared.new(Store {
                 roots: Mutex.new(Vec.new_linear<Watched>()), files: move f, jobs: Mutex.new(Vec.new_linear<Later>()), wake: win.auto_event()
-                answering: Atomic.new(0), busy_since: Atomic.new(0), next_root: Atomic.new(1), crew: win.Crew.new()
+                answering: Atomic.new(0), next_root: Atomic.new(1), crew: win.Crew.new()
             })
             let _ = s.with { x => match move x.crew.go(s.share(), { move mine =>
                 mine.with { y => while true { loader_turn(y) } }
@@ -415,16 +413,16 @@ fn close_unused(s: Store) needs { win.Sys } {
         }
     }
 }
-/// Waits while a command is answered: the same disk and processors serve both. Commands without a pause stop the loader only once.
-fn give_way(s: Store) needs { win.Sys } {
-    if s.answering.load(.SeqCst) == 0 { return s.busy_since.store(0, .Relaxed) }
-    if s.busy_since.load(.Relaxed) == 0 { s.busy_since.store(win.now_ms(), .Relaxed) }
-    let end = s.busy_since.load(.Relaxed) + YIELD_MS
-    while s.answering.load(.SeqCst) > 0 && win.now_ms() < end { win.sleep_ms(1) }
+/// Waits while a command is answered: the same disk and processors serve both. `left` is what the job may still wait.
+fn give_way(s: Store, mut left: u64) needs { win.Sys } {
+    let from = win.now_ms()
+    while s.answering.load(.SeqCst) > 0 && win.now_ms() - from < left { win.sleep_ms(1) }
+    left = left.saturating_sub(win.now_ms() - from)
 }
 
 fn work(s: Store, j: Later) needs { win.Sys } {
-    give_way(s)
+    let patience = YIELD_MS
+    give_way(s, mut patience)
     if j.ticket is .Some(t) { keep_list(s, j, t) }
     if !j.contents { return }
     let none = Shared.new(win.Gathered.none())
@@ -435,7 +433,7 @@ fn work(s: Store, j: Later) needs { win.Sys } {
         for i in 0..n {
             if !g.has(i) { some.push(win.Wanted { path: l.walked.files.at(i).to_owned(), name: l.name(i) }) }
             if some.len() == win.LOAD_STEP || (i + 1 == n && !some.is_empty()) {
-                give_way(s)
+                give_way(s, mut patience)
                 if !s.files.with({ f => f.load(j.root, j.place, some) }) { break }
                 some.clear()
             }
