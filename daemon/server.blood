@@ -73,7 +73,12 @@ fn Core.try_close(c: Core) needs { win.Sys } {
     c.active.with { mut a => if a == .Some(0) { a = .None } }
     if c.is_closed() { win.set(c.closed) }
 }
-fn Core.save_stats(c: Core) needs { win.Sys } { c.stats.with { mut s => s.save(core.stats_path()) ?? () } }
+/// Outside the lock: a disk that stalls must hold no answer.
+fn Core.save_stats(c: Core) -> u64 needs { win.Sys } {
+    let now = c.stats.with { mut s => s.clone() }
+    now.save(core.stats_path()) ?? ()
+    now.total_calls
+}
 
 /// Why this daemon does not run on `config.json`, if so. Saving then would replace settings that the user wrote and the daemon never read.
 fn Core.config_error(c: Core) -> Option<str> needs { win.Sys } {
@@ -95,11 +100,14 @@ fn Core.diagnostics(c: Core) -> core.Diagnostics needs { win.Sys } {
 /// Gives back what is only kept to answer the next request sooner, and ends the daemon after its idle time.
 fn keep_house(c: Core, idle_ms: u64) needs { win.Sys } {
     let (caches, workers): (u64, u64) = (0, 0)
+    let (saved, turn): (u64, u64) = (c.stats.with { mut s => s.total_calls }, 0)
     while !win.wait(c.closed, 1_000) {
         if c.stopping.load(.SeqCst) {
             c.try_close()
             continue
         }
+        turn += 1
+        if turn % 5 == 0 && c.stats.with({ mut s => s.total_calls }) != saved { saved = c.save_stats() }
         if !c.is_idle() { continue }
         let last = c.last_ms.load(.SeqCst)
         let quiet = win.now_ms().saturating_sub(last)
@@ -177,7 +185,7 @@ pub fn serve() needs { win.Sys } fails { win.Error } {
         }
     }
     shared.with { c =>
-        c.save_stats()
+        let _ = c.save_stats()
         c.world.with { w => w.pools.release() }
     }
     win.let_go(move shared)
@@ -264,7 +272,7 @@ fn Core.shut_down(c: Core, force: bool) -> core.Response needs { win.Sys } {
     if here > 0 && !c.jobs.stop_in_daemon(5_000) {
         return core.Response.error("shutdown", "timed out waiting for ${c.jobs.in_daemon_count()} promoted job(s) to terminate; retry 'axish daemon stop --force'\n")
     }
-    c.save_stats()
+    let _ = c.save_stats()
     c.stopping.store(true, .SeqCst)
     core.Response.ok("shutdown", "ok")
 }
@@ -417,7 +425,6 @@ fn Core.finish(c: Core, move done: shell.Done, mode: Option<core.RgMode>, raw: b
     answer.bytes_saved = wrote.saturating_sub(gave)
     c.stats.with { mut s =>
         s.record(route, wrote, gave, cut)
-        if s.total_calls % 10 == 0 { s.save(core.stats_path()) ?? () }
     }
     answer
 }
