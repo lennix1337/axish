@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint:
+  build:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -23,79 +23,38 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup show active-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-0.0.27-windows
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      # Advisory audit of the locked dependency graph (RustSec); the install is checksum-pinned.
-      - name: Install cargo-audit
-        uses: ./.github/actions/install-cargo-audit
-
-      - name: Audit dependencies
+      - name: Build
         shell: pwsh
-        run: cargo audit --file Cargo.lock
+        run: ./build.ps1 -Out dist/axish.exe
+
+      # The tests, and the Release workflow, run this very file.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: axish-exe
+          path: dist/axish.exe
+          if-no-files-found: error
 
   test:
+    needs: build
     strategy:
       fail-fast: false
       matrix:
-        # Together with the documentation tests these are all the tests of `cargo test --workspace`. The
-        # first two are complements: what one filter skips, the other runs. Those two modules compare
-        # with bash and pwsh for most of a minute.
-        tests:
-          - "--lib -- --skip fastline:: --skip pwshpool::"
-          - "--lib -- fastline:: pwshpool::"
-          - "--bins --test=*"
+        run:
+          - python -m unittest discover -s test -t .
+          - python bench/git_bash_parity.py dist/axish.exe
     runs-on: windows-latest
     timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        run: rustup show active-toolchain
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Install ripgrep for parity tests
-        uses: ./.github/actions/install-ripgrep
-
-      - name: Run workspace tests
-        run: cargo test --workspace --locked ${{ matrix.tests }}
-
-      - name: Run documentation tests
-        if: contains(matrix.tests, '--skip')
-        run: cargo test --workspace --locked --doc
-
-  parity:
     env:
-      # Whole-program optimization changes no answer and costs over a minute. The Release workflow
-      # builds with it and runs this suite on the binary that it ships.
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-    runs-on: windows-latest
-    timeout-minutes: 30
+      AXISH_EXE: ${{ github.workspace }}\dist\axish.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install Rust toolchain
-        run: rustup show active-toolchain
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -104,8 +63,9 @@ jobs:
       - name: Install ripgrep for parity tests
         uses: ./.github/actions/install-ripgrep
 
-      - name: Build release
-        run: cargo build --release --locked
+      - uses: actions/download-artifact@v8
+        with:
+          name: axish-exe
+          path: dist
 
-      - name: Run Git Bash parity suite
-        run: python bench/git_bash_parity.py target/release/axish.exe
+      - run: ${{ matrix.run }}

@@ -1,228 +1,75 @@
+<a href="https://github.com/lennix1337/axish/raw/main/film/film.mp4"><img src="https://raw.githubusercontent.com/lennix1337/axish/main/film/loop.webp" alt="axish: every command your agent runs on Windows pays for a shell. A drop of blood falls, and version 1.0 answers in under a millisecond." width="100%"></a>
+
+<sub>Click for the film with sound. It is [a Blood program too](https://github.com/lennix1337/axish/tree/main/film).</sub>
+
 # axish
 
 [![CI](https://github.com/lennix1337/axish/actions/workflows/ci.yml/badge.svg)](https://github.com/lennix1337/axish/actions/workflows/ci.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/lennix1337/axish)](https://github.com/lennix1337/axish/releases/latest)
-[![npm version](https://img.shields.io/npm/v/%40lennix1337%2Faxish)](https://www.npmjs.com/package/@lennix1337/axish)
-[![npm downloads](https://img.shields.io/npm/dt/%40lennix1337%2Faxish)](https://www.npmjs.com/package/@lennix1337/axish)
+[![release](https://img.shields.io/github/v/release/lennix1337/axish?color=dc1f3a&labelColor=0a0a0a)](https://github.com/lennix1337/axish/releases/latest)
+[![npm](https://img.shields.io/npm/v/%40lennix1337%2Faxish?color=dc1f3a&labelColor=0a0a0a)](https://www.npmjs.com/package/@lennix1337/axish)
+[![downloads](https://img.shields.io/npm/dt/%40lennix1337%2Faxish?color=dc1f3a&labelColor=0a0a0a)](https://www.npmjs.com/package/@lennix1337/axish)
 
-A native, agent-oriented Windows shell and MCP server written in Rust, built around **AXI (Agent eXperience Interface)** principles.
+**The Windows shell that your coding agent does not have to wait for.**
 
-`axish` eliminates the main bottlenecks of running AI coding agents (Claude Code, Codex CLI, Antigravity, Gemini CLI, OpenCode) on Windows: PowerShell `.NET` cold starts, MSYS2/Git Bash `fork()` overhead, repeated CPython startup latency, orphaned child processes on timeout, and noisy ANSI output that wastes context tokens.
+On Windows, every command of an agent pays for a shell: 200 ms for PowerShell, 30 ms for Git Bash, before the command even starts. `axish` keeps one small daemon awake and answers from inside it. An agent asks through MCP, and `echo`, `cat`, `grep`, `sed -n`, `rg`, `find`, `awk` come back in well under a millisecond or in a few, with the exact output of Git Bash.
 
----
-
-## axish or fastsh?
-
-Both are resident Windows shells for agents. Measured through MCP on a `django/django` checkout, warm median of 50 runs, against fastsh 2.0.3 (Windows 11, 16 threads, December 2026):
-
-| Command | axish | fastsh |
-| :--- | ---: | ---: |
-| `python -c` / Python heredoc | **7 ms** | 23–33 ms |
-| `where git` (a `cmd` tool) | **0.3 ms** | 53 ms |
-| `grep -n` in one file | **0.5 ms** | 6.3 ms |
-| `find . -name '*.py'` | **1.1 ms** | 9.2 ms |
-| `find \| xargs wc -l \| sort \| head` | **3.6 ms** | 12 ms |
-| `awk`, `jq`, `test`/`basename`/`dirname` | **0.3–0.4 ms** | 0.6–1.2 ms |
-| `sed -n`, `head`, `wc` | **0.3 ms** | 0.6–1.0 ms |
-| `git`, `node`, `cargo` | 24–40 ms | 24–41 ms |
-| `pwsh` cmdlets, calls 1.5 s apart (first call, or right after another: about 250 ms) | 85–90 ms | 245–270 ms |
-| `echo`, `pwd`, `ls`, `$((..))`, short loops | **0.2–0.3 ms** | 0.3–0.5 ms |
-| `fd` | **0.7 ms** | 2.0 ms |
-| `cat` of a large file | **0.8 ms** | 1.8 ms |
-| repeated `rg` / `grep -r` / `rg --files` over 7,000 files | **0.5–1.4 ms** | 0.6–2.7 ms |
-| `rg` / `grep -r` with a pattern not searched before | 0.5–0.8 ms | 0.6–0.7 ms |
-
-**Pick axish when the answer has to match Git Bash.** Of the 501 `grep`, `sed`, `cut` and pipeline cases in our own parity suite, axish differs from Git Bash in **0** and fastsh in **59** (not counting line-ending differences). For example, `grep -n 'end$ ^top' a.txt` finds nothing in fastsh, with exit code 1, and `grep '\d' a.txt` returns another line. An agent cannot tell that such a result is wrong.
-
-axish also answers with what is on disk now. It keeps file contents only while it holds a Windows oplock on each file, which the kernel breaks before any change. A search issued right after a write sees it, also while the writer keeps the file open. The first search of a tree takes about 25 ms against 100 ms. A search uses more memory in axish until 5 seconds of idle (about 200 MB on this repository). fastsh has built-in web fetch and a dashboard.
-
-Reproduce: `python bench/fastsh_compare.py <axish.exe> <fastsh.exe> <django checkout>` and `python bench/git_bash_parity.py <axish.exe or fastsh.exe>`.
-
----
-
-## Why `axish`
-
-| Problem on Windows | How `axish` solves it |
-| :--- | :--- |
-| Slow shell cold starts (`pwsh` ~300 ms) | Single static ~3 MB Rust binary + resident daemon (`axishd`) over Win32 Named Pipes |
-| Repeated `CreateProcess` for `rg`, `grep`, `sed` & coreutils | In-process Ripgrep engine, `grep`, `sed -n` line ranges, `cut -c` and coreutils (`cat`, `head`, `tail`, `ls`, `fd`, `wc`, etc.) |
-| Each search walks the whole tree again | Inside a Git repository the daemon keeps the file lists of `rg`, `fd`, `grep -r` and `find` until a name or an ignore rule changes (`ReadDirectoryChangesW`, read right before each use). The contents that recursive `rg` and `grep -r` read are kept under oplocks, so a kept file is never older than the disk |
-| Agents write bash, and PowerShell answers with an error or a wrong result | Lists, pipelines, variables and heredocs run in-process with the rules of bash. Simple loops, `$((..))` and common `awk`, `jq`, `find` and `sort` forms also run without a process; the rest runs in Git Bash (kept warm), chosen per command line. PowerShell runs only PowerShell, in one waiting `pwsh` when the script cannot tell the difference |
-| Slow `python -c`, scripts and heredocs | One warm Python process (~10 MB) waits for the next call, for 45 seconds. It runs one program and exits like `python.exe`, with the same output, traceback and exit code |
-| A broken connection or an upgrade repeats a `git push` or a deploy | A command that may have started is never run twice: the daemon confirms each start, and the caller gets an error instead of a second run |
-| Upgrades cut running commands | Each build has its own daemon. The old one finishes its commands, and new commands go to the new one |
-| Zombie dev servers after timeouts | Native Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) terminate entire process trees |
-| Context blowups from huge logs | AXI output layer strips ANSI/progress bars, truncates deterministically, and spills full logs to disk |
-| Cryptic file lock errors | Win32 Restart Manager (`RmGetList`) identifies the exact PID/process holding an exclusive lock |
-| Parallel tool calls run one after another | MCP server dispatches each `tools/call` on its own thread; independent calls run in parallel |
-| Esc in the agent leaves the command running | `notifications/cancelled` kills the whole process tree within ~20 ms |
-| Dev servers block the shell until timeout | Background jobs: `exec` with `background=true` (or `cmd &`), `wait_for` a ready regex, then `job output` / `job kill` |
-| Failure buried in a truncated build log | Truncation lifts error-like lines (`error`, `panic`, `Traceback`, ...) from the omitted middle; `read_log` greps the full log with `pattern` |
-
----
-
-## Benchmarks
-
-Measured via `axish bench` (Windows 11, `--release` build with `lto = "fat"`, 20 iterations per case after 1 warm-up):
-
-| Case | Runs | P50 (ms) | P95 (ms) | Route |
-| :--- | ---: | ---: | ---: | :--- |
-| `axish -c echo` (cold daemon auto-start) | 1 | 19.77 | 19.77 | auto-start |
-| `pwsh -NoProfile -Command echo` | 20 | 181.72 | 211.65 | external |
-| `axish -c echo` (warm) | 20 | 6.77 | 7.50 | daemon IPC |
-| `axishd` IPC `echo` (MCP-like) | 20 | **0.08** | **0.72** | `builtin` |
-| `pwsh -NoProfile -Command "rg -n ..."` | 20 | 162.87 | 206.72 | external |
-| `axish -c "rg -n ..."` (warm) | 20 | 12.46 | 18.15 | daemon IPC |
-| `axishd` IPC `rg` (MCP-like) | 20 | **6.00** | **8.11** | `rg-inproc` |
-| `pwsh -NoProfile -Command "python -c ..."` | 20 | 195.28 | 228.12 | external |
-| `axish -c "python -c ..."` (warm) | 20 | 13.63 | 19.03 | daemon IPC |
-| `axishd` IPC `python -c` (MCP-like) | 20 | **5.34** | 42.28* | `python-warm` |
-
-*\*Under zero-delay burst stress (~5 ms between calls), some calls find no ready worker and run in a normal `python.exe`. Each miss lets the pool keep one more worker, up to `AXISH_PYPOOL_SIZE`.*
-
-### Against Git Bash
-
-368 real read-only command lines from agent sessions (`grep`, `sed -n`, `cat`, `head`, `ls`, `rg` and pipelines of them), each run in axish and in Git Bash on a busy PC:
-
-| | `axish -c` | Git Bash |
-| :--- | ---: | ---: |
-| P50 | **42 ms** | 327 ms |
-| P90 | **154 ms** | 786 ms |
-
-`python bench/git_bash_parity.py <axish.exe>` compares the output of 488 command lines with Git Bash and lists every difference.
-
----
-
-## Architecture
-
-```text
-[ Agent: Claude Code / Codex / Antigravity / OpenCode ]
-            │
-            ├── MCP stdio (axish --mcp, <1 ms handshake, zero spawn per call)
-            └── CLI / -c / -Command / optional shims
-            ▼
-    ┌──────────────────────────────────────────────────────────────┐
-    │                     axishd (Shared Daemon)                   │
-    │  1. Router, per command line:                                │
-    │     ├─ simple lists and pipelines -> in-process evaluator    │
-    │     ├─ other bash syntax, GNU tools -> Git Bash              │
-    │     └─ PowerShell -> real pwsh                               │
-    │  2. In-process evaluator (deno_task_shell), per command:     │
-    │     ├─ rg             -> Ripgrep crates                      │
-    │     ├─ grep, sed, cut -> Exact subset, else the real tool    │
-    │     ├─ coreutils      -> In-memory fs/text builtins          │
-    │     ├─ python         -> Warm one-shot worker pool           │
-    │     └─ external bins  -> CreateProcess + Win32 Job Object    │
-    │  3. AXI Output Layer (ANSI strip, \r collapse, spill logs)   │
-    └──────────────────────────────────────────────────────────────┘
-```
-
-### Workspace Layout
-
-- `crates/axish-core` — AXI formatting, ANSI/carriage-return sanitization, deterministic truncation, spill log reader, IPC framing, and telemetry (`stats`).
-- `crates/axish-win32` — Win32 Job Objects, Named Pipe client/server with `ERROR_PIPE_BUSY` retry, non-blocking pipe drain runner, shim anti-loop resolver, and `RmGetList` lock diagnostics.
-- `crates/axish-builtins` — In-process `rg` (`ignore`, `grep-searcher`, `grep-regex`), in-memory coreutils (`cat`, `head`, `tail`, `wc`, `ls`, `fd`, `pwd`, `which`, `stat`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `echo`, `true`, `false`, `env`), `grep` / `sed -n` / `cut -c` with the exact output of Git for Windows (`text.rs`), and simple PowerShell cmdlet translation.
-- `crates/axish-pypool` — Warm one-shot Python worker pool. `worker.py` waits with the interpreter started and the common modules loaded, then gives its whole process to the program.
-- `crates/axish-daemon` — Concurrent Named Pipe server (one pipe per build), `deno_task_shell` command evaluator (`shell.rs`), Git Bash routing (`gitbash.rs`) with waiting one-shot bash processes (`bashpool.rs`) and one waiting `pwsh` (`pwshpool.rs`), and background jobs (`jobs.rs`).
-- `crates/axish-cli` — Single-binary entrypoint (`-c`, `-Command`, `--mcp`, `job`, `log`, `stats`, `config`, `bench`, `install`, `uninstall`, `daemon`, `shim`, `hook uninstall`).
-
----
-
-### File list cache
-
-The daemon watches a repository only while it is searched: after 60 idle seconds it closes the watch. While a watch is open, Windows refuses to rename the folders **above** the repository; the repository itself and everything inside it can be renamed and deleted. Folders outside a Git repository, network and removable drives, and paths that go through a junction or symbolic link are never cached. `find` runs in-process with start folders, `-name`, `-iname`, `-type f|d`, `-maxdepth`, `-mindepth`, `!` and `-o`, and goes to GNU find for anything else.
-
-### File content cache
-
-After a recursive `rg` or `grep -r`, the daemon reads the searched files in the background and keeps them (up to 128 MB, 32 MB per file). Each entry holds a read and handle oplock: the kernel breaks it before a write, a truncation, a writable mapping, a rename or a delete, and the entry is dropped. A rename with POSIX semantics over a file (`mv` of Git Bash) does not always break it, so the name of the held file is compared after every change of names. A file with a writable mapping is never kept. Renaming or deleting waits for the daemon to close its handle; after 8 such breaks in 200 ms it closes all of them at once. Renaming a folder of 3,700 kept files takes about 40 ms. After 5 seconds without a request the daemon drops them, the indexes and the remembered results, and returns the memory to Windows; warm Python and Git Bash workers end after 45 seconds. Only local NTFS and ReFS drives are cached.
-
-Over the kept contents the daemon builds a trigram index, so a search reads only the files that can hold the literals of the pattern. It answers a search or a listing again without reading anything while the file list is the same and no content was dropped.
-
----
-
-## Installation
-
-### Install via npm (Windows x64)
+One executable of @@EXE@@ MB, no runtime, written in [Blood](https://github.com/anomalyco/blood).
 
 ```powershell
 npm install -g @lennix1337/axish
-axish --version
-```
-
-Or run directly without installing:
-
-```powershell
-npx @lennix1337/axish --version
-```
-
-### Download Prebuilt Release
-
-Download `axish-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/lennix1337/axish/releases/latest):
-
-```powershell
-Invoke-WebRequest -Uri "https://github.com/lennix1337/axish/releases/latest/download/axish-x86_64-pc-windows-msvc.zip" -OutFile axish.zip
-Expand-Archive axish.zip -DestinationPath .\axish-dist -Force
-.\axish-dist\axish.exe install
-```
-
-### Build from Source
-
-- Windows 10/11 (x64)
-- Git for Windows (optional, recommended): runs the bash syntax and GNU tools that axish does not run itself
-- Rust toolchain (MSVC; pinned in `rust-toolchain.toml`, activated automatically by `rustup`)
-
-```powershell
-git clone https://github.com/lennix1337/axish.git
-cd axish
-cargo build --release
-.\target\release\axish.exe install          # binary only
-.\target\release\axish.exe install --mcp    # binary + auto-detected MCP clients
-.\target\release\axish.exe install --shims  # + rg.exe / python.exe PATH shims
-.\target\release\axish.exe install --all    # binary + MCP + shims
-```
-
-`axish install` copies the release binary to `%LOCALAPPDATA%\axish\bin\axish.exe` using a Windows-safe rename-on-lock swap (`.old`) so you can upgrade even while MCP clients are running, without locking `target\release\axish.exe`. Each build has its own daemon: commands that are running during an upgrade finish in the old one, which exits after its idle timeout, and new commands go to the new one. A session that was open during the upgrade keeps working: if its daemon stops, it starts another from its own renamed binary, which the next install removes once nothing uses it. This needs a session started by a build that already does it: after upgrading from an older version, restart the sessions that are open.
-
----
-
-## Agent Integration (Recommended: MCP Mode)
-
-Using MCP mode avoids modifying your global `PATH` and eliminates per-call process spawn overhead.
-
-### Automatic Setup & Removal (Recommended)
-
-Run one command to install `axish.exe` to `%LOCALAPPDATA%\axish\bin\axish.exe` and register it with your installed MCP clients (Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Cursor, VS Code, Windsurf, Claude Desktop, OpenCode):
-
-```powershell
-# Auto-detect installed clients and register axish MCP server
 axish install --mcp
-
-# Or via npx without a global install
-npx @lennix1337/axish install --mcp
-
-# Preview planned config changes without writing to disk
-axish install --mcp --dry-run
-
-# Target specific clients (claude, codex, gemini, antigravity, cursor, vscode, windsurf, claude-desktop, opencode, or all)
-axish install --mcp claude,codex
-axish install --mcp=cursor,vscode,windsurf,claude-desktop,opencode
-axish install --mcp=all
-
-# Install into a custom directory with auto-detected MCP clients
-axish install --dir C:\tools\axish --mcp
-
-# Remove axish MCP entries and Claude Code hooks (keeps all other servers, hooks, and comments)
-axish uninstall
-axish uninstall --mcp cursor,claude-desktop
-
-# Full removal: stop axishd and remove MCP entries, hooks, shims, and installed binary
-axish uninstall --all
-axish uninstall --all --dry-run
 ```
 
-Config updates resolve both `%USERPROFILE%` and `%APPDATA%` on Windows (cleaning both Devin Desktop and legacy Windsurf config paths on uninstall), preserve JSON/JSONC comments, trailing commas, key order, TOML comments, and sibling MCP servers, and write atomically via temp-file-and-rename.
+This registers it with the agents that it finds: Claude Code, Codex, Gemini CLI, Antigravity, Cursor, VS Code, Windsurf, Claude Desktop and OpenCode.
 
-### Manual Configuration (Fallback Reference)
+## 1.0: rewritten in Blood
+
+Versions up to 0.7 were Rust. 1.0 is the same program, with the same tools, the same `config.json` and the same answers, written again from the first line. Measured through MCP on a `django/django` checkout (Windows 11, median of warm calls, @@DATE@@):
+
+@@TABLE@@
+
+`python bench/side_by_side.py <old.exe> <new.exe>` runs the same cases on two builds and prints each different answer. The differences left are on purpose: see the [release notes](https://github.com/lennix1337/axish/releases/tag/v1.0.0).
+
+## What it does
+
+- **Never a wrong answer that looks right.** @@PARITY@@ `grep`, `sed`, `cut` and pipeline cases give the bytes and the exit code of Git Bash, with 0 differences. A form that axish does not know goes to the real tool.
+- **It answers with what is on the disk now.** File contents stay in memory only while Windows holds an oplock on each file, which breaks before any change.
+- **It kills what it starts.** Each command runs in a Job Object. A timeout or Esc in the agent ends the whole process tree.
+- **It runs nothing twice.** The daemon confirms each start. After a lost connection, a `git push` that may have run is reported and not repeated.
+- **It saves context.** Colours and progress bars go away. Long output is cut in the middle, the error lines of the middle stay, and the rest waits in a log that `read_log` can search.
+- **Dev servers in the background**, with a ready pattern, input, resize and a real Windows pseudoconsole.
+- **Each session keeps its own environment**, PATH and folder. An upgrade cuts no running command.
+
+## Install
+
+**npm**, for Windows 10 and 11 on x64:
+
+```powershell
+npm install -g @lennix1337/axish
+```
+
+**Without npm:** take `axish-x86_64-pc-windows-msvc.zip` from [the latest release](https://github.com/lennix1337/axish/releases/latest), extract it and run `.\axish.exe install --mcp`. `SHA256SUMS.txt` has the checksums, and the zip has a build attestation (`gh attestation verify`).
+
+**From source**, with the Visual C++ Build Tools and Clang 16 or newer. The script downloads the pinned Blood compiler and checks its checksum:
+
+```powershell
+git clone https://github.com/lennix1337/axish; cd axish; ./build.ps1; .\axish.exe install --mcp
+```
+
+Git for Windows is optional and recommended: it runs the bash syntax and the GNU tools that axish does not run itself. Without it, those lines go to PowerShell.
+
+```powershell
+axish install --mcp                    # the agents that are installed
+axish install --mcp claude,codex       # only these
+axish install --mcp --dry-run          # shows the changes and writes nothing
+axish uninstall                        # takes axish out of the agents
+axish uninstall --all                  # also stops the daemon and deletes the program
+```
+
+The program goes to `%LOCALAPPDATA%\axish\bin\axish.exe`. An upgrade renames the old file, so it works with sessions open: running commands end in the old daemon and new ones go to the new daemon. Settings of the agents keep their comments, order and line ends, and are replaced in one step.
+
+<details>
+<summary>Settings by hand, for each agent</summary>
 
 #### Claude Code (`~/.claude.json`)
 
@@ -289,12 +136,16 @@ Cursor (`~/.cursor/mcp.json`) takes the same entry under `mcpServers`.
 }
 ```
 
+</details>
+
+## For the agent
+
 ### MCP Tools
 
 | Tool | Purpose |
 | :--- | :--- |
 | `exec` | Run a command. Defaults to `config.default_shell` (`auto`: bash/PowerShell heuristics), or set `shell` to `auto`, `bash`, `pwsh`, `powershell`, or `cmd` (verbatim `/D /S /C`). Pass an optional `env` object (`{"KEY": "VALUE"}`) to inject per-call variables on top of the policy-filtered host environment. Tune per-call truncation with optional `max_output_lines` (`1..=10000`) and `max_output_bytes` (`1..=4194304`) (keeps ANSI cleaning and spill-log `run_id`; incompatible with `raw=true` or `background=true`). One `timeout_ms` budget covers the whole command line (`a && b && c`). Non-zero exit codes end the output with `[AXI: exit N]`. Set `tty=true` (with optional `cols`/`rows`, default 120×30) to allocate a native Windows ConPTY pseudoconsole in either foreground or background mode. Set `yield_ms` or `on_timeout="detach"` (optionally with `tty=true`, `interactive=true`, `persist=true`, and `timeout_ms` as a hard ceiling) to promote a long-running foreground command into a tracked background job instead of killing it when the wait window expires. `background=true` starts a job immediately; `interactive=true` attaches a writable stdin pipe; `wait_for` (regex), `wait_for_prompt` (defaults to `true` for `interactive`/`tty` jobs when `wait_for` is omitted), and `wait_ms` control how long the call waits for readiness. |
-| `search` | In-process ripgrep with `mode` (`content`, `files`, `count`; `count` gives matching lines per file, not occurrences), `cwd`, `path`, `glob` (string or array), `type`, `type_not`, `fixed_strings`, `word_regexp`, `ignore_case`, `context`, `context_before`, `context_after`, `max_count`, `files_only`, `hidden`, `no_ignore`, and optional per-call `max_output_lines` / `max_output_bytes`. |
+| `search` | The `rg` engine with `mode` (`content`, `files`, `count`; `count` gives matching lines per file, not occurrences), `cwd`, `path`, `glob` (string or array), `type`, `type_not`, `fixed_strings`, `word_regexp`, `ignore_case`, `context`, `context_before`, `context_after`, `max_count`, `files_only`, `hidden`, `no_ignore`, and optional per-call `max_output_lines` / `max_output_bytes`. |
 | `read_log` | Read a truncated output by `run_id`: a line range, or every line that matches `pattern`. |
 | `job` | `list`, `output` (`since_line` for new lines or `tail`, optional blocking wait with `wait_ms`/`wait_for`/`wait_for_prompt`, regex filtering with `pattern`/`ignore_case`, and optional per-call `max_output_lines` / `max_output_bytes`), `input` (text, control bytes such as `\u0003` for Ctrl+C on `tty=true` jobs, and `eof` for `interactive=true` jobs, with `wait_for`/`wait_for_prompt`/`wait_ms` and optional per-call `max_output_lines` / `max_output_bytes`), `resize` (`cols` and `rows` for `tty=true` ConPTY jobs), `kill` (whole process tree). Live interactive jobs parked at a recognized shell/REPL prompt report `waiting_for_input` with the detected prompt in `[AXI: job ...]` headers. |
 | `get_config` | Active limits, timeouts and guardrails, plus daemon diagnostics (Python pool, jobs, shells). |
@@ -321,8 +172,6 @@ From a terminal: `axish job list`, `axish job output <id> [tail] [--since-line <
 - Long outputs are truncated automatically with a `run_id`; use `read_log` (`run_id`, `start_line`, `end_line`, or `pattern`) instead of re-running commands.
 - For dev servers and watchers, use `exec` with `background=true` and `wait_for`; then use `job` to read output or kill the job.
 ```
-
----
 
 ## CLI Usage
 
@@ -368,22 +217,18 @@ axish install --shims   # or: axish shim install
 axish hook uninstall
 ```
 
-### Claude Code hook (retired)
-
-Versions up to 0.3 could install a `PreToolUse` hook that rewrote simple `Bash` calls to `axish -c`. Claude Code 2.1.333 and later runs read-only commands inside its own process on Windows, so the hook made them slower. `axish install` removes it and keeps every other setting.
-
-### Which shell runs a command
+## Which shell runs a command
 
 axish reads each command line and picks the fastest engine that gives the same result as Git Bash:
 
 | Command line | Engine |
 | :--- | :--- |
-| Read-only lines of `echo`, `test`, `[`, `basename`, `dirname`, `find`, `sort -rn`, `uniq -c`, `head`, `wc -l`, `xargs wc -l`, `rg … \| sort`, `for x in a b`, `$((1+2))`, `awk '/text/{n++} END{print n}' file` and `jq -r .a.b file` | In-process, with the exact output of Git Bash; any other form, error or message takes the route below |
-| Lists, pipelines, redirects, `cd`, `export`, `$VAR`, `$?`, globs, `$(..)` in quotes | In-process |
-| `rg`, `cat`, `head`, `tail`, `ls`, `wc`, `fd`, `mkdir`, `rm`, `cp`, `mv` and other coreutils | In-process |
-| `grep` (`-n -i -v -c -l -o -w -r -E -F -A -B -C -m --include --exclude-dir` ...), `sed -n '10,20p'`, `cut -c1-120` | In-process, with the exact output of Git for Windows |
+| Read-only lines of `echo`, `test`, `[`, `basename`, `dirname`, `find`, `sort -rn`, `uniq -c`, `head`, `wc -l`, `xargs wc -l`, `rg … \| sort`, `for x in a b`, `$((1+2))`, `awk '/text/{n++} END{print n}' file` and `jq -r .a.b file` | In the daemon, with the exact output of Git Bash; any other form, error or message takes the route below |
+| Lists, pipelines, redirects, `cd`, `export`, `$VAR`, `$?`, globs, `$(..)` in quotes | In the daemon |
+| `rg`, `cat`, `head`, `tail`, `ls`, `wc`, `fd`, `mkdir`, `rm`, `cp`, `mv` and other coreutils | In the daemon |
+| `grep` (`-n -i -v -c -l -o -w -r -E -F -A -B -C -m --include --exclude-dir` ...), `sed -n '10,20p'`, `cut -c1-120` | In the daemon, with the exact output of Git for Windows |
 | `python script.py`, `python -c "..."`, `python - <<'E'`, also with `-I`, `-B`, `-u`, `-E`, `-s`, `-S` | Warm Python worker |
-| Heredocs without expansion (`cat > f <<'E'`), `sleep 5`, `timeout 30 command` | In-process |
+| Heredocs without expansion (`cat > f <<'E'`), `sleep 5`, `timeout 30 command` | In the daemon |
 | `./script.sh`, `./node_modules/.bin/tool`, files with a `#!` line | The `.exe` or `.cmd` when there is one, else Git Bash |
 | Loops, `if`, functions, heredocs with `$x` in the text, `[[ ]]`, `$((..))`, `${..}`, `a & b`, unquoted `$(..)` | Git Bash |
 | `awk`, `find`, `sort`, `xargs`, `date`, other `sed` and `grep` forms, and the rest of the GNU tools | Git Bash |
@@ -399,13 +244,47 @@ axish reads each command line and picks the fastest engine that gives the same r
 - **Switches of Windows tools** work in both forms: `taskkill /F` and `taskkill //F`.
 - `/tmp` is the temporary folder of the user, and `rm` refuses a drive root, an empty name, `.` and `..`.
 
-### A command never runs twice
+## A command never runs twice
 
 The daemon sends a "started" signal right before it runs a command. If the connection breaks before that signal, axish safely tries again. If it breaks after, axish reports an error that says the command may have run, and does not repeat it.
 
 `axish daemon stop` lets running commands finish and refuses to exit while promoted foreground jobs are still supervised by `axishd` (pass `--force` to terminate promoted jobs cleanly with reason `daemon stopped` and stop the daemon). If commands need more than 2 s, it says so and exits with code 1, and the daemon stops after the last one. An MCP session that was open during an upgrade works while its old daemon is alive (`AXISH_IDLE_SECS`, 30 minutes without use by default); after that, its tools ask you to restart the session.
 
----
+## How it works
+
+```text
+ agent ── MCP over stdio ──┐
+ terminal ── axish -c ─────┤ named pipe, one per build
+                           ▼
+                        axishd
+   lists, pipelines, variables, heredocs ........ evaluated in the daemon
+   rg  grep  sed -n  cut  find  cat  ls  wc ..... inside the daemon
+   loops, $((..)), awk, jq, sort in common forms  inside the daemon
+   python ....................................... a waiting process, used once
+   other bash and GNU tools ..................... Git Bash, a waiting process, used once
+   PowerShell ................................... pwsh, a waiting process, used once
+   git, node, cargo and the rest ................ started directly
+                           ▼
+   colours out, long output cut, whole log on disk
+```
+
+| Folder | What is in it |
+| :--- | :--- |
+| `win/` | Windows: processes and their trees, pipes, pseudoconsoles, oplocks, file changes |
+| `core/` | Settings, guards, messages, output, logs, statistics |
+| `search/` | `rg`, `find`, ignore rules, file lists, contents and the trigram index |
+| `tools/` | `grep`, `sed`, `cut`, coreutils, simple PowerShell |
+| `shell/` | Parser, routes, evaluator, heredocs, waiting processes |
+| `daemon/` | The server, its client and background jobs |
+| `app/` | Command line, MCP server, installer |
+
+### File lists and contents
+
+The daemon watches a repository only while it is searched: after 60 idle seconds it closes the watch. While a watch is open, Windows refuses to rename the folders **above** the repository; the repository itself and everything inside it can be renamed and deleted. Folders outside a Git repository, network and removable drives, and paths that go through a junction or symbolic link are never cached. `find` runs in-process with start folders, `-name`, `-iname`, `-type f|d`, `-maxdepth`, `-mindepth`, `!` and `-o`, and goes to GNU find for anything else.
+
+After a recursive `rg` or `grep -r`, the daemon reads the searched files in the background and keeps them (up to 128 MB, 32 MB per file). Each entry holds a read and handle oplock: the kernel breaks it before a write, a truncation, a writable mapping, a rename or a delete, and the entry is dropped. A rename with POSIX semantics over a file (`mv` of Git Bash) does not always break it, so the name of the held file is compared after every change of names. A file with a writable mapping is never kept. Renaming or deleting waits for the daemon to close its handle; after 8 such breaks in 200 ms it closes all of them at once. Renaming a folder of 3,700 kept files takes about 40 ms. After 5 seconds without a request the daemon drops them, the indexes and the remembered results, and returns the memory to Windows; warm Python and Git Bash workers end after 45 seconds. Only local NTFS and ReFS drives are cached.
+
+Over the kept contents the daemon builds a trigram index, so a search reads only the files that can hold the literals of the pattern. It answers a search or a listing again without reading anything while the file list is the same and no content was dropped.
 
 ## Configuration (`config.json` & Environment Overrides)
 
@@ -451,14 +330,16 @@ axish daemon status
 | `AXISH_IDLE_SECS` | `1800` | Startup override for resident daemon inactivity timeout (`idle_secs`) in seconds |
 | `AXISH_TIMEOUT_MS` | `120000` | Startup override for default command line timeout (`default_timeout_ms`) in milliseconds |
 
----
+## Tests
 
-## Optional Windows Tip
-
-Windows Defender real-time scanning frequently intercepts newly written temporary `.py` scripts during `CreateProcess`. Adding folder exclusions for your workspace directory and `%LOCALAPPDATA%\axish\logs` further reduces execution jitter during heavy agent sessions.
-
----
+```powershell
+./build.ps1                                                  # builds axish.exe
+python -m unittest discover -s test -t .                     # end to end
+python bench/git_bash_parity.py axish.exe               # against Git Bash
+python bench/side_by_side.py <old.exe> axish.exe        # against another build
+python bench/fastsh_compare.py axish.exe <fastsh.exe> <django checkout>
+```
 
 ## License
 
-MIT
+MIT. The licences of what it is built with are in [THIRD-PARTY.md](THIRD-PARTY.md). axish is an independent project and is not affiliated with the makers of Blood.
