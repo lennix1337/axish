@@ -14,7 +14,7 @@ Package {
             "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject", "WaitForMultipleObjects"
             "OpenProcess", "OpenProcessToken", "GetTokenInformation", "SetLastError"
             "CreatePipe", "CreateNamedPipeW", "ConnectNamedPipe", "WaitNamedPipeW", "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "ConvertStringSecurityDescriptorToSecurityDescriptorW"
-            "ReadDirectoryChangesW", "CancelIoEx", "GetOverlappedResult", "LocalAlloc"
+            "ReadDirectoryChangesW", "CancelIoEx", "GetOverlappedResult", "GetDriveTypeW", "GetVolumeInformationW", "LocalAlloc"
             "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus", "DeviceIoControl"
             "CreateProcessW", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList", "ResumeThread", "SuspendThread", "TerminateProcess", "GetExitCodeProcess", "QueryFullProcessImageNameW"
             "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject", "TerminateJobObject"

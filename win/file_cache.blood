@@ -464,5 +464,28 @@ pub fn Gathered.close(move g: Gathered) {
     }
 }
 
+/// True while the files of these names below the folder are still the readings with these serials. Call `sync` first.
+pub fn FileCache.alive(c: FileCache, root: u64, files: Vec<(str, u64)>) -> bool {
+    if files.is_empty() { return true }
+    c.held.with { mut h =>
+        for f in files { if held_serial(h, root, f.0) != f.1 { return false } }
+        true
+    }
+}
+/// The serial of a kept file that has exactly these bytes, or zero.
+pub fn FileCache.serial_of(c: FileCache, root: u64, name: str, bytes: [u8]) -> u64 {
+    c.held.with { mut h =>
+        let serial = held_serial(h, root, name)
+        if serial == 0 { return 0 }
+        let i = h.by_key.values_view()[h.by_key.index_of_str_opt(content_key(root, name)) ?? 0]
+        if h.slots[i].data is .Some(d) { if d.with({ x => x.bytes.view_of().eq(bytes) }) { serial } else { 0 } } else { 0 }
+    }
+}
+fn held_serial(h: Held, root: u64, name: str) -> u64 {
+    let .Some(k) = h.by_key.index_of_str_opt(content_key(root, name)) else { return 0 }
+    let i = h.by_key.values_view()[k]
+    if h.slots[i].name == name && h.slots[i].data.is_some() { h.slots[i].serial } else { 0 }
+}
+
 /// Files kept, their bytes, and slots in use, for tests and diagnostics.
 pub fn FileCache.size(c: FileCache) -> (u64, u64, u64) { c.held.with { mut h => (h.by_key.len(), h.bytes, h.slots.len_linear() - h.free.len()) } }

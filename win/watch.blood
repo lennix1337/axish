@@ -8,6 +8,8 @@ shareable extern service Async {
     fn changes(folder: u64, into: u64, size: u32, below: i32, filter: u32, got: u64, overlapped: u64, routine: u64) -> i32 = "ReadDirectoryChangesW"
     fn cancel(handle: u64, overlapped: u64) -> i32 = "CancelIoEx"
     fn result(handle: u64, overlapped: u64, mut got: u32, wait: i32) -> i32 = "GetOverlappedResult"
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn volume(@ptr root: [u16], label: u64, label_size: u32, serial: u64, longest: u64, flags: u64, @ptr mut system: [u16], system_size: u32) -> i32 = "GetVolumeInformationW"
 }
 
 /// Files and folders made, removed or renamed, and attributes or permissions changed. Windows reports these at once.
@@ -106,4 +108,18 @@ fn changed_names(b: [u8]) -> Vec<Change> {
         at += next
     }
     names
+}
+
+pub const NO_ATTRIBUTES: u32 = 0xFFFF_FFFF
+/// Of the path itself, when it is a link. It opens no handle, so thousands of calls stay cheap.
+pub fn attributes(path: str) -> u32 needs { Sys } { Kernel.attributes(wide_path(path)) }
+
+/// True when the drive of this absolute path is a local NTFS or ReFS one, where no change is missed.
+pub fn can_watch(path: str) -> bool needs { Sys } {
+    let root: str = "${path[0..2].clone()}\\"
+    let name: Vec<u16> = Vec.filled(16, 0)
+    // DRIVE_FIXED
+    if Async.drive_type(wide(root)) != 3 || Async.volume(wide(root), 0, 0, 0, 0, 0, mut name, 16) == 0 { return false }
+    let system = from_wide_nul(name)
+    system == "NTFS" || system == "ReFS"
 }

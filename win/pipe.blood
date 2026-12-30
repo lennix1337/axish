@@ -9,6 +9,8 @@ shareable extern service Pipes {
     fn server_pid(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId"
     fn descriptor(@ptr sddl: [u16], revision: u32, mut made: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
     fn free(at: u64) -> u64 = "LocalFree"
+    fn read_into(pipe: u64, @ptr mut into: [u8], size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
+    fn write_from(pipe: u64, @ptr from: [u8], size: u32, sent: u64, overlapped: u64) -> i32 = "WriteFile"
 }
 
 /// SECURITY_ATTRIBUTES, 24 bytes.
@@ -28,7 +30,7 @@ fn pipe_sddl(id: Identity) -> str {
 /// One end of a pipe that waits for a client. `first` fails when the name exists already, so nobody can have taken it before.
 pub fn create_pipe(name: str, first: bool) -> u64 needs { Sys } fails { Error } {
     // Both directions; FILE_FLAG_FIRST_PIPE_INSTANCE.
-    private_pipe(name, if first { 0x8_0003 } else { 3 }, 255)?
+    private_pipe(name, FLAG_OVERLAPPED | if first { 0x8_0003 } else { 3 }, 255)?
 }
 fn private_pipe(name: str, open: u32, most: u32) -> u64 needs { Sys } fails { Error } {
     let sddl = wide(pipe_sddl(identity()?))
@@ -42,11 +44,51 @@ fn private_pipe(name: str, open: u32, most: u32) -> u64 needs { Sys } fails { Er
     pipe
 }
 
-/// Waits until a client opens this end.
-pub fn accept_client(pipe: u64) needs { Sys } fails { Error } {
-    if Pipes.connect(pipe, 0) != 0 { return }
-    let e = last()
-    if e.code != PIPE_CONNECTED { fail e }
+/// Waits until a client opens this end. False when the event `stop`, which may be zero, was set first.
+pub fn accept_client(pipe: u64, stop: u64) -> bool needs { Sys } fails { Error } {
+    let k = PipeBlock.new()?
+    defer k.free()
+    if Pipes.connect(pipe, k.at) == 0 {
+        let e = last()
+        if e.code == PIPE_CONNECTED { return true }
+        if e.code != IO_PENDING { fail e }
+        if stop != 0 && wait_any([stop, k.event], FOREVER) is .Some(0) {
+            let _ = Async.cancel(pipe, k.at)
+            // Windows writes into the block until this answer. A client can have come in between.
+            let none: u32 = 0
+            let _ = Async.result(pipe, k.at, mut none, 1)
+            return false
+        }
+    }
+    let none: u32 = 0
+    if Async.result(pipe, k.at, mut none, 1) == 0 { fail last() }
+    true
+}
+
+/// An OVERLAPPED in memory that does not move: Windows writes there after the call returned.
+struct PipeBlock { at: u64, event: u64 }
+fn PipeBlock.new() -> PipeBlock needs { Sys } fails { Error } {
+    let at = Async.alloc(0, HEAD)
+    if at == 0 { fail last() }
+    let e = event()
+    let head: Vec<u8> = Vec.filled(HEAD, 0)
+    head.put_u64_le(24, e)
+    Async.copy_in(at, head, HEAD)
+    PipeBlock { at, event: e }
+}
+fn PipeBlock.free(k: PipeBlock) needs { Sys } {
+    close(k.event)
+    let _ = Async.free(k.at)
+}
+/// Waits for the end of a read or a write that answered `started`.
+fn PipeBlock.finish(k: PipeBlock, pipe: u64, started: i32) -> u64 needs { Sys } fails { Error } {
+    if started == 0 {
+        let e = last()
+        if e.code != IO_PENDING { fail e }
+    }
+    let n: u32 = 0
+    if Async.result(pipe, k.at, mut n, 1) == 0 { fail last() }
+    n.to_u64()
 }
 
 /// The client must be of this user and at exactly this level. Ask it before reading a byte.
@@ -101,13 +143,13 @@ fn connect_until(name: str, ms: u64, starting: bool) -> u64 needs { Sys } fails 
 /// A longer frame is refused before any memory is taken for it.
 const MOST_FRAME: u64 = 67_108_864
 
-/// Sends the length and the bytes in one write.
+/// Sends the length and the bytes. Only one thread at a time may use one end.
 pub fn write_frame(pipe: u64, data: [u8]) needs { Sys } fails { Error } {
     if data.len() > MOST_FRAME { fail Error { code: INVALID_DATA } }
     let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + 4)
     out.push_u32_le(data.len().to_u32())
     out.push_bytes(data)
-    write_all(pipe, out)?
+    write_pipe(pipe, out)?
 }
 pub fn read_frame(pipe: u64) -> Vec<u8> needs { Sys } fails { Error } {
     let head: Vec<u8> = Vec.filled(4, 0)
@@ -118,11 +160,26 @@ pub fn read_frame(pipe: u64) -> Vec<u8> needs { Sys } fails { Error } {
     read_exact(pipe, mut data)?
     data
 }
-/// Fills `into`, or fails with `CUT_SHORT` when the other end is gone before that.
-pub fn read_exact(handle: u64, mut into: [u8]) needs { Sys } fails { Error } {
+/// Sends bytes without a length, on either end.
+pub fn write_pipe(pipe: u64, data: [u8]) needs { Sys } fails { Error } {
+    let k = PipeBlock.new()?
+    defer k.free()
+    let at: u64 = 0
+    while at < data.len() { at += k.finish(pipe, Pipes.write_from(pipe, data[at..], std.num.min(data.len() - at, 0x4000_0000).to_u32(), 0, k.at))? }
+}
+/// Fills `into` from either end, or fails with `CUT_SHORT` when the other end is gone before that.
+pub fn read_exact(pipe: u64, mut into: [u8]) needs { Sys } fails { Error } {
+    let k = PipeBlock.new()?
+    defer k.free()
+    let none: Vec<u8> = [0]
     let at: u64 = 0
     while at < into.len() {
-        let n = read(handle, mut into[at..])?
+        let most = std.num.min(into.len() - at, 0x4000_0000).to_u32()
+        let n = try {
+            // Reading no bytes waits until there are some. The read after it ends inside its call, so Windows never writes into `into` later.
+            let _ = k.finish(pipe, Pipes.read_into(pipe, mut none, 0, 0, k.at))?
+            k.finish(pipe, Pipes.read_into(pipe, mut into[at..], most, 0, k.at))?
+        } catch { e => if e.is_broken_pipe() { 0 } else { fail e } }
         if n == 0 { fail Error { code: CUT_SHORT } }
         at += n
     }
