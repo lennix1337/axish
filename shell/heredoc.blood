@@ -1,0 +1,97 @@
+/// Turns heredocs into pipelines, which the parser knows: `python - <<'E' > out` becomes `__axish_heredoc 0 | python -  > out`.
+namespace shell
+
+/// The command that prints a heredoc body, by its number.
+pub const HEREDOC: str = "__axish_heredoc"
+
+/// A line without its heredocs, and their bodies.
+pub struct Extracted { pub line: str, pub bodies: Vec<str> }
+
+/// A heredoc whose body was not reached yet. `start`: where its command starts in the line that is written.
+struct Pending { start: u64, spec: core.HeredocSpec }
+
+/// Nothing when there is no heredoc, or when only bash can expand it.
+pub fn extract_heredocs(command: str) -> Option<Extracted> {
+    if !command.contains("<<") { return .None }
+    let s: [u8] = command
+    let line: Vec<u8> = Vec.with_capacity(s.len() + 64)
+    let bodies: Vec<str> = []
+    let pending: Vec<Pending> = []
+    let (start, piped, at): (u64, bool, u64) = (0, false, 0)
+    while at < s.len() {
+        let c = s[at]
+        let end = at + 1
+        let separator = false
+        match c {
+            '\\' => end += core.char_len(s, at + 1)
+            '\'' => {
+                let close = s.find_byte(at + 1, s.len(), '\'')
+                if close == s.len() { return .None }
+                end = close + 1
+            }
+            '"' => {
+                let .Some(close) = double_quoted_end(s, at) else { return .None }
+                end = close
+            }
+            '#' => if line.is_empty() || ends_with_any(line, " \t\n;(&|") { end = s.find_byte(at, s.len(), '\n') }
+            '<' if s[at..].starts_with("<<") => {
+                // A second stdin for the same command: bash uses the last one.
+                if s[at..].starts_with("<<<") || piped || (!pending.is_empty() && pending[pending.len() - 1].start == start) { return .None }
+                let .Some((spec, after)) = core.heredoc_delimiter(s, at) else { return .None }
+                pending.push(Pending { start, spec: spec.clone() })
+                at = after
+                continue
+            }
+            '\n' if !pending.is_empty() => {
+                at += 1
+                let (whole, from): (Vec<u8>, u64) = (Vec.with_capacity(line.len() + 64), 0)
+                for doc in pending {
+                    let .Some((body, after)) = core.heredoc_body(s, at, doc.spec) else { return .None }
+                    if !doc.spec.quoted && (body.contains("$") || body.contains("`") || body.contains("\\")) { return .None }
+                    whole.push_bytes(line.view_of()[from..doc.start])
+                    whole.push_bytes(" $HEREDOC ${bodies.len()} | ")
+                    from = doc.start
+                    bodies.push(body.clone())
+                    at = after
+                }
+                whole.push_bytes(line.view_of()[from..])
+                whole.push('\n')
+                line = move whole
+                pending.clear()
+                start = line.len()
+                piped = false
+                continue
+            }
+            '&' => separator = !ends_with_any(line, "<>") && !s[at..].starts_with("&>")
+            ';' | '|' | '(' | ')' | '\n' => separator = !ends_with_any(line, ">")
+            _ => ()
+        }
+        line.push_bytes(s[at..end])
+        at = end
+        if separator {
+            let done = line.view_of()
+            piped = (c == '|' && !done.ends_with("||") && !s[at..].starts_with("|")) || (c == '&' && done.ends_with("|&"))
+            start = line.len()
+        }
+    }
+    if !pending.is_empty() || bodies.is_empty() { return .None }
+    .Some(Extracted { line: std.text.from_utf8_lossy(line), bodies: move bodies })
+}
+
+fn ends_with_any(b: [u8], set: str) -> bool { !b.is_empty() && std.bytes.find_byte_opt(set, b[b.len() - 1]).is_some() }
+
+/// Where the double-quoted string at `open` ends. Nothing when it is open or runs a command, which can have a heredoc of its own.
+fn double_quoted_end(s: [u8], open: u64) -> Option<u64> {
+    let i = open + 1
+    while i < s.len() {
+        match s[i] {
+            '\\' => i += 1
+            '"' => return .Some(i + 1)
+            '`' => return .None
+            '$' if i + 1 < s.len() && s[i + 1] == '(' => return .None
+            _ => ()
+        }
+        i += 1
+    }
+    .None
+}
