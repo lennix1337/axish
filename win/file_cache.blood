@@ -1,0 +1,468 @@
+/// Contents of files, each kept only while Windows promises to say when it changes.
+///
+/// A read and handle oplock breaks before a write, a truncation or a writable mapping through any handle, and before the file or a folder above it is renamed or deleted. A content lives as long as its oplock, so it is never older than the disk. Times and notifications cannot give that: NTFS reports a write late while the writer keeps the file open.
+///
+/// One change breaks no oplock: another file renamed over this one by POSIX rules (`mv` of Git). Windows reports that name at once, so whoever watches the folder calls `forget`.
+///
+/// A rename or a delete by others waits until we close our handle. One thread, the guardian, answers the breaks, and it never does I/O that can block.
+namespace win
+
+shareable extern service Ports {
+    fn open(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    fn next(port: u64, mut size: u32, mut key: u64, mut overlapped: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
+    fn post(port: u64, size: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
+    fn control(handle: u64, code: u32, input: u64, input_size: u32, output: u64, output_size: u32, got: u64, overlapped: u64) -> i32 = "DeviceIoControl"
+}
+
+pub struct Content { pub bytes: Vec<u8>, pub has_nul: bool, pub has_cr: bool }
+
+const MOST_FILES: u64 = 50_000
+const MOST_BYTES: u64 = 134_217_728
+/// A larger file is never kept.
+pub const MOST_FILE: u64 = 33_554_432
+/// How many files `load` takes in one step.
+pub const LOAD_STEP: u64 = 64
+
+/// Breaking the oplocks below a renamed folder one by one costs more with each step: 2 s for 3,700 files. So this many renames or deletes within `BURST_NS` close every handle at once, and nothing is read for `AFTER_BURST_NS`.
+const BURST: u64 = 8
+const BURST_NS: u64 = 200_000_000
+const AFTER_BURST_NS: u64 = 1_000_000_000
+
+/// Keys of the packets that we post. Any other is `FIRST` and the slot of an oplock.
+const SYNC: u64 = 0
+const GUARD: u64 = 1
+const CLOSE: u64 = 2
+const DROP_EVENT: u64 = 3
+const FIRST: u64 = 16
+
+/// What the kernel writes until the oplock ends: OVERLAPPED at 0, the request at 32 (12 bytes), the answer at 64 (24 bytes, the level that is left at 8).
+const BLOCK: u64 = 96
+
+/// `serial` is zero in a free slot. A slot stays taken until the kernel is done with its block, and only the guardian closes handles.
+struct Slot {
+    serial: u64 = 0
+    root: u64 = 0
+    key: str = ""
+    name: str = ""
+    handle: u64 = 0
+    block: u64 = 0
+    /// It can still be found by its key.
+    live: bool = false
+    /// The oplock was granted, so exactly one packet will come for it.
+    granted: bool = false
+    rule: bool = false
+    data: Option<Shared<Content>> = .None
+}
+struct Held {
+    slots: Vec<Slot>
+    free: Vec<u64> = []
+    by_key: Map<str, u64>
+    asked: Vec<u64> = []
+    closing: Vec<u64> = []
+    serial: u64 = 0
+    bytes: u64 = 0
+    /// Counts contents that ended: while it stands still, all that was handed out is what the disk holds.
+    removed: u64 = 0
+    filled: u64 = 0
+    paused_until: u64 = 0
+    burst_from: u64 = 0
+    burst: u64 = 0
+    /// Give the room of the slots back once they are free.
+    shrink: bool = false
+}
+pub struct FileCache { priv port: u64, priv answer: u64, priv held: Mutex<Held>, priv crew: Crew }
+
+/// One content of a `Gathered`, and where it came from.
+struct Seat { slot: u64 = 0, serial: u64 = 0, data: Option<Shared<Content>> = .None }
+/// The contents of a list of files at one moment, for any number of threads.
+pub struct Gathered { priv seats: Vec<Seat>, priv removed: u64, priv filled: u64, pub complete: bool }
+
+/// Starts the guardian. It lives as long as the process.
+pub fn FileCache.start() -> Option<Shared<FileCache>> needs { Sys } {
+    let port = Ports.open(INVALID, 0, 0, 1)
+    if port == 0 { return .None }
+    let c = Shared.new(FileCache {
+        port, answer: auto_event(), crew: Crew.new()
+        held: Mutex.new(Held { slots: Vec.new_linear<Slot>(), by_key: Map.new() })
+    })
+    let started = c.with { x => match move x.crew.go(c.share(), { move mine =>
+        mine.with { y => while true { let _ = turn(y, 30_000) } }
+        let_go(move mine)
+    }) {
+        .Ok(_) => true
+        .Err(back) => {
+            let_go(move back)
+            false
+        }
+    } }
+    if started { return .Some(move c) }
+    let_go(move c)
+    .None
+}
+
+/// Handles one packet. False when none came in time.
+fn turn(c: FileCache, ms: u32) -> bool needs { Sys } {
+    let (size, key, at): (u32, u64, u64) = (0, INVALID, 0)
+    if Ports.next(c.port, mut size, mut key, mut at, ms) == 0 && at == 0 { return false }
+    if key == SYNC {
+        // The kernel queues the packet of a break on this thread before the thread runs again, so every break before the question is in the port by now.
+        while turn(c, 0) {}
+        set(at)
+    } else if key == GUARD { guard_asked(c) } else if key == CLOSE { close_dead(c) } else if key == DROP_EVENT { close(at) } else if key >= FIRST { ended(c, key - FIRST) }
+    true
+}
+
+/// Takes the slot out of reach. Its handle is still open: `closing` has it for the guardian.
+fn unlink(mut h: Held, i: u64, mut gone: Vec<Shared<Content>>) {
+    if !h.slots[i].live { return }
+    h.slots[i].live = false
+    h.removed += 1
+    let _ = h.by_key.remove(h.slots[i].key)
+    let data = std.mem.replace(mut h.slots[i].data, .None)
+    match move data {
+        .Some(d) => {
+            h.bytes -= d.with { x => x.bytes.len() }
+            gone.push_linear(move d)
+        }
+        .None => ()
+    }
+    if h.slots[i].granted { h.closing.push(i) }
+}
+fn vacate(mut h: Held, i: u64) {
+    h.slots[i].serial = 0
+    h.slots[i].key = ""
+    h.slots[i].name = ""
+    h.slots[i].handle = 0
+    h.slots[i].block = 0
+    h.slots[i].granted = false
+    h.free.push(i)
+    if h.shrink && h.by_key.len() + h.free.len() == h.slots.len_linear() { compact(mut h) }
+}
+/// A vector that was emptied keeps its room, so what is left moves to new ones. The free slots at the end go; the others stay where the kernel knows them.
+fn compact(mut h: Held) {
+    h.shrink = false
+    let n = h.slots.len_linear()
+    while n > 0 && h.slots[n - 1].serial == 0 {
+        match move (try h.slots.pop_linear()) {
+            .Ok(s) => drop_slot(move s)
+            .Err(_) => ()
+        }
+        n -= 1
+    }
+    let old = std.mem.replace(mut h.slots, Vec.new_linear<Slot>())
+    h.free = []
+    let i: u64 = 0
+    old.drain_with { move s =>
+        if s.serial == 0 { h.free.push(i) }
+        h.slots.push_linear(move s)
+        i += 1
+    }
+    let map: Map<str, u64> = Map.new()
+    h.by_key.for_each { k, v => map.insert(k.clone(), v) }
+    h.by_key = move map
+}
+fn drop_slot(move s: Slot) {
+    let Slot { data, .. } = move s
+    match move data {
+        .Some(d) => d.release()
+        .None => ()
+    }
+}
+fn release_all(move gone: Vec<Shared<Content>>) { gone.drain_with { move d => d.release() } }
+
+/// Asks the oplocks of the files that `load` opened. This thread must ask: the kernel gives the answer to the thread that asked, and `sync` rests on that.
+fn guard_asked(c: FileCache) needs { Sys } {
+    let asked: Vec<(u64, u64, u64)> = c.held.with { mut h =>
+        let list = std.mem.take(mut h.asked)
+        let out: Vec<(u64, u64, u64)> = []
+        for i in list { out.push((i, h.slots[i].handle, h.slots[i].block)) }
+        out
+    }
+    for (i, handle, block) in asked {
+        let done = 0i32
+        let pending = false
+        if Ports.open(handle, c.port, FIRST + i, 0) != 0 {
+            // FSCTL_REQUEST_OPLOCK
+            done = Ports.control(handle, 0x9_0240, block + 32, 12, block + 64, 24, 0, block)
+            pending = done == 0 && last().code == IO_PENDING
+        }
+        let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+        let refused = c.held.with { mut h =>
+            if pending || done != 0 {
+                h.slots[i].granted = true
+                // Dropped while it was asked, or an answer that is no oplock: its packet still comes.
+                if !h.slots[i].live { h.closing.push(i) } else if !pending { unlink(mut h, i, mut gone) }
+                false
+            } else {
+                unlink(mut h, i, mut gone)
+                vacate(mut h, i)
+                true
+            }
+        }
+        release_all(move gone)
+        if refused {
+            close(handle)
+            let _ = Async.free(block)
+        }
+    }
+    close_dead(c)
+    set(c.answer)
+}
+
+fn close_dead(c: FileCache) needs { Sys } {
+    let handles: Vec<u64> = c.held.with { mut h =>
+        let list = std.mem.take(mut h.closing)
+        let out: Vec<u64> = []
+        for i in list {
+            // The packet of a break can have come first.
+            if i < h.slots.len_linear() && h.slots[i].serial != 0 && !h.slots[i].live && h.slots[i].handle != 0 {
+                out.push(h.slots[i].handle)
+                h.slots[i].handle = 0
+            }
+        }
+        out
+    }
+    for x in handles { close(x) }
+}
+
+/// The oplock broke, or we closed its handle. The content goes first and then the handle, which lets the rename or delete of the other process go on.
+fn ended(c: FileCache, i: u64) needs { Sys } {
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let (handle, block, broke) = c.held.with { mut h =>
+        let found = (h.slots[i].handle, h.slots[i].block, h.slots[i].live)
+        unlink(mut h, i, mut gone)
+        vacate(mut h, i)
+        found
+    }
+    close(handle)
+    let left: Vec<u8> = Vec.filled(4, 0)
+    Kernel.copy_out(mut left, block + 72, 4)
+    let _ = Async.free(block)
+    release_all(move gone)
+    // Reading stays allowed only for a rename, a delete or an exclusive open.
+    if broke && left[0] & 1 != 0 { count_move(c) }
+}
+fn count_move(c: FileCache) needs { Sys } {
+    let now = now_ns()
+    let many = c.held.with { mut h =>
+        if now - h.burst_from > BURST_NS {
+            h.burst_from = now
+            h.burst = 0
+        }
+        h.burst += 1
+        if h.burst >= BURST { h.paused_until = now + AFTER_BURST_NS }
+        h.burst >= BURST
+    }
+    if many { c.drop_where({ _ => true }) }
+}
+
+/// Ends the contents that `chosen` picks. Any thread may call it.
+fn FileCache.drop_where(c: FileCache, chosen: Slot -> bool) needs { Sys } {
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let any = c.held.with { mut h =>
+        for i in 0..h.slots.len_linear() { if h.slots[i].live && chosen(h.slots[i]) { unlink(mut h, i, mut gone) } }
+        !h.closing.is_empty()
+    }
+    if any { let _ = Ports.post(c.port, 0, CLOSE, 0) }
+    release_all(move gone)
+}
+
+/// Call it at the start of a search: afterwards nothing that changed before the call is given out. False when the guardian does not answer, and then the cache must not be used.
+pub fn FileCache.sync(c: FileCache) -> bool needs { Sys } {
+    let answered = event()
+    if answered == 0 { return false }
+    if Ports.post(c.port, 0, SYNC, answered) == 0 {
+        close(answered)
+        return false
+    }
+    if wait(answered, 1000) {
+        close(answered)
+        return true
+    }
+    // The guardian still has the event, and closes it after its late answer.
+    let _ = Ports.post(c.port, 0, DROP_EVENT, answered)
+    false
+}
+
+/// `root` is a number that only one watch ever has: a content is given out only under the watch that saw it from the start.
+fn content_key(root: u64, name: str) -> str { "$root|${std.text.ascii_lower_str(name)}" }
+
+/// Drops what these changes below the folder of `root` can have replaced.
+pub fn FileCache.forget(c: FileCache, root: u64, changes: Vec<Change>) needs { Sys } {
+    let unclear: Vec<str> = []
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let any = c.held.with { mut h =>
+        for x in changes {
+            if has_short_name(x.name) || !std.text.is_ascii(x.name) { unclear.push(x.name.clone()) } else if h.by_key.index_of_str_opt(content_key(root, x.name)) is .Some(at) { unlink(mut h, h.by_key.values_view()[at], mut gone) }
+        }
+        !h.closing.is_empty()
+    }
+    if any { let _ = Ports.post(c.port, 0, CLOSE, 0) }
+    release_all(move gone)
+    if !unclear.is_empty() { c.drop_where({ s => s.root == root && unclear.any({ n => may_name(n, s.name) }) }) }
+}
+/// `PROGRA~1` can be any file, and Windows may report that name instead of the long one.
+fn has_short_name(name: str) -> bool {
+    for i in 1..name.len() { if name.byte(i - 1) == '~' && name.byte(i) >= '0' && name.byte(i) <= '9' { return true } }
+    false
+}
+/// Windows has its own rules for the case of letters outside ASCII, so any two of those count as the same.
+fn may_name(changed: str, kept: str) -> bool {
+    if has_short_name(changed) { return true }
+    loose(changed) == loose(kept)
+}
+fn loose(name: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(name.len())
+    let b: [u8] = name
+    for x in b { if x < 0x80 { out.push(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) } else if x >= 0xC0 { out.push('?') } }
+    out
+}
+/// The watch of `root` ended.
+pub fn FileCache.forget_root(c: FileCache, root: u64) needs { Sys } { c.drop_where({ s => s.root == root }) }
+/// Gives the memory and the handles back, without the ignore files, which are few and which the kept lists stand on.
+pub fn FileCache.release(c: FileCache) needs { Sys } {
+    c.held.with { mut h => h.shrink = true }
+    c.drop_where({ s => !s.rule })
+}
+
+/// A file to keep: `path` opens it, `name` is its path below the folder of the watch.
+pub struct Wanted { pub path: str, pub name: str, pub rule: bool = false }
+
+/// Reads up to `LOAD_STEP` files and keeps them, one caller at a time. A file that is gone, locked, a link or too large is left out. False when no more can be kept now.
+pub fn FileCache.load(c: FileCache, root: u64, files: [Wanted]) -> bool needs { Sys } {
+    let now = now_ns()
+    let room = c.held.with { mut h => h.by_key.len() + files.len() <= MOST_FILES && h.bytes < MOST_BYTES && now >= h.paused_until }
+    if !room { return false }
+    // The serial and slot of each file, and what the handle showed of it.
+    let taken: Vec<(u64, u64, u64, HandleInfo)> = []
+    for f in 0..files.len() {
+        let key = content_key(root, files[f].name)
+        if c.held.with({ mut h => h.by_key.contains_str(key) }) { continue }
+        let handle = open(files[f].path, READ, SHARE_ALL, OPEN_EXISTING, FLAG_OVERLAPPED | FLAG_REPARSE) catch { _ => continue }
+        let block = Async.alloc(0x40, BLOCK)
+        let info = try handle_info(handle)
+        let plain = if info is .Ok(x) { is_plain(x) } else { false }
+        if block == 0 || !plain {
+            close(handle)
+            let _ = Async.free(block)
+            continue
+        }
+        let ask: Vec<u8> = Vec.with_capacity<u8>(12)
+        ask.push_u16_le(1)
+        ask.push_u16_le(12)
+        // OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE, then REQUEST_OPLOCK_INPUT_FLAG_REQUEST
+        ask.push_u32_le(3)
+        ask.push_u32_le(1)
+        Async.copy_in(block + 32, ask, 12)
+        let (serial, i) = c.held.with { mut h => settle(mut h, root, key, files[f], handle, block) }
+        if info is .Ok(x) { taken.push((f, serial, i, x)) }
+    }
+    if taken.is_empty() { return true }
+    if Ports.post(c.port, 0, GUARD, 0) == 0 { return false }
+    let _ = wait(c.answer, FOREVER)
+    for (f, serial, i, info) in taken {
+        if !c.held.with({ mut h => still(h, i, serial) }) { continue }
+        match move read_same(files[f].path, info) {
+            .Some(data) => {
+                let size = data.bytes.len()
+                let d = Shared.new(move data)
+                let spare = c.held.with { mut h =>
+                    if still(h, i, serial) {
+                        h.bytes += size
+                        h.filled += 1
+                        std.mem.replace(mut h.slots[i].data, .Some(move d))
+                    } else { Option.Some(move d) }
+                }
+                match move spare {
+                    .Some(x) => x.release()
+                    .None => ()
+                }
+            }
+            .None => c.drop_where({ s => s.serial == serial })
+        }
+    }
+    true
+}
+fn settle(mut h: Held, root: u64, move key: str, f: Wanted, handle: u64, block: u64) -> (u64, u64) {
+    h.serial += 1
+    let i = (try h.free.pop()).ok() ?? h.slots.len_linear()
+    if i == h.slots.len_linear() { h.slots.push_linear(Slot {}) }
+    h.slots[i].serial = h.serial
+    h.slots[i].root = root
+    h.slots[i].key = key.clone()
+    h.slots[i].name = f.name.clone()
+    h.slots[i].handle = handle
+    h.slots[i].block = block
+    h.slots[i].live = true
+    h.slots[i].granted = false
+    h.slots[i].rule = f.rule
+    h.by_key.insert(move key, i)
+    h.asked.push(i)
+    (h.serial, i)
+}
+/// The slot has this very file and it can be found.
+fn still(h: Held, i: u64, serial: u64) -> bool { i < h.slots.len_linear() && h.slots[i].serial == serial && h.slots[i].live }
+fn is_plain(x: HandleInfo) -> bool { !x.meta.is_dir() && !x.meta.is_link() && x.meta.size <= MOST_FILE }
+
+/// The path is opened again now that the oplock is held and the name can be found: another file renamed over it before that has another number. A later one is reported to the watch.
+fn read_same(path: str, info: HandleInfo) -> Option<Content> needs { Sys } {
+    let h = open(path, READ, SHARE_ALL, OPEN_EXISTING, FLAG_SEQUENTIAL) catch { _ => return .None }
+    defer close(h)
+    let now = handle_info(h) catch { _ => return .None }
+    if now.volume != info.volume || now.index != info.index || !is_plain(now) { return .None }
+    let bytes = read_handle(h) catch { _ => return .None }
+    let n = bytes.len()
+    let has_nul = std.bytes.find_byte(bytes, 0, n, 0) < n
+    let has_cr = std.bytes.find_byte(bytes, 0, n, '\r') < n
+    .Some(Content { bytes: move bytes, has_nul, has_cr })
+}
+
+pub fn Gathered.none() -> Gathered { Gathered { seats: Vec.new_linear<Seat>(), removed: 0, filled: 0, complete: false } }
+/// The contents of `count` files, `name(i)` being the path of each below the folder of the watch. None when `old`, which must be of the same list, is still right. Call `sync` first.
+pub fn FileCache.gather(c: FileCache, root: u64, count: u64, old: Gathered, name: (u64) -> str) -> Option<Gathered> {
+    c.held.with { mut h =>
+        let had = old.seats.len_linear() == count
+        if had && old.removed == h.removed && (old.complete || old.filled == h.filled) { return .None }
+        let seats: Vec<Seat> = Vec.with_capacity<Seat>(count)
+        let found: u64 = 0
+        for i in 0..count {
+            let at: Option<u64> = .None
+            if had && old.seats[i].serial != 0 && old.seats[i].slot < h.slots.len_linear() && h.slots[old.seats[i].slot].serial == old.seats[i].serial { at = .Some(old.seats[i].slot) } else {
+                let n = name(i)
+                if h.by_key.index_of_str_opt(content_key(root, n)) is .Some(k) {
+                    let s = h.by_key.values_view()[k]
+                    // Folders can be set to tell `a` from `A`.
+                    if h.slots[s].name == n { at = .Some(s) }
+                }
+            }
+            if at is .Some(s) { if h.slots[s].live { if h.slots[s].data is .Some(d) {
+                seats.push_linear(Seat { slot: s, serial: h.slots[s].serial, data: .Some(d.share()) })
+                found += 1
+                continue
+            } } }
+            seats.push_linear(Seat {})
+        }
+        .Some(Gathered { seats: move seats, removed: h.removed, filled: h.filled, complete: found == count })
+    }
+}
+/// `f` of the content of file `i`, or none when it is not kept.
+pub fn Gathered.with<R>(g: Gathered, i: u64, f: Content -> R) -> Option<R> {
+    if i >= g.seats.len_linear() { return .None }
+    if g.seats[i].data is .Some(d) { .Some(d.with(f)) } else { .None }
+}
+pub fn Gathered.has(g: Gathered, i: u64) -> bool { i < g.seats.len_linear() && g.seats[i].serial != 0 }
+/// Which reading of the file this is: the same number is the same content.
+pub fn Gathered.serial(g: Gathered, i: u64) -> u64 { if i < g.seats.len_linear() { g.seats[i].serial } else { 0 } }
+pub fn Gathered.close(move g: Gathered) {
+    let Gathered { seats, .. } = move g
+    seats.drain_with { move s =>
+        let Seat { data, .. } = move s
+        match move data {
+            .Some(d) => d.release()
+            .None => ()
+        }
+    }
+}
+
+/// Files kept, their bytes, and slots in use, for tests and diagnostics.
+pub fn FileCache.size(c: FileCache) -> (u64, u64, u64) { c.held.with { mut h => (h.by_key.len(), h.bytes, h.slots.len_linear() - h.free.len()) } }

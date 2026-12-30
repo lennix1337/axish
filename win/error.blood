@@ -18,6 +18,8 @@ pub const NO_DATA: u32 = 232
 pub const PIPE_NOT_CONNECTED: u32 = 233
 pub const OPERATION_ABORTED: u32 = 995
 pub const IO_PENDING: u32 = 997
+/// Ours, not of Windows: the other end was gone before all the bytes came.
+pub const CUT_SHORT: u32 = 0xFFFF_0001
 
 /// The error of the last call of this thread. Read it before any other call.
 pub fn last() -> Error needs { Sys } { Error { code: Kernel.last_error() } }
@@ -28,6 +30,7 @@ pub fn Error.is_broken_pipe(e: Error) -> bool { e.code == BROKEN_PIPE || e.code 
 
 /// Like `std::io::Error` in Rust: `The system cannot find the file specified. (os error 2)`.
 pub fn Error.text(e: Error) -> str needs { Sys } {
+    if e.code == CUT_SHORT { return "failed to fill whole buffer" }
     let room: Vec<u16> = Vec.filled(1024, 0)
     // FROM_SYSTEM | IGNORE_INSERTS
     let n = Kernel.format_message(0x1200, 0, e.code, 0, mut room, 1024, 0).to_u64()

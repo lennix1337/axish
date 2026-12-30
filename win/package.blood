@@ -13,6 +13,9 @@ Package {
             "GetCurrentProcess", "GetCurrentProcessId", "GetTickCount64", "GetSystemTimeAsFileTime", "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "Sleep", "ExitProcess"
             "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject", "WaitForMultipleObjects"
             "OpenProcess", "OpenProcessToken", "GetTokenInformation", "SetLastError"
+            "CreateNamedPipeW", "ConnectNamedPipe", "WaitNamedPipeW", "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+            "ReadDirectoryChangesW", "CancelIoEx", "GetOverlappedResult", "LocalAlloc"
+            "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus", "DeviceIoControl"
         ]
         windows: Link { libs: ["advapi32"] }
     }

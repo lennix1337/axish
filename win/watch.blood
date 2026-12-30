@@ -1,0 +1,109 @@
+/// Changes below a folder, as Windows reports them.
+namespace win
+
+shareable extern service Async {
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn free(at: u64) -> u64 = "LocalFree"
+    fn copy_in(to: u64, @ptr from: [u8], size: u64) = "RtlMoveMemory"
+    fn changes(folder: u64, into: u64, size: u32, below: i32, filter: u32, got: u64, overlapped: u64, routine: u64) -> i32 = "ReadDirectoryChangesW"
+    fn cancel(handle: u64, overlapped: u64) -> i32 = "CancelIoEx"
+    fn result(handle: u64, overlapped: u64, mut got: u32, wait: i32) -> i32 = "GetOverlappedResult"
+}
+
+/// Files and folders made, removed or renamed, and attributes or permissions changed. Windows reports these at once.
+pub const NAMES: u32 = 0x107
+/// Names of files, sizes and writes. NTFS reports a write only when the file is closed or asked about: never trust contents to it.
+pub const WRITES: u32 = 0x19
+
+/// OVERLAPPED is 32 bytes, with its event at 24; the changes follow it. 64 KiB is the most that every file system takes.
+const HEAD: u64 = 32
+const CHANGES: u64 = 65_536
+
+/// The changes of one folder. Windows keeps them from `open` on, so no thread has to wait for them. While it is open the folders above it cannot be renamed.
+pub struct Watch { priv folder: u64, priv done: u64, priv filter: u32, priv below: bool }
+/// A path relative to the folder. `touched`: the same names are there, but attributes changed or, on ReFS, another file was renamed over this one.
+pub struct Change { pub name: str, pub touched: bool }
+pub enum Seen {
+    Changed(Vec<Change>)
+    /// Changes were dropped, or the folder is gone: nothing known before still holds.
+    Lost
+    Nothing
+    Stopped
+}
+
+pub fn Watch.open(folder: str, filter: u32, below: bool) -> Watch needs { Sys } fails { Error } {
+    let h = open(folder, 1, SHARE_ALL, OPEN_EXISTING, FLAG_BACKUP | FLAG_OVERLAPPED)?
+    let w = Watch { folder: h, done: event(), filter, below }
+    // The first request makes Windows start to keep changes.
+    if w.next(0, 0) is .Lost {
+        w.close()
+        fail Error { code: INVALID_PARAMETER }
+    }
+    w
+}
+pub fn Watch.close(mut w: Watch) needs { Sys } {
+    close(w.folder)
+    close(w.done)
+    w.folder = 0
+    w.done = 0
+}
+
+/// The next changes, waiting up to `ms` for them or for the event `stop`, which may be zero.
+pub fn Watch.next(w: Watch, ms: u32, stop: u64) -> Seen needs { Sys } {
+    let block = Async.alloc(0, HEAD + CHANGES)
+    if block == 0 { return .Lost }
+    defer { let _ = Async.free(block) }
+    let head: Vec<u8> = Vec.filled(HEAD, 0)
+    head.put_u64_le(24, w.done)
+    Async.copy_in(block, head, HEAD)
+    reset(w.done)
+    if Async.changes(w.folder, block + HEAD, CHANGES.to_u32(), if w.below { 1 } else { 0 }, w.filter, 0, block, 0) == 0 && last().code != IO_PENDING { return .Lost }
+    let stopped = false
+    if ms > 0 {
+        if stop != 0 { stopped = wait_any([stop, w.done], ms) is .Some(0) } else { let _ = wait(w.done, ms) }
+    }
+    // A request that has changes is over already, and this ends an empty one. Windows writes into the block until the result is known.
+    let _ = Async.cancel(w.folder, block)
+    let got: u32 = 0
+    if Async.result(w.folder, block, mut got, 1) == 0 {
+        if last().code != OPERATION_ABORTED { return .Lost }
+        return if stopped { .Stopped } else { .Nothing }
+    }
+    if stopped { return .Stopped }
+    if got == 0 { return .Lost }
+    let size = std.num.min(got.to_u64(), CHANGES)
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    Kernel.copy_out(mut bytes, block + HEAD, size)
+    .Changed(changed_names(bytes))
+}
+
+/// Everything that changed before this call, or none when some of it was lost.
+pub fn Watch.drain(w: Watch) -> Option<Vec<Change>> needs { Sys } {
+    let all: Vec<Change> = []
+    // A folder that never stops changing would keep this going for ever.
+    for _ in 0..64 {
+        match move w.next(0, 0) {
+            .Changed(names) => all.append_move(move names)
+            .Nothing => return .Some(all)
+            .Lost | .Stopped => return .None
+        }
+    }
+    .None
+}
+
+/// FILE_NOTIFY_INFORMATION: where the next one starts, the action, the length of the name in bytes, the name.
+fn changed_names(b: [u8]) -> Vec<Change> {
+    let names: Vec<Change> = []
+    let at: u64 = 0
+    while at + 12 <= b.len() {
+        let next = u32_at(b, at).to_u64()
+        let size = u32_at(b, at + 8).to_u64()
+        if size > b.len() - at - 12 { break }
+        let units: Vec<u16> = Vec.with_capacity<u16>(size / 2)
+        for i in 0..size / 2 { units.push(std.bytes.load_u16_le(b, at + 12 + i * 2)) }
+        names.push(Change { name: from_wide(units), touched: u32_at(b, at + 4) == 3 })
+        if next == 0 { break }
+        at += next
+    }
+    names
+}
