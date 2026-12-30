@@ -46,9 +46,6 @@ pub const TTY_ROWS: u16 = 30
 /// The largest side of a terminal in Windows.
 pub const MAX_TTY: u16 = 32_767
 
-/// From the daemon to the supervisor of an interactive job. `resize` is columns and rows.
-@derive(Eq, bind.Pack) pub struct JobFrame { pub data: Vec<u8> = [], pub eof: bool = false, pub resize: Option<(u16, u16)> = .None }
-@derive(Eq, bind.Pack) pub struct JobAck { pub ok: bool, pub error: Option<str> = .None }
 
 @derive(Copy, Eq, bind.Pack) pub enum Caller { Cli, Mcp }
 
