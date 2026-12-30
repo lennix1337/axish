@@ -1,0 +1,93 @@
+/// `ls`, `stat`, `which` and `fd`.
+namespace tools
+
+/// `2026-12-19 15:27`, in the time zone of the user.
+fn modified(m: win.Meta) -> str needs { win.Sys } {
+    let t = win.local_time(m.written)
+    "${padded(t.year.to_u64(), 4, '0')}-${padded(t.month.to_u64(), 2, '0')}-${padded(t.day.to_u64(), 2, '0')} ${padded(t.hour.to_u64(), 2, '0')}:${padded(t.minute.to_u64(), 2, '0')}"
+}
+/// With `fill`, an ASCII character, on the left.
+fn padded(n: u64, width: u64, fill: u8) -> str {
+    let out = ""
+    for _ in std.text.decimal_len(n)..width { std.text.push_byte(mut out, fill) }
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// Marks folders with `/`, except with `-1`, which the evaluator adds when another program reads the names.
+fn ls(args: [str], cwd: str, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
+    let (long, mark_folders, all) = (false, true, false)
+    let targets: Vec<str> = []
+    for a in args {
+        if !is_option(a) {
+            targets.push(a.clone())
+            continue
+        }
+        for i in 1..a.len() {
+            match a.byte(i) {
+                'l' => long = true
+                'a' | 'A' => all = true
+                '1' => mark_folders = false
+                _ => return .None
+            }
+        }
+    }
+    if targets.is_empty() { targets.push(".") }
+    // Like GNU ls: files first, then the folders, each group sorted.
+    targets.sort_by { a, b => std.bytes.cmp(a, b) }
+    let folders: Vec<str> = []
+    let wrote = false
+    let several = targets.len() > 1
+    for t in targets {
+        let .Ok(m) = try win.meta(full_path(cwd, t)) else {
+            folders.push(t.clone())
+            continue
+        }
+        if m.is_dir() {
+            folders.push(t.clone())
+            continue
+        }
+        if stop.hit() || !out.text(if long { "${padded(m.size, 10, ' ')}  ${modified(m)}  $t\n" } else { "$t\n" }) { return .Some(0) }
+        wrote = true
+    }
+    let code: i32 = 0
+    for t in folders {
+        if stop.hit() { break }
+        let entries = win.list_dir(full_path(cwd, t)) catch { e => {
+            code = 2
+            let _ = err.text("ls: $t: ${e.text()}\n")
+            continue
+        } }
+        if several {
+            if (wrote && !out.push("\n")) || !out.text("$t:\n") { break }
+            wrote = true
+        }
+        entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+        for e in entries {
+            if !all && e.name.starts_with(".") { continue }
+            let is_dir = e.is_dir() && !e.is_link()
+            if long {
+                let _ = out.text("${if is_dir { "DIR " } else { "FILE" }}  ${padded(e.meta.size, 10, ' ')}  ${modified(e.meta)}  ")
+            }
+            if !out.push(e.name) || !out.push(if is_dir && mark_folders { "/\n" } else { "\n" }) { return .Some(code) }
+            wrote = true
+        }
+    }
+    .Some(code)
+}
+
+fn stat(args: [str], cwd: str, mut out: win.Out, mut err: win.Out) -> Option<i32> needs { win.Sys } {
+    if args.is_empty() || args.any({ a => a.starts_with("-") }) { return .None }
+    let code: i32 = 0
+    for a in args {
+        let path = full_path(cwd, a)
+        match try win.meta(path) {
+            .Ok(m) => { let _ = out.text("File: $path\nType: ${if m.is_dir() { "directory" } else { "regular file" }}\nSize: ${m.size} bytes\nReadonly: ${m.attributes & win.ATTR_READONLY != 0}\n") }
+            .Err(e) => {
+                code = 1
+                let _ = err.text("stat: $a: ${e.text()}\n")
+            }
+        }
+    }
+    .Some(code)
+}
