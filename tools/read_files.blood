@@ -35,12 +35,15 @@ fn Inputs.next(mut i: Inputs, mut input: win.In, mut err: win.Out) -> Option<Sou
     }
     .None
 }
-fn Inputs.done(mut i: Inputs, s: Source, mut err: win.Out) needs { win.Sys } {
+/// What was given goes back: the programs before this one live in it, and the next command reads the rest.
+fn Inputs.done(mut i: Inputs, move s: Source, mut input: win.In, mut err: win.Out) needs { win.Sys } {
     win.close(s.file)
     if s.from.error is .Some(e) {
         i.failed = true
         let _ = err.text("${i.op}: ${s.name}: ${e.text()}\n")
     }
+    let Source { from, live, .. } = move s
+    if live && from.given { input = move from }
 }
 fn Inputs.code(i: Inputs) -> i32 { if i.failed { 1 } else { 0 } }
 
@@ -70,7 +73,7 @@ fn cat(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.
                 lines.at = lines.end
             }
         }
-        inputs.done(s, mut err)
+        inputs.done(move s, mut input, mut err)
         if stop.hit() { break }
     }
     .Some(inputs.code())
@@ -121,7 +124,7 @@ fn head(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win
             alive = out.push(lines.room.view_of()[lines.at..end])
             lines.at = lines.end
         }
-        inputs.done(s, mut err)
+        inputs.done(move s, mut input, mut err)
     }
     .Some(inputs.code())
 }
@@ -173,7 +176,7 @@ fn tail(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win
                 }
             }
         }
-        inputs.done(s, mut err)
+        inputs.done(move s, mut input, mut err)
     }
     .Some(inputs.code())
 }
@@ -259,7 +262,7 @@ fn wc(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.O
         total.words += c.words
         total.bytes += c.bytes
         alive = out.text(counts_line(c, show_lines, show_words, show_bytes, if unnamed && s.name == "-" { "" } else { s.name }))
-        inputs.done(s, mut err)
+        inputs.done(move s, mut input, mut err)
     }
     if files > 1 && !stop.hit() { let _ = out.text(counts_line(total, show_lines, show_words, show_bytes, "total")) }
     .Some(inputs.code())

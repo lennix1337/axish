@@ -1,6 +1,6 @@
 namespace win
 
-/// Where a command reads from: nothing, bytes in memory, a handle that its owner closes, or the last of `trees`, the programs before it in a pipeline. `error` is why a read failed; it looks like the end.
+/// Where a command reads from: nothing, bytes in memory, a handle that its owner closes, or the last of `trees`, the programs before it in a pipeline. `error` is why a read failed; it looks like the end. Whoever moves it out puts it back: the programs in `trees` are still to be waited for.
 pub struct In { priv data: Vec<u8> = [], priv at: u64 = 0, pub handle: u64 = 0, pub given: bool = false, pub error: Option<Error> = .None, pub trees: Trees = Trees {} }
 
 pub fn In.empty() -> In { In {} }
