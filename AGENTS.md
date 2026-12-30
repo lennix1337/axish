@@ -8,7 +8,7 @@ One package per folder; each file starts with a comment that says what it holds.
 
 - `win/` — Windows. `run.blood`: a process tree in a Job Object with one wait loop for all its pipes (no reader threads), `trees.blood`: the trees of a pipeline in one wait, `spill.blood`: output in memory, then on disk, `file_cache.blood`: contents under oplocks, `watch.blood`: changes of names, `programs.blood`: how a program is found, `pipe.blood`, `locks.blood`, `thread.blood`.
 - `core/` — settings and environment policy, `guard.blood` (blocked commands, allowed folders), messages between client and daemon, output (`format*.blood`), logs, statistics.
-- `search/` — `rg`, `find`, ignore rules, the kept lists and contents (`caches.blood`) and the trigram index.
+- `search/` — `rg`, `find`, ignore rules, the kept lists and contents (`caches.blood`). `win/sieve.blood` tells which contents cannot hold a text.
 - `tools/` — `grep`, `sed -n`, `cut -c`, coreutils, simple PowerShell.
 - `shell/` — parser, routes (`gitbash.blood`), lines without a process (`fastline.blood`), evaluator (`eval*.blood`), heredocs, and the waiting `python`, `bash` and `pwsh` (`pools.blood`, `*_pool.blood`).
 - `daemon/` — `server.blood`, `client.blood`, background jobs (`jobs.blood`, `job_*.blood`).
@@ -36,7 +36,7 @@ One package per folder; each file starts with a comment that says what it holds.
 7. **Decline instead of guessing.** Bash text never goes to PowerShell. `grep`, `sed` and `cut` give the bytes of Git for Windows. A wrong result with exit code 0 is the worst failure of this project.
 8. **Programs see the environment, PATH and folder of their caller**, never those of the daemon.
 9. **A kept file is never older than the disk.** Contents are kept only under a granted read+handle oplock. Lists hold names only and are used after the pending changes are read. The thread that breaks oplocks does nothing that can block.
-10. **Idle memory is a requirement.** Contents, indexes and results go after 5 s without a request, waiting processes after 45 s. Nothing that only serves later commands delays an answer.
+10. **Idle memory is a requirement.** Contents go after 5 s without a request, waiting processes after 45 s. Nothing that only serves later commands delays an answer.
 11. **`axish install` never points an agent at a build folder**, and swaps the executable by rename, with sessions open.
 12. **Background jobs outlive the daemon.** Each has a supervisor (`--job-host`) that owns its Job Object. State lives in files; a held `<id>.lock` is the only sign of life. A job's environment is never written to disk.
 
@@ -44,7 +44,7 @@ One package per folder; each file starts with a comment that says what it holds.
 
 - The version is pinned in `workspace.blood` and `build.ps1`; each release of the language breaks the last. The guide and the skill are in the folder of the compiler (`share/blood`).
 - Nothing has a destructor for Windows: every handle is closed by hand. `win.Running`, `win.Trees`, `Mutex` and `Shared` are linear, and the compiler asks for their end.
-- A trap ends the process, and the daemon serves all sessions: check indexes and slices of text at character bounds, and use `saturating_sub` where a length can be smaller.
+- A trap ends the process, and the daemon serves all sessions: numbers of the caller only in `saturating_*`, times read before a lock too; check indexes and slices of text at character bounds, and use `saturating_sub` where a length can be smaller.
 - A thread has 8 MiB of stack, of which only the used part takes memory. Recursion over the input still needs a limit.
 - `Out.kept()` holds output in memory and moves it to a file when it grows. Never collect output in a `Vec`.
 

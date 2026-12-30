@@ -13,7 +13,7 @@
 
 On Windows, every command of an agent pays for a shell: 200 ms for PowerShell, 30 ms for Git Bash, before the command even starts. `axish` keeps one small daemon awake and answers from inside it. An agent asks through MCP, and `echo`, `cat`, `grep`, `sed -n`, `rg`, `find`, `awk` come back in well under a millisecond or in a few, with the exact output of Git Bash.
 
-One executable of @@EXE@@ MB, no runtime, written in [Blood](https://github.com/anomalyco/blood).
+One executable of 4 MB, no runtime, written in [Blood](https://github.com/anomalyco/blood).
 
 ```powershell
 npm install -g @lennix1337/axish
@@ -24,15 +24,29 @@ This registers it with the agents that it finds: Claude Code, Codex, Gemini CLI,
 
 ## 1.0: rewritten in Blood
 
-Versions up to 0.7 were Rust. 1.0 is the same program, with the same tools, the same `config.json` and the same answers, written again from the first line. Measured through MCP on a `django/django` checkout (Windows 11, median of warm calls, @@DATE@@):
+Versions up to 0.7 were Rust. 1.0 is the same program, with the same tools, the same `config.json` and the same answers, written again from the first line. Measured through MCP on a `django/django` checkout (Windows 11, median of warm calls, December 2026):
 
-@@TABLE@@
+| | 0.7.0 (Rust) | 1.0 (Blood) |
+| :--- | ---: | ---: |
+| `rg` with a new regex, 7,000 files | 6.95 ms | **0.71 ms** |
+| `rg -i` with a new word | 3.44 ms | **0.70 ms** |
+| `rg` with a new word | 0.64 ms | **0.52 ms** |
+| `find -name '*.py'` | 0.96 ms | **0.38 ms** |
+| `find \| xargs wc -l \| sort \| head` | 4.58 ms | **3.10 ms** |
+| `grep -n` in one file | 0.44 ms | **0.23 ms** |
+| `echo` | 0.17 ms | **0.10 ms** |
+| `python -c`, `git status`, `git log`, Git Bash, `pwsh` | the program itself | the same |
+| The very same `rg` again | **0.60 ms** | 0.65 ms |
+| Start of a session (`initialize`) | 7.4 ms | **3.9 ms** |
+| Memory while it searches | 139 MB | **79 MB** |
+| Idle daemon, in RAM / reserved | 0.1 / **13 MB** | 0.1 / 18 MB |
+| Size of the program | 5.2 MB | **4.0 MB** |
 
-`python bench/side_by_side.py <old.exe> <new.exe>` runs the same cases on two builds and prints each different answer. The differences left are on purpose: see the [release notes](https://github.com/lennix1337/axish/releases/tag/v1.0.0).
+`python bench/side_by_side.py <old.exe> <new.exe>` runs the same cases on two builds and prints each different answer. What still differs is on purpose, and nearly all of it is an answer that now equals Git Bash or a blocked command that got through before: see the [release notes](https://github.com/lennix1337/axish/releases/tag/v1.0.0).
 
 ## What it does
 
-- **Never a wrong answer that looks right.** @@PARITY@@ `grep`, `sed`, `cut` and pipeline cases give the bytes and the exit code of Git Bash, with 0 differences. A form that axish does not know goes to the real tool.
+- **It declines instead of guessing.** 501 `grep`, `sed`, `cut` and pipeline cases give the bytes and the exit code of Git Bash, with 0 differences. A form that axish does not know goes to the real tool.
 - **It answers with what is on the disk now.** File contents stay in memory only while Windows holds an oplock on each file, which breaks before any change.
 - **It kills what it starts.** Each command runs in a Job Object. A timeout or Esc in the agent ends the whole process tree.
 - **It runs nothing twice.** The daemon confirms each start. After a lost connection, a `git push` that may have run is reported and not repeated.
@@ -238,7 +252,7 @@ axish reads each command line and picks the fastest engine that gives the same r
 - **A waiting `pwsh`.** Nothing starts before the first PowerShell line. After a line ends, one `pwsh` starts for the next one with the same program and environment, waits at most 45 seconds and runs one script (about 30 MB private, 90 MB working set). A script that could see the difference (`$MyInvocation`, the call stack, variables or modules lists, the command line, the location history, `return`/`break`/`continue`), one that does not parse, a terminal or interactive call and Windows PowerShell start a new process. `Get-PSCallStack` inside a script file that the line runs shows one more frame.
 - **Git Bash is optional.** Without Git for Windows, lines that need it go to PowerShell, as in older versions.
 - **Drive paths** work in both forms (`/c/Users` and `C:/Users`), and `/dev/null` is the null device.
-- **Restricted folders:** when `allowed_directories` is set, axish evaluates every line that it can parse in-process, because external shells do not check that list. Explicit shell selection (including non-trivial CLI `-Command` scripts, which route through `axishd` using PowerShell auto-selection) is blocked in this mode.
+- **Restricted folders:** when `allowed_directories` is set, axish evaluates every line that it can parse in-process, because external shells do not check that list. It checks the folder that a command runs in and not each path of its arguments: it is a guard against accidents, not a sandbox. Explicit shell selection (including non-trivial CLI `-Command` scripts, which route through `axishd` using PowerShell auto-selection) is blocked in this mode.
 - `ls` and `wc` use a compact layout: `ls` marks folders with `/` when its output goes to the agent and not to another command, and `ls -la` shows type, size, date and name.
 - **Each command has the environment, the PATH and the folder of its caller.** An optional environment policy (below) can filter it, for subprocesses, background jobs and warm Python workers. The daemon serves many sessions, and nothing of one session reaches another.
 - **Switches of Windows tools** work in both forms: `taskkill /F` and `taskkill //F`.
@@ -272,7 +286,7 @@ The daemon sends a "started" signal right before it runs a command. If the conne
 | :--- | :--- |
 | `win/` | Windows: processes and their trees, pipes, pseudoconsoles, oplocks, file changes |
 | `core/` | Settings, guards, messages, output, logs, statistics |
-| `search/` | `rg`, `find`, ignore rules, file lists, contents and the trigram index |
+| `search/` | `rg`, `find`, ignore rules, file lists and contents |
 | `tools/` | `grep`, `sed`, `cut`, coreutils, simple PowerShell |
 | `shell/` | Parser, routes, evaluator, heredocs, waiting processes |
 | `daemon/` | The server, its client and background jobs |
@@ -282,9 +296,9 @@ The daemon sends a "started" signal right before it runs a command. If the conne
 
 The daemon watches a repository only while it is searched: after 60 idle seconds it closes the watch. While a watch is open, Windows refuses to rename the folders **above** the repository; the repository itself and everything inside it can be renamed and deleted. Folders outside a Git repository, network and removable drives, and paths that go through a junction or symbolic link are never cached. `find` runs in-process with start folders, `-name`, `-iname`, `-type f|d`, `-maxdepth`, `-mindepth`, `!` and `-o`, and goes to GNU find for anything else.
 
-After a recursive `rg` or `grep -r`, the daemon reads the searched files in the background and keeps them (up to 128 MB, 32 MB per file). Each entry holds a read and handle oplock: the kernel breaks it before a write, a truncation, a writable mapping, a rename or a delete, and the entry is dropped. A rename with POSIX semantics over a file (`mv` of Git Bash) does not always break it, so the name of the held file is compared after every change of names. A file with a writable mapping is never kept. Renaming or deleting waits for the daemon to close its handle; after 8 such breaks in 200 ms it closes all of them at once. Renaming a folder of 3,700 kept files takes about 40 ms. After 5 seconds without a request the daemon drops them, the indexes and the remembered results, and returns the memory to Windows; warm Python and Git Bash workers end after 45 seconds. Only local NTFS and ReFS drives are cached.
+After a recursive `rg` or `grep -r`, the daemon reads the searched files in the background and keeps them (up to 128 MB, 32 MB per file). Each entry holds a read and handle oplock: the kernel breaks it before a write, a truncation, a writable mapping, a rename or a delete, and the entry is dropped. A rename with POSIX semantics over a file (`mv` of Git Bash) does not always break it, so the name of the held file is compared after every change of names. A file with a writable mapping is never kept. Renaming or deleting waits for the daemon to close its handle; after 8 such breaks in 200 ms it closes all of them at once. Renaming a folder of 3,700 kept files takes about 40 ms. After 5 seconds without a request the daemon drops them and returns the memory to Windows; warm Python and Git Bash workers end after 45 seconds. Only local NTFS and ReFS drives are cached.
 
-Over the kept contents the daemon builds a trigram index, so a search reads only the files that can hold the literals of the pattern. It answers a search or a listing again without reading anything while the file list is the same and no content was dropped.
+With each content the daemon keeps a small sieve: one bit set of its runs of 3 and 4 letters. A search opens only the files that can hold the text of the pattern.
 
 ## Configuration (`config.json` & Environment Overrides)
 
