@@ -7,6 +7,8 @@ pub struct Desk { priv name: str, priv wire: Wire = Wire {}, priv stage: Stage =
 
 const DESK_ROOM: u32 = 4096
 
+/// One without a pipe: there is nothing to wait for.
+pub fn Desk.none() -> Desk { Desk { name: "" } }
 /// Fails when somebody has the name already.
 pub fn Desk.open(name: str) -> Desk needs { Sys } fails { Error } {
     let d = Desk { name: name.clone() }

@@ -1,0 +1,479 @@
+/// Background jobs: programs that outlive the call that started them. Their state is in files, so they outlive the daemon too.
+namespace daemon
+
+pub const MAX_JOB_LINES: u64 = 200
+const TAIL_LINES: u64 = 40
+const INPUT_WAIT_MS: u64 = 1000
+const OUTPUT_WAIT_MS: u64 = 30_000
+/// Output that rests for this long is an answer.
+const QUIET_MS: u64 = 150
+/// A supervisor of 0.7.0 does not tell of its writes, so a wait looks this often without word.
+const LOOK_MS: u64 = 250
+/// And never sooner than this again, however much other jobs write.
+const LEAST_LOOK_MS: u64 = 10
+const KILL_WAIT_MS: u64 = 5000
+const MOST_FINISHED: u64 = 32
+const FINISHED_AGE_MS: u64 = 86_400_000
+
+/// Why a call about a job fails, for the agent.
+pub struct JobError { pub why: str }
+pub struct JobText { pub text: str, pub cancelled: bool = false }
+
+pub struct Jobs {
+    priv dir: str
+    /// The last number given, zero before the first.
+    priv last: Mutex<u64>
+    priv indexes: Mutex<Map<str, LogIndex>>
+    /// Jobs whose supervisor is a thread of this process.
+    priv inside: Shared<Atomic<u64>>
+    priv stopping: u64
+    priv crew: win.Crew
+}
+
+pub fn Jobs.new(dir: str) -> Jobs needs { win.Sys } {
+    Jobs { dir: dir.clone(), last: Mutex.new(0), indexes: Mutex.new(Map.new()), inside: Shared.new_atomic<u64>(0), stopping: win.event(), crew: win.Crew.new() }
+}
+
+/// Jobs that end with this process.
+pub fn Jobs.in_daemon_count(j: Jobs) -> u64 { j.inside.with { n => n.load(.SeqCst) } }
+/// Ends them, now and from now on. False when some still live after `ms`.
+pub fn Jobs.stop_in_daemon(j: Jobs, ms: u64) -> bool needs { win.Sys } {
+    win.set(j.stopping)
+    let end = win.now_ms() + ms
+    while j.in_daemon_count() > 0 && win.now_ms() < end { win.sleep_ms(5) }
+    j.in_daemon_count() == 0
+}
+/// Jobs with a live supervisor, of any process.
+pub fn Jobs.live_count(j: Jobs) -> u64 needs { win.Sys } {
+    let n: u64 = 0
+    for id in job_ids(j.dir) { if current_record(j.dir, id) is .Some(r) { if r.status.is_live() { n += 1 } } }
+    n
+}
+
+pub fn Jobs.list(j: Jobs) -> str needs { win.Sys } {
+    let out = ""
+    for id in job_ids(j.dir) {
+        let .Some(r) = current_record(j.dir, id) else { continue }
+        let (lines, prompt) = j.lines_of(r)
+        out.push("${r.header(lines, prompt)} cwd=${r.cwd}\n")
+    }
+    if out.is_empty() { "(no background jobs)\n" } else { out }
+}
+/// The lines of the log and the prompt that it stops at. A finished log was counted at its end.
+fn Jobs.lines_of(j: Jobs, r: Record) -> (u64, Option<str>) needs { win.Sys } {
+    if !r.status.is_live() && r.line_count is .Some(lines) {
+        let size = if (try win.link_meta(job_file(j.dir, r.id, "log"))).ok() is .Some(m) { m.size } else { 0 }
+        if r.log_bytes == .Some(size) { return (lines, .None) }
+    }
+    let x = j.index(r.id)
+    (x.total(), x.prompt())
+}
+
+/// The index of a log with all that the log has now.
+fn Jobs.index(j: Jobs, id: str) -> LogIndex needs { win.Sys } {
+    let x = j.indexes.with { mut all => all.get_cloned_str(id) } ?? LogIndex.new()
+    let before = x.size
+    x.catch_up(job_file(j.dir, id, "log"))
+    if x.size != before {
+        j.indexes.with { mut all =>
+            // Another call may have read further meanwhile.
+            let behind = if all.get_view_str(id) is .Some(o) { x.size > before && o.size >= x.size } else { false }
+            if !behind { all.insert(id.clone(), x.clone()) }
+        }
+    }
+    x
+}
+
+/// The record of a job as it is now. `id` can have spaces around it.
+fn Jobs.find(j: Jobs, id: str) -> Record needs { win.Sys } fails { JobError } {
+    let name: str = core.trimmed(id).to_owned()
+    if job_number(name).is_some() { if current_record(j.dir, name) is .Some(r) { return r } }
+    fail JobError { why: "unknown job id: $name (see job list)" }
+}
+
+/// Takes the next free number by making its record.
+fn Jobs.claim(j: Jobs, move r: Record) -> Record needs { win.Sys } fails { JobError } {
+    win.create_dir_all(j.dir) catch { e => fail JobError { why: "create ${j.dir}: ${e.text()}" } }
+    j.last.with { mut last =>
+        if last == 0 {
+            let ids = job_ids(j.dir)
+            if !ids.is_empty() { last = job_number(ids[ids.len() - 1]) ?? 0 }
+        }
+        while true {
+            last += 1
+            r.id = "j$last"
+            let h = win.open(job_file(j.dir, r.id, "json"), win.WRITE, win.SHARE_ALL, win.CREATE_NEW, 0) catch { e => {
+                if e.code == win.FILE_EXISTS { continue }
+                fail JobError { why: "create job record: ${e.text()}" }
+            } }
+            defer win.close(h)
+            win.write_all(h, std.json.encode(r)) catch { e => fail JobError { why: "write job record: ${e.text()}" } }
+            break
+        }
+    }
+    r
+}
+
+/// Removes the finished jobs that are too old or too many.
+fn Jobs.sweep(j: Jobs) needs { win.Sys } {
+    let over: Vec<(u64, str)> = []
+    for id in job_ids(j.dir) {
+        let .Some(r) = current_record(j.dir, id) else { continue }
+        if !r.status.is_live() { over.push((r.ended_ms ?? r.started_ms, r.id.clone())) }
+    }
+    // The order of the numbers stays among those that ended at the same time.
+    let order: Vec<u64> = [i for i in 0..over.len()]
+    order.sort_by { a, b => match over[a].0.cmp(over[b].0) {
+        .Equal => a.cmp(b)
+        o => o
+    } }
+    let now = win.unix_ms()
+    for i in 0..order.len() {
+        let (ended, id) = over[order[i]]
+        if order.len() - i <= MOST_FINISHED && now.saturating_sub(ended) <= FINISHED_AGE_MS { break }
+        for ext in ["log", "kill", "lock", "spec.json", "json.tmp", "json"] { win.delete_file(job_file(j.dir, id, ext)) ?? () }
+        j.indexes.with { mut all => { let _ = all.remove(id) } }
+    }
+}
+
+fn tty_size(cols: Option<u16>, rows: Option<u16>) -> (u16, u16) { (cols ?? core.TTY_COLS, rows ?? core.TTY_ROWS) }
+fn matcher_of(pattern: Option<str>, ignore_case: bool, what: str) -> Option<search.LineMatcher> fails { JobError } {
+    let .Some(p) = pattern else { return .None }
+    .Some(search.LineMatcher.new(p, ignore_case) catch { e => fail JobError { why: "invalid $what: ${e.text}" } })
+}
+fn check_budget(b: Option<core.Budget>) fails { JobError } { if b is .Some(asked) { if asked.problem() is .Some(why) { fail JobError { why } } } }
+
+/// Starts `plan` with a supervisor of its own and waits as the call asks. Only the block of the new process gets `env`.
+pub fn Jobs.start(j: Jobs, call: core.JobStart, plan: win.Launch, env: win.Env, stop: win.Stop, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+    let matcher = matcher_of(call.wait_for, false, "wait_for")?
+    let size: Option<(u16, u16)> = if call.tty { .Some(tty_size(call.cols, call.rows)) } else { .None }
+    if size is .Some(s) { if win.size_error(s.0, s.1) is .Some(why) { fail JobError { why } } }
+    let interactive = call.interactive || call.tty
+    let r = j.claim(Record {
+        id: "", command: call.command.clone(), cwd: plan.cwd.clone(), started_ms: win.unix_ms(), status: .Starting, exit_code: .None, ended_ms: .None
+        owner_pid: call.owner_pid, reason: .None, interactive, tty: call.tty, cols: size.map({ move s => s.0 }), rows: size.map({ move s => s.1 }), line_count: .None, log_bytes: .None
+    })?
+    j.start_host(r.id, plan, env) catch { e => {
+        win.delete_file(job_file(j.dir, r.id, "spec.json")) ?? ()
+        r.status = .Failed
+        r.end(j.dir)
+        fail e
+    } }
+    // The new processes need this time anyway.
+    j.sweep()
+    let mode: WaitMode = if wants_prompt(call.wait_for_prompt, matcher.is_some(), interactive) { .Prompt } else { .End }
+    let (note, _) = j.wait(JobWait { id: r.id.clone(), matcher: move matcher, pattern: call.wait_for.clone(), ms: call.wait_ms, mode, cancel: stop.cancel })
+    let (text, live) = j.render(r.id, .None, TAIL_LINES, .None, caller)?
+    text.push(note)
+    if live { text.push(start_hint(r.id, caller, interactive)) }
+    text
+}
+fn Jobs.start_host(j: Jobs, id: str, plan: win.Launch, env: win.Env) needs { win.Sys } fails { JobError } {
+    let spec = Spec { program: plan.program.clone(), args: plan.args.clone(), cwd: plan.cwd.clone(), verbatim: plan.verbatim.clone() }
+    win.write_file(job_file(j.dir, id, "spec.json"), std.json.encode(spec)) catch { e => fail JobError { why: "write job spec: ${e.text()}" } }
+    match win.running_exe() {
+        .Ok(exe) => win.start_detached(exe, ["--job-host", j.dir.clone(), id.clone()], .Some(env.clone())) catch { e => fail JobError { why: "spawn job supervisor: ${e.text()}" } }
+        .Err(why) => fail JobError { why: "job supervisor: $why" }
+    }
+}
+
+/// A command of the foreground that goes on as a job. `ceiling` still ends it; `after_ms` is how long the caller waited.
+pub struct Promotion {
+    pub command: str
+    pub cwd: str
+    pub owner_pid: Option<u32> = .None
+    pub interactive: bool = false
+    pub cols: Option<u16> = .None
+    pub rows: Option<u16> = .None
+    pub after_ms: u64
+    pub ceiling: Option<Ceiling> = .None
+    pub budget: Option<core.Budget> = .None
+}
+
+/// Makes a job of a tree that runs. Its supervisor is a thread of this process, which must live until the job ends. `out` and `err` are what the command line wrote before this tree.
+pub fn Jobs.promote(j: Jobs, p: Promotion, move live: win.Running, move out: win.Spill, move err: win.Spill, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+    defer out.close()
+    defer err.close()
+    let tty = live.is_tty()
+    let size: Option<(u16, u16)> = if tty { .Some(tty_size(p.cols, p.rows)) } else { .None }
+    let made = try j.claim(Record {
+        id: "", command: p.command.clone(), cwd: p.cwd.clone(), started_ms: win.unix_ms(), status: .Starting, exit_code: .None, ended_ms: .None
+        owner_pid: p.owner_pid, reason: .None, interactive: p.interactive || tty, tty, cols: size.map({ move s => s.0 }), rows: size.map({ move s => s.1 }), line_count: .None, log_bytes: .None
+    })
+    let rec = match move made {
+        .Ok(r) => r
+        .Err(e) => {
+            live.close()
+            fail e
+        }
+    }
+    let id = rec.id.clone()
+    let interactive = rec.interactive
+    let w = Watched { rec, run: move live, stopping: j.stopping, ceiling: p.ceiling }
+    let failed = (try j.hand_over(mut w, out, err)).err()
+    if failed.is_none() {
+        let _ = j.inside.with { n => n.fetch_add(1, .SeqCst) }
+        if move j.crew.go((j.dir.clone(), w, j.inside.share()), { move a =>
+            let (dir, w, inside) = move a
+            supervise(dir, move w)
+            let _ = inside.with { n => n.fetch_sub(1, .SeqCst) }
+            Shared.release_atomic(move inside)
+        }) is .Err(back) {
+            let (_, again, inside) = move back
+            let _ = inside.with { n => n.fetch_sub(1, .SeqCst) }
+            Shared.release_atomic(move inside)
+            again.rec.status = .Failed
+            again.abandon(j.dir)
+            fail JobError { why: "start supervisor for promoted job $id: no thread left" }
+        }
+    } else {
+        w.abandon(j.dir)
+        // A session that is gone is no failure: the job shows it.
+        if failed is .Some(e) { if !e.why.is_empty() { fail JobError { why: e.why.clone() } } }
+    }
+    j.sweep()
+    let (text, live) = j.render(id, .None, TAIL_LINES, p.budget, caller)?
+    if failed.is_some() { return text }
+    let limit = if p.ceiling is .Some(c) { " (timeout ceiling ${c.total_ms}ms)" } else { "" }
+    text.push("[AXI: yielded after ${p.after_ms}ms — continuing as background job $id$limit]\n")
+    if live { text.push(start_hint(id, caller, interactive)) }
+    text
+}
+/// Gives the files and the owner of the job to its supervisor, up to the record that says that it runs. Fails with the end state in the record; an empty text says that the owner is gone.
+fn Jobs.hand_over(j: Jobs, mut w: Watched, out: win.Spill, err: win.Spill) needs { win.Sys } fails { JobError } {
+    let id = w.rec.id.clone()
+    w.rec.status = .Failed
+    w.lock = take_lock(j.dir, id) catch { e => fail JobError { why: "lock promoted job $id: ${e.text()}" } }
+    w.log = win.open(job_file(j.dir, id, "log"), win.WRITE, win.SHARE_ALL, win.CREATE_ALWAYS, 0) catch { e => fail JobError { why: "create log for promoted job $id: ${e.text()}" } }
+    let written = copy_to_log(out, w.log, MOST_LOG) catch { e => fail JobError { why: "write prefix log for promoted job $id: ${e.text()}" } }
+    written += copy_to_log(err, w.log, MOST_LOG - written) catch { e => fail JobError { why: "write prefix log for promoted job $id: ${e.text()}" } }
+    w.run.log_to(w.log, written, MOST_LOG) catch { e => fail JobError { why: "flush promoted job $id log: ${e.text()}" } }
+    if w.rec.owner_pid is .Some(pid) {
+        w.owner = win.watch_process(pid) ?? 0
+        if w.owner == 0 {
+            w.rec.status = .Killed
+            w.rec.reason = .Some("session ended")
+            fail JobError { why: "" }
+        }
+    }
+    w.open(j.dir) catch { e => fail JobError { why: if w.rec.exit_code.is_some() { "start stdin pipe for promoted job $id: ${e.text()}" } else { "write promoted job $id record: ${e.text()}" } } }
+}
+fn copy_to_log(s: win.Spill, log: u64, most: u64) -> u64 needs { win.Sys } fails { win.Error } {
+    let room: Vec<u8> = Vec.filled(std.num.min(LOG_PIECE, s.len()), 0)
+    let at: u64 = 0
+    while at < most {
+        let n = std.num.min(s.read(at, mut room), most - at)
+        if n == 0 { break }
+        win.write_all(log, room.view_of()[0..n])?
+        at += n
+    }
+    at
+}
+/// Ends a job that gets no supervisor, with the state that its record has.
+fn Watched.abandon(move w: Watched, dir: str) needs { win.Sys } {
+    let Watched { rec, run, log, lock, owner, desk, .. } = move w
+    desk.close()
+    run.close()
+    win.close(log)
+    win.close(owner)
+    rec.end(dir)
+    win.close(lock)
+}
+
+/// What a wait looks for besides the end of the job and the time: nothing, a prompt, or output that rests.
+@derive(Copy, Eq) enum WaitMode { End, Prompt, Quiet }
+struct JobWait {
+    id: str
+    matcher: Option<search.LineMatcher> = .None
+    pattern: Option<str> = .None
+    /// The first line to match, counted from 0.
+    from_line: u64 = 0
+    /// Lines that were matched already, and the size of the log then.
+    matched: u64 = 0
+    matched_size: u64 = 0
+    /// The size of the log before: only what comes after it is new. Or what comes after line `since`.
+    size: u64 = 0
+    since: Option<u64> = .None
+    ms: u64
+    mode: WaitMode
+    cancel: u64 = 0
+}
+
+/// `wait_for` decides alone. Without it, a prompt ends the wait of an interactive job.
+fn wants_prompt(asked: Option<bool>, has_wait_for: bool, interactive: bool) -> bool { !has_wait_for && (asked ?? interactive) }
+
+/// Waits for what the call asks. Gives a line for the agent, and whether the call was cancelled.
+fn Jobs.wait(j: Jobs, move w: JobWait) -> (str, bool) needs { win.Sys } {
+    let word = win.notice(j.dir, win.WRITES) ?? 0
+    defer win.close_notice(word)
+    let end = win.now_ms().saturating_add(w.ms)
+    let moved_at: Option<u64> = .None
+    while true {
+        if w.cancel != 0 && win.wait(w.cancel, 0) { return ("", true) }
+        let looked = win.now_ms()
+        // The state before the log: after the end nothing more comes.
+        let live = if current_record(j.dir, w.id) is .Some(r) { r.status.is_live() } else { false }
+        let x = j.index(w.id)
+        if j.matching_line(mut w, x) is .Some(line) { return ("[AXI: ready — matched: ${first_of(line, 160)}]\n", false) }
+        if !live { return ("", false) }
+        let now = win.now_ms()
+        if !(w.mode is .End) {
+            let has_new = x.size > w.size || (w.since is .Some(n) && x.total() > n)
+            if w.mode is .Prompt { if has_new && x.prompt().is_some() { return ("", false) } } else {
+                if has_new && (x.size > w.size || moved_at.is_none()) {
+                    w.size = x.size
+                    moved_at = .Some(now)
+                }
+                if moved_at is .Some(at) { if now >= at + QUIET_MS { return ("", false) } }
+            }
+        }
+        if now >= end { return (if w.pattern is .Some(p) { "[AXI: wait_for ${core.debug_text(p)} not matched after ${w.ms}ms; job still running]\n" } else { "" }, false) }
+        let until = std.num.min(end, now + LOOK_MS)
+        if moved_at is .Some(at) { until = std.num.min(until, at + QUIET_MS) }
+        if word_within(word, w.cancel, until) {
+            let again = std.num.min(looked + LEAST_LOOK_MS, until)
+            let _ = word_within(0, w.cancel, again)
+            win.next_notice(word)
+        }
+    }
+    ("", false)
+}
+/// Waits until `until` for the folder to change or for the cancellation. True for the first.
+fn word_within(word: u64, cancel: u64, until: u64) -> bool needs { win.Sys } {
+    let ms = until.saturating_sub(win.now_ms()).to_u32()
+    if word == 0 && cancel == 0 {
+        win.sleep_ms(ms.to_u64())
+        return false
+    }
+    if word == 0 {
+        let _ = win.wait(cancel, ms)
+        return false
+    }
+    if cancel == 0 { win.wait(word, ms) } else { win.wait_any([cancel, word], ms) is .Some(1) }
+}
+
+/// The first line that the pattern of the wait accepts, among those that are new or grew.
+fn Jobs.matching_line(j: Jobs, mut w: JobWait, x: LogIndex) -> Option<str> needs { win.Sys } {
+    let .Some(m) = w.matcher else { return .None }
+    let total = x.total()
+    if total <= w.from_line {
+        w.matched = w.from_line
+        w.matched_size = x.size
+        return .None
+    }
+    let first = std.num.clamp(w.matched, w.from_line, x.lines)
+    let same = x.size == w.matched_size && first == x.lines
+    w.matched = std.num.max(x.lines, w.from_line)
+    w.matched_size = x.size
+    if same { return .None }
+    let path = job_file(j.dir, w.id, "log")
+    let hit: Option<str> = .None
+    each_line(path, x.start_of(path, first), if x.has_open { x.size } else { x.open_at }, { line =>
+        if !m.is_match(line) { return true }
+        hit = .Some(std.text.from_utf8_lossy(line))
+        false
+    })
+    hit
+}
+
+/// Reads a job, after the wait that the call asks for.
+pub fn Jobs.output(j: Jobs, call: core.JobOutput, stop: win.Stop, caller: core.Caller) -> JobText needs { win.Sys } fails { JobError } {
+    if call.since_line.is_some() && call.tail.is_some() { fail JobError { why: "cannot combine 'since_line' and 'tail'; pass only one" } }
+    check_budget(call.output_budget)?
+    let matcher = matcher_of(call.wait_for, call.ignore_case, "wait_for")?
+    let filter = matcher_of(call.pattern, call.ignore_case, "pattern")?
+    let r = j.find(call.id)?
+    let (note, cancelled) = ("", false)
+    let waits = matcher.is_some()
+    let ms = call.wait_ms ?? if waits { OUTPUT_WAIT_MS } else { 0 }
+    if waits || ms > 0 {
+        let prompt = wants_prompt(call.wait_for_prompt, waits, r.interactive)
+        let x = j.index(r.id)
+        // Lines that the caller has not read are an answer already, unless a prompt is still to come.
+        let unread = !waits && (call.since_line is .Some(n) && x.total() > n) && (!prompt || x.prompt().is_some() || !r.status.is_live())
+        if !unread {
+            let from_line = call.since_line ?? x.total()
+            let mode: WaitMode = if waits { .End } else if prompt { .Prompt } else { .Quiet }
+            let (said, stopped) = j.wait(JobWait {
+                id: r.id.clone(), matcher: move matcher, pattern: call.wait_for.clone(), from_line, matched: from_line, size: x.size, since: call.since_line, ms, mode, cancel: stop.cancel
+            })
+            note = said
+            cancelled = stopped
+        }
+    }
+    let text = if filter is .Some(m) { j.render_matches(r.id, call.since_line, call.tail, call.output_budget, m, caller)? } else {
+        let asked: Option<u64> = if call.output_budget is .Some(b) { b.max_lines } else { .None }
+        j.render(r.id, call.since_line, call.tail ?? asked ?? TAIL_LINES, call.output_budget, caller)?.0
+    }
+    text.push(note)
+    JobText { text, cancelled }
+}
+
+/// Writes to the input of a job, and gives what the job wrote since.
+pub fn Jobs.input(j: Jobs, call: core.JobInput, stop: win.Stop, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+    check_budget(call.output_budget)?
+    let matcher = matcher_of(call.wait_for, false, "wait_for")?
+    let r = j.find(call.id)?
+    if !r.interactive {
+        let hint = if caller is .Mcp { "restart with exec(command=..., background=true, interactive=true)" } else { "restart the job with interactive=true" }
+        fail JobError { why: "job ${r.id} is not interactive (stdin is NUL); $hint" }
+    }
+    if !r.status.is_live() { fail JobError { why: "job ${r.id} is not running (${r.state_text()})" } }
+    let data = std.bytes.of_str(call.input ?? "")
+    if data.is_empty() && !call.eof { fail JobError { why: "job input requires non-empty input or eof=true" } }
+    // From before the write, so that a prompt stays with the answer on its line.
+    let x = j.index(r.id)
+    j.ask(r, JobFrame { data: move data, eof: call.eof }, "stdin", "input to", "input", "stdin input")?
+    let mode: WaitMode = if matcher.is_some() || call.eof { .End } else if wants_prompt(call.wait_for_prompt, false, true) { .Prompt } else { .Quiet }
+    let (note, _) = j.wait(JobWait {
+        id: r.id.clone(), matcher: move matcher, pattern: call.wait_for.clone(), matched: x.lines, matched_size: x.size, size: x.size, ms: call.wait_ms ?? INPUT_WAIT_MS, mode, cancel: stop.cancel
+    })
+    let text = j.render(r.id, .Some(x.lines), MAX_JOB_LINES, call.output_budget, caller)?.0
+    text.push(note)
+    text
+}
+
+pub fn Jobs.resize(j: Jobs, id: str, cols: u16, rows: u16, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+    if win.size_error(cols, rows) is .Some(why) { fail JobError { why } }
+    let r = j.find(id)?
+    if !r.tty {
+        let hint = if caller is .Mcp { "restart with exec(command=..., background=true, interactive=true, tty=true)" } else { "restart the job with tty=true" }
+        fail JobError { why: "job ${r.id} was not started with tty=true; $hint" }
+    }
+    if !r.status.is_live() { fail JobError { why: "job ${r.id} is not running (${r.state_text()})" } }
+    j.ask(r, JobFrame { resize: .Some([cols, rows]) }, "control", "resize to", "resize", "resize request")?
+    "[AXI: job ${r.id} · resized to ${cols}x$rows]\n"
+}
+/// Sends one frame to the supervisor and waits for its answer. The last four are words for the errors.
+fn Jobs.ask(j: Jobs, r: Record, f: JobFrame, pipe: str, sent: str, acked: str, refused: str) needs { win.Sys } fails { JobError } {
+    let h = win.connect(core.job_pipe_name(r.id, r.started_ms), 2000) catch { e => {
+        let state = if current_record(j.dir, r.id) is .Some(now) { now.state_text() } else { "unavailable" }
+        fail JobError { why: "connect to job ${r.id} $pipe pipe ($state): ${e.text()}" }
+    } }
+    defer win.close(h)
+    win.write_frame(h, std.json.encode(f)) catch { e => fail JobError { why: "send $sent job ${r.id}: ${e.text()}" } }
+    let raw = win.read_frame(h) catch { e => fail JobError { why: "read $acked ack from job ${r.id}: ${e.text()}" } }
+    let ack = std.json.decode_bytes<JobAck>(raw) catch { e => fail JobError { why: "read $acked ack from job ${r.id}: ${e.format()}" } }
+    if !ack.ok { fail JobError { why: ack.error ?? "job ${r.id} rejected $refused" } }
+}
+
+/// Ends a job, or with `all` every live one, and waits until its supervisor confirms it.
+pub fn Jobs.kill(j: Jobs, id: str, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+    if core.trimmed(id) == "all" {
+        let out = ""
+        for one in job_ids(j.dir) {
+            let .Some(r) = current_record(j.dir, one) else { continue }
+            if !r.status.is_live() { continue }
+            let said = j.kill(one, caller)?
+            out.push(said[0..(try said.find("\n")).ok() ?? said.len()])
+            out.push("\n")
+        }
+        return if out.is_empty() { "(no running jobs)\n" } else { out }
+    }
+    let r = j.find(id)?
+    if r.status.is_live() {
+        win.write_file(job_file(j.dir, r.id, "kill"), []) catch { e => fail JobError { why: "request kill: ${e.text()}" } }
+        let _ = j.wait(JobWait { id: r.id.clone(), ms: KILL_WAIT_MS, mode: .End })
+    }
+    j.render(r.id, .None, 10, .None, caller)?.0
+}

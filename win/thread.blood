@@ -39,7 +39,8 @@ pub fn thread<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(move arg: 
 /// Ends this thread's share of state that lives as long as the process. The last one leaks it on purpose: Windows takes everything back when the process ends.
 pub fn let_go<T: ?Discard + std.Portable + std.Shareable + std.Storable>(move s: Shared<T>) { s.release_with { move v => leak(move v) } }
 
-fn leak<T: ?Discard + std.Portable + std.Storable>(move v: T) {
+/// For what the process keeps until its end.
+pub fn leak<T: ?Discard + std.Portable + std.Storable>(move v: T) {
     match move std.hot.try_box_new_shared(move v) {
         .Ok(_) => ()
         .Err(back) => leak(move back)

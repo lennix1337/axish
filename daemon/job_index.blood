@@ -1,0 +1,127 @@
+/// Where the lines of the log of a job are. The log only grows, so each byte is read once.
+namespace daemon
+
+const LOG_PIECE: u64 = 65_536
+
+struct LogIndex {
+    /// The line that some place of the log is in, counted from 0, and the place: one for each piece.
+    marks: Vec<(u64, u64)>
+    /// Lines that ended.
+    lines: u64 = 0
+    /// Where the line after them starts.
+    open_at: u64 = 0
+    size: u64 = 0
+    last: core.LastLine = core.LastLine.new(PROMPT_ROOM)
+    /// The unfinished last line shows something, and then it counts too.
+    has_open: bool = false
+    open_text: str = ""
+}
+
+fn LogIndex.new() -> LogIndex { LogIndex { marks: [(0, 0)] } }
+fn LogIndex.total(x: LogIndex) -> u64 { x.lines + if x.has_open { 1 } else { 0 } }
+fn LogIndex.prompt(x: LogIndex) -> Option<str> { find_prompt(x.open_text) }
+
+/// Reads what is new in the log.
+fn LogIndex.catch_up(mut x: LogIndex, path: str) needs { win.Sys } {
+    let size = try { win.link_meta(path)?.size } catch { e => { if e.is_missing() { 0 } else { return } } }
+    if size == x.size { return }
+    if size < x.size { x = LogIndex.new() }
+    if size == 0 { return }
+    let h = win.open(path, win.READ, win.SHARE_ALL, win.OPEN_EXISTING, win.FLAG_SEQUENTIAL) catch { _ => return }
+    defer win.close(h)
+    win.seek(h, x.size) catch { _ => return }
+    let room: Vec<u8> = Vec.filled(std.num.min(LOG_PIECE, size - x.size + 1), 0)
+    while true {
+        let n = win.read(h, mut room) ?? 0
+        if n == 0 { break }
+        x.take(room.view_of()[0..n])
+    }
+    let (seen, text) = x.last.resolve()
+    x.has_open = seen
+    x.open_text = text
+}
+fn LogIndex.take(mut x: LogIndex, piece: [u8]) {
+    if x.size - x.marks[x.marks.len() - 1].1 >= LOG_PIECE { x.marks.push((x.lines, x.size)) }
+    if std.bytes.rfind_byte(piece, '\n') is .Some(k) {
+        x.lines += std.bytes.count_byte(piece, '\n')
+        x.open_at = x.size + k + 1
+        x.last.reset()
+        x.last.feed(piece[k + 1..])
+    } else { x.last.feed(piece) }
+    x.size += piece.len()
+}
+
+/// Where line `n`, counted from 0, starts. The line after the last one starts at the end.
+fn LogIndex.start_of(x: LogIndex, path: str, n: u64) -> u64 needs { win.Sys } {
+    if n == 0 { return 0 }
+    if n == x.lines { return x.open_at }
+    if n > x.lines { return x.size }
+    // The last place before the line feed that ends line `n - 1`.
+    let (lo, hi): (u64, u64) = (0, x.marks.len())
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if x.marks[mid].0 < n { lo = mid } else { hi = mid }
+    }
+    let (line, at) = x.marks[lo]
+    let h = win.open(path, win.READ, win.SHARE_ALL, win.OPEN_EXISTING, 0) catch { _ => return x.size }
+    defer win.close(h)
+    win.seek(h, at) catch { _ => return x.size }
+    let room: Vec<u8> = Vec.filled(LOG_PIECE, 0)
+    while true {
+        let got = win.read(h, mut room) ?? 0
+        if got == 0 { break }
+        let k: u64 = 0
+        while k < got {
+            k = std.bytes.find_byte(room, k, got, '\n') + 1
+            if k > got { break }
+            line += 1
+            if line == n { return at + k }
+        }
+        at += got
+    }
+    x.size
+}
+
+/// The bytes of the log from `from` to `to`.
+fn read_span(path: str, from: u64, to: u64) -> Vec<u8> needs { win.Sys } {
+    if to <= from { return [] }
+    let h = win.open(path, win.READ, win.SHARE_ALL, win.OPEN_EXISTING, 0) catch { _ => return [] }
+    defer win.close(h)
+    win.seek(h, from) catch { _ => return [] }
+    let out: Vec<u8> = Vec.filled(to - from, 0)
+    let at: u64 = 0
+    while at < out.len() {
+        let n = win.read(h, mut out.items.slice_mut(at, out.len())) ?? 0
+        if n == 0 { break }
+        at += n
+    }
+    out.truncate(at)
+    out
+}
+
+/// Gives `take` each line from `from` to `to`, clean and without its line feed, until it says false.
+fn each_line(path: str, from: u64, to: u64, take: ([u8]) -> bool) needs { win.Sys } {
+    if to <= from { return }
+    let h = win.open(path, win.READ, win.SHARE_ALL, win.OPEN_EXISTING, win.FLAG_SEQUENTIAL) catch { _ => return }
+    defer win.close(h)
+    win.seek(h, from) catch { _ => return }
+    let left = to - from
+    let clean: Vec<u8> = []
+    core.each_piece<win.Error>({ mut into =>
+        let most = std.num.min(into.len(), left)
+        let n = win.read(h, mut into[0..most])?
+        left -= n
+        n
+    }, { piece, _ =>
+        let dirty = core.clean_lines(piece, mut clean)
+        let at: u64 = 0
+        while at < piece.len() {
+            let end = std.bytes.find_byte(piece, at, piece.len(), '\n')
+            // Line by line: an escape code that never ends must not take the next lines with it.
+            let line = piece[at..if end > at && piece[end - 1] == '\r' { end - 1 } else { end }]
+            if !(if dirty && core.clean_lines(line, mut clean) { take(clean) } else { take(line) }) { return false }
+            at = end + 1
+        }
+        true
+    }, to - from) ?? ()
+}

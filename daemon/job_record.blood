@@ -1,0 +1,120 @@
+/// The state of a background job. It lives in the files of the folder of the jobs, which 0.7.0 reads and writes too:
+/// `<id>.json` the record, `<id>.log` what the job wrote, `<id>.lock` held by a live supervisor, `<id>.kill` a request to end it, `<id>.spec.json` what to start, until the supervisor read it.
+namespace daemon
+
+@std.Json(rename_all: "snake_case")
+@derive(std.Json, Copy, Eq) pub enum JobStatus {
+    Starting, Running, Exited, Killed, Failed
+    /// The supervisor is gone and left no end state.
+    Lost
+}
+fn JobStatus.is_live(s: JobStatus) -> bool { s is .Starting | .Running }
+
+@derive(std.Json) struct Record {
+    id: str
+    command: str
+    cwd: str
+    pid: u32 = 0
+    started_ms: u64
+    status: JobStatus
+    exit_code: Option<i32>
+    ended_ms: Option<u64>
+    /// The job ends when this process does.
+    owner_pid: Option<u32>
+    /// Why it was killed, when nobody asked for it.
+    reason: Option<str>
+    interactive: bool = false
+    tty: bool = false
+    cols: Option<u16>
+    rows: Option<u16>
+    /// Of the finished log, and the length of the log that has them.
+    line_count: Option<u64>
+    log_bytes: Option<u64>
+}
+
+/// What the supervisor starts. It never has the environment: that goes only from process to process.
+@derive(std.Json) struct Spec { program: str, args: Vec<str>, cwd: str, verbatim: Option<str> }
+
+/// A job still `Starting` for longer than this without a supervisor is lost.
+const START_GRACE_MS: u64 = 10_000
+
+fn job_file(dir: str, id: str, ext: str) -> str { win.join(dir, "$id.$ext") }
+
+/// The number in `j12`.
+fn job_number(id: str) -> Option<u64> {
+    if id.len() < 2 || id.byte(0) != 'j' || !is_digits(id[1..]) { return .None }
+    (try std.num.parse_u64(id[1..])).ok()
+}
+/// From the oldest.
+fn job_ids(dir: str) -> Vec<str> needs { win.Sys } {
+    let all = win.list_dir(dir) catch { _ => return [] }
+    let numbers: Vec<u64> = []
+    for e in all { if e.name.ends_with(".json") { if job_number(e.name[0..e.name.len() - 5]) is .Some(n) { numbers.push(n) } } }
+    numbers.sort()
+    ["j$n" for n in numbers]
+}
+
+fn Record.write(r: Record, dir: str) needs { win.Sys } fails { win.Error } {
+    let beside = job_file(dir, r.id, "json.tmp")
+    win.write_file(beside, std.json.encode(r))?
+    win.rename(beside, job_file(dir, r.id, "json"))?
+}
+fn read_record(dir: str, id: str) -> Option<Record> needs { win.Sys } {
+    let path = job_file(dir, id, "json")
+    // One that was just made can still be empty.
+    for i in 0u64..5 {
+        if i > 0 { win.sleep_ms(10) }
+        try { return .Some(std.json.decode_bytes<Record>(win.read_file(path)?)?) } catch {
+            win.Error { code } if code == win.NOT_FOUND || code == win.PATH_NOT_FOUND => return .None
+            win.Error { .. } | std.json.Bad { .. } => ()
+        }
+    }
+    .None
+}
+
+/// Takes the lock for the life of a supervisor.
+fn take_lock(dir: str, id: str) -> u64 needs { win.Sys } fails { win.Error } { win.open(job_file(dir, id, "lock"), win.WRITE, 0, win.CREATE_ALWAYS, 0)? }
+/// Some supervisor holds the lock: the only sign of life.
+fn has_supervisor(dir: str, id: str) -> bool needs { win.Sys } {
+    match try win.open(job_file(dir, id, "lock"), win.WRITE, 0, win.OPEN_EXISTING, 0) {
+        .Ok(h) => {
+            win.close(h)
+            false
+        }
+        .Err(e) => e.code == win.SHARING_VIOLATION
+    }
+}
+
+/// The record as it is now: a live one without a supervisor is `Lost`.
+fn settled(dir: str, move r: Record) -> Record needs { win.Sys } {
+    if !r.status.is_live() || has_supervisor(dir, r.id) { return r }
+    // The supervisor writes the end state before it lets the lock go.
+    if read_record(dir, r.id) is .Some(fresh) { if !fresh.status.is_live() { return fresh } }
+    if !(r.status is .Starting) || win.unix_ms().saturating_sub(r.started_ms) >= START_GRACE_MS { r.status = .Lost }
+    r
+}
+fn current_record(dir: str, id: str) -> Option<Record> needs { win.Sys } {
+    let .Some(r) = read_record(dir, id) else { return .None }
+    .Some(settled(dir, move r))
+}
+
+fn Record.state_text(r: Record) -> str {
+    match r.status {
+        .Exited => "exited ${r.exit_code ?? -1}"
+        .Killed => if r.reason is .Some(why) { "killed ($why)" } else { "killed" }
+        .Starting => "starting"
+        .Running => "running"
+        .Failed => "failed"
+        .Lost => "lost"
+    }
+}
+/// `[AXI: job j1 · running · pid 4 · 1.5s · 3 lines · npm run dev]`
+fn Record.header(r: Record, lines: u64, prompt: Option<str>) -> str needs { win.Sys } {
+    let live = r.status.is_live()
+    let state = if live && r.interactive && prompt is .Some(p) { "waiting_for_input (prompt: ${first_of(p, 40)})" } else { r.state_text() }
+    let end = if live { win.unix_ms() } else { r.ended_ms ?? win.unix_ms() }
+    let seconds = std.text.fmt_f64_fixed_ties_even(end.saturating_sub(r.started_ms).to_f64() / 1000.0, 1)
+    "[AXI: job ${r.id} · $state · pid ${r.pid} · ${seconds}s · $lines lines · ${first_of(r.command, 80)}]"
+}
+/// The first `count` characters.
+fn first_of(s: str, count: u64) -> str { std.text.from_utf8_lossy(core.first_chars(s, count)) }

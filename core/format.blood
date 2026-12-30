@@ -44,7 +44,7 @@ pub struct Output { pub text: str, pub truncated: bool = false, pub raw_bytes: u
 const PIECE: u64 = 262_144
 
 /// Gives `take` whole lines, about `PIECE` bytes at a time; only the last piece may lack its \n, and then `open` is true. Stops when `take` says false.
-fn each_piece<E>(fill: (mut [u8]) -> u64 fails E, take: ([u8], bool) -> bool fails E, size: u64) fails E {
+pub fn each_piece<E>(fill: (mut [u8]) -> u64 fails E, take: ([u8], bool) -> bool fails E, size: u64) fails E {
     let room: Vec<u8> = Vec.filled(std.num.min(PIECE, size) + 1, 0)
     let have: u64 = 0
     while true {
@@ -318,7 +318,7 @@ fn Parts.find_hits(mut s: Parts, text: [u8], p: Policy) {
 }
 
 /// The first `count` characters of valid UTF-8.
-fn first_chars(d: [u8], count: u64) -> Vec<u8> {
+pub fn first_chars(d: [u8], count: u64) -> Vec<u8> {
     if d.len() <= count { return d.to_vec() }
     let left = count
     let at: u64 = 0
