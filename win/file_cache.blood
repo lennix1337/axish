@@ -494,8 +494,6 @@ pub fn Gathered.with<R>(g: Gathered, i: u64, f: Content -> R from { f }) -> Opti
     if g.seats[i].data is .Some(d) { .Some(d.with(f)) } else { .None }
 }
 pub fn Gathered.has(g: Gathered, i: u64) -> bool { i < g.seats.len_linear() && g.seats[i].serial != 0 }
-/// Which reading of the file this is: the same number is the same content.
-pub fn Gathered.serial(g: Gathered, i: u64) -> u64 { if i < g.seats.len_linear() { g.seats[i].serial } else { 0 } }
 pub fn Gathered.close(move g: Gathered) {
     let Gathered { seats, .. } = move g
     seats.drain_with { move s =>
