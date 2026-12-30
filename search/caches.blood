@@ -1,7 +1,64 @@
+/// What the daemon remembers of the folders that commands search: the list of a walk and the contents of its files.
 namespace search
 
-/// What the daemon remembers of trees between commands.
-pub struct Caches { priv on: bool = false }
+/// One thing that a walk found: its path below the root of the walk, with `\`.
+pub struct Found { pub name: str, pub kind: Kind }
+@derive(Copy, Eq) pub enum Kind { File, Folder, Other }
+/// An ignore file that a walk read inside its root, `name` below the root, and the bytes that it had.
+pub struct Rule { pub name: str, pub bytes: Vec<u8> }
+/// `complete` is false after an error or a stop, and for an ignore file that could not be read: such a list is used once and never kept.
+pub struct Walked { pub found: Vec<Found>, pub rules: Vec<Rule> = [], pub complete: bool = true }
 
-/// For a process that keeps nothing.
+/// What a walk depends on.
+pub struct Asked {
+    /// Absolute.
+    pub root: str
+    /// All the options that change what the walk finds or its order.
+    pub key: str
+    /// It shows hidden files, so changes inside `.git` count.
+    pub hidden: bool = false
+    /// The ignore rules from outside the root, as bytes. The walk must use these, not read them again.
+    pub outside: Vec<u8> = []
+    /// The contents of the files are wanted too.
+    pub contents: bool = false
+}
+
+/// `Caches.off()` for a process that keeps nothing, `Caches.start()` in the daemon.
+pub struct Caches { priv store: Option<Shared<Store>> = .None }
+struct Store { answering: Atomic<u64> }
+
 pub fn Caches.off() -> Caches { Caches {} }
+pub fn Caches.start() -> Caches needs { win.Sys } { Caches {} }
+/// The daemon calls `begin` before it runs a request and `end` once its reply is sent: what only serves later commands waits for that.
+pub fn Caches.begin(c: Caches) {}
+pub fn Caches.end(c: Caches) needs { win.Sys } {}
+/// Gives back the contents, for a daemon that has nothing to do.
+pub fn Caches.release(c: Caches) needs { win.Sys } {}
+pub fn Caches.close(move c: Caches) needs { win.Sys } {
+    let Caches { store } = move c
+    match move store {
+        .Some(s) => win.let_go(move s)
+        .None => ()
+    }
+}
+
+/// The list of a walk and the contents that are in memory. Each thread takes a `share` of it.
+pub struct Tree { priv list: Shared<List>, priv kept: Shared<win.Gathered> }
+pub struct List { pub found: Vec<Found> }
+
+/// The list from memory when nothing changed since it was made, else from `walk`.
+pub fn Caches.tree(c: Caches, a: Asked, walk: () -> Walked) -> Tree needs { win.Sys } {
+    let Walked { found, .. } = walk()
+    Tree { list: Shared.new(List { found: move found }), kept: Shared.new(win.Gathered.none()) }
+}
+pub fn Tree.share(t: Tree) -> Tree { Tree { list: t.list.share(), kept: t.kept.share() } }
+pub fn Tree.close(move t: Tree) {
+    let Tree { list, kept } = move t
+    list.release()
+    kept.release_with { move g => g.close() }
+}
+pub fn Tree.with<R>(t: Tree, f: List -> R from { f }) -> R { t.list.with(f) }
+/// The contents in memory: `kept.with(i) { c => .. c.bytes .. }` for item `i`, none for one that must be read from the disk. Enter once and loop inside.
+pub fn Tree.contents<R>(t: Tree, f: win.Gathered -> R from { f }) -> R { t.kept.with(f) }
+/// Every file is in memory.
+pub fn Tree.all_kept(t: Tree) -> bool { t.kept.with { g => g.complete } }

@@ -446,7 +446,7 @@ pub fn FileCache.gather(c: FileCache, root: u64, count: u64, old: Gathered, name
     }
 }
 /// `f` of the content of file `i`, or none when it is not kept.
-pub fn Gathered.with<R>(g: Gathered, i: u64, f: Content -> R) -> Option<R> {
+pub fn Gathered.with<R>(g: Gathered, i: u64, f: Content -> R from { f }) -> Option<R> from { f } {
     if i >= g.seats.len_linear() { return .None }
     if g.seats[i].data is .Some(d) { .Some(d.with(f)) } else { .None }
 }
