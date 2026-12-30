@@ -1,0 +1,115 @@
+/// What GNU grep of Git for Windows makes of the bytes of a file before it searches them.
+///
+/// It reads blocks. From a block that has `\r\n` and no zero byte it drops every `\r`; the other blocks stay. A zero byte makes the file binary from its block on: there it ends a line as `\n` does, and no line is printed.
+/// All blocks end at a multiple of `BLOCK`, but not each multiple ends one, and which do is not known here.
+namespace tools
+
+const BLOCK: u64 = 65_536
+
+/// `unsure`: what stays depends on the blocks, so the text still has each `\r`. `late`: lines before the zero byte may be printed.
+@derive(Copy) struct Form { end: u64, unsure: bool, binary: bool, late: bool }
+
+/// Makes the text that is searched of the first `end` bytes of `room`.
+fn prepare(mut room: Vec<u8>, end: u64) -> Form {
+    let zero = std.bytes.find_byte(room, 0, end, 0)
+    let form = Form { end, unsure: false, binary: zero < end, late: zero < end && zero >= BLOCK }
+    let first = std.bytes.find_byte(room, 0, end, '\r')
+    let (all_stay, all_go) = (true, !form.binary)
+    let at = first
+    while at < end {
+        let stop = std.num.min((at / BLOCK + 1) * BLOCK, end)
+        all_stay = all_stay && form.binary && std.bytes.find_byte(room, at / BLOCK * BLOCK, stop, 0) < stop
+        all_go = all_go && has_crlf(room, at, stop)
+        at = std.bytes.find_byte(room, stop, end, '\r')
+    }
+    if !all_stay && has_crlf(room, first, end) { if all_go { form.end = drop_cr(mut room, first, end) } else { form.unsure = true } }
+    if form.binary { zero_to_newline(mut room, zero, form.end) }
+    form
+}
+fn has_crlf(room: Vec<u8>, from: u64, end: u64) -> bool {
+    let at = std.bytes.find_byte(room, from, end, '\r')
+    while at + 1 < end {
+        if room[at + 1] == '\n' { return true }
+        at = std.bytes.find_byte(room, at + 1, end, '\r')
+    }
+    false
+}
+/// Removes each `\r` from `from` on; gives the new end.
+fn drop_cr(mut room: Vec<u8>, from: u64, end: u64) -> u64 {
+    let read = std.bytes.find_byte(room, from, end, '\r')
+    let write = read
+    while read < end {
+        let next = std.bytes.find_byte(room, read + 1, end, '\r')
+        room.copy_within(write, read + 1, next - read - 1)
+        write += next - read - 1
+        read = next
+    }
+    write
+}
+fn zero_to_newline(mut room: Vec<u8>, from: u64, end: u64) {
+    let at = std.bytes.find_byte(room, from, end, 0)
+    while at < end {
+        room[at] = '\n'
+        at = std.bytes.find_byte(room, at + 1, end, 0)
+    }
+}
+
+/// Whether a match can hold a `\r`, or can depend on one beside it. `pattern` is what `translate_regex` or `escape_literal` gave.
+fn sees_cr(pattern: str) -> bool {
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        let next: u8 = if i + 1 < pattern.len() { pattern.byte(i + 1) } else { 0 }
+        // `\p{Cc}` is the only class of letters or signs that has it.
+        if c == '\\' && (next == 'W' || next == 's' || next == 'b' || next == 'B' || pattern[i..].starts_with(r"\p{Cc}")) { return true }
+        if c == '.' || c == '\r' || (c == '[' && next == '^') { return true }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    false
+}
+
+/// For a text that `prepare` is unsure of: true when the output is the same wherever the blocks end. Then no line with a `\r` is printed, and each one matches, or does not, with and without the `\r` that may go.
+fn is_sure(g: Grep, f: Finder, text: [u8], prints: bool, mut work: regex.Scratch) -> bool {
+    let line: Vec<u8> = []
+    if f.blind {
+        // A match stays one when the `\r` elsewhere in its line go.
+        push_without_cr(mut line, text)
+        if f.next(line, 0, mut work) is .None { return !(g.invert && prints) }
+    }
+    let at = std.bytes.find_byte(text, 0, text.len(), '\r')
+    while at < text.len() {
+        let start = if std.bytes.rfind_byte(text[0..at], '\n') is .Some(n) { n + 1 } else { 0 }
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        line.clear()
+        push_without_cr(mut line, text[start..end])
+        let hit = f.m.is_match_bytes_at_scratch(line, 0, mut work)
+        if prints && hit != g.invert { return false }
+        if hit || !f.blind {
+            if f.m.is_match_bytes_at_scratch(text[start..end], 0, mut work) != hit { return false }
+            let edge = (start / BLOCK + 1) * BLOCK
+            if edge + BLOCK < end { return false }
+            if edge < end {
+                // A block may end inside the line: then one side can lose its `\r` and the other not.
+                line.clear()
+                line.push_bytes(text[start..edge])
+                push_without_cr(mut line, text[edge..end])
+                if f.m.is_match_bytes_at_scratch(line, 0, mut work) != hit { return false }
+                line.clear()
+                push_without_cr(mut line, text[start..edge])
+                line.push_bytes(text[edge..end])
+                if f.m.is_match_bytes_at_scratch(line, 0, mut work) != hit { return false }
+            }
+        }
+        at = std.bytes.find_byte(text, end, text.len(), '\r')
+    }
+    // A line with a `\r` can still be printed around a match.
+    !prints || !g.has_context() || (!g.invert && f.next(text, 0, mut work) is .None)
+}
+fn push_without_cr(mut to: Vec<u8>, from: [u8]) {
+    let at: u64 = 0
+    while at < from.len() {
+        let next = std.bytes.find_byte(from, at, from.len(), '\r')
+        to.push_bytes(from[at..next])
+        at = next + 1
+    }
+}
