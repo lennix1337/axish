@@ -3,7 +3,7 @@ namespace tools
 
 /// `cat: C:\x\a.txt: Access is denied. (os error 5)`, with who has the file open when that is the reason.
 fn path_error(op: str, path: str, e: win.Error) -> str needs { win.Sys } {
-    if e.code == win.SHARING_VIOLATION { if locked_by(path) is .Some(who) { return "$op: $path: ${e.text()} [locked by: $who]\n" } }
+    if e.code == win.SHARING_VIOLATION { if win.locked_by(path) is .Some(who) { return "$op: $path: ${e.text()} [locked by: $who]\n" } }
     "$op: $path: ${e.text()}\n"
 }
 

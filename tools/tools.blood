@@ -38,7 +38,7 @@ pub fn supports(name: str, args: [str]) -> bool {
 }
 
 /// Runs `name` here. None when the real tool must run: then nothing was read and nothing was written.
-pub fn run(name: str, args: Vec<str>, cwd: str, env: win.Env, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop, c: search.Caches) -> Option<i32> needs { win.Sys } {
+pub fn run(name: str, args: Vec<str>, cwd: str, env: win.Env, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop, p: win.Programs, c: search.Caches) -> Option<i32> needs { win.Sys } {
     // The text tools only by their plain names: a path is that program.
     match name {
         "grep" | "egrep" | "fgrep" => return grep(name, args, cwd, mut input, mut out, mut err, stop)
@@ -54,6 +54,7 @@ pub fn run(name: str, args: Vec<str>, cwd: str, env: win.Env, mut input: win.In,
         "tail" => tail(args, cwd, mut input, mut out, mut err, stop)
         "wc" => wc(args, cwd, mut input, mut out, mut err, stop)
         "ls" | "dir" => ls(args, cwd, mut out, mut err, stop)
+        "which" | "where" => which(args, cwd, env, p, mut out, mut err)
         "stat" => stat(args, cwd, mut out, mut err)
         "mkdir" => mkdir(args, cwd, mut err)
         "touch" => touch(args, cwd, mut err)
@@ -89,4 +90,3 @@ fn echo(args: [str], mut out: win.Out) -> Option<i32> needs { win.Sys } {
     if from == 0 { let _ = out.push("\n") }
     .Some(0)
 }
-fn locked_by(path: str) -> Option<str> needs { win.Sys } { .None }

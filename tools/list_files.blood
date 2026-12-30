@@ -76,6 +76,22 @@ fn ls(args: [str], cwd: str, mut out: win.Out, mut err: win.Out, stop: win.Stop)
     .Some(code)
 }
 
+fn which(args: [str], cwd: str, env: win.Env, p: win.Programs, mut out: win.Out, mut err: win.Out) -> Option<i32> needs { win.Sys } {
+    if args.is_empty() {
+        let _ = err.text("which: missing operand\n")
+        return .Some(1)
+    }
+    if args.any({ a => a.starts_with("-") }) { return .None }
+    let code: i32 = 0
+    for a in args {
+        if win.resolve(a, cwd, env, p) is .Some(path) { let _ = out.text("$path\n") } else {
+            code = 1
+            let _ = err.text("which: $a: not found\n")
+        }
+    }
+    .Some(code)
+}
+
 fn stat(args: [str], cwd: str, mut out: win.Out, mut err: win.Out) -> Option<i32> needs { win.Sys } {
     if args.is_empty() || args.any({ a => a.starts_with("-") }) { return .None }
     let code: i32 = 0
