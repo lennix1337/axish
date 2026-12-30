@@ -34,7 +34,8 @@ $gitHelp = 'No Git newer than 2.56.0.windows.1 was found (tried: ' + ($gits -joi
 
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
-$new = "$Out.$PID.new.exe"
+# Always the same name, because it is in the program and so in its hash.
+$new = "$Out.new.exe"
 $before = @{ PATH = $env:PATH }
 $self = Get-Process -Id $PID
 $priority = $self.PriorityClass
