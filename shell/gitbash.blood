@@ -1,0 +1,470 @@
+/// Which lines run in Git Bash, and how it is started.
+///
+/// The evaluator covers simple lists and pipelines. Loops, heredocs, `$((..))`, `${..}` and the GNU tools that are not here go to the bash of Git for Windows. PowerShell reads such lines differently and can answer with wrong output and exit code 0, so it gets only PowerShell.
+namespace shell
+
+/// The variable that carries the script. It avoids the quoting and the expansion of `*` that MSYS programs apply to a Windows command line.
+pub const SCRIPT_VAR: str = "AXISH_SCRIPT"
+/// The longest script in one variable: the limit of Windows is 32,767 characters.
+const MAX_SCRIPT_VAR: u64 = 30_000
+
+/// Bash builtins, and GNU tools that are not here. Windows has no such program, or another one with the same name (`find`, `sort`).
+fn is_bash_name(name: str) -> bool {
+    match name {
+        "." | "[" | "[[" | "alias" | "awk" | "base64" | "bash" | "basename" | "cksum" | "column" | "comm" | "command" | "cut" | "date" | "dd"
+            | "declare" | "df" | "diff" | "dirname" | "du" | "egrep" | "eval" | "exec" | "expr" | "fgrep" | "file" | "find" | "fold" | "gawk"
+            | "grep" | "gunzip" | "getopts" | "gzip" | "id" | "join" | "kill" | "less" | "let" | "ln" | "local" | "mapfile" | "md5sum" | "mktemp"
+            | "nl" | "nproc" | "od" | "paste" | "popd" | "printf" | "pushd" | "read" | "readarray" | "readlink" | "readonly" | "realpath" | "sed"
+            | "seq" | "set" | "sha1sum" | "sh" | "sha256sum" | "shift" | "shopt" | "shuf" | "sleep" | "sort" | "source" | "split" | "tac" | "tee"
+            | "test" | "time" | "timeout" | "tr" | "trap" | "type" | "typeset" | "umask" | "unalias" | "uname" | "uniq" | "wait" | "xargs" | "xxd"
+            | "yes" | "zcat" | "{" => true
+        _ => false
+    }
+}
+
+/// What a PowerShell cmdlet starts with (`Get-ChildItem`). Other words with a hyphen (`apt-get`, `docker-compose`) are programs.
+fn is_cmdlet_verb(name: str) -> bool {
+    match name {
+        "add" | "clear" | "compare" | "convert" | "convertfrom" | "convertto" | "copy" | "disable" | "enable" | "expand" | "export" | "find"
+            | "foreach" | "format" | "get" | "group" | "import" | "install" | "invoke" | "join" | "measure" | "move" | "new" | "out" | "read"
+            | "receive" | "register" | "remove" | "rename" | "resolve" | "restart" | "select" | "set" | "show" | "sort" | "split" | "start" | "stop"
+            | "tee" | "test" | "uninstall" | "unregister" | "update" | "wait" | "where" | "write" => true
+        _ => false
+    }
+}
+
+/// Windows tools that take `/x` switches.
+fn takes_switches(name: str) -> bool {
+    match name {
+        "attrib" | "certutil" | "chkdsk" | "cmd" | "cscript" | "dism" | "fc" | "find" | "findstr" | "forfiles" | "icacls" | "ipconfig" | "msiexec"
+            | "net" | "netsh" | "powercfg" | "reg" | "regsvr32" | "robocopy" | "sc" | "schtasks" | "sfc" | "shutdown" | "sort" | "systeminfo"
+            | "takeown" | "taskkill" | "tasklist" | "timeout" | "tree" | "wevtutil" | "where" | "whoami" | "wmic" | "wscript" | "xcopy" => true
+        _ => false
+    }
+}
+
+/// The switch that a Windows tool gets for this word. `/F` is no path, and agents write `//F`, which Git Bash passes as `/F`.
+pub fn windows_switch(tool: str, word: str) -> Option<str> {
+    let skip: u64 = if word.starts_with("//") { 2 } else if word.starts_with("/") { 1 } else { return .None }
+    let body: view str = word[skip..]
+    let name = body.len()
+    if (try body.find(":")).ok() is .Some(colon) { name = colon }
+    if name == 0 || body.contains("/") { return .None }
+    for i in 0..name { if !std.text.is_ascii_alnum(body.byte(i)) && body.byte(i) != '?' { return .None } }
+    if takes_switches(tools.command_name(tool)) { .Some("/$body") } else { .None }
+}
+
+/// Where Git for Windows is, once it was found.
+pub struct Git { priv root: Mutex<Option<str>> }
+pub fn Git.new() -> Git { Git { root: Mutex.new(.None) } }
+
+/// The folder of Git for Windows, through `git` on the PATH of this process or in its usual places. A missing Git is looked for again.
+pub fn Git.root(g: Git, p: win.Programs) -> Option<str> needs { win.Sys } {
+    let known: Option<str> = g.root.with { mut root => root.clone() }
+    if known.is_some() { return known }
+    let found = find_git(p)
+    if found is .Some(root) { g.root.with { mut kept => kept = .Some(root.clone()) } }
+    found
+}
+fn find_git(p: win.Programs) -> Option<str> needs { win.Sys } {
+    let at = p.find("git")
+    while at is .Some(dir) {
+        if win.is_file(bash_exe(dir)) { return .Some(dir.clone()) }
+        at = win.parent(dir)
+    }
+    for (name, folder) in [("ProgramFiles", "Git"), ("LOCALAPPDATA", "Programs\\Git")] {
+        if win.env_var(name) is .Some(base) {
+            let dir = win.join(base, folder)
+            if win.is_file(bash_exe(dir)) { return .Some(dir) }
+        }
+    }
+    .None
+}
+pub fn bash_exe(root: str) -> str { win.join(root, "usr\\bin\\bash.exe") }
+
+/// One Git Bash that runs a script. `stdin` has the script when it is too long for a variable.
+pub struct BashCall { pub program: str, pub args: Vec<str>, pub env: win.Env, pub stdin: Option<Vec<u8>> }
+
+pub fn bash_call(root: str, script: str, vars: win.Env) -> BashCall needs { win.Sys } {
+    let env = vars.clone()
+    let key = "PATH"
+    for i in 0..env.len() {
+        if std.text.eq_ignore_ascii_case(env.name_at(i), "PATH") {
+            key = env.name_at(i).to_owned()
+            break
+        }
+    }
+    let path = if env.get(key) is .Some(v) { v.to_owned() } else { win.env_var("PATH") ?? "" }
+    let _ = env.set(move key, "$root\\mingw64\\bin;$root\\usr\\bin;$path")
+    let _ = env.set("MSYSTEM", "MINGW64")
+    // Without a locale the GNU tools read bytes, and `t.tulo` does not find "título".
+    let has_locale = false
+    for name in ["LANG", "LC_ALL", "LC_CTYPE"] { if env.get(name) is .Some(v) && !v.is_empty() { has_locale = true } }
+    if !has_locale { let _ = env.set("LANG", "C.UTF-8") }
+    let long = script.len() > MAX_SCRIPT_VAR
+    if !long { let _ = env.set(SCRIPT_VAR.clone(), script.clone()) }
+    let runner = if long { "eval \"$$(cat)\"" } else { "eval \"unset $SCRIPT_VAR; $$$SCRIPT_VAR\"" }
+    BashCall { program: bash_exe(root), args: ["-c", runner], env: move env, stdin: if long { .Some(std.bytes.of_str(script)) } else { .None } }
+}
+
+/// The nanoseconds of the arguments of `sleep`: `5`, `0.5`, `2m`. Nothing for anything else.
+pub fn sleep_time(args: [str]) -> Option<u64> {
+    if args.is_empty() { return .None }
+    let total: u64 = 0
+    for a in args {
+        let .Some(ns) = duration(a) else { return .None }
+        total = total.saturating_add(ns)
+    }
+    .Some(total)
+}
+/// The limit of `timeout 30 command args`, in nanoseconds; the command is `args[1..]`. Nothing with options, without a limit, or for a shell builtin.
+pub fn timeout_limit(args: [str]) -> Option<u64> {
+    if args.len() < 2 { return .None }
+    let .Some(ns) = duration(args[0]) else { return .None }
+    match tools.command_name(args[1]) {
+        "cd" | "exit" | "export" | "unset" | ":" => .None
+        _ => if ns == 0 { .None } else { .Some(ns) }
+    }
+}
+fn duration(text: str) -> Option<u64> {
+    let n = text.len()
+    if n == 0 { return .None }
+    let (digits, factor): (u64, f64) = match text.byte(n - 1) {
+        's' => (n - 1, 1.0)
+        'm' => (n - 1, 60.0)
+        'h' => (n - 1, 3_600.0)
+        'd' => (n - 1, 86_400.0)
+        _ => (n, 1.0)
+    }
+    if digits == 0 { return .None }
+    for i in 0..digits { if !std.text.is_ascii_digit(text.byte(i)) && text.byte(i) != '.' { return .None } }
+    let number: Option<f64> = try std.num.parse_f64(text[0..digits].clone())
+    let .Some(value) = number else { return .None }
+    let seconds = value * factor
+    // 2^64 seconds; a time that long is no time.
+    if !(seconds < 18_446_744_073_709_551_616.0) { return .None }
+    if seconds >= 18_000_000_000.0 { return .Some(std.u64.MAX) }
+    let whole = seconds.to_u64()
+    .Some(whole * 1_000_000_000 + ((seconds - whole.to_f64()) * 1_000_000_000.0 + 0.5).to_u64())
+}
+
+/// One command, already expanded, as bash runs it word for word.
+pub fn quote_command(cmd: str, args: [str]) -> str {
+    let out = "'${cmd.replace("'", "'\\''")}'"
+    for a in args { out.push(" '${a.replace("'", "'\\''")}'") }
+    out
+}
+
+/// True for a GNU tool that must come from Git.
+pub fn is_git_tool(cmd: str, args: [str]) -> bool {
+    let name = tools.command_name(cmd)
+    match name {
+        "cat" | "cp" | "echo" | "env" | "head" | "ls" | "mkdir" | "mv" | "rm" | "stat" | "tail" | "touch" | "wc" | "which" => true
+        _ => {
+            if !is_bash_name(name) { return false }
+            for a in args { if is_windows_switch(a) { return false } }
+            true
+        }
+    }
+}
+/// `timeout /t 5`, `sort /r`: the Windows program with the same name is meant.
+fn is_windows_switch(a: str) -> bool {
+    (a.len() == 2 || a.len() == 3) && a.byte(0) == '/' && std.text.is_ascii_alpha(a.byte(1)) && std.text.is_ascii_alpha(a.byte(a.len() - 1))
+}
+
+/// Reads a line as bash reads its quotes.
+pub fn parse_line(command: str) -> SequentialList fails { ParseError } {
+    if with_bash_quotes(command) is .Some(line) { parse(line)? } else { parse(command)? }
+}
+
+/// True when the evaluator would run this line, which `parse_line` read, differently from bash.
+pub fn needs_bash(command: str, list: SequentialList) -> bool {
+    // The safety checks see a program name that comes from a variable only in the evaluator.
+    if any_command(list, { c => plain_text(c.args[0]).is_none() }) { return false }
+    has_bash_expansion(command) || uses_path_variable(command) || with_bash_quotes(command).is_none() || command.replace("/dev/null", "").contains("/dev/")
+        || any_background(list) || any_command(list, { c => is_bash_command(c, command) })
+}
+fn any_background(list: SequentialList) -> bool {
+    for item in list.items { if item.is_async { return true } }
+    false
+}
+/// The text of a word that is only text, without quotes.
+fn plain_text(w: Word) -> Option<view str> { if w.parts.len() == 1 && w.parts[0] is .Text(t) { .Some(t) } else { .None } }
+
+fn is_bash_command(c: SimpleCommand, line: str) -> bool {
+    let .Some(name) = plain_text(c.args[0]) else { return false }
+    let is_setting = name == "cd" || name == "export" || name == "unset"
+    let switches = false
+    for i in 0..c.args.len() {
+        // Bash splits the output of an unquoted `$(..)` into words; the evaluator keeps one word.
+        for p in c.args[i].parts { if p is .Command(_) { return true } }
+        if i == 0 { continue }
+        if plain_text(c.args[i]) is .Some(t) {
+            // `cd -P`, `export -n`: the evaluator knows only the plain forms.
+            if is_setting && t.starts_with("-") && t != "-" { return true }
+            switches = switches || is_windows_switch(t)
+        }
+    }
+    let known = tools.command_name(name.to_owned())
+    if !is_bash_name(known) || switches { return false }
+    let args: Vec<str> = []
+    for i in 1..c.args.len() {
+        let text = ""
+        if !push_literal(c.args[i].parts, mut text) { return true }
+        args.push(move text)
+    }
+    match name {
+        "sleep" => sleep_time(args).is_none()
+        "timeout" => timeout_limit(args).is_none()
+        _ => has_bare_backslash(line) || !(tools.supports(name, args) || (known == "find" && search.find_supports(args)))
+    }
+}
+/// False when the word has a variable or a substitution.
+fn push_literal(parts: Vec<WordPart>, mut out: str) -> bool {
+    for p in parts {
+        match p {
+            .Text(t) => out.push(t)
+            .Quoted(inner) => if !push_literal(inner, mut out) { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// True when a backslash stands outside quotes. Bash removes it, but the parser keeps most of them because they can belong to a Windows path. A regular expression would change its meaning.
+fn has_bare_backslash(command: str) -> bool {
+    let (single, double, i): (bool, bool, u64) = (false, false, 0)
+    let s: [u8] = command
+    while i < s.len() {
+        match s[i] {
+            '\\' if !single => {
+                if !double { return true }
+                i += 1
+            }
+            '\'' if !double => single = !single
+            '"' if !single => double = !double
+            _ => ()
+        }
+        i += 1
+    }
+    false
+}
+
+/// Rewrites the double-quoted text that the parser reads differently from bash, so that it reads the same: `"fn \("` keeps its backslash, `"a\\b"` loses one, and `"~/x"` does not expand. Nothing when such text shares quotes with a `$(..)`, which only bash untangles.
+pub fn with_bash_quotes(command: str) -> Option<str> {
+    let (single, double, substitution, changed, i, done): (bool, bool, bool, bool, u64, u64) = (false, false, false, false, 0, 0)
+    let s: [u8] = command
+    let out: Vec<u8> = []
+    while i < s.len() {
+        let next: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
+        // What replaces the two bytes at `i`.
+        let instead = ""
+        match s[i] {
+            '\\' if !single => {
+                if double {
+                    instead = match next {
+                        '\\' => "\"'\\'\""
+                        '(' => "\"'\\('\""
+                        ')' => "\"'\\)'\""
+                        '~' => "\"'\\~'\""
+                        '\'' => "\"'\\'\"'\"\""
+                        _ => ""
+                    }
+                }
+                if instead.is_empty() {
+                    i += 2
+                    continue
+                }
+            }
+            '\'' if !double => single = !single
+            '"' if !single => {
+                double = !double
+                if double && next == '~' { instead = "'~'\"" }
+            }
+            '`' if double => substitution = true
+            '$' if double && next == '(' => substitution = true
+            _ => ()
+        }
+        if instead.is_empty() {
+            i += 1
+            continue
+        }
+        changed = true
+        out.push_bytes(s[done..i])
+        out.push_bytes(instead)
+        i += 2
+        done = i
+    }
+    if !changed { return .Some(command.clone()) }
+    if substitution { return .None }
+    out.push_bytes(s[done..])
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Asks each simple command of a line, also inside subshells and `$(..)`, until one says yes.
+fn any_command(list: SequentialList, says: SimpleCommand -> bool) -> bool {
+    for item in list.items {
+        if in_sequence(item.first, says) { return true }
+        for next in item.rest { if in_sequence(next.sequence, says) { return true } }
+    }
+    false
+}
+fn in_sequence(s: Sequence, says: SimpleCommand -> bool) -> bool {
+    match s {
+        .ShellVar(v) => in_parts(v.value.parts, says)
+        .Pipeline(p) => {
+            for stage in p.stages {
+                match stage.command.inner {
+                    .Subshell(list) => if any_command(list, says) { return true }
+                    .Simple(c) => {
+                        if says(c) { return true }
+                        for w in c.args { if in_parts(w.parts, says) { return true } }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+fn in_parts(parts: Vec<WordPart>, says: SimpleCommand -> bool) -> bool {
+    for p in parts {
+        match p {
+            .Command(list) => if any_command(list, says) { return true }
+            .Quoted(inner) => if in_parts(inner, says) { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// True when the line reads or sets PATH. Bash keeps it as a list of Unix folders.
+fn uses_path_variable(command: str) -> bool {
+    let s: [u8] = command
+    let at = s.find(0, s.len(), "PATH")
+    while at < s.len() {
+        let end = at + 4
+        if at > 0 && s[at - 1] == '$' && !is_name_at(s, end) { return true }
+        if end < s.len() && s[end] == '=' {
+            // The start of the character before.
+            let b = at.saturating_sub(1)
+            while b > 0 && s[b] & 0xC0 == 0x80 { b -= 1 }
+            if at == 0 || !is_name_at(s, b) { return true }
+        }
+        at = s.find(end, s.len(), "PATH")
+    }
+    false
+}
+fn is_name_at(s: [u8], at: u64) -> bool {
+    if at >= s.len() { return false }
+    if s[at] < 0x80 { return s[at] == '_' || std.text.is_ascii_alnum(s[at]) }
+    try { std.text.is_alphanumeric(std.bytes.decode_utf8_at(s, at)?.c) } catch { std.Malformed { .. } => false }
+}
+
+/// Finds expansions that the parser accepts but leaves as text or reads as a command: `$((1+2))`, `${x%y}`, `$1`, `$@`, `$$` and `$'..'`.
+fn has_bash_expansion(command: str) -> bool {
+    let (single, double, i): (bool, bool, u64) = (false, false, 0)
+    let s: [u8] = command
+    while i < s.len() {
+        match s[i] {
+            '\\' if !single => i += 1
+            '\'' if !double => single = !single
+            '"' if !single => double = !double
+            '$' if !single && i + 1 < s.len() => {
+                match s[i + 1] {
+                    '{' | '@' | '*' | '#' | '$' | '!' | '-' => return true
+                    '(' => if i + 2 < s.len() && s[i + 2] == '(' { return true }
+                    '\'' => if !double { return true }
+                    _ => if std.text.is_ascii_digit(s[i + 1]) { return true }
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    false
+}
+
+/// True for text that only PowerShell can run. Everything else that the parser refuses is bash.
+pub fn looks_like_powershell(command: str) -> bool {
+    let bare = std.text.ascii_lower_str(blank_quoted_text(command))
+    for sign in ["$$_", "$$env:", "$${env:", "$$null", "$$true", "$$false", "$$psscriptroot", "$$lastexitcode", "$$erroractionpreference", "@{", "@(", "]::", "@'", "@\""] {
+        if bare.contains(sign) { return true }
+    }
+    let s: [u8] = bare
+    let from: u64 = 0
+    for i in 0..=s.len() {
+        if i < s.len() && !is_one_of(s[i], ";|\n{(&=") { continue }
+        if starts_with_cmdlet(s[from..i]) { return true }
+        from = i + 1
+    }
+    from = 0
+    for i in 0..=s.len() {
+        if i < s.len() && !is_one_of(s[i], ";\n{}") { continue }
+        if is_powershell_statement(s[from..i]) { return true }
+        from = i + 1
+    }
+    false
+}
+fn is_one_of(b: u8, set: str) -> bool { std.bytes.find_byte_opt(set, b).is_some() }
+fn skip_spaces(s: [u8], from: u64) -> u64 {
+    let i = from
+    while core.space_at(s, i) > 0 { i += core.space_at(s, i) }
+    i
+}
+/// `get-item ..`
+fn starts_with_cmdlet(s: [u8]) -> bool {
+    let from = skip_spaces(s, 0)
+    let i = from
+    while i < s.len() && s[i] != '-' {
+        if !std.text.is_ascii_alpha(s[i]) { return false }
+        i += 1
+    }
+    let verb = std.text.from_utf8_lossy(s[from..i])
+    let noun = i + 1
+    i = noun
+    while i < s.len() && core.space_at(s, i) == 0 {
+        if !std.text.is_ascii_alnum(s[i]) { return false }
+        i += 1
+    }
+    i > noun && is_cmdlet_verb(verb)
+}
+/// `$x = 1`, `$x.Name = 1`, `& "C:\x.exe"`, `if ($x) ..`. Bash writes `for ((`.
+fn is_powershell_statement(whole: [u8]) -> bool {
+    let s = whole[skip_spaces(whole, 0)..]
+    if s.starts_with("& ") { return true }
+    if s.starts_with("$$") {
+        let equals = s.find_byte(0, s.len(), '=')
+        if equals == s.len() { return false }
+        // One word stands before the `=`.
+        let i: u64 = 0
+        while i < equals && core.space_at(s, i) == 0 { i += 1 }
+        return skip_spaces(s[..equals], i) == equals
+    }
+    let end: u64 = 0
+    while end < s.len() && std.text.is_ascii_alpha(s[end]) { end += 1 }
+    let after = skip_spaces(s, end)
+    match std.text.from_utf8_lossy(s[..end]) {
+        "if" | "elseif" | "while" | "for" | "foreach" | "switch" => s[after..].starts_with("(") && !s[after..].starts_with("((")
+        _ => false
+    }
+}
+
+/// Without the text inside quotes and the bodies of heredocs, so that data does not look like code.
+fn blank_quoted_text(command: str) -> str {
+    let line = core.without_heredoc_bodies(command)
+    let s: [u8] = line
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let (quote, i): (u8, u64) = (0, 0)
+    while i < s.len() {
+        let c = s[i]
+        if quote == 0 {
+            if c == '\'' || c == '"' { quote = c }
+            out.push(c)
+        } else if c == quote {
+            quote = 0
+            out.push(c)
+        } else if c == '\\' && quote == '"' { i += 1 }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
