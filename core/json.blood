@@ -16,7 +16,7 @@ fn JsonError.text(e: JsonError, all: [u8]) -> str {
 /// A value of one setting. `Number` is one that no setting takes: negative, with a fraction or too long.
 enum Json { Null, Bool { is: bool }, Count { n: u64 }, Number { shown: str }, Text { s: str }, List { items: Vec<Json> }, Object { names: Vec<str>, values: Vec<Json> } }
 
-struct JsonReader { all: [u8], at: u64 = 0 }
+@derive(Copy) struct JsonReader { all: [u8], at: u64 = 0 }
 
 /// The error of what was just read, or of the next byte.
 fn JsonReader.here(r: JsonReader, why: str) -> JsonError { JsonError { why: why.clone(), at: r.at } }

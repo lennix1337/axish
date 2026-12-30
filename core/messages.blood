@@ -195,7 +195,7 @@ pub fn Response.error(route: str, move stderr: str) -> Response { Response { exi
 /// A frame is its length in 4 bytes, low first, and the packed message.
 pub const MAX_FRAME: u64 = 67_108_864
 
-pub enum FrameError {
+@derive(Copy) pub enum FrameError {
     Os { error: win.Error }
     /// The other end hung up before or inside the frame.
     Closed

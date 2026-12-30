@@ -333,5 +333,5 @@ pub fn read_snapshot(json: str) -> Option<(Config, Option<str>)> {
         let all = std.json.Cursor.new(json)
         let c = Config.parse(all.field("config")?.raw()?)?
         .Some((move c, all.field("diagnostics")?.opt_str("config_error")?))
-    } catch { _ => .None }
+    } catch { ConfigError.Invalid { .. } | ConfigError.UnknownKey { .. } | ConfigError.PermissionDenied { .. } => .None, std.json.Bad { .. } => .None }
 }

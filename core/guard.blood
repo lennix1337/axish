@@ -339,7 +339,7 @@ fn program_at(words: Vec<str>, mode: Quoting) -> u64 {
         let w = strip_outer_quotes(words[i])
         if mode is .Cmd && std.text.eq_ignore_ascii_case(w, "if") {
             i = after_condition(words, i + 1)
-        } else if is_prefix(w) || is_assignment(words[i], mode) || w.ends_with("()") {
+        } else if is_prefix(w) || (mode is .Cmd && w == "@") || is_assignment(words[i], mode) || w.ends_with("()") {
             i += 1
         } else if redirection(words[i]) > 0 {
             i += redirection(words[i])
