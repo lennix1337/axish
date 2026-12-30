@@ -1,0 +1,365 @@
+/// Starts the programs of a line, alone or in a pipeline.
+namespace shell
+
+/// What to start. `env`: another one than the shell has. `script`: goes to its stdin.
+struct Program { launch: win.Launch, env: Option<win.Env> = .None, script: Option<Vec<u8>> = .None }
+
+/// GNU tools come from Git, and so does what Windows cannot start: a script, or a program that only Git has.
+fn program_of(words: Vec<str>, sh: Shell, w: Shared<World>) -> Program needs { win.Sys } {
+    let args = words.view_of()[1..].to_vec()
+    if is_git_tool(words[0], args) || !is_windows_program(words[0], sh, w) {
+        if w.with({ x => x.git.root(x.programs) }) is .Some(root) {
+            let BashCall { program, args: runner, env, stdin } = bash_call(root, quote_command(words[0], args), sh.env)
+            return Program { launch: win.Launch { program: move program, args: move runner, cwd: sh.cwd.clone() }, env: .Some(move env), script: move stdin }
+        }
+    }
+    Program { launch: win.Launch { program: program_path(words[0]), args: move args, cwd: sh.cwd.clone() } }
+}
+fn program_path(cmd: str) -> str { if cmd.contains("/") { win.native(cmd) } else { cmd.clone() } }
+/// Windows itself can start it.
+fn is_windows_program(cmd: str, sh: Shell, w: Shared<World>) -> bool needs { win.Sys } {
+    let .Some(file) = sh.program(cmd, w) else { return false }
+    match std.text.ascii_lower_str(win.extension(file)) { "exe" | "cmd" | "bat" | "com" => true, _ => false }
+}
+
+/// The handle that a program gets for this output; zero is a pipe of ours.
+fn direct(o: win.Out) -> u64 { if o.checked { 0 } else { o.handle } }
+
+fn start_program(words: Vec<str>, sh: Shell, has_input: bool, move modes: win.Modes, mut err: win.Out, w: Shared<World>) -> Option<win.Running> needs { win.Sys } {
+    let p = program_of(words, sh, w)
+    let why = ""
+    if p.script.is_some() && has_input { why = "the command line is too long" } else {
+        if p.script.is_some() { modes.keep_stdin = true }
+        match move w.with({ x => try win.start(p.launch, if p.env is .Some(e) { e } else { sh.env }, modes, x.programs) }) {
+            .Ok(run) => {
+                if p.script is .Some(script) {
+                    run.give(script.clone())
+                    run.end_input()
+                }
+                return .Some(move run)
+            }
+            .Err(e) => why = e.text()
+        }
+    }
+    let _ = err.text("[AXI: spawn_error] ${p.launch.program}: $why\n")
+    .None
+}
+
+fn run_program(words: Vec<str>, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    if !sh.has_time() { return sh.stop_code() }
+    // It writes to the same handles after us.
+    let _ = out.flush()
+    let _ = err.flush()
+    let stays_open = !input.given && sh.interactive && sh.detach && !sh.captured
+    let modes = win.Modes {
+        keep_stdin: stays_open || (input.given && input.handle == 0), stdin: input.handle
+        stdout: if out.joins { direct(err) } else { direct(out) }, stderr: direct(err), joined: out.joins || err.joins
+    }
+    let .Some(run) = start_program(words, sh, input.given, move modes, mut err, w) else {
+        sh.routes.push("spawn-error")
+        return NOT_FOUND
+    }
+    sh.routes.push(if sh.fell_back { "fallback" } else { "external" })
+    finish_program(move run, stays_open || input.handle != 0, mut sh, mut input, mut out, mut err)
+}
+
+/// Gives a program its input, unless it `has_input` already, and waits for it.
+fn finish_program(move run: win.Running, has_input: bool, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out) -> i32 needs { win.Sys } {
+    if out.joins || err.joins { run.join_outputs() }
+    let can_detach = sh.detach && !sh.captured
+    // A program that goes on after us writes to its job, not to our files.
+    if !can_detach { run.send_to(if out.joins { err.handle } else { out.handle }, err.handle) }
+    if !has_input { give_input(mut run, mut input, sh.stop) }
+    match move run.finish(sh.stop, can_detach) {
+        .Running(live) => {
+            sh.live = .Some(move live)
+            0
+        }
+        .Finished(f) => {
+            let win.Finished { code, out: said, err: told, timed_out, cancelled, failed } = move f
+            sh.timed_out = sh.timed_out || timed_out
+            sh.cancelled = sh.cancelled || cancelled
+            if failed.is_some() { if out.checked { out.error = failed } else if err.checked { err.error = failed } }
+            if out.joins { err.take_in(move said) } else { out.take_in(move said) }
+            err.take_in(move told)
+            code
+        }
+    }
+}
+fn give_input(mut run: win.Running, mut input: win.In, stop: win.Stop) needs { win.Sys } {
+    if !input.given { return run.end_input() }
+    if input.handle != 0 {
+        if (try win.duplicate(input.handle)).ok() is .Some(h) { run.give_from(h) } else { run.end_input() }
+        return
+    }
+    if input.trees.len() > 0 { return run.feed(mut input, stop) }
+    run.give(input.read_all())
+    run.end_input()
+}
+
+/// Who does a stage: this program, a program that gets the pipe itself, or a Python that waits already and whose pipes are ours.
+@derive(Copy, Eq) enum Who { Here, Program, Python }
+
+struct Part { ready: Ready, who: Who, with_stderr: bool }
+
+fn who_runs(r: Ready, has_input: bool, with_stderr: bool, sh: Shell) -> Who {
+    if r.over.is_some() || r.words.is_empty() || r.way == .OutToErr || (with_stderr && r.way != .Usual && r.way != .Input) { return .Here }
+    let name = tools.command_name(r.words[0])
+    let args = r.words.view_of()[1..]
+    if is_builtin(name, args) { return .Here }
+    let fed = has_input || r.way == .Input
+    if is_python(name) { return if python_job(r.words[0], args.to_vec(), fed).is_some() { .Python } else { .Program } }
+    if needs_program(name, r.words, fed) { .Program } else { .Here }
+}
+
+/// Stages that one thread does: programs, and at the end maybe one of ours, which reads from the last of them. `read` and `write` are the pipes to the stages around, closed here.
+struct Section { parts: Vec<Part> = [], input: win.In = win.In.empty(), read: u64 = 0, write: u64 = 0 }
+
+/// What a section left on its thread.
+struct SectionEnd { sh: Shell, err: win.Spill, input: win.In }
+
+/// Runs stages side by side, with pipes between them. All are subshells; the exit code is the one of the last.
+fn eval_pipeline(p: Pipeline, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    let (captured, exited, detach, interactive, fell_back) = (sh.captured, sh.exited, sh.detach, sh.interactive, sh.fell_back)
+    sh.detach = false
+    sh.interactive = false
+    sh.fell_back = false
+    let n = p.stages.len()
+    let first = heredoc_of(p.stages[0], sh)
+    let sections: Vec<Section> = [Section {}]
+    let from: u64 = if first.is_some() { 1 } else { 0 }
+    for i in from..n {
+        let is_last = i + 1 == n
+        let r = prepare(p.stages[i].command, captured || !is_last, mut sh, mut err, w)
+        let with_stderr = p.stages[i].with_stderr && !is_last
+        let who = who_runs(r, i > 0 || input.given, with_stderr, sh)
+        let s = sections.len() - 1
+        let k = sections[s].parts.len()
+        // The input of the stages around this pipeline is not ours to give away, and one wait takes only so many programs.
+        if (i == 0 && input.trees.len() > 0) || k >= win.MOST_TREES { who = .Here }
+        sections[s].parts.push(Part { ready: move r, who, with_stderr })
+        if who == .Here && !is_last { sections.push(Section {}) }
+    }
+    let code: i32 = 0
+    if sh.blocked {
+        // A forbidden stage stops the others too.
+        for s in sections { for part in s.parts { win.close(part.ready.file) } }
+        code = BLOCKED
+    } else { code = run_sections(move sections, first, mut sh, mut input, mut out, mut err, w) }
+    sh.captured = captured
+    sh.exited = exited
+    sh.detach = detach
+    sh.interactive = interactive
+    sh.fell_back = fell_back
+    if sh.cancelled { win.CANCELLED } else if sh.timed_out { win.TIMED_OUT } else { code }
+}
+/// The body, when the stage only prints one: the next stage gets it without a pipe.
+fn heredoc_of(s: Stage, sh: Shell) -> Option<Vec<u8>> {
+    if s.command.redirect.is_some() { return .None }
+    let .Simple(c) = s.command.inner else { return .None }
+    if c.args.len() != 2 || c.args[0].parts.len() != 1 || c.args[1].parts.len() != 1 { return .None }
+    let .Text(name) = c.args[0].parts[0] else { return .None }
+    let .Text(number) = c.args[1].parts[0] else { return .None }
+    if name != HEREDOC { return .None }
+    if heredoc_body(sh, [number.clone()]) is .Some(body) { .Some(std.bytes.of_str(body)) } else { .None }
+}
+
+fn run_sections(move sections: Vec<Section>, first: Option<Vec<u8>>, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    let count = sections.len()
+    for i in 1..count {
+        try {
+            if sections[i].parts[0].who == .Python {
+                // Its input is a pipe of ours, so what is before it writes to that.
+                let trees = win.Trees.new()
+                sections[i - 1].write = trees.add_pipe()?
+                sections[i].input = win.In.from_trees(move trees)
+            } else {
+                let (read, write) = win.pipe()?
+                sections[i].read = read
+                sections[i - 1].write = write
+                sections[i].input = win.In.from(read)
+            }
+        } catch { win.Error { code } => {
+            let _ = err.text("axish: failed to create pipe: ${win.Error { code }.text()}\n")
+            for s in sections {
+                win.close(s.read)
+                win.close(s.write)
+                for part in s.parts { win.close(part.ready.file) }
+            }
+            return 1
+        } }
+    }
+    let owns_input = first.is_some()
+    sections[0].input = if first is .Some(body) { win.In.of(body.clone()) } else { std.mem.replace(mut input, win.In.empty()) }
+    let threads: Vec<std.sys.Thread<SectionEnd>> = Vec.new_linear<std.sys.Thread<SectionEnd>>()
+    let routes = std.mem.replace(mut sh.routes, [])
+    let code: i32 = 0
+    // The errors of the stages in their order: the last one runs here, before the others are over.
+    let last_err = win.Out.to(direct(err))
+    let at: u64 = 0
+    for s in move sections {
+        at += 1
+        if at < count {
+            match move win.thread((sh.fork(), s, w.share()), { move a => section_on_thread(move a) }) {
+                .Ok(t) => threads.push_linear(move t)
+                .Err(back) => {
+                    let (_, lost, shared) = move back
+                    win.let_go(move shared)
+                    win.close(lost.read)
+                    win.close(lost.write)
+                    let _ = err.text("axish: failed to start a thread\n")
+                }
+            }
+            continue
+        }
+        let last = move s
+        let mark = sh.enter()
+        code = run_section(mut last, mut sh, mut out, mut last_err, w)
+        sh.leave(mark)
+        if count == 1 && !owns_input { input = std.mem.replace(mut last.input, win.In.empty()) }
+    }
+    let last_routes = std.mem.replace(mut sh.routes, routes)
+    let is_first = true
+    threads.drain_with { move t =>
+        let SectionEnd { sh: over, err: told, input: rest } = std.sys.Thread.join(move t)
+        for r in over.routes { sh.routes.push(r.clone()) }
+        sh.timed_out = sh.timed_out || over.timed_out
+        sh.cancelled = sh.cancelled || over.cancelled
+        sh.blocked = sh.blocked || over.blocked
+        err.take_in(move told)
+        if is_first && !owns_input { input = move rest }
+        is_first = false
+    }
+    for r in last_routes { sh.routes.push(r.clone()) }
+    err.take_in(last_err.finish())
+    code
+}
+fn section_on_thread(move a: (Shell, Section, Shared<World>)) -> SectionEnd needs { win.Sys } {
+    let (sh, s, w) = move a
+    let (out, err) = (win.Out.to(s.write), win.Out.kept())
+    let _ = run_section(mut s, mut sh, mut out, mut err, w)
+    let _ = out.flush()
+    win.close(s.write)
+    win.let_go(move w)
+    SectionEnd { sh: move sh, err: err.finish(), input: std.mem.replace(mut s.input, win.In.empty()) }
+}
+
+fn run_section(mut s: Section, mut sh: Shell, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    let n = s.parts.len()
+    let programs = if s.parts[n - 1].who == .Here { n - 1 } else { n }
+    if programs == 0 {
+        let code = run_last(s.parts[0], mut sh, mut s.input, mut out, mut err, w)
+        // The stage before sees at once that nobody reads any more.
+        win.close(s.read)
+        return code
+    }
+    let trees = std.mem.replace(mut s.input.trees, win.Trees.new())
+    if trees.len() > 0 { trees.relay() }
+    let extra = trees.len()
+    let (read, routes): (u64, Vec<str>) = (0, [])
+    for k in 0..programs {
+        let (next_read, write): (u64, u64) = (0, 0)
+        let joined = k + 1 < programs && s.parts[k].who == .Program && s.parts[k + 1].who == .Program
+        if joined && (try win.pipe()).ok() is .Some(ends) {
+            next_read = ends.0
+            write = ends.1
+        }
+        let run = if k == 0 && extra == 0 { start_part(s.parts[k], k + 1 == n, mut s.input, write, mut sh, out, mut err, w) } else {
+            let from = if read != 0 { win.In.from(read) } else { win.In.of([]) }
+            start_part(s.parts[k], k + 1 == n, mut from, write, mut sh, out, mut err, w)
+        }
+        win.close(read)
+        win.close(write)
+        if k == 0 { win.close(s.read) }
+        read = next_read
+        match move run {
+            .Some(r) => trees.add(move r, s.parts[k].ready.stop)
+            .None => trees.add_failed(NOT_FOUND)
+        }
+        if k + 1 < programs && read == 0 { trees.relay() }
+        routes.append_move(std.mem.replace(mut sh.routes, []))
+    }
+    let (code, late): (i32, win.Out) = (0, win.Out.to(direct(err)))
+    if programs < n {
+        let from = win.In.from_trees(move trees)
+        code = run_last(s.parts[programs], mut sh, mut from, mut out, mut late, w)
+        trees = std.mem.replace(mut from.trees, win.Trees.new())
+        trees.stop_reading()
+    }
+    routes.append_move(std.mem.replace(mut sh.routes, []))
+    sh.routes = move routes
+    let i: u64 = 0
+    for f in move trees.finish() {
+        i += 1
+        if i <= extra { continue }
+        let part = i - extra - 1
+        let win.Finished { code: its_code, out: said, err: told, timed_out, cancelled, failed } = move f
+        sh.timed_out = sh.timed_out || (timed_out && !s.parts[part].ready.own_limit)
+        sh.cancelled = sh.cancelled || cancelled
+        if part + 1 == n {
+            code = its_code
+            out.take_in(move said)
+        } else { said.close() }
+        err.take_in(move told)
+        win.close(s.parts[part].ready.file)
+        if failed is .Some(e) && s.parts[part].ready.file != 0 {
+            let _ = err.text("axish: ${s.parts[part].ready.path}: ${e.text()}\n")
+            code = if part + 1 == n { 1 } else { code }
+        }
+    }
+    err.take_in(late.finish())
+    code
+}
+/// Starts a program of a section. An input that is given but has nothing comes from the program before it, through us. `write`: the pipe to the next program; zero is a pipe of ours.
+fn start_part(p: Part, is_end: bool, mut input: win.In, write: u64, mut sh: Shell, out: win.Out, mut err: win.Out, w: Shared<World>) -> Option<win.Running> needs { win.Sys } {
+    let r = p.ready
+    let from = if r.way == .Input { r.file } else { input.handle }
+    // Files go through us, so that a write that fails is told.
+    let out_file = if r.way == .Out || r.way == .Both { r.file } else if is_end && out.checked { out.handle } else { 0 }
+    let err_file = if r.way == .Err || r.way == .Both { r.file } else if err.checked { err.handle } else { 0 }
+    let to = if out_file != 0 { 0 } else if write != 0 { write } else if is_end { out.handle } else { 0 }
+    let err_to = if err_file != 0 { 0 } else { err.handle }
+    let joined = r.way == .ErrToOut || p.with_stderr
+    let mark = sh.enter()
+    defer sh.leave(mark)
+    for s in r.sets { sh.put_exported(s.0, .Some(s.1.clone())) }
+    let words = if p.who == .Python { python_words(r.words, sh, w) } else { r.words.clone() }
+    if p.who == .Python && python_job(words[0], words.view_of()[1..].to_vec(), from != 0 || input.given) is .Some(job) {
+        if take_python(job, sh.cwd, sh.env, r.stop, w) is .Some(run) {
+            sh.routes.push("python-warm")
+            if joined { run.join_outputs() }
+            run.send_to(if out_file != 0 { out_file } else { to }, if err_file != 0 { err_file } else { err_to })
+            give_part(mut run, from, mut input)
+            return .Some(move run)
+        }
+        sh.fell_back = true
+    }
+    let modes = win.Modes { keep_stdin: from == 0 && input.given, stdin: from, stdout: to, stderr: err_to, joined }
+    let .Some(run) = start_program(words, sh, from != 0 || input.given, move modes, mut err, w) else {
+        sh.routes.push("spawn-error")
+        return .None
+    }
+    sh.routes.push(if p.who == .Python { "fallback" } else { "external" })
+    run.send_to(out_file, err_file)
+    if from == 0 { give_part(mut run, 0, mut input) }
+    .Some(move run)
+}
+fn give_part(mut run: win.Running, from: u64, mut input: win.In) needs { win.Sys } {
+    if from != 0 {
+        if (try win.duplicate(from)).ok() is .Some(h) { return run.give_from(h) }
+        return run.end_input()
+    }
+    let data = input.read_all()
+    // Nothing yet: the program before it writes this one.
+    if data.is_empty() && input.given { return }
+    run.give(move data)
+    run.end_input()
+}
+
+fn run_last(p: Part, mut sh: Shell, mut input: win.In, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> i32 needs { win.Sys } {
+    if !p.with_stderr { return run_ready(p.ready, mut sh, mut input, mut out, mut err, w) }
+    let also = win.Out.beside(out)
+    let code = run_ready(p.ready, mut sh, mut input, mut out, mut also, w)
+    out.take_in(also.finish())
+    code
+}

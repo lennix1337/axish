@@ -28,6 +28,28 @@ pub fn open(path: str, access: u32, share: u32, how: u32, flags: u32) -> u64 nee
 }
 pub fn close(handle: u64) needs { Sys } { if handle != 0 && handle != INVALID { let _ = Kernel.close(handle) } }
 
+/// Another handle for the same thing. The caller closes both.
+pub fn duplicate(handle: u64) -> u64 needs { Sys } fails { Error } {
+    let made: u64 = 0
+    let me = Kernel.this_process()
+    // DUPLICATE_SAME_ACCESS
+    if Kernel.duplicate(me, handle, me, mut made, 0, 0, 2) == 0 { fail last() }
+    made
+}
+/// For `>` and `>>`: makes the file when it is not there. A hidden file is emptied too, which CREATE_ALWAYS refuses.
+pub fn open_to_write(path: str, append: bool) -> u64 needs { Sys } fails { Error } {
+    // FILE_GENERIC_WRITE without FILE_WRITE_DATA: Windows writes at the end.
+    if append { return open(path, 0x12_0114, SHARE_ALL, OPEN_ALWAYS, 0)? }
+    let h = open(path, WRITE, SHARE_ALL, OPEN_ALWAYS, 0)?
+    // A device has no length.
+    if Kernel.file_type(h) == 1 && Kernel.cut(h) == 0 {
+        let e = last()
+        close(h)
+        fail e
+    }
+    h
+}
+
 /// Reads once: zero at the end of the file or when the writer of the pipe is gone.
 pub fn read(handle: u64, mut into: [u8]) -> u64 needs { Sys } fails { Error } {
     let got: u32 = 0

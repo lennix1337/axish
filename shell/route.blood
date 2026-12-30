@@ -1,0 +1,236 @@
+/// Decides where a line runs, once and in this order: the settings, the shell that the caller names, no process at all, Git Bash, PowerShell, here.
+namespace shell
+
+/// Runs a line. `stop` is for the whole of it. `kind` is what the caller asks for; `Auto` decides.
+pub fn eval(command: str, cwd: str, move env: win.Env, stop: win.Stop, config: core.Config, kind: core.ShellKind, options: Options, w: Shared<World>) -> Outcome needs { win.Sys } {
+    if config.refuses_directory(cwd) is .Some(why) { return blocked(why) }
+    if guardrails(config, command, kind) is .Some(why) { return blocked(why) }
+    if kind != core.ShellKind.Auto { return run_named_shell(command, cwd, env, stop, kind, options, w) }
+    if options.tty.is_some() { return run_on_console(command, cwd, move env, stop, config, options, w) }
+
+    // Inside bash nobody looks at where `cd` goes, so with allowed folders only what cannot run here goes there.
+    let restricted = !config.allowed_directories.is_empty()
+    let (line, bodies): (str, Vec<str>) = match move extract_heredocs(command) {
+        .Some(h) => {
+            let Extracted { line, bodies } = move h
+            (move line, move bodies)
+        }
+        .None => (command.clone(), [])
+    }
+    let parsed = try parse_line(line)
+    let cmdlet = parsed is .Ok(list) && needs_powershell(list, cwd, env, w)
+    let bash = match parsed {
+        // The rest of a line cannot be handed off, so one that may become a job runs whole in one bash.
+        .Ok(list) => !restricted && !cmdlet && (options.detach || needs_bash(line, list))
+        .Err(_) => !looks_like_powershell(command)
+    }
+    // jq is a program of its own, and its lines run without a process too.
+    if !restricted && bodies.is_empty() && (bash || command.starts_with("jq ")) {
+        if w.with({ x => fast_line(command, cwd, env, config, stop, x) }) is .Some(answer) {
+            return .Done(Done { code: answer.code, out: win.Spill.of(answer.out.clone()), route: "inproc" })
+        }
+    }
+    if bash && git_root(w) is .Some(root) { return run_git_bash(root, command, cwd, env, stop, options, w) }
+    match move parsed {
+        // PowerShell, or bash text on a PC without Git Bash.
+        .Err(e) => run_other_shell(command, cwd, env, stop, .Some("[AXI: parse_error] ${e.text()}\n"), config, options, w)
+        .Ok(list) => {
+            if cmdlet { return run_other_shell(command, cwd, env, stop, .None, config, options, w) }
+            run_here(list, move bodies, cwd, move env, stop, config, options, w)
+        }
+    }
+}
+
+fn run_here(list: SequentialList, move bodies: Vec<str>, cwd: str, move env: win.Env, stop: win.Stop, config: core.Config, options: Options, w: Shared<World>) -> Outcome needs { win.Sys } {
+    let sh = Shell.new(cwd, move env, stop, config)
+    sh.heredocs = move bodies
+    // A hand-off drops what follows the program, so only a lone one may go on.
+    sh.detach = options.detach && list.items.len() == 1 && list.items[0].rest.is_empty() && list.items[0].first is .Pipeline(_)
+    sh.interactive = sh.detach && options.interactive
+    let (none, out, err) = (win.In.empty(), win.Out.kept(), win.Out.kept())
+    let code = eval_list(list, mut sh, mut none, mut out, mut err, w)
+    let route = route_of(sh.routes)
+    let said = out.finish()
+    let told = err.finish()
+    let Shell { live, timed_out, cancelled, .. } = move sh
+    if move live is .Some(running) { return .Yielded { live: move running, out: move said, err: move told, route } }
+    if timed_out && options.detach && !cancelled {
+        told.push_text("[AXI: detach_unsupported] in-process builtin or pipeline cannot be detached on timeout; use background=true or an explicit shell\n")
+        return .Done(Done { code: 1, out: move said, err: move told, route })
+    }
+    .Done(Done { code, out: move said, err: move told, timed_out, cancelled, route })
+}
+fn route_of(routes: Vec<str>) -> str {
+    if routes.is_empty() { return "builtin" }
+    if routes.len() == 1 { return routes[0].clone() }
+    if routes.contains("external") || routes.contains("fallback") { std.text.join(routes, "+") } else { "pipeline-inproc" }
+}
+
+fn failed(code: i32, route: str, err: str) -> Outcome { .Done(Done { code, err: win.Spill.of_text(err), route: route.clone() }) }
+fn blocked(why: str) -> Outcome { failed(BLOCKED, "blocked", why) }
+fn git_root(w: Shared<World>) -> Option<str> needs { win.Sys } { w.with({ x => x.git.root(x.programs) }) }
+
+/// The text for the agent when the settings forbid this line for this shell.
+pub fn guardrails(config: core.Config, command: str, kind: core.ShellKind) -> Option<str> {
+    let name = match kind {
+        .Auto | .Bash => config.blocked_in_line(command)
+        .Pwsh | .PowerShell | .PwshAuto => config.blocked_in_raw_line(command)
+        .Cmd => config.blocked_in_cmd_line(command)
+    }
+    if name is .Some(n) { return .Some(core.blocked_command_text(n)) }
+    if kind != core.ShellKind.Auto && !config.allowed_directories.is_empty() { .Some("[AXI: blocked_directory] explicit shells cannot enforce allowed_directories\n") } else { .None }
+}
+
+/// A shell on the PATH of the caller, or the text that says that it is not there.
+fn find_shell(kind: core.ShellKind, env: win.Env, w: Shared<World>) -> Result<str, str> needs { win.Sys } {
+    let missing = match kind {
+        .PwshAuto => "neither pwsh nor powershell found on PATH"
+        .Cmd => "cmd.exe not found on PATH"
+        .Bash => "Git Bash (usr\\bin\\bash.exe) not found"
+        _ => "${kind.text()} not found on PATH"
+    }
+    let found: Option<str> = match kind {
+        .Bash => git_root(w)
+        .PwshAuto => if powershell_of(env, w) is .Some(p) { .Some(p.1.clone()) } else { .None }
+        _ => w.with({ x => win.resolve(kind.text(), "", env, x.programs) })
+    }
+    if found is .Some(exe) { .Ok(exe) } else { .Err("[AXI: shell_not_found] $missing\n") }
+}
+/// PowerShell 7 when it is on the PATH, else the one of Windows: its name and its file.
+fn powershell_of(env: win.Env, w: Shared<World>) -> Option<(str, str)> needs { win.Sys } {
+    for name in ["pwsh", "powershell"] { if w.with({ x => win.resolve(name, "", env, x.programs) }) is .Some(exe) { return .Some((name.clone(), exe.clone())) } }
+    .None
+}
+
+fn run_named_shell(command: str, cwd: str, env: win.Env, stop: win.Stop, kind: core.ShellKind, options: Options, w: Shared<World>) -> Outcome needs { win.Sys } {
+    let exe = match find_shell(kind, env, w) {
+        .Ok(exe) => exe.clone()
+        .Err(why) => return failed(NOT_FOUND, "shell-not-found", why)
+    }
+    match kind {
+        .Bash => run_git_bash(exe, command, cwd, env, stop, options, w)
+        .Cmd => outcome_of(w.with({ x => try win.run(win.Launch { program: exe.clone(), verbatim: .Some(command.clone()), cwd: cwd.clone() }, env, .None, stop, options.modes(), x.programs) }), "cmd", exe)
+        _ => {
+            let route = if kind != core.ShellKind.PwshAuto { kind.text() } else if std.text.ascii_lower_str(win.stem(exe)) == "pwsh" { "pwsh" } else { "powershell" }
+            outcome_of(run_powershell(exe, command, cwd, env, stop, options, w), route, exe)
+        }
+    }
+}
+fn Options.modes(o: Options) -> win.Modes { win.Modes { detach: o.detach, keep_stdin: o.detach && (o.interactive || o.tty.is_some()), tty: o.tty } }
+
+fn outcome_of(move ran: Result<win.Ran, win.Error>, route: str, program: str) -> Outcome needs { win.Sys } {
+    match move ran {
+        .Err(e) => failed(NOT_FOUND, "spawn-error", "[AXI: spawn_error] $program: ${e.text()}\n")
+        .Ok(r) => match move r {
+            .Running(live) => .Yielded { live: move live, out: win.Spill.new(), err: win.Spill.new(), route: route.clone() }
+            .Finished(f) => {
+                let win.Finished { code, out, err, timed_out, cancelled, .. } = move f
+                .Done(Done { code, out: move out, err: move err, timed_out, cancelled, route: route.clone() })
+            }
+        }
+    }
+}
+
+/// Without the first part PowerShell writes to a pipe in the OEM code page, which breaks accents.
+fn powershell_args(command: str, interactive: bool) -> Vec<str> {
+    let args: Vec<str> = ["-NoLogo", "-NoProfile"]
+    if !interactive { args.push("-NonInteractive") }
+    args.push("-Command")
+    args.push("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $command")
+    args
+}
+fn run_powershell(exe: str, command: str, cwd: str, env: win.Env, stop: win.Stop, options: Options, w: Shared<World>) -> Result<win.Ran, win.Error> needs { win.Sys } {
+    let args = powershell_args(command, options.tty.is_some() || (options.detach && options.interactive))
+    let modes = options.modes()
+    // A process that waits has no console, and its stdin is empty.
+    let pooled = modes.tty.is_none() && !modes.keep_stdin
+    let ran = if pooled && take_pwsh(exe, args, cwd, env, stop, w) is .Some(run) { Result<win.Ran, win.Error>.Ok(finish_waiting(run, stop, options)) } else {
+        w.with({ x => try win.run(win.Launch { program: exe.clone(), args: args.clone(), cwd: cwd.clone() }, env, .None, stop, modes, x.programs) })
+    }
+    // After the script, which must not see the next process or share the processor with it.
+    if pooled { refill_pwsh(exe, args, env, w) }
+    ran
+}
+fn finish_waiting(move run: win.Running, stop: win.Stop, options: Options) -> win.Ran needs { win.Sys } {
+    run.end_input()
+    run.finish(stop, options.detach)
+}
+
+/// The whole line in Git Bash. The settings were looked at before.
+fn run_git_bash(root: str, command: str, cwd: str, env: win.Env, stop: win.Stop, options: Options, w: Shared<World>) -> Outcome needs { win.Sys } {
+    let call = bash_call(root, command, env)
+    if options.tty.is_some() && call.stdin.is_some() { return failed(NOT_FOUND, "spawn-error", "[AXI: spawn_error] bash ConPTY script exceeds environment size limit\n") }
+    let modes = options.modes()
+    let program = call.program.clone()
+    if modes.tty.is_none() && !modes.keep_stdin && take_bash(call, cwd, stop, w) is .Some(run) { return outcome_of(.Ok(finish_waiting(run, stop, options)), "git-bash", program) }
+    let BashCall { args, env: its_env, stdin, .. } = move call
+    outcome_of(w.with({ x => try win.run(win.Launch { program: program.clone(), args: args.clone(), cwd: cwd.clone() }, its_env, stdin.clone(), stop, modes, x.programs) }), "git-bash", program)
+}
+
+/// The whole line in one tree with a pseudoconsole.
+fn run_on_console(command: str, cwd: str, move env: win.Env, stop: win.Stop, config: core.Config, options: Options, w: Shared<World>) -> Outcome needs { win.Sys } {
+    let plan = match move plan(command, cwd, move env, .Auto, true, w) {
+        .Ok(p) => move p
+        .Err(why) => return failed(NOT_FOUND, if why.contains("[AXI: shell_not_found]") { "shell-not-found" } else { "spawn-error" }, why)
+    }
+    if config.refuses_directory(plan.launch.cwd) is .Some(why) { return blocked(why) }
+    if config.blocked_in(plan.launch.program, plan.launch.args) is .Some(name) { return blocked(core.blocked_command_text(name)) }
+    outcome_of(w.with({ x => try win.run(plan.launch, plan.env, .None, stop, options.modes(), x.programs) }), "conpty", plan.launch.program)
+}
+
+/// PowerShell for a line that is not bash. `parse_error`: why it did not run here.
+fn run_other_shell(command: str, cwd: str, env: win.Env, stop: win.Stop, parse_error: Option<str>, config: core.Config, options: Options, w: Shared<World>) -> Outcome needs { win.Sys } {
+    if config.blocked_in_raw_line(command) is .Some(name) { return blocked(core.blocked_command_text(name)) }
+    let .Some((name, exe)) = powershell_of(env, w) else { return failed(2, "parse-error", parse_error ?? "[AXI: pwsh not found]\n") }
+    // Agents write `2>/dev/null` out of habit.
+    match move run_powershell(exe, command.replace("/dev/null", "$$null"), cwd, env, stop, options, w) {
+        .Err(e) => failed(2, "parse-error", "[AXI: spawn_error] $name: ${e.text()}\n")
+        .Ok(ran) => match move ran {
+            .Running(live) => outcome_of(.Ok(.Running(move live)), "fallback", exe)
+            .Finished(done) => {
+                let f = move done
+                if f.code != 0 && parse_error is .Some(why) { f.err.push_text("[AXI: not POSIX-lite, ran via pwsh] $why") }
+                outcome_of(.Ok(.Finished(move f)), "fallback", exe)
+            }
+        }
+    }
+}
+
+/// A command that only PowerShell knows: a cmdlet that is no program (`Get-Item`), `foreach`, `$x = ..`, `[Type]::Member`.
+fn needs_powershell(list: SequentialList, cwd: str, env: win.Env, w: Shared<World>) -> bool needs { win.Sys } {
+    for item in list.items {
+        if sequence_needs_powershell(item.first, cwd, env, w) { return true }
+        for next in item.rest { if sequence_needs_powershell(next.sequence, cwd, env, w) { return true } }
+    }
+    false
+}
+fn sequence_needs_powershell(s: Sequence, cwd: str, env: win.Env, w: Shared<World>) -> bool needs { win.Sys } {
+    let .Pipeline(p) = s else { return false }
+    for stage in p.stages {
+        match stage.command.inner {
+            .Subshell(list) => if needs_powershell(list, cwd, env, w) { return true }
+            .Simple(c) => {
+                if c.args.is_empty() || c.args[0].parts.is_empty() { continue }
+                match c.args[0].parts[0] {
+                    .Variable(_) => if c.args.len() > 1 && c.args[1].parts.len() == 1 && c.args[1].parts[0] is .Text(t) && t == "=" { return true }
+                    .Text(name) => if c.args[0].parts.len() > 1 { if name.starts_with("[") { return true } } else if is_powershell_word(name) && w.with({ x => win.resolve(name, cwd, env, x.programs) }).is_none() { return true }
+                    _ => ()
+                }
+            }
+        }
+    }
+    false
+}
+fn is_powershell_word(name: str) -> bool {
+    // Not the tests `[` and `[[` of bash.
+    let b: [u8] = name
+    for i in 0..b.len() {
+        if b[0] != '[' { break }
+        if b[i] != '[' { return true }
+    }
+    match std.text.ascii_lower_str(name) { "foreach" | "function" | "param" | "try" | "switch" | "filter" => return true, _ => () }
+    let dash = b.find_byte(0, b.len(), '-')
+    if dash == 0 || dash + 1 >= b.len() { return false }
+    for i in 0..b.len() { if i != dash && !(if i < dash { std.text.is_ascii_alpha(b[i]) } else { std.text.is_ascii_alnum(b[i]) }) { return false } }
+    true
+}

@@ -51,6 +51,10 @@ pub fn Out.kept() -> Out { Out {} }
 /// Keeps all of it in memory, so it writes nothing on the disk.
 pub fn Out.memory() -> Out { Out { kept: Spill { room: std.u64.MAX } } }
 pub fn Out.to(handle: u64) -> Out { Out { handle } }
+/// For a file whose failures the user is told.
+pub fn Out.to_file(handle: u64) -> Out { Out { handle, checked: true } }
+/// Goes where `other` goes.
+pub fn Out.beside(other: Out) -> Out { if other.handle != 0 && !other.checked { Out { handle: other.handle } } else { Out { joins: true } } }
 /// False when the reader is gone or the disk is full.
 pub fn Out.push(mut o: Out, data: [u8]) -> bool needs { Sys } {
     if o.waiting.len() + data.len() > OUT_ROOM && !o.flush() { return false }

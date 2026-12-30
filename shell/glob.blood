@@ -1,0 +1,147 @@
+/// `*`, `?` and `[..]` in a word, as bash expands them.
+namespace shell
+
+fn is_glob_char(b: u8) -> bool { b == '*' || b == '?' || b == '[' }
+fn has_glob(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if is_glob_char(c) { return true } }
+    false
+}
+
+/// The paths that match, sorted, with `/` and from `cwd` when the pattern is; the pattern itself when none does. A hidden name needs a dot in the pattern. `**` is any number of folders.
+fn expand_glob(cwd: str, pattern: str, stop: win.Stop) -> Vec<str> needs { win.Sys } {
+    let root = win.root_len(pattern)
+    let absolute = win.is_absolute(pattern)
+    let g = Glob { parts: [], folders: false, found: [], stop }
+    let body: str = if absolute { pattern[root..].clone() } else { pattern.clone() }
+    let shown = if absolute { win.with_slashes(pattern[0..root].clone()) } else { "" }
+    let slashed = win.with_slashes(body)
+    if !absolute && slashed.starts_with("./") { shown = "./" }
+    for part in slashed.split("/") {
+        if part.is_empty() || (part == "." && g.parts.is_empty()) { continue }
+        if !is_glob(part) { return [pattern.clone()] }
+        g.parts.push(part.clone())
+    }
+    if g.parts.is_empty() { return [pattern.clone()] }
+    let last = g.parts.len() - 1
+    if g.parts[last] == "**" { g.parts[last] = "*" }
+    g.folders = slashed.ends_with("/")
+    g.walk(if absolute { pattern[0..root].clone() } else { cwd.clone() }, shown, 0)
+    let Glob { found, .. } = move g
+    if found.is_empty() { return [pattern.clone()] }
+    found.sort()
+    // Two ways through `**` can lead to one file.
+    let out: Vec<str> = Vec.with_capacity<str>(found.len())
+    for f in move found { if out.is_empty() || out[out.len() - 1] != f { out.push(move f) } }
+    out
+}
+
+/// `folders`: the pattern ends in `/`.
+struct Glob { parts: Vec<str>, folders: bool, found: Vec<str>, stop: win.Stop }
+
+fn Glob.walk(mut g: Glob, dir: str, shown: str, i: u64) needs { win.Sys } {
+    if g.stop.hit() { return }
+    let is_last = i + 1 == g.parts.len()
+    let part = g.parts[i].clone()
+    if !has_glob(part) {
+        let full = win.join(dir, part)
+        if !is_last { return g.walk(full, "$shown$part/", i + 1) }
+        if (try win.link_meta(full)).is_ok() && (!g.folders || win.is_dir(full)) { g.found.push(if g.folders { "$shown$part/" } else { "$shown$part" }) }
+        return
+    }
+    let any_depth = part == "**"
+    if any_depth { g.walk(dir, shown, i + 1) }
+    let entries = win.list_dir(dir) catch { _ => return }
+    for e in entries {
+        if any_depth {
+            if e.is_dir() && !e.is_link() && !e.name.starts_with(".") { g.walk(win.join(dir, e.name), "$shown${e.name}/", i) }
+            continue
+        }
+        if (e.name.starts_with(".") && !part.starts_with(".")) || !glob_match(part, e.name) { continue }
+        if is_last {
+            if !g.folders { g.found.push("$shown${e.name}") } else if e.is_dir() { g.found.push("$shown${e.name}/") }
+        } else if e.is_dir() { g.walk(win.join(dir, e.name), "$shown${e.name}/", i + 1) }
+    }
+}
+
+/// False for a `[` without its `]` and for `**` beside other text: such a word stays as it is.
+fn is_glob(part: [u8]) -> bool {
+    let i: u64 = 0
+    while i < part.len() {
+        if part[i] == '*' && i + 1 < part.len() && part[i + 1] == '*' { return part.len() == 2 }
+        if part[i] == '[' {
+            let end = class_end(part, i)
+            if end == part.len() { return false }
+            i = end
+        }
+        i += 1
+    }
+    true
+}
+/// The `]` of the `[` at `at`; one that comes first is a member. The length of the pattern when there is none.
+fn class_end(p: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if i < p.len() && (p[i] == '!' || p[i] == '^') { i += 1 }
+    p.find_byte(std.num.min(i + 1, p.len()), p.len(), ']')
+}
+
+/// The whole name matches. Upper and lower case differ, as in bash.
+fn glob_match(p: [u8], s: [u8]) -> bool {
+    let (i, k): (u64, u64) = (0, 0)
+    // Where to go on when what follows the last `*` does not match.
+    let (star, from): (Option<u64>, u64) = (.None, 0)
+    while true {
+        if i < p.len() && p[i] == '*' {
+            i += 1
+            star = .Some(i)
+            from = k
+            continue
+        }
+        if k == s.len() {
+            if i == p.len() { return true }
+            return false
+        }
+        let n = core.char_len(s, k)
+        if i < p.len() {
+            if p[i] == '?' {
+                i += 1
+                k += n
+                continue
+            }
+            if p[i] == '[' {
+                let end = class_end(p, i)
+                if in_class(p[i + 1..end], s[k..k + n]) {
+                    i = end + 1
+                    k += n
+                    continue
+                }
+            } else if p[i] == s[k] {
+                i += 1
+                k += 1
+                continue
+            }
+        }
+        let .Some(back) = star else { return false }
+        from += core.char_len(s, from)
+        k = from
+        i = back
+    }
+    false
+}
+/// `c` is one character. The bytes of UTF-8 sort like the characters.
+fn in_class(set: [u8], c: [u8]) -> bool {
+    let not = set.len() > 0 && (set[0] == '!' || set[0] == '^')
+    let i: u64 = if not { 1 } else { 0 }
+    while i < set.len() {
+        let low = i + core.char_len(set, i)
+        let (from, to) = (set[i..low], set[i..low])
+        let next = low
+        if low + 1 < set.len() && set[low] == '-' {
+            next = low + 1 + core.char_len(set, low + 1)
+            to = set[low + 1..next]
+        }
+        if !(std.bytes.cmp(c, from) is .Less) && !(std.bytes.cmp(c, to) is .Greater) { return !not }
+        i = next
+    }
+    not
+}

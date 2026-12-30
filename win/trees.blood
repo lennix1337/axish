@@ -41,6 +41,7 @@ pub struct Trees { priv all: Vec<Tree> = [], priv at: u64 = 0 }
 /// More trees than this have more handles than one wait takes.
 pub const MOST_TREES: u64 = 10
 
+pub fn Trees.new() -> Trees { Trees {} }
 pub fn Trees.len(t: Trees) -> u64 { t.all.len() }
 /// `stop` is of this tree alone, but all have the same `cancel`.
 pub fn Trees.add(mut t: Trees, move run: Running, stop: Stop) { t.all.push(Tree { run: move run, stop }) }
