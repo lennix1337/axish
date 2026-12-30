@@ -375,15 +375,16 @@ fn RgJob.some(j: RgJob, from: u64, to: u64, mut h: RgHand, mut text: Vec<u8>, st
     any
 }
 
-const RG_THREADS: u64 = 8
-const RG_BATCH: u64 = 8
+/// Threads, and files in one batch: for files on the disk, and for contents that are in memory.
+const RG_DISK: (u64, u64) = (8, 8)
+const RG_KEPT: (u64, u64) = (4, 128)
 /// Batches that may wait for the output: few until the output has taken the first one, so that a closed pipe stops the search early.
 const RG_WINDOW: u64 = 16
 /// Up to this many files, one thread is enough.
 const RG_FEW: u64 = 32
 
 struct RgBatch { text: Vec<u8> = [], any: bool = false }
-struct RgPool { job: RgJob, stop: win.Stop, next: std.sync.Atomic<u64>, quit: std.sync.Atomic<bool>, room: std.sync.Semaphore, done: std.sync.Semaphore, made: Mutex<Vec<Option<RgBatch>>> }
+struct RgPool { job: RgJob, size: u64, stop: win.Stop, next: std.sync.Atomic<u64>, quit: std.sync.Atomic<bool>, room: std.sync.Semaphore, done: std.sync.Semaphore, made: Mutex<Vec<Option<RgBatch>>> }
 
 fn rg_search(move job: RgJob, move f: Finder, mut out: win.Out, stop: win.Stop) -> bool needs { win.Sys } {
     let n = job.count
@@ -401,12 +402,13 @@ fn rg_search(move job: RgJob, move f: Finder, mut out: win.Out, stop: win.Stop) 
         end_job(move job)
         return any
     }
-    let batches = (n + RG_BATCH - 1) / RG_BATCH
+    let (threads, size) = if job.tree.contents({ k => k.complete }) { RG_KEPT } else { RG_DISK }
+    let batches = (n + size - 1) / size
     let made: Vec<Option<RgBatch>> = Vec.with_capacity(batches)
     for _ in 0..batches { made.push(.None) }
-    let pool = Shared.new(RgPool { job: move job, stop, next: std.sync.Atomic.new(0u64), quit: std.sync.Atomic.new(false), room: std.sync.Semaphore.new(RG_WINDOW), done: std.sync.Semaphore.new(0), made: Mutex.new(move made) })
+    let pool = Shared.new(RgPool { job: move job, size, stop, next: std.sync.Atomic.new(0u64), quit: std.sync.Atomic.new(false), room: std.sync.Semaphore.new(RG_WINDOW), done: std.sync.Semaphore.new(0), made: Mutex.new(move made) })
     let team: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
-    for _ in 0..std.num.min(RG_THREADS, batches) {
+    for _ in 0..std.num.min(threads, batches) {
         match move win.thread((pool.share(), f.clone()), { move a =>
             let (p, mine) = move a
             p.with { x => rg_worker(x, mine) }
@@ -447,7 +449,7 @@ fn rg_search(move job: RgJob, move f: Finder, mut out: win.Out, stop: win.Stop) 
             }
         }
         x.quit.store(true, .Release)
-        x.room.release(RG_THREADS)
+        x.room.release(threads)
     }
     team.drain_with { move t => std.sys.Thread.join(move t) }
     pool.release_with { move x => end_pool(move x) }
@@ -469,10 +471,10 @@ fn rg_worker(p: RgPool, f: Finder) needs { win.Sys } {
     while true {
         p.room.acquire(1)
         let k = p.next.fetch_add(1, .Relaxed)
-        let from = k * RG_BATCH
+        let from = k * p.size
         if from >= n || p.quit.load(.Acquire) { return }
         let b = RgBatch {}
-        b.any = p.job.some(from, std.num.min(from + RG_BATCH, n), mut h, mut b.text, p.stop)
+        b.any = p.job.some(from, std.num.min(from + p.size, n), mut h, mut b.text, p.stop)
         p.made.with { mut m => m[k] = .Some(move b) }
         p.done.release(1)
     }
