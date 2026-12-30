@@ -173,7 +173,7 @@ fn done(move o: win.Out) needs { win.Sys } {
 
 /// `rg` under its own name: here, without the daemon.
 fn rg_shim(args: [str]) -> i32 needs { win.Sys } {
-    let (input, out, err) = (if win.is_console(win.std_in()) { win.In.empty() } else { win.In.from(win.std_in()) }, win.Out.to(win.std_out()), win.Out.to(win.std_err()))
+    let (input, out, err) = (if win.has_input(win.std_in()) { win.In.from(win.std_in()) } else { win.In.empty() }, win.Out.to(win.std_out()), win.Out.to(win.std_err()))
     let caches = search.Caches.off()
     let code = search.rg(args.to_vec(), win.current_dir(), mut input, mut out, mut err, win.Stop.never(), caches)
     caches.close()

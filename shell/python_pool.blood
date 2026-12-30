@@ -149,9 +149,8 @@ fn is_python_start(name: str) -> bool {
     n.starts_with("PYTHON") || n == "VIRTUAL_ENV" || n == "APPDATA" || n == "TZ"
 }
 
-/// With `AXISH_PYPOOL_PREWARM=1` one python starts before the first command. `env` is what a command gets.
+/// Starts one python before the first command. `env` is what a command gets.
 pub fn prewarm_python(env: win.Env, w: Shared<World>) needs { win.Sys } {
-    if !waits(w) || win.env_var("AXISH_PYPOOL_PREWARM") != .Some("1") { return }
     if w.with({ x => win.resolve("python", "", env, x.programs) }) is .Some(exe) { want(w, .Python, exe, [], env) }
 }
 
