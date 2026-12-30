@@ -1,0 +1,336 @@
+/// Loads, changes and saves the settings.
+namespace core
+
+/// In the order of the file.
+const KEYS: [str; 15] = ["max_lines", "head_lines", "tail_lines", "max_bytes", "default_timeout_ms", "idle_secs", "default_shell", "blocked_commands", "allowed_directories", "allow_mcp_security_edits", "env_inherit", "env_ignore_default_excludes", "env_exclude", "env_include_only", "env_set"]
+
+fn unknown_key(key: str) -> ConfigError { .UnknownKey("unknown config key '$key'; valid keys: ${std.text.join([k.clone() for k in KEYS], ", ")}") }
+fn key_index(key: str) -> Option<u64> {
+    for i in 0..KEYS.len() { if KEYS[i] == key { return .Some(i) } }
+    .None
+}
+/// The environment policy: a change of one has to reach the waiting workers.
+pub fn is_env_key(key: str) -> bool { key.starts_with("env_") && key_index(key).is_some() }
+/// What MCP cannot change unless `allow_mcp_security_edits` is on.
+pub fn is_security_key(key: str) -> bool { is_env_key(key) || key == "blocked_commands" || key == "allowed_directories" || key == "allow_mcp_security_edits" }
+
+fn json_error(e: JsonError, all: [u8]) -> ConfigError { .Invalid(e.text(all)) }
+
+/// From the text of `config.json`. A setting that is not there has its default, and a name that is not a setting is ignored.
+pub fn Config.parse(text: [u8]) -> Config fails { ConfigError } {
+    let r = JsonReader { all: text }
+    let c = Config {}
+    // These two are checked after the numbers.
+    let (shell, inherit) = ("auto", "all")
+    let _ = try {
+        let first = r.peek()
+        if r.ended() { fail r.next("EOF while parsing a value") }
+        if first == '[' {
+            // The settings in their order, without names.
+            r.at += 1
+            for i in 0..KEYS.len() {
+                if !r.more(i == 0, ']')? { break }
+                c.read(i, mut r, mut shell, mut inherit)?
+            }
+            let after = r.peek()
+            if r.ended() { fail r.next("EOF while parsing a list") }
+            if after != ']' {
+                if after != ',' { fail r.next("trailing characters") }
+                r.at += 1
+                let last = r.peek()
+                fail r.next(if last == ']' { "trailing comma" } else { "trailing characters" })
+            }
+            r.at += 1
+        } else {
+            if first != '{' { fail r.wrong("struct RuntimeConfig") }
+            r.at += 1
+            let (seen, first): (u64, bool) = (0, true)
+            while r.more(first, '}')? {
+                first = false
+                let name = r.text(true)?
+                let k = key_index(name)
+                if k is .Some(i) {
+                    if seen & (1u64 << i) != 0 { fail r.here("duplicate field `$name`") }
+                    seen |= 1u64 << i
+                }
+                r.colon()?
+                if k is .Some(i) { c.read(i, mut r, mut shell, mut inherit)? } else { r.skip()? }
+            }
+            r.at += 1
+        }
+        r.end()?
+    } catch { e => fail json_error(e, text) }
+    c.tidy()
+    c.check_numbers()?
+    c.default_shell = ShellKind.parse(shell)?
+    c.env.inherit = EnvInherit.parse(inherit)?
+    c.check_env()?
+    c
+}
+fn Config.read(mut c: Config, i: u64, mut r: JsonReader, mut shell: str, mut inherit: str) fails { JsonError } {
+    match i {
+        0 => c.max_lines = r.count("usize")?
+        1 => c.head_lines = r.count("usize")?
+        2 => c.tail_lines = r.count("usize")?
+        3 => c.max_bytes = r.count("usize")?
+        4 => c.default_timeout_ms = r.count("u64")?
+        5 => c.idle_secs = r.count("u64")?
+        6 => shell = r.str()?
+        7 => c.blocked_commands = r.strs()?
+        8 => c.allowed_directories = r.strs()?
+        9 => c.allow_mcp_security_edits = r.bool()?
+        10 => inherit = r.str()?
+        11 => c.env.ignore_default_excludes = r.bool()?
+        12 => c.env.exclude = r.strs()?
+        13 => c.env.include_only = r.strs()?
+        _ => c.env.set = r.vars()?
+    }
+}
+
+/// A missing file gives the defaults.
+pub fn Config.try_load(path: str) -> Config needs { win.Sys } fails { ConfigError } {
+    let raw = win.read_file(path) catch { e => {
+        if e.is_missing() { return Config {} }
+        fail .Invalid(e.text())
+    } }
+    if !raw.view_of().is_valid_utf8() { fail .Invalid("stream did not contain valid UTF-8") }
+    Config.parse(raw)?
+}
+/// The settings for a process that starts: a file that cannot be used gives the defaults, and the environment comes last.
+pub fn Config.load(path: str) -> Config needs { win.Sys } {
+    let c = Config.try_load(path) ?? Config {}
+    c.from_env()
+    c
+}
+/// `AXISH_TIMEOUT_MS` and `AXISH_IDLE_SECS`, when they are numbers above zero.
+pub fn Config.from_env(mut c: Config) needs { win.Sys } {
+    if win.env_var("AXISH_TIMEOUT_MS") is .Some(v) { if parse_count(v) is .Some(n) && n > 0 { c.default_timeout_ms = n } }
+    if win.env_var("AXISH_IDLE_SECS") is .Some(v) { if parse_count(v) is .Some(n) && n > 0 { c.idle_secs = n } }
+}
+/// A whole number with white space around it and maybe a `+`.
+fn parse_count(raw: str) -> Option<u64> {
+    let s: view str = trimmed(raw)
+    let digits: view str = if s.starts_with("+") { s[1..] } else { s }
+    if digits.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let d = digits.byte(i)
+        if !std.text.is_ascii_digit(d) { return .None }
+        let more = (d - '0').to_u64()
+        if n > (std.u64.MAX - more) / 10 { return .None }
+        n = n * 10 + more
+    }
+    .Some(n)
+}
+
+/// A reader never sees half of the file.
+pub fn Config.save(c: Config, path: str) needs { win.Sys } fails { win.Error } {
+    if win.parent(path) is .Some(dir) { win.create_dir_all(dir)? }
+    win.replace_file(path, c.json(0))?
+}
+
+/// The value of each key, as it is in the file with `indent` spaces before the key.
+fn Config.shown(c: Config, i: u64, indent: u64) -> str {
+    match i {
+        0 => "${c.max_lines}"
+        1 => "${c.head_lines}"
+        2 => "${c.tail_lines}"
+        3 => "${c.max_bytes}"
+        4 => "${c.default_timeout_ms}"
+        5 => "${c.idle_secs}"
+        6 => json_str(c.default_shell.text())
+        7 => json_strs(c.blocked_commands, indent)
+        8 => json_strs(c.allowed_directories, indent)
+        9 => "${c.allow_mcp_security_edits}"
+        10 => json_str(c.env.inherit.text())
+        11 => "${c.env.ignore_default_excludes}"
+        12 => json_strs(c.env.exclude, indent)
+        13 => json_strs(c.env.include_only, indent)
+        _ => json_vars(c.env.set, indent)
+    }
+}
+/// The whole file; `indent` is for a place inside other JSON.
+pub fn Config.json(c: Config, indent: u64) -> str {
+    let items: Vec<str> = []
+    for i in 0..KEYS.len() { items.push("\"${KEYS[i]}\": ${c.shown(i, indent + 2)}") }
+    json_block("{", items, "}", indent)
+}
+/// One setting as JSON.
+pub fn Config.get(c: Config, key: str) -> str fails { ConfigError } {
+    let .Some(i) = key_index(key) else { fail unknown_key(key) }
+    c.shown(i, 0)
+}
+
+fn Config.check_numbers(c: Config) fails { ConfigError } {
+    if c.max_lines == 0 { fail .Invalid("max_lines must be greater than 0") }
+    if c.max_bytes == 0 { fail .Invalid("max_bytes must be greater than 0") }
+    if c.head_lines > std.u64.MAX - c.tail_lines { fail .Invalid("head_lines + tail_lines overflows") }
+    if c.head_lines + c.tail_lines > c.max_lines { fail .Invalid("head_lines (${c.head_lines}) + tail_lines (${c.tail_lines}) must be <= max_lines (${c.max_lines})") }
+    if c.default_timeout_ms == 0 { fail .Invalid("default_timeout_ms must be greater than 0") }
+    if c.idle_secs == 0 { fail .Invalid("idle_secs must be greater than 0") }
+}
+fn Config.check_env(c: Config) fails { ConfigError } {
+    check_env(c.env.set)?
+    for list in [c.env.exclude.clone(), c.env.include_only.clone()] { for p in list { if p.contains("\0") { fail .Invalid("environment pattern cannot contain NUL bytes") } } }
+}
+
+/// Lists without white space, empty items and repeated ones.
+fn Config.tidy(mut c: Config) {
+    let blocked: Vec<str> = []
+    for item in c.blocked_commands {
+        let stem = command_stem(item)
+        if !stem.is_empty() && !blocked.contains(stem) { blocked.push(move stem) }
+    }
+    c.blocked_commands = move blocked
+    c.allowed_directories = tidy_list(c.allowed_directories, { a, b => a == b })
+    c.env.exclude = tidy_list(c.env.exclude, { a, b => std.text.eq_ignore_ascii_case(a, b) })
+    c.env.include_only = tidy_list(c.env.include_only, { a, b => std.text.eq_ignore_ascii_case(a, b) })
+    let set = win.Env.new()
+    for i in 0..c.env.set.len() { put_env(mut set, c.env.set.name_at(i), c.env.set.value_at(i)) }
+    c.env.set = move set
+}
+fn tidy_list(items: Vec<str>, same: (str, str) -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        let t = trimmed(item).to_owned()
+        let known = t.is_empty()
+        for o in out { if same(o, t) { known = true } }
+        if !known { out.push(move t) }
+    }
+    out
+}
+
+/// What `axish config set` got, as the JSON that `Config.set` takes: numbers, `yes`, and lists with commas are easier to type.
+pub fn cli_value(key: str, raw: str) -> str fails { ConfigError } {
+    let text = trimmed(raw).to_owned()
+    match key {
+        "max_lines" | "head_lines" | "tail_lines" | "max_bytes" | "default_timeout_ms" | "idle_secs" => {
+            let .Some(n) = parse_count(raw) else { fail .Invalid("invalid value '$raw' for '$key': expected a positive integer") }
+            "$n"
+        }
+        "allow_mcp_security_edits" | "env_ignore_default_excludes" => match trim_lower(raw) {
+            "true" | "1" | "yes" => "true"
+            "false" | "0" | "no" => "false"
+            _ => fail .Invalid("invalid value '$raw' for '$key': expected true or false")
+        }
+        "default_shell" => json_str(ShellKind.parse(raw)?.text())
+        "env_inherit" => json_str(EnvInherit.parse(raw)?.text())
+        "blocked_commands" | "allowed_directories" | "env_exclude" | "env_include_only" => {
+            if text.starts_with("[") { return checked_json(text, "array", key)? }
+            json_strs([trimmed(s).to_owned() for s in text.split(",") if !trimmed(s).is_empty()], 0)
+        }
+        "env_set" => {
+            if text.starts_with("{") { return checked_json(text, "object", key)? }
+            let vars = win.Env.new()
+            for part in text.split(",") {
+                let pair = trimmed(part).to_owned()
+                if pair.is_empty() { continue }
+                let .Some(at) = (try pair.find("=")).ok() else { fail .Invalid("invalid entry '$pair' for '$key': expected KEY=VALUE or JSON object") }
+                put_env(mut vars, trimmed(pair[0..at].clone()), pair[at + 1..].clone())
+            }
+            check_env(vars)?
+            json_vars(vars, 0)
+        }
+        _ => fail unknown_key(key)
+    }
+}
+fn checked_json(text: str, kind: str, key: str) -> str fails { ConfigError } {
+    let _ = read_json(text) catch { e => fail .Invalid("invalid JSON $kind for '$key': ${e.text(text)}") }
+    text.clone()
+}
+fn read_json(text: [u8]) -> Json fails { JsonError } {
+    let r = JsonReader { all: text }
+    let v = r.value(0)?
+    r.end()?
+    v
+}
+
+/// Changes one setting when the caller may and the result is valid; else nothing changes. `value` is JSON.
+pub fn Config.set(mut c: Config, key: str, value: str, caller: Caller) fails { ConfigError } {
+    let .Some(i) = key_index(key) else { fail unknown_key(key) }
+    if caller is .Mcp && is_security_key(key) && !c.allow_mcp_security_edits { fail .PermissionDenied("MCP cannot modify security key '$key' while allow_mcp_security_edits is false; edit it locally with 'axish config set $key <value>'") }
+    let v = read_json(value) catch { e => fail json_error(e, value) }
+    let new = c.clone()
+    match i {
+        0 => new.max_lines = as_count(key, v)?
+        1 => new.head_lines = as_count(key, v)?
+        2 => new.tail_lines = as_count(key, v)?
+        3 => new.max_bytes = as_count(key, v)?
+        4 => new.default_timeout_ms = as_count(key, v)?
+        5 => new.idle_secs = as_count(key, v)?
+        6 => {
+            let .Text(s) = v else { fail .Invalid("'$key' expects a string value ($SHELLS)") }
+            new.default_shell = ShellKind.parse(s)?
+        }
+        7 => new.blocked_commands = as_strs(key, v)?
+        8 => new.allowed_directories = as_strs(key, v)?
+        9 => new.allow_mcp_security_edits = as_bool(key, v)?
+        10 => {
+            let .Text(s) = v else { fail .Invalid("'$key' expects a string value (all, core, none)") }
+            new.env.inherit = EnvInherit.parse(s)?
+        }
+        11 => new.env.ignore_default_excludes = as_bool(key, v)?
+        12 => new.env.exclude = as_strs(key, v)?
+        13 => new.env.include_only = as_strs(key, v)?
+        _ => {
+            let .Object { names, values } = v else { fail .Invalid("'$key' expects an object mapping variable names to string values") }
+            let vars = win.Env.new()
+            for n in 0..names.len() {
+                let .Text(s) = values[n] else { fail .Invalid("'$key' values must be strings") }
+                put_env(mut vars, names[n], s)
+            }
+            check_env(vars)?
+            new.env.set = move vars
+        }
+    }
+    new.tidy()
+    new.check_numbers()?
+    new.check_env()?
+    c = move new
+}
+fn as_count(key: str, v: Json) -> u64 fails { ConfigError } { if v is .Count(n) { n } else { fail .Invalid("'$key' expects a non-negative integer") } }
+fn as_bool(key: str, v: Json) -> bool fails { ConfigError } { if v is .Bool(is) { is } else { fail .Invalid("'$key' expects a boolean value") } }
+fn as_strs(key: str, v: Json) -> Vec<str> fails { ConfigError } {
+    let .List(items) = v else { fail .Invalid("'$key' expects an array of strings") }
+    let out: Vec<str> = []
+    for item in items { if item is .Text(s) { out.push(s.clone()) } else { fail .Invalid("'$key' elements must be strings") } }
+    out
+}
+
+pub fn config_load_error(path: str, why: str) -> str { "[AXI: config_load_error] $path is not in effect: $why. Fix the file and run axish daemon stop, or discard its settings with axish config reset\n" }
+
+/// How the daemon is. `shells` has the path of each shell, or none.
+pub struct Diagnostics {
+    pub build_id: str
+    pub config_path: str
+    /// Why the daemon does not run on `config.json`.
+    pub config_error: Option<str> = .None
+    pub pool_status: str
+    pub warm_workers: u64 = 0
+    pub pool_error: Option<str> = .None
+    pub active_jobs: u64 = 0
+    /// In the order of their names.
+    pub shells: Vec<(str, Option<str>)> = []
+}
+pub fn Diagnostics.json(d: Diagnostics, indent: u64) -> str {
+    let pool: Vec<str> = ["\"status\": ${json_str(d.pool_status)}", "\"warm_workers\": ${d.warm_workers}"]
+    if d.pool_error is .Some(e) { pool.push("\"error\": ${json_str(e)}") }
+    let shells: Vec<str> = []
+    for s in d.shells { shells.push("${json_str(s.0)}: ${if s.1 is .Some(p) { json_str(p) } else { "null" }}") }
+    let items: Vec<str> = ["\"build_id\": ${json_str(d.build_id)}", "\"config_path\": ${json_str(d.config_path)}"]
+    if d.config_error is .Some(e) { items.push("\"config_error\": ${json_str(e)}") }
+    items.push("\"pypool\": ${json_block("{", pool, "}", indent + 2)}")
+    items.push("\"active_jobs\": ${d.active_jobs}")
+    items.push("\"shells\": ${json_block("{", shells, "}", indent + 2)}")
+    json_block("{", items, "}", indent)
+}
+/// The answer to `GetConfig`.
+pub fn snapshot_json(c: Config, d: Diagnostics) -> str { json_block("{", ["\"config_path\": ${json_str(d.config_path)}", "\"config\": ${c.json(2)}", "\"diagnostics\": ${d.json(2)}"], "}", 0) }
+/// The settings in that answer, and why the daemon does not run on its file.
+pub fn read_snapshot(json: str) -> Option<(Config, Option<str>)> {
+    try {
+        let all = std.json.Cursor.new(json)
+        let c = Config.parse(all.field("config")?.raw()?)?
+        .Some((move c, all.field("diagnostics")?.opt_str("config_error")?))
+    } catch { _ => .None }
+}

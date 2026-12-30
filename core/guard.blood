@@ -1,0 +1,18 @@
+/// The guardrails.
+namespace core
+
+fn trim_byte(s: view str, c: u8) -> view str {
+    let (from, to): (u64, u64) = (0, s.len())
+    while from < to && s.byte(from) == c { from += 1 }
+    while to > from && s.byte(to - 1) == c { to -= 1 }
+    s[from..to]
+}
+/// The name of a program without quotes, folder and extension, in lower case.
+fn command_stem(raw: str) -> str {
+    let s: view str = trim_byte(trim_byte(trimmed(raw), '"'), '\'')
+    let from = s.len()
+    while from > 0 && s.byte(from - 1) != '\\' && s.byte(from - 1) != '/' { from -= 1 }
+    let base = std.text.ascii_lower_str(s[from..].clone())
+    for ext in [".exe", ".cmd", ".bat", ".com", ".ps1"] { if base.ends_with(ext) { return base[0..base.len() - 4].clone() } }
+    base
+}
