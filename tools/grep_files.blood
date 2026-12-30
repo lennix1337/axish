@@ -52,31 +52,14 @@ fn grep(name: str, args: [str], cwd: str, mut input: win.In, mut out: win.Out, m
     }
     let show_name = g.with_name ?? (any_dir || g.files.len() > 1)
     let room: Vec<u8> = []
-    // The last one is next.
-    targets.reverse()
-    while (try targets.pop()).ok() is .Some(t) {
+    for t in targets {
         if stop.hit() { break }
-        let next = if t.is_dir { total.enter(g, t, mut targets) } else { total.search(g, f, t, show_name, mut room, mut work, mut out, stop) }
+        let next = if t.is_dir { total.tree(g, f, t, show_name, mut room, mut work, mut out, stop) } else { total.search(g, f, t.shown, t.path, show_name, mut room, mut work, mut out, stop) }
         if next == Next.Decline { return .None }
         if next == Next.End { break }
     }
     if !total.messages.is_empty() { let _ = err.text(total.messages) }
     .Some(if total.failed && !(g.shows == Shows.Nothing && total.selected) { 2 } else if total.selected { 0 } else { 1 })
-}
-
-/// Puts what the folder has on top of `targets`, in the order of Windows.
-fn Total.enter(mut total: Total, g: Grep, dir: Target, mut targets: Vec<Target>) -> Next needs { win.Sys } {
-    let entries = win.list_dir(dir.path) catch { e => return total.fail_with(g, dir.shown, e) }
-    let i = entries.len()
-    while i > 0 {
-        i -= 1
-        if entries[i].is_link() { continue }
-        let is_dir = entries[i].is_dir()
-        if if is_dir { g.exclude_dir.any({ x => x.is_match(entries[i].name) }) } else { !g.takes(entries[i].name) } { continue }
-        let shown = if dir.shown.is_empty() { entries[i].name.clone() } else { "${trim_slashes(dir.shown)}/${entries[i].name}" }
-        targets.push(Target { shown: move shown, path: win.join(dir.path, entries[i].name), is_dir })
-    }
-    .Continue
 }
 
 /// An error of a file or folder: before any output the real tool can still do all of it.
@@ -116,27 +99,58 @@ fn load_text(h: u64, mut room: Vec<u8>) -> Option<u64> needs { win.Sys } fails {
     .Some(write)
 }
 
-fn Total.search(mut total: Total, g: Grep, f: Finder, t: Target, show_name: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop) -> Next needs { win.Sys } {
-    let h = open_read(t.path) catch { e => return total.fail_with(g, t.shown, e) }
-    defer win.close(h)
-    let separate = g.has_context() && total.wrote
-    let text = load_text(h, mut room) catch { e => return total.fail_with(g, t.shown, e) }
-    let s = Search { name: t.shown.clone(), show_name, whole: text.is_some() }
-    let alive = if text is .Some(n) { s.run(g, f, room.view_of()[0..n], separate, mut work, mut out) } else {
-        if !total.wrote { return .Decline }
-        let file = win.In.from(h)
-        let still = s.stream(g, f, mut file, separate, false, mut work, mut out, stop)
-        if file.error is .Some(e) {
-            total.selected = total.selected || s.selected > 0
-            return total.fail_with(g, t.shown, e)
+/// What one file gave.
+@derive(Copy) enum Seen { Fine, Binary, TooLarge, Failed(win.Error) }
+
+/// Searches a file that fits in memory. `alive` is false when nobody reads the output any more.
+fn look(g: Grep, f: Finder, mut s: Search, path: str, separate: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, mut alive: bool) -> Seen needs { win.Sys } {
+    let h = open_read(path) catch { e => return .Failed(e) }
+    let text = try load_text(h, mut room)
+    win.close(h)
+    match text {
+        .Err(e) => .Failed(e)
+        .Ok(.None) => .TooLarge
+        .Ok(.Some(n)) => {
+            alive = s.run(g, f, room.view_of()[0..n], separate, mut work, mut out)
+            if s.binary { return .Binary }
+            if alive { alive = s.close(g, mut out) }
+            .Fine
         }
-        still
     }
-    if s.binary && s.whole {
-        if !total.wrote { return .Decline }
-        alive = out.text("Binary file ${s.name} matches\n")
-    } else if alive { alive = s.close(g, mut out) }
-    total.selected = total.selected || s.selected > 0
-    total.wrote = total.wrote || s.wrote || s.binary || g.shows == Shows.Count || (g.shows == Shows.Files && s.selected > 0)
-    if !alive || (g.shows == Shows.Nothing && total.selected) { .End } else { .Continue }
+}
+/// Whether the search of a file printed something.
+fn Search.printed_any(s: Search, g: Grep) -> bool { s.wrote || g.shows == Shows.Count || (g.shows == Shows.Files && s.selected > 0) }
+
+fn Total.search(mut total: Total, g: Grep, f: Finder, shown: str, path: str, show_name: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop) -> Next needs { win.Sys } {
+    let s = Search { name: shown.clone(), show_name, whole: true }
+    let alive = true
+    let seen = look(g, f, mut s, path, g.has_context() && total.wrote, mut room, mut work, mut out, mut alive)
+    total.wrote = total.wrote || (seen is .Fine && s.printed_any(g))
+    total.settle(g, f, seen, s.selected > 0, shown, path, show_name, mut work, mut out, stop, alive)
+}
+
+/// Counts a file whose lines are printed, and does what is left of one that was not searched.
+fn Total.settle(mut total: Total, g: Grep, f: Finder, seen: Seen, selected: bool, shown: str, path: str, show_name: bool, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop, alive: bool) -> Next needs { win.Sys } {
+    let on = alive
+    match seen {
+        .Fine => total.selected = total.selected || selected
+        .Failed(e) => return total.fail_with(g, shown, e)
+        .Binary => {
+            if !total.wrote { return .Decline }
+            total.selected = true
+            on = out.text("Binary file $shown matches\n")
+        }
+        .TooLarge => {
+            if !total.wrote { return .Decline }
+            let h = open_read(path) catch { e => return total.fail_with(g, shown, e) }
+            defer win.close(h)
+            let file = win.In.from(h)
+            let s = Search { name: shown.clone(), show_name, whole: false }
+            on = s.stream(g, f, mut file, g.has_context(), false, mut work, mut out, stop)
+            total.selected = total.selected || s.selected > 0
+            if file.error is .Some(e) { return total.fail_with(g, shown, e) }
+            on = on && s.close(g, mut out)
+        }
+    }
+    if !on || (g.shows == Shows.Nothing && total.selected) { .End } else { .Continue }
 }
