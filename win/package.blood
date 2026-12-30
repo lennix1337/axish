@@ -14,5 +14,6 @@ Package {
             "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject", "WaitForMultipleObjects"
             "OpenProcess", "OpenProcessToken", "GetTokenInformation", "SetLastError"
         ]
+        windows: Link { libs: ["advapi32"] }
     }
 }

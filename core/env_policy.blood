@@ -66,7 +66,7 @@ fn matches_any(patterns: Vec<str>, name: str) -> bool {
     false
 }
 
-/// The whole of the text `t` against the pattern `p`, where `*` (any run) and `?` (one character), without the case of ASCII letters.
+/// The whole of the text `t` against the pattern `p`, where `*` is any run and `?` one character. ASCII letters match in any case.
 pub fn wildcard(p: [u8], t: [u8]) -> bool {
     let (pi, ti): (u64, u64) = (0, 0)
     let star: Option<u64> = .None
