@@ -184,7 +184,7 @@ pub fn needs_bash(command: str, list: SequentialList) -> bool {
     has_escaped_pattern(command) || has_bash_expansion(command) || uses_path_variable(command) || with_bash_quotes(command).is_none() || command.replace("/dev/null", "").contains("/dev/")
         || any_background(list) || any_command(list, { c => is_bash_command(c, command) })
 }
-/// `rm \\*.txt` is one file with a star in its name. The evaluator would take all of them.
+/// `rm \*.txt` is one file with a star in its name. The evaluator would take all of them.
 fn has_escaped_pattern(command: str) -> bool {
     let b: [u8] = command
     for i in 1..b.len() {
