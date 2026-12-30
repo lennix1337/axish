@@ -134,3 +134,14 @@ pub fn Spill.close(mut s: Spill) needs { Sys } {
     close(s.file)
     s = Spill { room: s.room }
 }
+/// All of it, without a copy when it is in memory.
+pub fn Spill.into_bytes(move s: Spill) -> Vec<u8> needs { Sys } {
+    if s.file != 0 {
+        let all = s.bytes(std.u64.MAX)
+        s.close()
+        return all
+    }
+    let all = std.mem.take(mut s.memory)
+    if s.start > 0 { all.consume(s.start) }
+    all
+}
