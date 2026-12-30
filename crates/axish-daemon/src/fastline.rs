@@ -1252,7 +1252,7 @@ mod tests {
             }
         }
         // Where `xargs` cuts the list depends on the size of the environment.
-        let check_pad = |pad: usize| {
+        for pad in 0..48 {
             let mut vars = vars.clone();
             vars.insert("AXISH_PAD".to_string(), "p".repeat(pad));
             let line = "find many -type f | xargs wc -l | sort | uniq -c";
@@ -1280,14 +1280,7 @@ mod tests {
                 lines(&got, &real),
                 lines(&real, &got)
             );
-        };
-        // Each length is on its own, so four of them run at a time.
-        std::thread::scope(|scope| {
-            for first in 0..4 {
-                let check_pad = &check_pad;
-                scope.spawn(move || (first..48).step_by(4).for_each(check_pad));
-            }
-        });
+        }
         // The orders of `sort` and `uniq` on mixed text.
         let text = fs::read(dir.join("src/n.txt")).unwrap();
         for options in ["", "-r", "-n", "-rn", "-n -r"] {
