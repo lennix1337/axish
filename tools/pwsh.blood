@@ -1,0 +1,40 @@
+namespace tools
+
+/// A trivial PowerShell line of one cmdlet as the command that does the same here, so that no pwsh starts. None for anything more.
+pub fn translate_pwsh(line: str) -> Option<str> {
+    let text = line.trim()
+    for i in 0..text.len() { if is_in(text.byte(i).to_u32(), "|;$${}") { return .None } }
+    let words = quoted_words(text) ?? return .None
+    if words.is_empty() { return .None }
+    let rest = ""
+    let has_option = false
+    for w in words.view_of()[1..] {
+        if w.starts_with("-") { has_option = true }
+        rest.push(" \"${w.replace("\"", "\\\"")}\"")
+    }
+    let alone = words.len() == 1
+    match std.text.ascii_lower_str(words[0]) {
+        "get-location" | "gl" => if alone { .Some("pwd") } else { .None }
+        "get-childitem" | "gci" => if has_option { .None } else { .Some("ls$rest") }
+        "get-content" | "gc" => if has_option || alone { .None } else { .Some("cat$rest") }
+        "write-output" => .Some(if alone { "echo " } else { "echo$rest" })
+        "select-string" | "sls" => if has_option || alone { .None } else { .Some("rg -n$rest") }
+        _ => .None
+    }
+}
+/// None when a quote stays open.
+fn quoted_words(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word = ""
+    let quote: u32 = 0
+    for c in scalars(text) {
+        if quote != 0 {
+            if c == quote { quote = 0 } else { std.text.push_scalar(mut word, c) }
+        } else if c == '"' || c == '\'' { quote = c } else if std.text.is_whitespace(std.text.Char(c)) {
+            if !word.is_empty() { out.push(std.mem.take(mut word)) }
+        } else { std.text.push_scalar(mut word, c) }
+    }
+    if quote != 0 { return .None }
+    if !word.is_empty() { out.push(move word) }
+    .Some(out)
+}

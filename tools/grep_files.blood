@@ -17,6 +17,8 @@ fn Grep.takes(g: Grep, name: str) -> bool {
 fn grep(name: str, args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop) -> Option<i32> needs { win.Sys } {
     let g = parse_grep(name, args) ?? return .None
     let f = Finder.of(g) ?? return .None
+    // An empty match has its own rules with `-w`.
+    if g.word && (regex.is_match_bytes(f.m, "") || g.patterns.any({ p => p.contains(r"\b") || p.contains(r"\B") })) { return .None }
     let work = f.m.scratch()
     if g.files.is_empty() && !g.recursive {
         let s = Search { name: "(standard input)", show_name: g.with_name ?? false, whole: false }
@@ -85,7 +87,10 @@ fn Total.fail_with(mut total: Total, g: Grep, shown: str, e: win.Error) -> Next 
     .Continue
 }
 
-/// The text of a file in `room`, with `\n` for `\r\n`, and its length; none when it is too large.
+/// GNU grep looks for `\r\n` in each buffer, and drops every `\r` of a buffer that has one. Up to this size a file is one buffer.
+const ONE_BUFFER: u64 = 65_536
+
+/// The text of a file in `room`, with `\n` for `\r\n`, and its length; none when it is too large, or has `\r` that only GNU grep places right.
 fn load_text(h: u64, mut room: Vec<u8>) -> Option<u64> needs { win.Sys } fails { win.Error } {
     let size = win.file_size(h)?
     if size > LARGEST { return .None }
@@ -97,7 +102,18 @@ fn load_text(h: u64, mut room: Vec<u8>) -> Option<u64> needs { win.Sys } fails {
         if got == 0 { break }
         end += got
     }
-    .Some(drop_cr(mut room, 0, end))
+    let n = drop_cr(mut room, 0, end)
+    if n == end { return .Some(n) }
+    let write = std.bytes.find_byte(room, 0, n, '\r')
+    if write == n { return .Some(n) }
+    if end > ONE_BUFFER { return .None }
+    for read in write..n {
+        if room[read] != '\r' {
+            room[write] = room[read]
+            write += 1
+        }
+    }
+    .Some(write)
 }
 
 fn Total.search(mut total: Total, g: Grep, f: Finder, t: Target, show_name: bool, mut room: Vec<u8>, mut work: regex.Scratch, mut out: win.Out, stop: win.Stop) -> Next needs { win.Sys } {

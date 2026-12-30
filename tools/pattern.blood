@@ -40,9 +40,10 @@ fn halves(s: str, sep: str) -> Option<(str, str)> {
     .Some((s[0..cut].clone(), s[cut + sep.len()..].clone()))
 }
 
-/// The end of `out` repeats something: a second repetition has odd rules.
+/// The end of `out` repeats something or is an anchor: to repeat that has odd rules.
 fn ends_repeated(out: str) -> bool {
     let n = out.len()
+    if out.ends_with(r"\b") || out.ends_with(r"\B") || out.ends_with(r"\b{start}") || out.ends_with(r"\b{end}") || (out.ends_with("$$") && !out.ends_with(r"\$$")) { return true }
     if n == 0 || !(out.byte(n - 1) == '*' || out.byte(n - 1) == '+' || out.byte(n - 1) == '?') { return false }
     let slashes: u64 = 0
     while slashes + 1 < n && out.byte(n - 2 - slashes) == '\\' { slashes += 1 }
@@ -76,7 +77,7 @@ fn translate_regex(pattern: str, extended: bool) -> Option<str> {
                 at_start = true
                 continue
             }
-            if at_start || symbol == '}' { return .None }
+            if at_start || symbol == '}' || (symbol == '{' && ends_repeated(out)) { return .None }
             if symbol == ')' {
                 if depth == 0 { return .None }
                 depth -= 1
@@ -178,10 +179,20 @@ fn push_bracket(chars: Vec<u32>, from: u64, mut out: str) -> Option<u64> {
                 at += 1
             }
             if at + 1 >= n { return .None }
-            match name {
-                "alnum" | "alpha" | "blank" | "cntrl" | "digit" | "lower" | "punct" | "space" | "upper" | "xdigit" => out.push("[:$name:]")
+            // In UTF-8 a class has the letters of every language: `é` is in `[:alpha:]`.
+            out.push(match name {
+                "alpha" => r"\p{L}\p{Nl}"
+                "alnum" => r"\p{L}\p{Nl}\p{Nd}"
+                "upper" => r"\p{Lu}"
+                "lower" => r"\p{Ll}"
+                "punct" => r"\p{P}\p{S}\p{No}"
+                "space" => r"\s"
+                "blank" => r"\t\p{Zs}"
+                "cntrl" => r"\p{Cc}"
+                "digit" => "0-9"
+                "xdigit" => "0-9A-Fa-f"
                 _ => return .None
-            }
+            })
             i = at + 2
             continue
         }

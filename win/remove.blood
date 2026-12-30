@@ -74,11 +74,19 @@ fn enter(move path: str) -> Level needs { Sys } fails { Error } {
         if pin != 0 { break }
         sleep_ms(0)
     }
-    let names: Vec<(str, bool)> = []
-    try { list_handle(pin, mut names)? } catch { e => {
+    let listed: Vec<(str, bool)> = []
+    try { list_handle(pin, mut listed)? } catch { e => {
         close(pin)
         fail e
     } }
+    // The files first, then the folders from the last one: what a delete that fails leaves behind.
+    let names: Vec<(str, bool)> = Vec.with_capacity<(str, bool)>(listed.len())
+    for n in listed { if !n.1 { names.push((n.0.clone(), false)) } }
+    let i = listed.len()
+    while i > 0 {
+        i -= 1
+        if listed[i].1 { names.push((listed[i].0.clone(), true)) }
+    }
     Level { path, pin, names, at: 0 }
 }
 

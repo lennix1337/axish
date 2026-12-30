@@ -38,6 +38,8 @@ fn parse_grep(name: str, args: [str]) -> Option<Grep> {
     let g = Grep {}
     let syntax = if name == "egrep" { Syntax.Extended } else if name == "fgrep" { Syntax.Fixed } else { Syntax.Basic }
     let patterns: Vec<str> = []
+    // `-C` counts only for the side that has no `-A` or `-B`, wherever it stands.
+    let (around, before, after): (u64, Option<u64>, Option<u64>) = (0, .None, .None)
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].clone()
@@ -80,8 +82,7 @@ fn parse_grep(name: str, args: [str]) -> Option<Grep> {
                     g.most = parse_number(value) ?? return .None
                 } else {
                     let n = context_lines(value) ?? return .None
-                    if flag != 'B' { g.after = n }
-                    if flag != 'A' { g.before = n }
+                    if flag == 'A' { after = .Some(n) } else if flag == 'B' { before = .Some(n) } else { around = n }
                 }
                 break
             }
@@ -109,6 +110,8 @@ fn parse_grep(name: str, args: [str]) -> Option<Grep> {
         if g.files.is_empty() { return .None }
         patterns.push(g.files.remove(0) ?? "")
     }
+    g.before = before ?? around
+    g.after = after ?? around
     // Combinations with their own rules in GNU grep stay with GNU grep.
     if (g.has_context() && (g.shows != Shows.Lines || g.most != std.u64.MAX)) || (g.shows == Shows.OnlyMatching && (g.invert || g.word)) || (!g.include.is_empty() && !g.exclude.is_empty()) || g.most == 0 { return .None }
     g.fixed = syntax == Syntax.Fixed

@@ -48,7 +48,7 @@ fn mkdir(args: [str], cwd: str, mut err: win.Out) -> Option<i32> needs { win.Sys
 fn make_all(path: str) -> Option<str> needs { win.Sys } {
     let e = (try win.create_dir(path)).err() ?? return .None
     if !is_absent(e) { return if win.is_dir(path) { .None } else { .Some(e.text()) } }
-    if is_root(path) { return .Some("failed to create whole tree") }
+    if is_root(path) { return .Some(e.text()) }
     if make_all(win.parent(path) ?? "") is .Some(why) { return .Some(why) }
     let again = (try win.create_dir(path)).err() ?? return .None
     if win.is_dir(path) { .None } else { .Some(again.text()) }
@@ -139,7 +139,8 @@ fn rm(args: [str], cwd: str, mut err: win.Out) -> Option<i32> needs { win.Sys } 
 
 /// The operands of `cp` and `mv`: two paths, the second one completed with the name of the first when it is a folder.
 fn from_and_to(paths: Vec<str>, cwd: str) -> Option<(str, str)> needs { win.Sys } {
-    if paths.len() != 2 || is_drive_relative(paths[0]) || is_drive_relative(paths[1]) { return .None }
+    // An empty operand is a variable that was not set, and would name the current folder.
+    if paths.len() != 2 || paths[0].is_empty() || paths[1].is_empty() || is_drive_relative(paths[0]) || is_drive_relative(paths[1]) { return .None }
     let from = full_path(cwd, paths[0])
     let to = full_path(cwd, paths[1])
     if win.is_dir(to) { if base_name(from) is .Some(name) { to = win.join(to, name) } }
