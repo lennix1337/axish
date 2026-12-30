@@ -2,6 +2,17 @@
 
 `axish` is a Windows shell, daemon and MCP server for AI coding agents, written in Blood. Every change must keep latency low, output deterministic, and processes and pipes safe.
 
+## Where the project is
+
+- **1.0 (December 2026) is a rewrite in Blood.** Up to 0.7.0 it was Rust. There is no Rust left here: `git show v0.7.0:crates/...` has the old code, for a question about old behaviour.
+- **The behaviour of 0.7.0 is the contract**: tools, arguments, messages, `config.json`, logs, jobs and statistics on disk. A difference is a bug unless it is in this list:
+  - it equals Git Bash where 0.7.0 did not: `.*` and `[^a]` in globs, `ls -d */`, `rm \*.txt` (one file, not all), `mv` and `cp` refuse what bash refuses, `{01..03}`, the order of `2>&1`;
+  - blocked commands are found behind `env`, `eval`, `xargs`, `sudo`, `call`, `iex`, quotes and redirections;
+  - `rg -uu` shows hidden files, as the real one; stdin without input is a terminal for Python, as in a normal start;
+  - settings of the agents keep their line ends and layout.
+- **Known costs against 0.7.0:** the very same search repeated takes 0.05 ms more, and an idle daemon reserves about 18 MB instead of 13 (0.1 MB in RAM in both).
+- **Release:** set the version in `app/package.blood`, `BUILD` in `core/messages.blood`, `VERSION` in `app/cli_help.blood` and `npm/package.json`, merge, then push the tag `vX.Y.Z`. The Release workflow builds, tests, publishes the zip and npm. Nothing is published by hand.
+
 ## Map
 
 One package per folder; each file starts with a comment that says what it holds.
