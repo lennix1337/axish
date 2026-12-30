@@ -63,6 +63,8 @@ struct Rx {
     /// A class or a literal that can match a line feed.
     feeds: bool = false
     literal_feed: bool = false
+    /// Classes that are open.
+    classes: u64 = 0
 }
 
 /// A part of a class, or an atom, as the reader of escapes finds it.
@@ -732,8 +734,11 @@ fn Rx.class(mut p: Rx) -> (str, bool, bool, u64) fails { PatternError } {
                 feed = feed || has != not
                 continue
             }
-            // Two levels are enough for a person; the engine keeps 32.
+            // Two levels are enough for a person; the engine keeps 32, and each one takes stack here.
+            if p.classes == 28 { fail .Declined }
+            p.classes += 1
             let (inside, not, has, more) = p.class()?
+            p.classes -= 1
             cost += more
             feed = feed || has != not
             if !not { text.push(inside) } else { text.push(if p.rules.single { "[^$inside]" } else { "[^$inside\\n]" }) }

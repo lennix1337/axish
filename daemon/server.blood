@@ -381,7 +381,7 @@ fn Core.exec(c: Core, move call: core.ExecShell, env: win.Env, caller: core.Call
             let size: (Option<u16>, Option<u16>) = if tty is .Some(t) { (.Some(t.0), .Some(t.1)) } else { (.None, .None) }
             let answer = job_answer(try c.jobs.promote(Promotion {
                 command: call.command.clone(), cwd: call.cwd.clone(), owner_pid: call.owner_pid, interactive: keeps_stdin, cols: size.0, rows: size.1, after_ms: ms
-                ceiling: if times.limit_ms is .Some(most) { .Some(Ceiling { deadline_ns: began_ns + most * 1_000_000, total_ms: most }) } else { .None }, budget: call.output_budget
+                ceiling: if times.limit_ms is .Some(most) { .Some(Ceiling { deadline_ns: began_ns.saturating_add(most.saturating_mul(1_000_000)), total_ms: most }) } else { .None }, budget: call.output_budget
             }, move live, move out, move err, caller))
             answer.duration_ms = ms
             answer

@@ -66,7 +66,9 @@ struct Refusal { message: str, snippet: str, left: u64 }
 const MAX_DEPTH: u64 = 8
 
 /// Reads `s[at..end]`. `literal` has the `{` with its `}` that were tried and are plain text, so that no text is tried twice for each brace around it.
-struct Reader { s: [u8], at: u64, end: u64, depth: u64, literal: Vec<(u64, u64)> }
+/// Words that the braces of a line make. A line with more goes to Git Bash: each word takes memory of the daemon.
+const MOST_WORDS: u64 = 200_000
+struct Reader { s: [u8], at: u64, end: u64, depth: u64, literal: Vec<(u64, u64)>, words: u64 = 0 }
 
 pub fn parse(line: str) -> SequentialList fails { ParseError } {
     let r = Reader { s: line, at: 0, end: line.len(), depth: 0, literal: [] }
@@ -421,6 +423,7 @@ fn name_end(r: Reader, from: u64) -> u64 {
 
 /// A whole word, quoted parts included. Empty when no word is here.
 fn read_word(mut r: Reader) -> Vec<WordPart> fails { Refusal } {
+    let start = r.at
     let parts: Vec<WordPart> = []
     while r.at < r.end {
         let from = r.at
@@ -432,7 +435,14 @@ fn read_word(mut r: Reader) -> Vec<WordPart> fails { Refusal } {
         }
         parts.append_move(move more)
     }
+    let made: u64 = 1
+    for p in parts { if p is .Brace(words) { made = made.saturating_mul(words.len()) } }
+    if made > 1 { count_words(mut r, start, made)? }
     parts
+}
+fn count_words(mut r: Reader, from: u64, made: u64) fails { Refusal } {
+    r.words = r.words.saturating_add(made)
+    if r.words > MOST_WORDS { fail refusal(r, from, "Too many words.") }
 }
 
 /// Quoted strings that touch each other are one part.
@@ -635,7 +645,10 @@ fn read_brace(mut r: Reader) -> Option<Vec<Word>> fails { Refusal } {
     let .Some(close) = brace_end(r, mut commas) else { return .None }
     if commas.is_empty() {
         let words = brace_range(text(r.s[open + 1..close]))
-        if words.is_some() { r.at = close + 1 }
+        if words is .Some(w) {
+            r.at = close + 1
+            count_words(mut r, open, w.len())?
+        }
         return words
     }
     for seen in r.literal { if seen.0 == open && seen.1 == close { return .None } }
