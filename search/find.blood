@@ -1,0 +1,124 @@
+/// `find` for the common forms: start folders, `-name`, `-iname`, `-type f|d`, `-maxdepth`, `-mindepth`, `!` and `-o`.
+/// The output is that of GNU find in Git Bash, order included; everything else goes to GNU find.
+namespace search
+
+enum FindTest {
+    /// The pattern, and whether case is ignored.
+    Name { pattern: str, any_case: bool }
+    Folder(bool)
+}
+
+struct FindPlan {
+    starts: Vec<str>
+    /// Alternatives (`-o`) of tests that must all hold, each possibly negated.
+    any: Vec<Vec<(bool, FindTest)>>
+    min_depth: u64
+    max_depth: u64
+}
+
+/// True when `find` below knows these arguments.
+pub fn find_supports(args: [str]) -> bool { find_plan(args).is_some() }
+
+/// `find` in this process. `.None`: nothing was written, and GNU find must run.
+pub fn find(args: Vec<str>, cwd: str, mut out: win.Out, mut err: win.Out, stop: win.Stop, c: Caches) -> Option<i32> needs { win.Sys } {
+    .None
+}
+
+/// A start folder that GNU find would read as the same folder and print as typed.
+fn plain_start(start: str) -> bool {
+    let b: [u8] = start
+    let from: u64 = if b.len() >= 4 && std.text.is_ascii_alpha(b[0]) && b[1] == ':' && b[2] == '/' { 3 } else { 0 }
+    let rest = b[from..]
+    if rest.is_empty() || rest[0] == '/' || rest[0] == '~' { return false }
+    let part: u64 = 0
+    for i in 0..rest.len() + 1 {
+        if i < rest.len() && rest[i] != '/' {
+            let c = rest[i]
+            if c == '\\' || c == ':' || c == '*' || c == '?' || c == '[' { return false }
+            continue
+        }
+        let name = rest[part..i]
+        part = i + 1
+        if name.is_empty() || name.eq(b".") || name.eq(b"..") { continue }
+        let end = name[name.len() - 1]
+        if end == '.' || end == ' ' { return false }
+    }
+    true
+}
+
+fn find_depth(word: str) -> Option<u64> {
+    let b: [u8] = word
+    for c in b { if c < '0' || c > '9' { return .None } }
+    (try std.num.parse_u64(word)).ok()
+}
+
+/// `.None` for what only GNU find does.
+fn find_plan(args: [str]) -> Option<FindPlan> {
+    let i: u64 = 0
+    let starts: Vec<str> = []
+    while i < args.len() && !args[i].starts_with("-") && args[i] != "!" {
+        if !plain_start(args[i]) { return .None }
+        starts.push(args[i].clone())
+        i += 1
+    }
+    if starts.is_empty() { starts.push(".") }
+    let any: Vec<Vec<(bool, FindTest)>> = []
+    let all: Vec<(bool, FindTest)> = []
+    let (low, high) = (0u64, std.u64.MAX)
+    let (negate, operator, printed) = (false, false, false)
+    while i < args.len() {
+        // `-print` is only the default action when nothing follows it.
+        if printed { return .None }
+        let word: view str = args[i]
+        i += 1
+        match word {
+            "-maxdepth" | "-mindepth" => {
+                // After a test GNU find warns about the order.
+                if !any.is_empty() || !all.is_empty() || negate || i >= args.len() { return .None }
+                let .Some(depth) = find_depth(args[i]) else { return .None }
+                i += 1
+                if word == "-maxdepth" { high = depth } else { low = depth }
+                continue
+            }
+            "!" | "-not" => {
+                negate = !negate
+                operator = true
+                continue
+            }
+            "-o" | "-or" | "-a" | "-and" => {
+                if operator || all.is_empty() { return .None }
+                if word == "-o" || word == "-or" { any.push(std.mem.take(mut all)) }
+                operator = true
+                continue
+            }
+            "-print" => {
+                if operator || !any.is_empty() { return .None }
+                printed = true
+                continue
+            }
+            "-name" | "-iname" => {
+                if i >= args.len() { return .None }
+                let pattern = args[i].clone()
+                i += 1
+                let any_case = word == "-iname"
+                // Brackets, escapes and the case of other alphabets stay with GNU find, and so does `?`: the locale decides whether it is one byte or one character.
+                let b: [u8] = pattern
+                for c in b { if c == '[' || c == '\\' || c == '/' || c == '?' || (any_case && c >= 128) { return .None } }
+                all.push((negate, .Name { pattern, any_case }))
+            }
+            "-type" => {
+                if i >= args.len() { return .None }
+                let kind: view str = args[i]
+                i += 1
+                if kind != "f" && kind != "d" { return .None }
+                all.push((negate, .Folder(kind == "d")))
+            }
+            _ => return .None
+        }
+        negate = false
+        operator = false
+    }
+    if operator || (!any.is_empty() && all.is_empty()) { return .None }
+    any.push(move all)
+    .Some(FindPlan { starts, any, min_depth: low, max_depth: high })
+}

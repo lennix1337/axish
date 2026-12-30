@@ -1,0 +1,6 @@
+namespace search
+
+/// `rg` in this process. `.None`: nothing was read or written, and rg.exe must run.
+pub fn rg(args: Vec<str>, cwd: str, mut input: win.In, mut out: win.Out, mut err: win.Out, stop: win.Stop, c: Caches) -> Option<i32> needs { win.Sys } {
+    .None
+}

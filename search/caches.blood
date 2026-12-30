@@ -1,0 +1,7 @@
+namespace search
+
+/// What the daemon remembers of trees between commands.
+pub struct Caches { priv on: bool = false }
+
+/// For a process that keeps nothing.
+pub fn Caches.off() -> Caches { Caches {} }
