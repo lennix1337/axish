@@ -10,7 +10,7 @@ Package {
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFinalPathNameByHandleW", "GetFullPathNameW", "CreateHardLinkW"
             "FindFirstFileExW", "FindNextFileW", "FindClose"
             "GetCurrentDirectoryW", "GetTempPathW", "GetModuleFileNameW", "GetEnvironmentStringsW", "FreeEnvironmentStringsW", "GetEnvironmentVariableW", "lstrlenW"
-            "GetCurrentProcess", "GetCurrentProcessId", "GetTickCount64", "GetSystemTimeAsFileTime", "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "Sleep", "ExitProcess"
+            "GetCurrentProcess", "GetCurrentProcessId", "GetCommandLineW", "GetTickCount64", "GetSystemTimeAsFileTime", "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "Sleep", "ExitProcess"
             "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject", "WaitForMultipleObjects"
             "OpenProcess", "OpenProcessToken", "GetTokenInformation", "SetLastError"
             "CreatePipe", "CreateNamedPipeW", "ConnectNamedPipe", "WaitNamedPipeW", "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "ConvertStringSecurityDescriptorToSecurityDescriptorW"

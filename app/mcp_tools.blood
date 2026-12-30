@@ -19,9 +19,9 @@ fn run_tool(client: daemon.Client, name: str, args: std.json.DocNode, key: str) 
             "job" => ask_for_text(client, job_request(args, key)?)?
             "get_config" => ask_for_text(client, .GetConfig)?
             "set_config" => {
-                let name = need_text(args, "key")?
+                let setting = need_text(args, "key")?
                 let .Some(value) = args.get("value") else { fail refusal("missing required argument: value") }
-                ask_for_text(client, .SetConfig { key: name, value: std.text.from_utf8_lossy(value.raw_bytes()) })?
+                ask_for_text(client, .SetConfig { key: setting, value: std.text.from_utf8_lossy(value.raw_bytes()) })?
             }
             _ => fail refusal("unknown tool: $name")
         }

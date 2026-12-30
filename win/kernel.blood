@@ -46,6 +46,7 @@ shareable extern service Kernel {
     fn wide_len(at: u64) -> i32 = "lstrlenW"
     fn this_process() -> u64 = "GetCurrentProcess"
     fn pid() -> u32 = "GetCurrentProcessId"
+    fn command_line() -> u64 = "GetCommandLineW"
     fn ticks() -> u64 = "GetTickCount64"
     fn system_time(mut now: u64) = "GetSystemTimeAsFileTime"
     fn split_time(mut time: u64, mut into: SystemTime) -> i32 = "FileTimeToSystemTime"

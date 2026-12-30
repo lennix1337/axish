@@ -1,6 +1,6 @@
 /// `axish --mcp`: one JSON-RPC message for each line of stdin, and the answers on stdout, where nothing else is ever written.
 ///
-/// Every agent session keeps this process open, so it must cost little while it waits. The thread that reads runs no call and takes no small block of memory (24 to 64 bytes): the first one takes 1 MiB until the thread ends. A thread that ran a call waits a few seconds for the next one and ends, which gives all of its memory back. In its place comes one that has run nothing: starting a thread takes longer than a small command.
+/// Every agent session keeps this process open, so it must cost little while it waits. The thread that reads runs no call and takes no small block of memory (24 to 64 bytes): the first one takes 1 MiB until the thread ends. So `main` asks `win.only_argument_is("--mcp")` before it reads its arguments. A thread that ran a call waits a few seconds for the next one and ends, which gives all of its memory back. In its place comes one that has run nothing: starting a thread takes longer than a small command.
 namespace axish
 
 /// Newest first.
@@ -287,7 +287,7 @@ fn Server.answer(s: Server, job: Job) needs { win.Sys } {
 fn Server.call_answer(s: Server, job: Job) -> std.bytes.Bytes needs { win.Sys } {
     let (from, to) = core.trim_range(job.line)
     let line = job.line.view_of()
-    let doc = std.json.Doc.parse_bytes_with(line[from..to], std.json.ParseOptions { surrogates: .Reject }) catch { _ => return parse_error(line[from..to]) }
+    let doc = std.json.Doc.parse_bytes_with(line[from..to], std.json.ParseOptions { surrogates: .Reject }) catch { std.json.Bad { .. } => return parse_error(line[from..to]) }
     let root = doc.root()
     let .Some(nothing) = root.get("method") else { return parse_error("") }
     // `nothing` is a text, so it has no argument.

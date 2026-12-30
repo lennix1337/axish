@@ -56,3 +56,17 @@ pub fn is_console(handle: u64) -> bool needs { Sys } {
 pub fn print(s: str) needs { Sys } { write_all(std_out(), std.bytes.of_str(s)) ?? () }
 pub fn print_line(s: str) needs { Sys } { print("$s\n") }
 pub fn warn(s: str) needs { Sys } { write_all(std_err(), std.bytes.of_str("$s\n")) ?? () }
+
+/// True when this program got exactly this one argument, written without quotes. It takes no small block of memory (24 to 64 bytes), as `std.os.args` does: the first one takes 1 MiB of the process.
+pub fn only_argument_is(arg: str) -> bool needs { Sys } {
+    let at = Kernel.command_line()
+    let n = Kernel.wide_len(at).to_u64() * 2
+    let line: Vec<u8> = Vec.filled(std.num.max(n, 256), 0)
+    Kernel.copy_out(mut line, at, n)
+    let said: Vec<u8> = Vec.with_capacity<u8>(line.len())
+    for i in 0..n / 2 { said.push(if line[i * 2 + 1] == 0 { line[i * 2] } else { '?' }) }
+    // The name of the program ends at its second quote, or at a space.
+    let size = said.len()
+    let end = if size > 0 && said[0] == '"' { std.bytes.find_byte(said, 1, size, '"') + 1 } else { std.bytes.find_byte2(said, 0, size, ' ', '\t') }
+    end < size && std.bytes.eq(std.bytes.trim_ascii(said.view_of()[end..]), arg)
+}
