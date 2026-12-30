@@ -1,5 +1,6 @@
 """A command sent to the daemon runs exactly once, whatever happens to that daemon: an upgrade,
 `axish daemon stop` or a crash."""
+import json
 import os
 import subprocess
 import unittest
@@ -156,3 +157,16 @@ class Daemon(unittest.TestCase):
         self.assertIn("restart this session", message)
         self.assertIn("cannot start", message)
         self.assertIn("axishd stopped", sb.run(["daemon", "status"], exe=other_name)[1])
+
+    def test_inputs_that_once_ended_the_daemon(self):
+        sb = self.sandbox("robust")
+        mcp = sb.mcp()
+        nested = "[" * 200 + "a" + "]" * 200
+        for line in (f"echo a | rg '{nested}'", "ls " + "a/" * 12000 + "*", "ls " + "**/" * 500 + "zz*"):
+            self.assertNotIn("lost the connection", mcp.call("exec", command=line)[0], line[:40])
+        reply = mcp.call("exec", command="ping -n 2 127.0.0.1", timeout_ms=2**64 - 1, yield_ms=100)[0]
+        self.assertIn("running", reply)
+        for _ in range(40):
+            calls = [mcp.start("exec", command="sleep 20", timeout_ms=30000) for _ in range(16)]
+            mcp.send_raw("".join(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": c}}) + "\n" for c in calls))
+            self.assertIn("ping", mcp.call("exec", command="echo ping")[0])

@@ -18,6 +18,15 @@ fn json_error(e: JsonError, all: [u8]) -> ConfigError { .Invalid(e.text(all)) }
 
 /// From the text of `config.json`. A setting that is not there has its default, and a name that is not a setting is ignored.
 pub fn Config.parse(text: [u8]) -> Config fails { ConfigError } {
+    let (c, shell, inherit) = Config.read_all(text)?
+    c.check_numbers()?
+    c.default_shell = ShellKind.parse(shell)?
+    c.env.inherit = EnvInherit.parse(inherit)?
+    c.check_env()?
+    c
+}
+/// The settings as they are written, tidy but not checked, and the names of the shell and of the environment to inherit.
+fn Config.read_all(text: [u8]) -> (Config, str, str) fails { ConfigError } {
     let r = JsonReader { all: text }
     let c = Config {}
     // These two are checked after the numbers.
@@ -61,11 +70,7 @@ pub fn Config.parse(text: [u8]) -> Config fails { ConfigError } {
         r.end()?
     } catch { e => fail json_error(e, text) }
     c.tidy()
-    c.check_numbers()?
-    c.default_shell = ShellKind.parse(shell)?
-    c.env.inherit = EnvInherit.parse(inherit)?
-    c.check_env()?
-    c
+    (move c, move shell, move inherit)
 }
 fn Config.read(mut c: Config, i: u64, mut r: JsonReader, mut shell: str, mut inherit: str) fails { JsonError } {
     match i {
@@ -96,9 +101,20 @@ pub fn Config.try_load(path: str) -> Config needs { win.Sys } fails { ConfigErro
     if !raw.view_of().is_valid_utf8() { fail .Invalid("stream did not contain valid UTF-8") }
     Config.parse(raw)?
 }
-/// The settings for a process that starts: a file that cannot be used gives the defaults, and the environment comes last.
+/// For a file that cannot be used: the defaults, with the protections of the file when they can be read. A wrong number must not unblock a command.
+pub fn Config.fallback(path: str) -> Config needs { win.Sys } {
+    let c = Config {}
+    let raw = win.read_file(path) catch { _ => return c }
+    if !raw.view_of().is_valid_utf8() { return c }
+    if (try Config.read_all(raw)).ok() is .Some(read) {
+        c.blocked_commands = read.0.blocked_commands.clone()
+        c.allowed_directories = read.0.allowed_directories.clone()
+    }
+    c
+}
+/// The settings for a process that starts: a file that cannot be used gives the fallback, and the environment comes last.
 pub fn Config.load(path: str) -> Config needs { win.Sys } {
-    let c = Config.try_load(path) ?? Config {}
+    let c = Config.try_load(path) ?? Config.fallback(path)
     c.from_env()
     c
 }

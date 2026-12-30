@@ -199,3 +199,22 @@ class Cli(unittest.TestCase):
         code, _, err = served.run(["-Command", "Start-Sleep -Seconds 5"], env=limit)
         self.assertNotEqual(code, 0)
         self.assertIn("[AXI: timeout", err)
+
+    def test_file_commands_lose_nothing_that_the_real_ones_keep(self):
+        sb = self.sandbox("keepfiles")
+        write(os.path.join(sb.work, "d", "keep", "k2"), "file")
+        os.makedirs(os.path.join(sb.work, "k2"))
+        for name in ("a.txt", "b.txt"):
+            write(os.path.join(sb.work, name), name)
+        # A folder over a file, a file into a folder that is not there, a star that is text, a file over itself.
+        for line in ("mv k2 d/keep", "mv a.txt nodir/", "rm \\*.txt", "mv a.txt ./A.TXT/", "cp a.txt a.txt"):
+            code, out, err = sb.run(["-c", line], cwd=sb.work)
+            self.assertNotEqual(code, 0, (line, out, err))
+        self.assertEqual(read(os.path.join(sb.work, "d", "keep", "k2")), "file")
+        self.assertEqual(sorted(os.listdir(sb.work)), ["a.txt", "b.txt", "d", "k2"])
+
+    def test_a_wrong_number_in_the_settings_unblocks_nothing(self):
+        sb = self.sandbox("badnumber")
+        write(os.path.join(sb.data, "axish", "config.json"), '{"max_lines": 1, "blocked_commands": ["danger"]}')
+        code, out, err = sb.run(["-c", "danger"])
+        self.assertEqual(code, 126, (out, err))

@@ -379,7 +379,7 @@ fn has_bash_expansion(command: str) -> bool {
             '"' if !single => double = !double
             '$' if !single && i + 1 < s.len() => {
                 match s[i + 1] {
-                    '{' | '@' | '*' | '#' | '$' | '!' | '-' => return true
+                    '{' | '[' | '@' | '*' | '#' | '$' | '!' | '-' => return true
                     '(' => if i + 2 < s.len() && s[i + 2] == '(' { return true }
                     '\'' => if !double { return true }
                     _ => if std.text.is_ascii_digit(s[i + 1]) { return true }

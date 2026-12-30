@@ -137,13 +137,20 @@ fn rm(args: [str], cwd: str, mut err: win.Out) -> Option<i32> needs { win.Sys } 
     .Some(code)
 }
 
-/// The operands of `cp` and `mv`: two paths, the second one completed with the name of the first when it is a folder.
+/// The operands of `cp` and `mv`: two paths, the second one completed with the name of the first when it is a folder. None for what the real tool refuses or does in another way, since a wrong guess loses files.
 fn from_and_to(paths: Vec<str>, cwd: str) -> Option<(str, str)> needs { win.Sys } {
     // An empty operand is a variable that was not set, and would name the current folder.
     if paths.len() != 2 || paths[0].is_empty() || paths[1].is_empty() || is_drive_relative(paths[0]) || is_drive_relative(paths[1]) { return .None }
+    // `cp -r d/. to` copies what is in `d`, and not `d`.
+    let last = trim_separators(paths[0])
+    if last == "." || last == ".." || last.ends_with("/.") || last.ends_with("\\.") || last.ends_with("/..") || last.ends_with("\\..") { return .None }
     let from = full_path(cwd, paths[0])
     let to = full_path(cwd, paths[1])
-    if win.is_dir(to) { if base_name(from) is .Some(name) { to = win.join(to, name) } }
+    if win.is_dir(to) { if base_name(from) is .Some(name) { to = win.join(to, name) } } else if trim_separators(paths[1]).len() < paths[1].len() { return .None }
+    // The same file, or only another case of its name.
+    if std.text.lower(from) == std.text.lower(to) { return .None }
+    // A file in the place of a folder, or a folder in that of a file.
+    if (try win.link_meta(to)).ok() is .Some(m) { if m.is_dir() != win.is_dir(from) { return .None } }
     .Some((from, to))
 }
 
@@ -188,6 +195,11 @@ fn is_below(path: str, dir: str) -> bool needs { win.Sys } {
         at = win.parent(at) ?? return true
     }
     true
+}
+fn trim_separators(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '/' || s.byte(end - 1) == '\\') { end -= 1 }
+    s[0..end].clone()
 }
 fn trim_backslashes(s: str) -> str {
     let end = s.len()

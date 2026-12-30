@@ -644,7 +644,10 @@ fn read_brace(mut r: Reader) -> Option<Vec<Word>> fails { Refusal } {
     let commas: Vec<u64> = []
     let .Some(close) = brace_end(r, mut commas) else { return .None }
     if commas.is_empty() {
-        let words = brace_range(text(r.s[open + 1..close]))
+        let body = text(r.s[open + 1..close])
+        let words = brace_range(body)
+        // `{01..10}` keeps the zeros, which Git Bash does.
+        if words.is_some() { for side in body.splitn("..", 3) { if zero_padded(side) { fail refusal(r, open, "Numbers with zeros in front.") } } }
         if words is .Some(w) {
             r.at = close + 1
             count_words(mut r, open, w.len())?
@@ -725,5 +728,9 @@ fn brace_range(body: str) -> Option<Vec<Word>> {
         words.push(Word { parts: [.Text(std.text.from_scalar(c.to_u32()))] })
     }
     .Some(move words)
+}
+fn zero_padded(number: str) -> bool {
+    let at: u64 = if number.starts_with("-") || number.starts_with("+") { 1 } else { 0 }
+    number.len() > at + 1 && number.byte(at) == '0'
 }
 fn magnitude(n: i64) -> u64 { if n < 0 { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() } }

@@ -37,7 +37,7 @@ fn Core.new() -> Core needs { win.Sys } {
     let loaded = try core.Config.try_load(path)
     let (config, startup_error): (core.Config, Option<str>) = match move loaded {
         .Ok(c) => (move c, .None)
-        .Err(e) => (core.Config {}, .Some(e.text().to_owned()))
+        .Err(e) => (core.Config.fallback(path), .Some(e.text().to_owned()))
     }
     config.from_env()
     let c = Core {

@@ -28,7 +28,7 @@ fn expand_glob(cwd: str, pattern: str, stop: win.Stop) -> Vec<str> needs { win.S
     let last = g.parts.len() - 1
     if g.parts[last] == "**" { g.parts[last] = "*" }
     g.folders = slashed.ends_with("/")
-    g.walk(if absolute { pattern[0..root].clone() } else { cwd.clone() }, shown, 0)
+    g.walk(if absolute { pattern[0..root].clone() } else { cwd.clone() }, shown, 0, 0)
     let Glob { found, .. } = move g
     if found.is_empty() { return [pattern.clone()] }
     found.sort()
@@ -41,28 +41,39 @@ fn expand_glob(cwd: str, pattern: str, stop: win.Stop) -> Vec<str> needs { win.S
 /// `folders`: the pattern ends in `/`.
 struct Glob { parts: Vec<str>, folders: bool, found: Vec<str>, stop: win.Stop }
 
-fn Glob.walk(mut g: Glob, dir: str, shown: str, i: u64) needs { win.Sys } {
-    if g.stop.hit() { return }
+/// No tree of a person is this deep, and each level takes stack.
+const DEEPEST_GLOB: u64 = 2_000
+
+fn Glob.walk(mut g: Glob, from_dir: str, from_shown: str, from_part: u64, depth: u64) needs { win.Sys } {
+    if g.stop.hit() || depth > DEEPEST_GLOB { return }
+    let (dir, shown, i) = (from_dir.clone(), from_shown.clone(), from_part)
+    // Names without a pattern need no level of their own.
+    while !has_glob(g.parts[i]) {
+        dir = win.join(dir, g.parts[i])
+        shown.push(g.parts[i])
+        if i + 1 == g.parts.len() {
+            if g.folders { shown.push("/") }
+            if (try win.link_meta(dir)).is_ok() && (!g.folders || win.is_dir(dir)) { g.found.push(move shown) }
+            return
+        }
+        shown.push("/")
+        i += 1
+        if g.stop.hit() { return }
+    }
     let is_last = i + 1 == g.parts.len()
     let part = g.parts[i].clone()
-    if !has_glob(part) {
-        let full = win.join(dir, part)
-        if !is_last { return g.walk(full, "$shown$part/", i + 1) }
-        if (try win.link_meta(full)).is_ok() && (!g.folders || win.is_dir(full)) { g.found.push(if g.folders { "$shown$part/" } else { "$shown$part" }) }
-        return
-    }
     let any_depth = part == "**"
-    if any_depth { g.walk(dir, shown, i + 1) }
+    if any_depth { g.walk(dir, shown, i + 1, depth + 1) }
     let entries = win.list_dir(dir) catch { _ => return }
     for e in entries {
         if any_depth {
-            if e.is_dir() && !e.is_link() && !e.name.starts_with(".") { g.walk(win.join(dir, e.name), "$shown${e.name}/", i) }
+            if e.is_dir() && !e.is_link() && !e.name.starts_with(".") { g.walk(win.join(dir, e.name), "$shown${e.name}/", i, depth + 1) }
             continue
         }
         if (e.name.starts_with(".") && !part.starts_with(".")) || !glob_match(part, e.name) { continue }
         if is_last {
             if !g.folders { g.found.push("$shown${e.name}") } else if e.is_dir() { g.found.push("$shown${e.name}/") }
-        } else if e.is_dir() { g.walk(win.join(dir, e.name), "$shown${e.name}/", i + 1) }
+        } else if e.is_dir() { g.walk(win.join(dir, e.name), "$shown${e.name}/", i + 1, depth + 1) }
     }
 }
 
