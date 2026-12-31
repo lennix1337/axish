@@ -51,6 +51,7 @@ fn run(args: [str]) -> i32 needs { win.Sys } {
         .ConfigGet(key) => config_get(key)
         .ConfigSet { key, value } => config_set(key, value)
         .ConfigReset => config_reset()
+        .Doctor(json) => run_doctor(json)
     }
 }
 
