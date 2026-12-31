@@ -10,7 +10,12 @@ const EARLY_CANCEL_MS: u64 = 60_000
 /// The event that stops one request. `raised_ms` is zero until somebody cancels.
 @derive(Copy) struct Flight { event: u64, raised_ms: u64 }
 
-struct Settings { config: core.Config, startup_error: Option<str>, idle_ms: Option<u64> }
+struct Settings {
+    persisted: core.Config
+    env_overrides: core.EnvOverrides
+    effective: core.Config
+    startup_error: Option<str>
+}
 
 pub struct Core {
     priv build: str
@@ -35,14 +40,15 @@ pub struct Core {
 fn Core.new() -> Core needs { win.Sys } {
     let path = core.config_path()
     let loaded = try core.Config.try_load(path)
-    let (config, startup_error): (core.Config, Option<str>) = match move loaded {
+    let (persisted, startup_error): (core.Config, Option<str>) = match move loaded {
         .Ok(c) => (move c, .None)
         .Err(e) => (core.Config.fallback(path), .Some(e.text().to_owned()))
     }
-    config.from_env()
+    let env_overrides = core.EnvOverrides.from_env()
+    let effective = env_overrides.effective(persisted)
     let c = Core {
         build: core.build_id(), log_dir: win.join(core.data_dir(), "logs")
-        settings: Mutex.new(Settings { config: move config, startup_error: move startup_error, idle_ms: .None })
+        settings: Mutex.new(Settings { persisted: move persisted, env_overrides, effective: move effective, startup_error: move startup_error })
         stats: Mutex.new(core.Stats.load(core.stats_path())), last_ms: Atomic.new(win.now_ms())
         active: Mutex.new(.Some(0)), stopping: Atomic.new(false), closed: win.event(), flights: Mutex.new(Map.new())
         world: shell.World.new(true), formatted: core.Formatted.new(), jobs: Jobs.new(win.join(core.data_dir(), "jobs")), crew: win.Crew.new()
@@ -51,7 +57,7 @@ fn Core.new() -> Core needs { win.Sys } {
     c
 }
 
-fn Core.config(c: Core) -> core.Config { c.settings.with { mut s => s.config.clone() } }
+fn Core.config(c: Core) -> core.Config { c.settings.with { mut s => s.effective.clone() } }
 fn Core.touch(c: Core) { c.last_ms.store(win.now_ms(), .SeqCst) }
 fn Core.is_closed(c: Core) -> bool { c.active.with { mut a => a.is_none() } }
 fn Core.is_idle(c: Core) -> bool { c.active.with { mut a => a == .Some(0) } && c.jobs.in_daemon_count() == 0 }
@@ -80,25 +86,37 @@ fn Core.save_stats(c: Core) -> u64 needs { win.Sys } {
     now.total_calls
 }
 
-/// Why this daemon does not run on `config.json`, if so. Saving then would replace settings that the user wrote and the daemon never read.
+/// Why this daemon does not run on `config.json`, if so. When a startup error is present and the file now parses cleanly, reloads it into persisted and effective state.
 fn Core.config_error(c: Core) -> Option<str> needs { win.Sys } {
-    if (try core.Config.try_load(core.config_path())).err() is .Some(e) { return .Some(e.text().to_owned()) }
-    if c.settings.with({ mut s => s.startup_error.clone() }) is .Some(e) { .Some("the daemon started with defaults because of: $e") } else { .None }
+    match try core.Config.try_load(core.config_path()) {
+        .Err(e) => .Some(e.text().to_owned())
+        .Ok(repaired) => {
+            c.settings.with { mut s =>
+                if s.startup_error.is_some() {
+                    s.persisted = move repaired
+                    s.effective = s.env_overrides.effective(s.persisted)
+                    s.startup_error = .None
+                }
+            }
+            .None
+        }
+    }
 }
 
 fn Core.diagnostics(c: Core) -> core.Diagnostics needs { win.Sys } {
+    let config_error = c.config_error()
     c.world.with { w =>
         let shells: Vec<(str, Option<str>)> = [("bash", w.git.root(w.programs).map({ move root => shell.bash_exe(root) }))]
         for name in ["cmd", "powershell", "pwsh", "python", "rg"] { shells.push((name.clone(), w.programs.find(name))) }
         core.Diagnostics {
-            build_id: c.build.clone(), config_path: core.config_path(), config_error: c.config_error(), pool_status: "ready"
+            build_id: c.build.clone(), config_path: core.config_path(), config_error: config_error.clone(), pool_status: "ready"
             warm_workers: w.pools.warm().0, active_jobs: c.jobs.live_count(), shells
         }
     }
 }
 
 /// Gives back what is only kept to answer the next request sooner, and ends the daemon after its idle time.
-fn keep_house(c: Core, idle_ms: u64) needs { win.Sys } {
+fn keep_house(c: Core) needs { win.Sys } {
     let (caches, workers): (u64, u64) = (0, 0)
     let (saved, turn): (u64, u64) = (c.stats.with { mut s => s.total_calls }, 0)
     while !win.wait(c.closed, 1_000) {
@@ -124,7 +142,8 @@ fn keep_house(c: Core, idle_ms: u64) needs { win.Sys } {
             c.world.with { w => w.pools.release() }
         }
         if gave { win.release_memory() }
-        if quiet >= (c.settings.with({ mut s => s.idle_ms }) ?? idle_ms) { c.try_close() }
+        let idle_ms = c.settings.with { mut s => s.effective.idle_secs.saturating_mul(1_000) }
+        if quiet >= idle_ms { c.try_close() }
     }
 }
 
@@ -135,14 +154,12 @@ pub fn serve() needs { win.Sys } fails { win.Error } {
     let now = win.create_pipe(name, true)?
     let next = win.create_pipe(name, false)?
     let shared = Shared.new(Core.new())
-    let idle_ms = shared.with { c => c.config().idle_secs.saturating_mul(1_000) }
     if win.env_var("AXISH_PYPOOL_PREWARM") == .Some("1") { shared.with { c => shell.prewarm_python(c.config().env.apply(win.process_env(), win.Env.new()), c.world) } }
     shared.with { c =>
-        let _ = c.crew.go((shared.share(), idle_ms), { move a =>
-            let (s, ms) = move a
-            s.with { x => keep_house(x, ms) }
+        let _ = c.crew.go(shared.share(), { move s =>
+            s.with { x => keep_house(x) }
             win.let_go(move s)
-        }).map_err({ move a => win.let_go(move a.0) })
+        }).map_err({ move s => win.let_go(move s) })
     }
     while true {
         let came = shared.with { c => try win.accept_client(now, c.closed) }
@@ -230,7 +247,10 @@ fn Core.answer(c: Core, move said: core.Envelope, mut env: win.Env) -> core.Resp
         }
         .Ping => core.Response.ok("ping", "pong")
         .Stats => core.Response.ok("stats", c.stats.with { mut s => std.json.encode_pretty(s) })
-        .GetConfig => core.Response.ok("config", core.snapshot_json(c.config(), c.diagnostics()))
+        .GetConfig => {
+            let diag = c.diagnostics()
+            core.Response.ok("config", core.snapshot_json(c.config(), diag))
+        }
         .SetConfig { key, value } => c.set_config(key, value, caller)
         .ResetConfig => c.reset_config(caller)
         .Diagnostics => core.Response.ok("diagnostics", c.diagnostics().json(0))
@@ -280,26 +300,34 @@ fn Core.shut_down(c: Core, force: bool) -> core.Response needs { win.Sys } {
 fn Core.set_config(c: Core, key: str, value: str, caller: core.Caller) -> core.Response needs { win.Sys } {
     let path = core.config_path()
     let broken = c.config_error()
-    c.settings.with { mut s =>
-        let wanted = s.config.clone()
-        if (try wanted.set_key(key, value, caller)).err() is .Some(e) { return config_error(e.axi()) }
-        if broken is .Some(why) { return core.Response.error("config", core.config_load_error(path, why)) }
-        if (try wanted.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
-        if key == "idle_secs" { s.idle_ms = .Some(wanted.idle_secs.saturating_mul(1_000)) }
-        s.config = move wanted
-        core.Response.ok("config", s.config.json(0))
+    let wanted = c.settings.with { mut s => s.persisted.clone() }
+    if (try wanted.set_key(key, value, caller)).err() is .Some(e) { return config_error(e.axi()) }
+    if broken is .Some(why) { return core.Response.error("config", core.config_load_error(path, why)) }
+    if (try wanted.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
+    let shown = c.settings.with { mut s =>
+        if key == "default_timeout_ms" { s.env_overrides.default_timeout_ms = .None }
+        if key == "idle_secs" { s.env_overrides.idle_secs = .None }
+        s.persisted = move wanted
+        s.effective = s.env_overrides.effective(s.persisted)
+        s.effective.json(0)
     }
+    core.Response.ok("config", move shown)
 }
 fn Core.reset_config(c: Core, caller: core.Caller) -> core.Response needs { win.Sys } {
     let path = core.config_path()
-    c.settings.with { mut s =>
-        if caller is .Mcp && !s.config.allow_mcp_security_edits { return config_error("[AXI: permission_denied] MCP cannot reset config while allow_mcp_security_edits is false; run 'axish config reset' locally") }
-        let fresh = core.Config {}
-        if (try fresh.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
-        s.config = move fresh
-        s.startup_error = .None
-        core.Response.ok("config", s.config.json(0))
+    if caller is .Mcp && !c.settings.with({ mut s => s.effective.allow_mcp_security_edits }) {
+        return config_error("[AXI: permission_denied] MCP cannot reset config while allow_mcp_security_edits is false; run 'axish config reset' locally")
     }
+    let fresh = core.Config {}
+    if (try fresh.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
+    let shown = c.settings.with { mut s =>
+        s.persisted = fresh.clone()
+        s.env_overrides = core.EnvOverrides {}
+        s.effective = move fresh
+        s.startup_error = .None
+        s.effective.json(0)
+    }
+    core.Response.ok("config", move shown)
 }
 
 /// The event of one request, which a `Cancel` with its key sets.
