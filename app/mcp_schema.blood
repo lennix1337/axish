@@ -5,7 +5,7 @@ namespace axish
 const INSTRUCTIONS: str = r#"axish is a fast Windows shell for agents. Use `exec` for commands (bash or PowerShell) and `search` for fast ripgrep code search, file listing (`mode=\"files\"`), and matching-line counts (`mode=\"count\"`). Independent calls run in parallel. Long output is truncated with a run_id: read more with `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); add interactive=true for REPLs, prompts, or shells that read stdin, or tty=true (foreground, with yield_ms/on_timeout=\"detach\", or with background=true) for a native Windows ConPTY pseudoconsole with resize and Ctrl+C support, then use `job` to send input, resize, read output, or kill it. Use `get_config` to inspect active limits, safety guardrails, PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting."#
 
 /// The result of `tools/list` in pieces.
-const TOOLS: [str; 81] = [
+const TOOLS: [str; 85] = [
     r#"{"tools":[{"name":"exec","title":"Run shell command","description":"Run a command on Windows. Defaults to config.default_shell (\"auto\": bash in-process/Git Bash, PowerShell in pwsh), or pass shell=auto|bash|pwsh|powershell|cmd to target a specific shell directly. In-process rg and coreutils, warm Python pool, whole process tree killed on timeout or cancel. Output is ANSI-stripped and truncated with a run_id for read_log. Non-zero exit codes are reported as [AXI: exit N]. Set background=true for dev servers and watchers (or end the command with &).""#
     r#","inputSchema":{"type":"object","properties":{"#
         r#""command":{"type":"string","description":"Command line to run."}"#
@@ -47,6 +47,10 @@ const TOOLS: [str; 81] = [
         r#","files_only":{"type":"boolean","description":"Print only matching file paths."}"#
         r#","hidden":{"type":"boolean","description":"Search hidden files and directories."}"#
         r#","no_ignore":{"type":"boolean","description":"Do not respect .gitignore and .rgignore rules."}"#
+        r#","multiline":{"type":"boolean","description":"Enable multiline matching (-U) so patterns can span lines."}"#
+        r#","multiline_dotall":{"type":"boolean","description":"With multiline=true: allow '.' to match newlines (--multiline-dotall)."}"#
+        r#","offset":{"type":"integer","minimum":0,"description":"Skip the first N output lines before returning results (0-based)."}"#
+        r#","head_limit":{"type":"integer","minimum":1,"description":"Return at most N output lines after offset."}"#
         r#","max_output_lines":{"type":"integer","minimum":1,"maximum":10000,"description":"Optional per-call maximum number of output lines before AXI grouping/truncation (1..=10000)."}"#
         r#","max_output_bytes":{"type":"integer","minimum":1,"maximum":4194304,"description":"Optional per-call maximum number of output bytes before AXI grouping/truncation (1..=4194304)."}"#
     r#"},"required":[]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}"#

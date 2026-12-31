@@ -1,0 +1,46 @@
+/// Unit tests for streaming line slicing in Core.exec_rg pagination.
+namespace daemon
+
+fn run_slicer(input: str, offset: u64, head_limit: Option<u64>, chunk_size: u64) -> (str, u64, bool) {
+    let bytes = std.bytes.of_str(input)
+    let out: Vec<u8> = []
+    let slicer = LineSlicer.new(offset, head_limit)
+    let pos: u64 = 0
+    while pos < bytes.len() && !slicer.done() {
+        let end = std.num.min(pos + chunk_size, bytes.len())
+        let view = bytes[pos..end]
+        let i: u64 = 0
+        while i < view.len() && !slicer.done() {
+            let (seg_end, take) = slicer.step(view, i)
+            if take { out.push_bytes(view[i..seg_end]) }
+            i = seg_end
+        }
+        pos = end
+    }
+    slicer.finish()
+    (std.text.from_utf8_lossy(out), slicer.line_idx, slicer.kept == 0)
+}
+
+test "LineSlicer slices lines across arbitrary chunk sizes" {
+    let sample = "l0\nl1\nl2\nl3\nl4\n"
+    for cs in [1u64, 2, 3, 5, 64] {
+        assert run_slicer(sample, 0, .Some(2), cs) == ("l0\nl1\n", 2, false)
+        assert run_slicer(sample, 2, .Some(2), cs) == ("l2\nl3\n", 4, false)
+        assert run_slicer(sample, 3, .None, cs) == ("l3\nl4\n", 5, false)
+        assert run_slicer(sample, 4, .Some(10), cs) == ("l4\n", 5, false)
+        assert run_slicer(sample, 5, .Some(10), cs) == ("", 5, true)
+        assert run_slicer(sample, 99, .None, cs) == ("", 5, true)
+    }
+}
+
+test "LineSlicer handles no trailing newline, CRLF, and overflow bounds" {
+    for cs in [1u64, 3, 16] {
+        assert run_slicer("a\nb\nc", 0, .Some(2), cs) == ("a\nb\n", 2, false)
+        assert run_slicer("a\nb\nc", 2, .Some(5), cs) == ("c", 3, false)
+        assert run_slicer("a\nb\nc", 3, .Some(5), cs) == ("", 3, true)
+        assert run_slicer("a\r\nb\r\nc\r\n", 1, .Some(1), cs) == ("b\r\n", 2, false)
+        assert run_slicer("a\nb\n", std.u64.MAX, .Some(5), cs) == ("", 2, true)
+        assert run_slicer("only", 0, .Some(1), cs) == ("only", 1, false)
+        assert run_slicer("only", 1, .None, cs) == ("", 1, true)
+    }
+}

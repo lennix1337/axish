@@ -165,7 +165,7 @@ pub fn TimeoutPolicy.text(p: TimeoutPolicy) -> str { if p is .Kill { "kill" } el
     pub output_budget: Option<Budget> = .None
 }
 
-@derive(bind.Pack) pub struct ExecRg { pub args: Vec<str>, pub cwd: str, pub raw_output: bool = false, pub output_budget: Option<Budget> = .None }
+@derive(bind.Pack) pub struct ExecRg { pub args: Vec<str>, pub cwd: str, pub raw_output: bool = false, pub output_budget: Option<Budget> = .None, pub offset: Option<u64> = .None, pub head_limit: Option<u64> = .None }
 
 @derive(bind.Pack) pub struct ExecPython {
     pub args: Vec<str>

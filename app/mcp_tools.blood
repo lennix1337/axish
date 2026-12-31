@@ -169,10 +169,17 @@ fn exec_text(move r: core.Response) -> str {
     if text.is_empty() { "[AXI: no output]" } else { text }
 }
 
+fn search_pagination(args: std.json.DocNode) -> (Option<u64>, Option<u64>) fails { Refused } {
+    let offset = count_arg(args, "offset")?
+    let head_limit = number_arg(args, "head_limit", 1, refusal("'head_limit' must be a positive integer"))?
+    (offset, head_limit)
+}
+
 fn search_tool(client: daemon.Client, args: std.json.DocNode) -> Answer needs { win.Sys } fails { Refused } {
     let rg = rg_args(args)?
+    let (offset, head_limit) = search_pagination(args)?
     let cwd = text_arg(args, "cwd")? ?? win.current_dir()
-    let core.Response { exit_code, stdout, stderr, .. } = ask_daemon(client, .ExecRg(core.ExecRg { args: rg, cwd, output_budget: budget_arg(args)? }))?
+    let core.Response { exit_code, stdout, stderr, .. } = ask_daemon(client, .ExecRg(core.ExecRg { args: rg, cwd, output_budget: budget_arg(args)?, offset, head_limit }))?
     if stdout.is_empty() && exit_code == 1 { return Answer { text: "(no matches)" } }
     stdout.push(stderr)
     Answer { text: move stdout, wrong: exit_code > 1 }
@@ -187,6 +194,8 @@ fn rg_args(args: std.json.DocNode) -> Vec<str> fails { Refused } {
     let files_only = flag_arg(args, "files_only")?
     let fixed_strings = flag_arg(args, "fixed_strings")?
     let word_regexp = flag_arg(args, "word_regexp")?
+    let multiline = flag_arg(args, "multiline")?
+    let multiline_dotall = flag_arg(args, "multiline_dotall")?
     let hidden = flag_arg(args, "hidden")?
     let no_ignore = flag_arg(args, "no_ignore")?
     let context = count_arg(args, "context")?
@@ -201,16 +210,17 @@ fn rg_args(args: std.json.DocNode) -> Vec<str> fails { Refused } {
     let no_context = [("context", context.is_some()), ("context_before", before.is_some()), ("context_after", after.is_some())]
     if mode == "files" {
         if pattern.is_some() { fail refusal("'pattern' cannot be used with mode \"files\"") }
-        for (name, there) in [("ignore_case", ignore_case), ("files_only", files_only), ("fixed_strings", fixed_strings), ("word_regexp", word_regexp)] { if there { fail unfit(name, mode) } }
+        for (name, there) in [("ignore_case", ignore_case), ("files_only", files_only), ("fixed_strings", fixed_strings), ("word_regexp", word_regexp), ("multiline", multiline), ("multiline_dotall", multiline_dotall)] { if there { fail unfit(name, mode) } }
         for (name, there) in no_context { if there { fail unfit(name, mode) } }
         if max_count.is_some() { fail unfit("max_count", mode) }
     } else if pattern.is_none() { fail refusal("missing required argument: pattern${if mode == "count" { " (required for mode \"count\")" } else { "" }}") } else if mode == "count" {
         if files_only { fail unfit("files_only", mode) }
         for (name, there) in no_context { if there { fail unfit(name, mode) } }
     }
+    if multiline_dotall && !multiline { fail refusal("'multiline_dotall' requires multiline=true") }
 
     let out: Vec<str> = [match mode { "files" => "--files", "count" => "-c", _ => "-n" }]
-    for (flag, on) in [("-i", ignore_case), ("-l", files_only), ("-F", fixed_strings), ("-w", word_regexp), ("--hidden", hidden), ("--no-ignore", no_ignore)] { if on { out.push(flag.clone()) } }
+    for (flag, on) in [("-i", ignore_case), ("-l", files_only), ("-F", fixed_strings), ("-w", word_regexp), ("-U", multiline), ("--multiline-dotall", multiline_dotall), ("--hidden", hidden), ("--no-ignore", no_ignore)] { if on { out.push(flag.clone()) } }
     // `-B` and `-A` after `-C`, which they replace on their side.
     for (flag, count) in [("-C", context), ("-B", before), ("-A", after), ("-m", max_count)] { if count is .Some(n) {
         out.push(flag.clone())
