@@ -338,3 +338,48 @@ class Jobs(unittest.TestCase):
         self.assertIn("[AXI: timeout after", out)
         self.assertLess(time.monotonic() - begin, 5, "ClosePseudoConsole waited")
         self.assertNotIn("j1", self.ok(session, "job", action="list"))
+
+    def test_cancelling_job_start_trailing_ampersand_and_job_input_waits_keeps_jobs(self):
+        session = self.sandbox("cancelwait").mcp()
+        # Warm up the daemon before timing cancellations.
+        self.ok(session, "job", action="list")
+
+        # 1. JobStart wait cancellation
+        start_call = session.start("exec", command=PING, background=True, wait_for="NEVER", wait_ms=30_000)
+        self.assertTrue(wait_until(4, lambda: "j1" in self.ok(session, "job", action="list")))
+        session.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": start_call}})
+        begin = time.monotonic()
+        listed = self.ok(session, "job", action="list")
+        self.assertLess(time.monotonic() - begin, 4)
+        self.assert_live(listed, "j1")
+        self.assertEqual(session.lines.qsize() + (start_call in session.kept), 0)
+
+        # 2. Trailing '&' startup wait cancellation
+        amp_call = session.start("exec", command=PING + " &")
+        self.assertTrue(wait_until(4, lambda: "j2" in self.ok(session, "job", action="list")))
+        session.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": amp_call}})
+        begin = time.monotonic()
+        listed = self.ok(session, "job", action="list")
+        self.assertLess(time.monotonic() - begin, 4)
+        self.assert_live(listed, "j2")
+        self.assertEqual(session.lines.qsize() + (amp_call in session.kept), 0)
+
+        # 3. JobInput wait cancellation
+        started = self.ok(session, "exec", **REPL)
+        self.assert_live(started, "j3")
+        input_call = session.start("job", action="input", id="j3", input="x = 1\n", wait_for="NEVER", wait_ms=30_000)
+        time.sleep(0.3)
+        session.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": input_call}})
+        begin = time.monotonic()
+        listed = self.ok(session, "job", action="list")
+        self.assertLess(time.monotonic() - begin, 4)
+        self.assert_live(listed, "j3")
+        self.assertEqual(session.lines.qsize() + (input_call in session.kept), 0)
+
+        # Closing stdin must exit promptly; if any cancelled wait stayed blocked for 30s, wait() would time out.
+        begin = time.monotonic()
+        session.process.stdin.close()
+        self.assertEqual(session.process.wait(timeout=4), 0)
+        self.assertLess(time.monotonic() - begin, 4)
+        self.assertIsNone(session.receive(timeout=1))
+        self.assertEqual(len(session.kept), 0)

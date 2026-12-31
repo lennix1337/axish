@@ -5,7 +5,7 @@ import unittest
 
 from .harness import Sandbox
 
-SUBCOMMANDS = ["job", "log", "stats", "bench", "install", "uninstall", "shim", "hook", "daemon", "config"]
+SUBCOMMANDS = ["job", "log", "stats", "bench", "install", "uninstall", "shim", "hook", "daemon", "config", "doctor"]
 
 
 def read(path):
@@ -89,21 +89,68 @@ class Cli(unittest.TestCase):
             self.assertIn("[AXI: config_load_error]", err)
         self.assertEqual(read(path), broken)
 
-    def test_config_file_fixed_under_a_running_daemon_is_still_reported_and_kept(self):
+    def test_config_file_fixed_under_a_running_daemon_reloads_and_clears_error(self):
         sb = self.sandbox("cfgfix")
         path = os.path.join(sb.data, "axish", "config.json")
         write(path, r'{"allowed_directories": ["C:\\work"],}')
         self.assertEqual(sb.run(["daemon", "start"])[0], 0)
-        fixed = r'{"allowed_directories": ["C:\\work"]}'
-        write(path, fixed)
-
         self.assertIn("[AXI: config_load_error]", sb.run(["daemon", "status"])[1])
-        get = sb.run(["config", "get"])
-        change = sb.run(["config", "set", "max_lines", "300"])
-        self.assertNotEqual(change[0], 0)
-        for reply in (get, change):
-            self.assertIn("[AXI: config_load_error]", reply[2])
-        self.assertEqual(read(path), fixed)
+
+        write(path, r'{"allowed_directories": ["C:\\work"], "head_lines": 40}')
+        code, out, err = sb.run(["config", "get"])
+        self.assertEqual((code, err), (0, ""))
+        values = json.loads(out)
+        self.assertEqual((values["allowed_directories"], values["head_lines"]), ([r"C:\work"], 40))
+
+        code, out, err = sb.run(["daemon", "status"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("[AXI: config_load_error]", out)
+
+        code, out, err = sb.run(["config", "set", "max_lines", "300"])
+        self.assertEqual((code, err), (0, ""), out)
+        saved = json.loads(read(path))
+        self.assertEqual((saved["max_lines"], saved["head_lines"], saved["allowed_directories"]),
+                         (300, 40, [r"C:\work"]))
+
+        # Repairing config.json and going straight to config set reloads before applying the edit.
+        sb2 = self.sandbox("cfgfixset")
+        path2 = os.path.join(sb2.data, "axish", "config.json")
+        write(path2, r'{"allowed_directories": ["C:\\work"],}')
+        self.assertEqual(sb2.run(["daemon", "start"])[0], 0)
+        write(path2, r'{"allowed_directories": ["C:\\work"], "head_lines": 40}')
+
+        code, out, err = sb2.run(["config", "set", "max_lines", "300"])
+        self.assertEqual((code, err), (0, ""), out)
+        saved2 = json.loads(read(path2))
+        self.assertEqual((saved2["max_lines"], saved2["head_lines"], saved2["allowed_directories"]),
+                         (300, 40, [r"C:\work"]))
+
+    def test_config_set_does_not_persist_daemon_env_overrides(self):
+        sb = self.sandbox("cfgenv")
+        path = os.path.join(sb.data, "axish", "config.json")
+        code, out, err = sb.run(["daemon", "start"], env={"AXISH_TIMEOUT_MS": "5000", "AXISH_IDLE_SECS": "60"})
+        self.assertEqual(code, 0, out + err)
+
+        code, out, err = sb.run(["config", "get"])
+        self.assertEqual((code, err), (0, ""))
+        live = json.loads(out)
+        self.assertEqual((live["default_timeout_ms"], live["idle_secs"]), (5000, 60))
+
+        code, out, err = sb.run(["config", "set", "max_lines", "300"])
+        self.assertEqual((code, err), (0, ""), out)
+        saved = json.loads(read(path))
+        self.assertEqual((saved["max_lines"], saved["default_timeout_ms"], saved["idle_secs"]), (300, 120000, 1800))
+
+        live = json.loads(sb.run(["config", "get"])[1])
+        self.assertEqual((live["max_lines"], live["default_timeout_ms"], live["idle_secs"]), (300, 5000, 60))
+
+        # Explicitly setting an overridden key clears its startup env override.
+        code, out, err = sb.run(["config", "set", "default_timeout_ms", "9000"])
+        self.assertEqual((code, err), (0, ""), out)
+        saved = json.loads(read(path))
+        live = json.loads(sb.run(["config", "get"])[1])
+        self.assertEqual((saved["default_timeout_ms"], saved["idle_secs"]), (9000, 1800))
+        self.assertEqual((live["default_timeout_ms"], live["idle_secs"]), (9000, 60))
 
     def test_install_mcp_dry_run_and_full_lifecycle_with_uninstall_all(self):
         sb = self.sandbox("mcplife")
@@ -268,3 +315,98 @@ class Cli(unittest.TestCase):
                                           cwd=allowed, tty=True)
         self.assertFalse(tty_err, tty_reply)
         self.assertIn("tty-ok", tty_reply)
+
+    def test_doctor_stopped_daemon_is_read_only_and_exits_zero(self):
+        sb = self.sandbox("docstop")
+        code, out, err = sb.run(["doctor"], env={"AXISH_SECRET_TOKEN": "super-secret-value-123"})
+        self.assertEqual((code, err), (0, ""), out + err)
+        for domain in ("binary:", "daemon:", "config:", "shells:", "mcp:", "hooks:", "shims:"):
+            self.assertIn(domain, out)
+        self.assertIn("axishd stopped", out)
+        self.assertIn("axish daemon start", out)
+        self.assertNotIn("super-secret-value-123", out)
+        # Strictly read-only: must not start axishd or create config/logs/bin files.
+        self.assertEqual(sb.run(["daemon", "status"])[0], 1, "doctor started a daemon")
+        self.assertFalse(os.path.exists(os.path.join(sb.data, "axish")))
+
+        # JSON output is valid and structured.
+        code, jout, jerr = sb.run(["doctor", "--json"], env={"AXISH_SECRET_TOKEN": "super-secret-value-123"})
+        self.assertEqual((code, jerr), (0, ""), jout + jerr)
+        self.assertNotIn("super-secret-value-123", jout)
+        report = json.loads(jout)
+        self.assertIn(report["status"], ("pass", "warn"))
+        names = [c["name"] for c in report["checks"]]
+        self.assertEqual(names, ["binary", "daemon", "config", "shells", "mcp", "hooks", "shims"])
+        for check in report["checks"]:
+            self.assertIn(check["status"], ("pass", "warn", "fail"))
+            self.assertIn("details", check)
+            self.assertIn("remediation", check)
+
+    def test_doctor_reports_invalid_config_malformed_mcp_stale_bin_hooks_and_shims(self):
+        sb = self.sandbox("docfail")
+        cfg_path = os.path.join(sb.data, "axish", "config.json")
+        broken_cfg = '{"max_lines": 0}'
+        write(cfg_path, broken_cfg)
+
+        # Malformed JSONC for Cursor, stale binary for Claude, valid TOML for Codex, retired hook for Claude.
+        cursor_path = os.path.join(sb.home, ".cursor", "mcp.json")
+        write(cursor_path, "{ broken jsonc")
+        claude_path = os.path.join(sb.home, ".claude.json")
+        write(claude_path, json.dumps({
+            "mcpServers": {
+                "axish": {
+                    "type": "stdio",
+                    "command": os.path.join(sb.root, "missing", "axish.exe"),
+                    "args": ["--mcp"],
+                }
+            }
+        }))
+        codex_path = os.path.join(sb.home, ".codex", "config.toml")
+        write(codex_path, f'[mcp_servers.axish]\ncommand = {json.dumps(sb.exe)}\nargs = ["--mcp"]\n')
+        settings_path = os.path.join(sb.home, ".claude", "settings.json")
+        write(settings_path, '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command",'
+                             '"command":"\\"C:/axish/bin/axish.exe\\" hook claude"}]}]}}')
+        shim_dir = os.path.join(sb.data, "axish", "shims")
+        write(os.path.join(shim_dir, ".axish-shim-dir"), "axish-shims\n")
+
+        code, out, err = sb.run(["doctor"])
+        self.assertEqual((code, err), (1, ""), out + err)
+        self.assertIn(cfg_path, out)
+        self.assertIn("axish config reset", out)
+        self.assertIn(cursor_path, out)
+        self.assertIn("axish install --mcp=cursor", out)
+        self.assertIn(claude_path, out)
+        self.assertIn("stale axish binary path", out)
+        self.assertIn("axish install --mcp=claude", out)
+        self.assertIn("axish hook uninstall", out)
+        self.assertIn("axish shim install", out)
+        # Never modifies files on disk.
+        self.assertEqual(read(cfg_path), broken_cfg)
+        self.assertEqual(read(cursor_path), "{ broken jsonc")
+
+        code, jout, jerr = sb.run(["doctor", "--json"])
+        self.assertEqual((code, jerr), (1, ""), jout + jerr)
+        report = json.loads(jout)
+        self.assertEqual(report["status"], "fail")
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(by_name["config"]["status"], "fail")
+        self.assertEqual(by_name["config"]["path"], cfg_path)
+        self.assertEqual(by_name["mcp"]["status"], "fail")
+        self.assertEqual(by_name["hooks"]["status"], "warn")
+        self.assertEqual(by_name["hooks"]["remediation"], "axish hook uninstall")
+        self.assertEqual(by_name["shims"]["status"], "warn")
+        self.assertEqual(by_name["shims"]["remediation"], "axish shim install")
+
+    def test_doctor_reports_running_daemon_diagnostics(self):
+        sb = self.sandbox("docrun")
+        self.assertEqual(sb.run(["daemon", "start"])[0], 0)
+        code, jout, jerr = sb.run(["doctor", "--json"])
+        self.assertEqual((code, jerr), (0, ""), jout + jerr)
+        report = json.loads(jout)
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(by_name["daemon"]["status"], "pass")
+        self.assertIn("axishd running", by_name["daemon"]["details"])
+        self.assertIn("pypool=", by_name["daemon"]["details"])
+        self.assertIn("active_jobs=", by_name["daemon"]["details"])
+        self.assertEqual(by_name["shells"]["status"], "pass")
+        self.assertIn("(daemon)", by_name["shells"]["details"])

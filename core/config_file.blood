@@ -118,11 +118,28 @@ pub fn Config.load(path: str) -> Config needs { win.Sys } {
     c.from_env()
     c
 }
-/// `AXISH_TIMEOUT_MS` and `AXISH_IDLE_SECS`, when they are numbers above zero.
-pub fn Config.from_env(mut c: Config) needs { win.Sys } {
-    if win.env_var("AXISH_TIMEOUT_MS") is .Some(v) { if parse_count(v) is .Some(n) && n > 0 { c.default_timeout_ms = n } }
-    if win.env_var("AXISH_IDLE_SECS") is .Some(v) { if parse_count(v) is .Some(n) && n > 0 { c.idle_secs = n } }
+/// Startup overrides from `AXISH_TIMEOUT_MS` and `AXISH_IDLE_SECS`, when they are numbers above zero.
+@derive(Copy, Eq) pub struct EnvOverrides {
+    pub default_timeout_ms: Option<u64> = .None
+    pub idle_secs: Option<u64> = .None
 }
+pub fn EnvOverrides.from_env() -> EnvOverrides needs { win.Sys } {
+    let out = EnvOverrides {}
+    if win.env_var("AXISH_TIMEOUT_MS") is .Some(v) { if parse_count(v) is .Some(n) && n > 0 { out.default_timeout_ms = .Some(n) } }
+    if win.env_var("AXISH_IDLE_SECS") is .Some(v) { if parse_count(v) is .Some(n) && n > 0 { out.idle_secs = .Some(n) } }
+    out
+}
+pub fn EnvOverrides.apply(o: EnvOverrides, mut c: Config) {
+    if o.default_timeout_ms is .Some(n) { c.default_timeout_ms = n }
+    if o.idle_secs is .Some(n) { c.idle_secs = n }
+}
+pub fn EnvOverrides.effective(o: EnvOverrides, base: Config) -> Config {
+    let c = base.clone()
+    o.apply(mut c)
+    c
+}
+/// `AXISH_TIMEOUT_MS` and `AXISH_IDLE_SECS`, when they are numbers above zero.
+pub fn Config.from_env(mut c: Config) needs { win.Sys } { EnvOverrides.from_env().apply(mut c) }
 /// A whole number with white space around it and maybe a `+`.
 fn parse_count(raw: str) -> Option<u64> {
     let s: view str = trimmed(raw)
