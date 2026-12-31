@@ -240,7 +240,22 @@ fn work(move a: (Shared<Server>, Vec<Job>)) needs { win.Sys } {
             win.release_memory()
             // The last one that waits leaves its place to a thread that has run nothing.
             let none: Vec<Job> = []
-            if alone && !start_worker(server, mut none) { server.with { s => s.desk.with { mut d => d.waiting -= 1 } } }
+            if alone && !start_worker(server, mut none) {
+                let rescue: Vec<Job> = []
+                let more = server.with { s => s.desk.with { mut d =>
+                    if d.waiting > 0 {
+                        d.waiting -= 1
+                        return false
+                    }
+                    if (try d.jobs.remove(0)).ok() is .Some(j) { rescue.push(j) }
+                    !d.jobs.is_empty()
+                } }
+                if more { server.with { s => win.set(s.called) } }
+                if !rescue.is_empty() {
+                    jobs = move rescue
+                    continue
+                }
+            }
             break
         }
         jobs = if move next is .Jobs(got) { got } else { [] }
