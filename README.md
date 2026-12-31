@@ -328,6 +328,10 @@ axish config reset
 
 # Inspect daemon health, config path, PythonPool status, active jobs, and detected shells
 axish daemon status
+
+# Run read-only diagnostics across binary, daemon, config, shells, MCP clients, hooks, and shims
+axish doctor
+axish doctor --json
 ```
 
 - **Default Windows blocklist**: `diskpart`, `format`, `bcdedit`, `reg`, `netsh`, `sc`, `shutdown`, `takeown`, `cipher` (advisory safety guardrail against accidental destructive commands across the in-process evaluator, Git Bash, PowerShell, and background jobs).
