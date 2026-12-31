@@ -82,7 +82,7 @@ pub fn TimeoutPolicy.text(p: TimeoutPolicy) -> str { if p is .Kill { "kill" } el
     ResetConfig { scope: ConfigScope = .Global, cwd: Option<str> = .None }
     Diagnostics
     ExecShell { call: ExecShell }
-    /// Stops the `ExecShell` or `JobOutput` with this key, with all its processes.
+    /// Stops the `ExecShell` (with all its processes) or cancels the wait of the `JobStart`, `JobOutput`, or `JobInput` with this key.
     Cancel { request_key: str }
     JobStart { call: JobStart }
     JobOutput { call: JobOutput }
@@ -137,6 +137,7 @@ pub fn TimeoutPolicy.text(p: TimeoutPolicy) -> str { if p is .Kill { "kill" } el
     pub cols: Option<u16> = .None
     pub rows: Option<u16> = .None
     pub shell: Option<str> = .None
+    pub request_key: Option<str> = .None
 }
 
 @derive(bind.Pack) pub struct JobOutput {
@@ -160,6 +161,7 @@ pub fn TimeoutPolicy.text(p: TimeoutPolicy) -> str { if p is .Kill { "kill" } el
     pub wait_for: Option<str> = .None
     pub wait_ms: Option<u64> = .None
     pub wait_for_prompt: Option<bool> = .None
+    pub request_key: Option<str> = .None
     pub output_budget: Option<Budget> = .None
 }
 

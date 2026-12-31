@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import time
 import unittest
 
 from .harness import AXISH, Sandbox, build_id, copy_with_build_id, text, wait_until
@@ -52,8 +53,8 @@ class Daemon(unittest.TestCase):
         self.assertEqual(slow.returncode, 0, out + err)
         self.assertIn("finished", out)
 
-    def start_daemon(self, sb):
-        daemon = sb.popen(["--daemon"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def start_daemon(self, sb, env=None):
+        daemon = sb.popen(["--daemon"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.wait("daemon ready", lambda: sb.run(["daemon", "status"])[0] == 0)
         return daemon
 
@@ -170,3 +171,30 @@ class Daemon(unittest.TestCase):
             calls = [mcp.start("exec", command="sleep 20", timeout_ms=30000) for _ in range(16)]
             mcp.send_raw("".join(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": c}}) + "\n" for c in calls))
             self.assertIn("ping", mcp.call("exec", command="echo ping")[0])
+
+    def test_config_reset_updates_daemon_idle_timeout(self):
+        sb = self.sandbox("resetidleenv")
+        daemon = self.start_daemon(sb, env={"AXISH_IDLE_SECS": "2", "AXISH_TIMEOUT_MS": "5000"})
+        code, out, err = sb.run(["config", "reset"])
+        self.assertEqual((code, err), (0, ""), out)
+        live = json.loads(sb.run(["config", "get"])[1])
+        self.assertEqual((live["default_timeout_ms"], live["idle_secs"]), (120000, 1800))
+        time.sleep(3.5)
+        self.assertIsNone(daemon.poll(), "daemon exited under stale AXISH_IDLE_SECS after config reset")
+        self.assertEqual(sb.run(["daemon", "status"])[0], 0)
+        self.stop_daemon(sb, AXISH)
+        daemon.wait(timeout=15)
+
+        sb2 = self.sandbox("resetidleset")
+        daemon2 = self.start_daemon(sb2)
+        code, out, err = sb2.run(["config", "set", "idle_secs", "2"])
+        self.assertEqual((code, err), (0, ""), out)
+        code, out, err = sb2.run(["config", "reset"])
+        self.assertEqual((code, err), (0, ""), out)
+        time.sleep(3.5)
+        self.assertIsNone(daemon2.poll(), "daemon exited under stale idle_secs after config reset")
+        self.assertEqual(sb2.run(["daemon", "status"])[0], 0)
+
+        code, out, err = sb2.run(["config", "set", "idle_secs", "1"])
+        self.assertEqual((code, err), (0, ""), out)
+        self.wait("daemon exits after updated idle_secs", lambda: daemon2.poll() is not None)

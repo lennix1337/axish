@@ -89,21 +89,68 @@ class Cli(unittest.TestCase):
             self.assertIn("[AXI: config_load_error]", err)
         self.assertEqual(read(path), broken)
 
-    def test_config_file_fixed_under_a_running_daemon_is_still_reported_and_kept(self):
+    def test_config_file_fixed_under_a_running_daemon_reloads_and_clears_error(self):
         sb = self.sandbox("cfgfix")
         path = os.path.join(sb.data, "axish", "config.json")
         write(path, r'{"allowed_directories": ["C:\\work"],}')
         self.assertEqual(sb.run(["daemon", "start"])[0], 0)
-        fixed = r'{"allowed_directories": ["C:\\work"]}'
-        write(path, fixed)
-
         self.assertIn("[AXI: config_load_error]", sb.run(["daemon", "status"])[1])
-        get = sb.run(["config", "get"])
-        change = sb.run(["config", "set", "max_lines", "300"])
-        self.assertNotEqual(change[0], 0)
-        for reply in (get, change):
-            self.assertIn("[AXI: config_load_error]", reply[2])
-        self.assertEqual(read(path), fixed)
+
+        write(path, r'{"allowed_directories": ["C:\\work"], "head_lines": 40}')
+        code, out, err = sb.run(["config", "get"])
+        self.assertEqual((code, err), (0, ""))
+        values = json.loads(out)
+        self.assertEqual((values["allowed_directories"], values["head_lines"]), ([r"C:\work"], 40))
+
+        code, out, err = sb.run(["daemon", "status"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("[AXI: config_load_error]", out)
+
+        code, out, err = sb.run(["config", "set", "max_lines", "300"])
+        self.assertEqual((code, err), (0, ""), out)
+        saved = json.loads(read(path))
+        self.assertEqual((saved["max_lines"], saved["head_lines"], saved["allowed_directories"]),
+                         (300, 40, [r"C:\work"]))
+
+        # Repairing config.json and going straight to config set reloads before applying the edit.
+        sb2 = self.sandbox("cfgfixset")
+        path2 = os.path.join(sb2.data, "axish", "config.json")
+        write(path2, r'{"allowed_directories": ["C:\\work"],}')
+        self.assertEqual(sb2.run(["daemon", "start"])[0], 0)
+        write(path2, r'{"allowed_directories": ["C:\\work"], "head_lines": 40}')
+
+        code, out, err = sb2.run(["config", "set", "max_lines", "300"])
+        self.assertEqual((code, err), (0, ""), out)
+        saved2 = json.loads(read(path2))
+        self.assertEqual((saved2["max_lines"], saved2["head_lines"], saved2["allowed_directories"]),
+                         (300, 40, [r"C:\work"]))
+
+    def test_config_set_does_not_persist_daemon_env_overrides(self):
+        sb = self.sandbox("cfgenv")
+        path = os.path.join(sb.data, "axish", "config.json")
+        code, out, err = sb.run(["daemon", "start"], env={"AXISH_TIMEOUT_MS": "5000", "AXISH_IDLE_SECS": "60"})
+        self.assertEqual(code, 0, out + err)
+
+        code, out, err = sb.run(["config", "get"])
+        self.assertEqual((code, err), (0, ""))
+        live = json.loads(out)
+        self.assertEqual((live["default_timeout_ms"], live["idle_secs"]), (5000, 60))
+
+        code, out, err = sb.run(["config", "set", "max_lines", "300"])
+        self.assertEqual((code, err), (0, ""), out)
+        saved = json.loads(read(path))
+        self.assertEqual((saved["max_lines"], saved["default_timeout_ms"], saved["idle_secs"]), (300, 120000, 1800))
+
+        live = json.loads(sb.run(["config", "get"])[1])
+        self.assertEqual((live["max_lines"], live["default_timeout_ms"], live["idle_secs"]), (300, 5000, 60))
+
+        # Explicitly setting an overridden key clears its startup env override.
+        code, out, err = sb.run(["config", "set", "default_timeout_ms", "9000"])
+        self.assertEqual((code, err), (0, ""), out)
+        saved = json.loads(read(path))
+        live = json.loads(sb.run(["config", "get"])[1])
+        self.assertEqual((saved["default_timeout_ms"], saved["idle_secs"]), (9000, 1800))
+        self.assertEqual((live["default_timeout_ms"], live["idle_secs"]), (9000, 60))
 
     def test_install_mcp_dry_run_and_full_lifecycle_with_uninstall_all(self):
         sb = self.sandbox("mcplife")

@@ -131,7 +131,7 @@ fn exec_tool(client: daemon.Client, args: std.json.DocNode, key: str) -> Answer 
         let wait_for = text_arg(args, "wait_for")?
         let wait_ms = count_arg(args, "wait_ms")? ?? if wait_for.is_some() { READY_WAIT_MS } else { daemon.JOB_WAIT_MS }
         let wait_for_prompt = bool_arg(args, "wait_for_prompt")?
-        return ask_for_text(client, .JobStart(core.JobStart { command, cwd, env_overrides, wait_for, wait_ms, wait_for_prompt, owner_pid, interactive, tty, cols, rows, shell: kind }))?
+        return ask_for_text(client, .JobStart(core.JobStart { command, cwd, env_overrides, wait_for, wait_ms, wait_for_prompt, owner_pid, interactive, tty, cols, rows, shell: kind, request_key: .Some(key.clone()) }))?
     }
 
     refuse_any(those_given(args, ["wait_for", "wait_ms", "wait_for_prompt"]), "require background=true")?
@@ -272,7 +272,7 @@ fn job_request(args: std.json.DocNode, key: str) -> core.Request fails { Refused
             .JobOutput(core.JobOutput { id, since_line, tail, wait_for: text_arg(args, "wait_for")?, wait_ms: count_arg(args, "wait_ms")?, wait_for_prompt: bool_arg(args, "wait_for_prompt")?, pattern: text_arg(args, "pattern")?, ignore_case: flag_arg(args, "ignore_case")?, request_key: .Some(key.clone()), output_budget: budget_arg(args)? })
         }
         "input" => {
-            let call = core.JobInput { id, input: text_arg(args, "input")?, eof: flag_arg(args, "eof")?, wait_for: text_arg(args, "wait_for")?, wait_ms: count_arg(args, "wait_ms")?, wait_for_prompt: bool_arg(args, "wait_for_prompt")?, output_budget: budget_arg(args)? }
+            let call = core.JobInput { id, input: text_arg(args, "input")?, eof: flag_arg(args, "eof")?, wait_for: text_arg(args, "wait_for")?, wait_ms: count_arg(args, "wait_ms")?, wait_for_prompt: bool_arg(args, "wait_for_prompt")?, request_key: .Some(key.clone()), output_budget: budget_arg(args)? }
             if !call.eof && (call.input ?? "").is_empty() { fail refusal("job input needs `input` text or `eof=true`") }
             .JobInput(move call)
         }
