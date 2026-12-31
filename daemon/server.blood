@@ -237,10 +237,7 @@ fn Core.answer(c: Core, move said: core.Envelope, mut env: win.Env) -> core.Resp
         .Cancel(request_key) => c.cancel(move request_key)
         .JobStart(call) => c.start_job(move call, caller)
         .JobOutput(call) => c.job_output(call, caller)
-        .JobInput(call) => {
-            if budget_problem(call.output_budget, false) is .Some(r) { return r }
-            job_answer(try c.jobs.input(call, win.Stop.never(), caller))
-        }
+        .JobInput(call) => c.job_input(call, caller)
         .JobResize { id, cols, rows } => job_answer(try c.jobs.resize(id, cols, rows, caller))
         .JobKill(id) => job_answer(try c.jobs.kill(id, caller))
         .JobList => core.Response.ok("job", c.jobs.list())
@@ -254,6 +251,12 @@ fn invalid(text: str) -> core.Response { config_error("[AXI: invalid_config] $te
 fn blocked(move text: str) -> core.Response { core.Response { exit_code: 126, stderr: move text, route: "blocked" } }
 fn job_answer(done: Result<str, JobError>) -> core.Response {
     match done { .Ok(text) => core.Response.ok("job", text.clone()), .Err(e) => core.Response.error("job", "[AXI: job_error] ${e.why}\n") }
+}
+fn job_text_answer(done: Result<JobText, JobError>) -> core.Response {
+    match done {
+        .Ok(r) => core.Response { stdout: r.text.clone(), cancelled: r.cancelled, route: "job" }
+        .Err(e) => core.Response.error("job", "[AXI: job_error] ${e.why}\n")
+    }
 }
 fn budget_problem(b: Option<core.Budget>, raw: bool) -> Option<core.Response> {
     let .Some(budget) = b else { return .None }
@@ -369,6 +372,7 @@ fn Core.exec(c: Core, move call: core.ExecShell, env: win.Env, caller: core.Call
         return c.start_job(core.JobStart {
             command: alone, cwd: call.cwd.clone(), env: env.clone(), env_overrides: call.env_overrides.clone(), wait_ms: JOB_WAIT_MS
             owner_pid: call.owner_pid, interactive: call.interactive, tty: call.tty, cols: call.cols, rows: call.rows, shell: call.shell.clone()
+            request_key: call.request_key.clone()
         }, caller)
     }
     if (try core.check_env(call.env_overrides)).err() is .Some(e) { return config_error(e.axi()) }
@@ -442,7 +446,10 @@ fn Core.start_job(c: Core, move call: core.JobStart, caller: core.Caller) -> cor
     }
     if config.refuses_directory(plan.launch.cwd) is .Some(why) { return blocked(why) }
     if config.blocked_in(plan.launch.program, plan.launch.args) is .Some(name) { return blocked(core.blocked_command_text(name)) }
-    job_answer(try c.jobs.start(call, plan.launch, plan.env, win.Stop.never(), caller))
+    let key = call.request_key.clone()
+    let got = try c.jobs.start(call, plan.launch, plan.env, win.Stop { cancel: c.board(key) }, caller)
+    c.land(key)
+    job_text_answer(got)
 }
 
 fn Core.job_output(c: Core, call: core.JobOutput, caller: core.Caller) -> core.Response needs { win.Sys } {
@@ -451,10 +458,15 @@ fn Core.job_output(c: Core, call: core.JobOutput, caller: core.Caller) -> core.R
     let key = if waits { call.request_key.clone() } else { Option<str>.None }
     let got = try c.jobs.output(call, win.Stop { cancel: c.board(key) }, caller)
     c.land(key)
-    match got {
-        .Ok(r) => core.Response { stdout: r.text.clone(), cancelled: r.cancelled, route: "job" }
-        .Err(e) => core.Response.error("job", "[AXI: job_error] ${e.why}\n")
-    }
+    job_text_answer(got)
+}
+
+fn Core.job_input(c: Core, call: core.JobInput, caller: core.Caller) -> core.Response needs { win.Sys } {
+    if budget_problem(call.output_budget, false) is .Some(r) { return r }
+    let key = call.request_key.clone()
+    let got = try c.jobs.input(call, win.Stop { cancel: c.board(key) }, caller)
+    c.land(key)
+    job_text_answer(got)
 }
 
 fn Core.exec_rg(c: Core, call: core.ExecRg, caller: core.Caller) -> core.Response needs { win.Sys } {

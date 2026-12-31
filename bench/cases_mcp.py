@@ -82,6 +82,40 @@ def cancelling_a_wait_keeps_the_job(s):
     s.job("kill", id="j1")
 
 
+@case("protocol", own=True)
+def cancelling_a_job_start_keeps_the_job(s):
+    s.quiet_job(action="list")
+    call = s.start("exec", command="ping -n 30 127.0.0.1 > /dev/null", cwd=s.dir, background=True, wait_for="NEVER", wait_ms=30_000)
+    wait_until(4, lambda: "j1" in s.quiet_job(action="list"))
+    s.mcp.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
+    s.timed("time", 4, lambda: s.job("list"))
+    s.record("late answers", s.mcp.lines.qsize() + (call in s.mcp.kept))
+    s.job("kill", id="j1")
+
+
+@case("protocol", own=True)
+def cancelling_a_trailing_ampersand_keeps_the_job(s):
+    s.quiet_job(action="list")
+    call = s.start("exec", command="ping -n 30 127.0.0.1 > /dev/null &", cwd=s.dir)
+    wait_until(4, lambda: "j1" in s.quiet_job(action="list"))
+    s.mcp.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
+    s.timed("time", 4, lambda: s.job("list"))
+    s.record("late answers", s.mcp.lines.qsize() + (call in s.mcp.kept))
+    s.job("kill", id="j1")
+
+
+@case("protocol", own=True)
+def cancelling_a_job_input_keeps_the_job(s):
+    s.quiet_job(action="list")
+    s.exec("python -u -i", background=True, interactive=True, wait_ms=1500)
+    call = s.start("job", action="input", id="j1", input="x = 1\n", wait_for="NEVER", wait_ms=30_000)
+    time.sleep(0.3)
+    s.mcp.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
+    s.timed("time", 4, lambda: s.job("list"))
+    s.record("late answers", s.mcp.lines.qsize() + (call in s.mcp.kept))
+    s.job("kill", id="j1")
+
+
 @case("protocol")
 def fast_calls_do_not_wait_for_slow_ones(s):
     slow = [s.start("exec", command="sleep 2; echo slow", cwd=s.dir) for _ in range(2)]
