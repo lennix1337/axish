@@ -51,8 +51,16 @@ fn plan_program(list: SequentialList, cwd: str, env: win.Env, config: core.Confi
     if list.items.len() != 1 || list.items[0].is_async { return .None }
     let item = list.items[0]
     for next in item.rest { if next.op != BooleanOp.And { return .None } }
+    let (out, err) = (win.Out.kept(), win.Out.kept())
+    let found = plan_program_into(item, cwd, env, config, mut out, mut err, w)
+    let (said, told) = (out.finish(), err.finish())
+    said.close()
+    told.close()
+    found
+}
+fn plan_program_into(item: SequentialListItem, cwd: str, env: win.Env, config: core.Config, mut out: win.Out, mut err: win.Out, w: Shared<World>) -> Option<BackgroundPlan> needs { win.Sys } {
     let sh = Shell.new(cwd, env.clone(), win.Stop.after(5000, 0), config)
-    let (none, out, err) = (win.In.empty(), win.Out.kept(), win.Out.kept())
+    let none = win.In.empty()
     let count = item.rest.len() + 1
     for i in 0..count {
         let s = if i == 0 { item.first } else { item.rest[i - 1].sequence }

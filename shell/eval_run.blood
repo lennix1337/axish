@@ -266,9 +266,10 @@ fn run_section(mut s: Section, mut sh: Shell, mut out: win.Out, mut err: win.Out
             next_read = ends.0
             write = ends.1
         }
-        let run = if k == 0 && extra == 0 { start_part(s.parts[k], k + 1 == n, mut s.input, write, mut sh, out, mut err, w) } else {
+        let run = if k == 0 && extra == 0 { start_part(s.parts[k], k + 1 == n, .Direct, mut s.input, write, mut sh, out, mut err, w) } else {
             let from = if read != 0 { win.In.from(read) } else { win.In.of([]) }
-            start_part(s.parts[k], k + 1 == n, mut from, write, mut sh, out, mut err, w)
+            let mode: StdinMode = if read == 0 { .Relayed } else { .Direct }
+            start_part(s.parts[k], k + 1 == n, mode, mut from, write, mut sh, out, mut err, w)
         }
         win.close(read)
         win.close(write)
@@ -312,8 +313,11 @@ fn run_section(mut s: Section, mut sh: Shell, mut out: win.Out, mut err: win.Out
     err.take_in(late.finish())
     code
 }
-/// Starts a program of a section. An input that is given but has nothing comes from the program before it, through us. `write`: the pipe to the next program; zero is a pipe of ours.
-fn start_part(p: Part, is_end: bool, mut input: win.In, write: u64, mut sh: Shell, out: win.Out, mut err: win.Out, w: Shared<World>) -> Option<win.Running> needs { win.Sys } {
+/// Whether stdin comes directly from `input` or is relayed later by the previous tree in `trees`.
+@derive(Copy, Eq) enum StdinMode { Direct, Relayed }
+
+/// Starts a program of a section. `write`: the pipe to the next program; zero is a pipe of ours.
+fn start_part(p: Part, is_end: bool, mode: StdinMode, mut input: win.In, write: u64, mut sh: Shell, out: win.Out, mut err: win.Out, w: Shared<World>) -> Option<win.Running> needs { win.Sys } {
     let r = p.ready
     let from = if r.way == .Input { r.file } else { input.handle }
     // Files go through us, so that a write that fails is told.
@@ -326,34 +330,35 @@ fn start_part(p: Part, is_end: bool, mut input: win.In, write: u64, mut sh: Shel
     defer sh.leave(mark)
     for s in r.sets { sh.put_exported(s.0, .Some(s.1.clone())) }
     let words = if p.who == .Python { python_words(r.words, sh, w) } else { r.words.clone() }
-    if p.who == .Python && python_job(words[0], words.view_of()[1..].to_vec(), from != 0 || input.given) is .Some(job) {
+    let has_in = from != 0 || input.given || mode == .Relayed
+    if p.who == .Python && python_job(words[0], words.view_of()[1..].to_vec(), has_in) is .Some(job) {
         if take_python(job, sh.cwd, sh.env, r.stop, w) is .Some(run) {
             sh.routes.push("python-warm")
             if joined { run.join_outputs() }
             run.send_to(if out_file != 0 { out_file } else { to }, if err_file != 0 { err_file } else { err_to })
-            give_part(mut run, from, mut input)
+            give_part(mut run, from, mode, mut input)
             return .Some(move run)
         }
         sh.fell_back = true
     }
-    let modes = win.Modes { keep_stdin: from == 0 && input.given, stdin: from, stdout: to, stderr: err_to, joined }
-    let .Some(run) = start_program(words, sh, from != 0 || input.given, move modes, mut err, w) else {
+    let modes = win.Modes { keep_stdin: from == 0 && (input.given || mode == .Relayed), stdin: from, stdout: to, stderr: err_to, joined }
+    let .Some(run) = start_program(words, sh, has_in, move modes, mut err, w) else {
         sh.routes.push("spawn-error")
         return .None
     }
     sh.routes.push(if p.who == .Python { "fallback" } else { "external" })
     run.send_to(out_file, err_file)
-    if from == 0 { give_part(mut run, 0, mut input) }
+    if from == 0 { give_part(mut run, 0, mode, mut input) }
     .Some(move run)
 }
-fn give_part(mut run: win.Running, from: u64, mut input: win.In) needs { win.Sys } {
+fn give_part(mut run: win.Running, from: u64, mode: StdinMode, mut input: win.In) needs { win.Sys } {
     if from != 0 {
         if (try win.duplicate(from)).ok() is .Some(h) { return run.give_from(h) }
         return run.end_input()
     }
+    // The program before it in `trees` feeds and closes this one.
+    if mode == .Relayed { return }
     let data = input.read_all()
-    // Nothing yet: the program before it writes this one.
-    if data.is_empty() && input.given { return }
     run.give(move data)
     run.end_input()
 }

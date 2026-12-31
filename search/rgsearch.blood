@@ -404,7 +404,9 @@ fn source_from(move i: win.In) -> Source needs { win.Sys } {
     head.truncate(n)
     if is_utf16(head) {
         head.push_bytes(i.read_all())
-        return source_of(move head)
+        let out = source_of(move head)
+        out.rest = move i
+        return out
     }
     if head.view_of().eq(b"\xEF\xBB\xBF") { head.clear() }
     Source { data: move head, rest: move i }
