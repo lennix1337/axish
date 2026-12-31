@@ -2,7 +2,6 @@ namespace win
 
 pub const READ: u32 = 0x8000_0000
 pub const WRITE: u32 = 0x4000_0000
-pub const APPEND: u32 = 4
 pub const DELETE: u32 = 0x1_0000
 /// Read, write and delete: what every open of ours allows the others.
 pub const SHARE_ALL: u32 = 7
@@ -86,11 +85,6 @@ pub fn seek(handle: u64, to: u64) needs { Sys } fails { Error } {
     let at: i64 = 0
     if Kernel.seek(handle, to.to_i64(), mut at, 0) == 0 { fail last() }
 }
-pub fn seek_end(handle: u64) -> u64 needs { Sys } fails { Error } {
-    let at: i64 = 0
-    if Kernel.seek(handle, 0, mut at, 2) == 0 { fail last() }
-    at.to_u64()
-}
 pub fn file_size(handle: u64) -> u64 needs { Sys } fails { Error } {
     let n: i64 = 0
     if Kernel.size(handle, mut n) == 0 { fail last() }
@@ -116,8 +110,6 @@ pub fn read_file(path: str) -> Vec<u8> needs { Sys } fails { Error } {
     defer close(h)
     read_handle(h)?
 }
-/// Invalid UTF-8 becomes U+FFFD.
-pub fn read_text(path: str) -> str needs { Sys } fails { Error } { std.text.from_utf8_lossy(read_file(path)?) }
 
 pub fn write_file(path: str, data: [u8]) needs { Sys } fails { Error } {
     let h = open(path, WRITE, SHARE_ALL, CREATE_ALWAYS, 0)?
@@ -156,8 +148,6 @@ pub fn rename(from: str, to: str) needs { Sys } fails { Error } {
     // FileRenameInfoEx
     if Kernel.set_info(h, 22, info, info.len().to_u32()) == 0 { fail e }
 }
-/// Renames or, across drives, copies and deletes.
-pub fn move_path(from: str, to: str) needs { Sys } fails { Error } { if Kernel.move_file(wide_path(from), wide_path(to), 3) == 0 { fail last() } }
 pub fn copy_file(from: str, to: str) needs { Sys } fails { Error } { if Kernel.copy_file(wide_path(from), wide_path(to), 0) == 0 { fail last() } }
 pub fn create_dir(path: str) needs { Sys } fails { Error } { if Kernel.create_dir(wide_path(path), 0) == 0 { fail last() } }
 pub fn create_dir_all(path: str) needs { Sys } fails { Error } {

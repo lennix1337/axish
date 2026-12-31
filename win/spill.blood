@@ -101,16 +101,6 @@ pub fn Spill.read(s: Spill, from: u64, mut into: [u8]) -> u64 needs { Sys } {
     done
 }
 
-/// Drops the first byte when it is `b`.
-pub fn Spill.strip_leading(mut s: Spill, b: u8) -> bool needs { Sys } {
-    let one: Vec<u8> = [0]
-    if s.read(0, mut one) == 1 && one[0] == b {
-        s.start += 1
-        return true
-    }
-    false
-}
-
 /// Up to `most` bytes from the start.
 pub fn Spill.bytes(s: Spill, most: u64) -> Vec<u8> needs { Sys } {
     let out: Vec<u8> = Vec.filled(std.num.min(most, s.len()), 0)

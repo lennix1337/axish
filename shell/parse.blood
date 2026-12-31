@@ -9,8 +9,6 @@ pub struct SequentialListItem {
     pub rest: Vec<Linked>
     /// Ended with `&`.
     pub is_async: bool
-    /// A new line stands between this item and the next.
-    pub ends_line: bool
 }
 pub struct Linked { pub op: BooleanOp, pub sequence: Sequence }
 @derive(Copy, Eq) pub enum BooleanOp { And, Or }
@@ -178,17 +176,14 @@ fn read_list(mut r: Reader) -> SequentialList fails { Refusal } {
         }
         let rest = read_linked(mut r)?
         skip_inline(mut r)
-        let (is_async, ends_line) = (false, false)
+        let is_async = false
         if r.is('&') && !r.ahead(1, '&') && !r.ahead(1, '|') {
             is_async = true
             r.at += 1
             skip_inline(mut r)
         } else if r.take(';') { skip_inline(mut r) }
-        if r.is('\n') || (r.is('\r') && r.ahead(1, '\n')) {
-            ends_line = true
-            skip_all(mut r)
-        }
-        items.push(SequentialListItem { first: move first, rest: move rest, is_async, ends_line })
+        if r.is('\n') || (r.is('\r') && r.ahead(1, '\n')) { skip_all(mut r) }
+        items.push(SequentialListItem { first: move first, rest: move rest, is_async })
     }
     SequentialList { items: move items }
 }
