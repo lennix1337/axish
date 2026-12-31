@@ -4,8 +4,6 @@ namespace tools
 /// First and last line; `MAX` stands for `$`.
 @derive(Copy) struct Range { from: u64, to: u64 }
 
-struct SedCall { ranges: Vec<Range>, files: [str] }
-
 fn line_address(raw: str) -> Option<u64> {
     let t = raw.trim()
     if t == "$$" { return .Some(std.u64.MAX) }

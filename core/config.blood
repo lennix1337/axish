@@ -29,7 +29,6 @@ pub fn ShellKind.parse_request(raw: str) -> ShellKind fails { ConfigError } { if
 pub fn ShellKind.text(k: ShellKind) -> str {
     match k { .Auto => "auto", .Bash => "bash", .Pwsh => "pwsh", .PowerShell => "powershell", .PwshAuto => PWSH_AUTO, .Cmd => "cmd" }
 }
-pub fn ShellKind.is_powershell(k: ShellKind) -> bool { k is .Pwsh | .PowerShell | .PwshAuto }
 
 @derive(Eq) pub struct Config {
     pub max_lines: u64 = 180

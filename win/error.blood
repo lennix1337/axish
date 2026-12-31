@@ -7,7 +7,6 @@ pub const NOT_FOUND: u32 = 2
 pub const PATH_NOT_FOUND: u32 = 3
 pub const ACCESS_DENIED: u32 = 5
 pub const SHARING_VIOLATION: u32 = 32
-pub const LOCK_VIOLATION: u32 = 33
 pub const FILE_EXISTS: u32 = 80
 pub const INVALID_PARAMETER: u32 = 87
 pub const BROKEN_PIPE: u32 = 109
