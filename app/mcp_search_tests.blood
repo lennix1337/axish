@@ -1,0 +1,102 @@
+/// Unit tests for MCP search multiline, multiline_dotall, offset, head_limit, and schema JSON.
+namespace axish
+
+fn parse_doc(json: [u8]) -> std.json.Doc from { json } fails { std.json.Bad } {
+    std.json.Doc.parse_bytes_with(json, std.json.ParseOptions { surrogates: .Reject })?
+}
+
+test "rg_args emits -U and --multiline-dotall and validates combinations" {
+    let b1 = std.bytes.of_str(r#"{"pattern":"a\nb","multiline":true}"#)
+    let d1 = parse_doc(b1)?
+    assert rg_args(d1.root())? == ["-n", "-U", "-e", "a\nb"]
+
+    let b2 = std.bytes.of_str(r#"{"pattern":"a.*b","multiline":true,"multiline_dotall":true}"#)
+    let d2 = parse_doc(b2)?
+    assert rg_args(d2.root())? == ["-n", "-U", "--multiline-dotall", "-e", "a.*b"]
+
+    let b3 = std.bytes.of_str(r#"{"mode":"count","pattern":"a\nb","multiline":true,"multiline_dotall":true}"#)
+    let d3 = parse_doc(b3)?
+    assert rg_args(d3.root())? == ["-c", "-U", "--multiline-dotall", "-e", "a\nb"]
+
+    let b4 = std.bytes.of_str(r#"{"pattern":"a","multiline":false,"multiline_dotall":false}"#)
+    let d4 = parse_doc(b4)?
+    assert rg_args(d4.root())? == ["-n", "-e", "a"]
+
+    // multiline_dotall requires multiline=true
+    let bd1 = std.bytes.of_str(r#"{"pattern":"a","multiline_dotall":true}"#)
+    let bad_dotall = parse_doc(bd1)?
+    assert (try rg_args(bad_dotall.root())).is_err()
+
+    let bd2 = std.bytes.of_str(r#"{"pattern":"a","multiline":false,"multiline_dotall":true}"#)
+    let bad_dotall2 = parse_doc(bd2)?
+    assert (try rg_args(bad_dotall2.root())).is_err()
+
+    // mode="files" rejects multiline and multiline_dotall
+    let bf1 = std.bytes.of_str(r#"{"mode":"files","multiline":true}"#)
+    let bad_files1 = parse_doc(bf1)?
+    assert (try rg_args(bad_files1.root())).is_err()
+
+    let bf2 = std.bytes.of_str(r#"{"mode":"files","multiline_dotall":true}"#)
+    let bad_files2 = parse_doc(bf2)?
+    assert (try rg_args(bad_files2.root())).is_err()
+
+    // non-boolean values rejected
+    let bt1 = std.bytes.of_str(r#"{"pattern":"a","multiline":"true"}"#)
+    let bad_type1 = parse_doc(bt1)?
+    assert (try rg_args(bad_type1.root())).is_err()
+
+    let bt2 = std.bytes.of_str(r#"{"pattern":"a","multiline_dotall":1}"#)
+    let bad_type2 = parse_doc(bt2)?
+    assert (try rg_args(bad_type2.root())).is_err()
+}
+
+test "search_pagination validates offset and head_limit" {
+    let p0 = std.bytes.of_str(r#"{"pattern":"a"}"#)
+    let d0 = parse_doc(p0)?
+    assert search_pagination(d0.root())? == (.None, .None)
+
+    let p1 = std.bytes.of_str(r#"{"pattern":"a","offset":0,"head_limit":1}"#)
+    let d1 = parse_doc(p1)?
+    assert search_pagination(d1.root())? == (.Some(0), .Some(1))
+
+    let p2 = std.bytes.of_str(r#"{"pattern":"a","offset":15,"head_limit":50}"#)
+    let d2 = parse_doc(p2)?
+    assert search_pagination(d2.root())? == (.Some(15), .Some(50))
+
+    let p3 = std.bytes.of_str(r#"{"pattern":"a","offset":null,"head_limit":null}"#)
+    let d3 = parse_doc(p3)?
+    assert search_pagination(d3.root())? == (.None, .None)
+
+    for bad in [
+        r#"{"offset":-1}"#
+        r#"{"offset":"2"}"#
+        r#"{"offset":1.5}"#
+        r#"{"head_limit":0}"#
+        r#"{"head_limit":-3}"#
+        r#"{"head_limit":"5"}"#
+        r#"{"head_limit":2.5}"#
+    ] {
+        let bytes = std.bytes.of_str(bad)
+        let doc = parse_doc(bytes)?
+        assert (try search_pagination(doc.root())).is_err()
+    }
+}
+
+test "TOOLS schema parses as valid JSON with search multiline and pagination properties" {
+    let full = ""
+    for piece in TOOLS { full.push(piece) }
+    let bytes = std.bytes.of_str(full)
+    let doc = parse_doc(bytes)?
+    let root = doc.root()
+    let found = false
+    if root.get("tools") is .Some(tools) {
+        let it = tools.elems()
+        while it.next(tools) is .Some(t) {
+            if t.get("name") is .Some(n) && (n.as_str() ?? "") == "search" {
+                found = true
+                assert t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) && props.get("multiline").is_some() && props.get("multiline_dotall").is_some() && props.get("offset").is_some() && props.get("head_limit").is_some()
+            }
+        }
+    }
+    assert found
+}

@@ -166,10 +166,12 @@ calls("arguments", "search", [("search", arguments) for arguments in [
         {"mode": "bogus"}, {"mode": 123}, {"path": ["src"]}, {"cwd": 123}, {"glob": []}, {"glob": ["*.rs", 1]}, {"glob": 42}, {"type": 1}, {"type_not": 1}, {"type": "nope"},
         {"fixed_strings": "true"}, {"word_regexp": "true"}, {"ignore_case": "yes"}, {"context": "2"}, {"context": -1}, {"context_before": "2"}, {"context_before": -1},
         {"context_after": "2"}, {"context_after": -1}, {"max_count": "10"}, {"max_count": -5}, {"files_only": 1}, {"hidden": "true"}, {"hidden": 1}, {"no_ignore": "true"},
-        {"no_ignore": 1}, {"mode": "files"}, {"mode": "count", "files_only": True}, {"mode": "count", "context": 2}, {"mode": "count", "context_before": 1},
+        {"no_ignore": 1}, {"multiline": "true"}, {"multiline": 1}, {"multiline_dotall": "true"}, {"multiline_dotall": 1}, {"multiline_dotall": True},
+        {"multiline": False, "multiline_dotall": True}, {"offset": -1}, {"offset": "2"}, {"offset": 1.5}, {"head_limit": 0}, {"head_limit": -1}, {"head_limit": "5"}, {"head_limit": 1.5},
+        {"mode": "files"}, {"mode": "count", "files_only": True}, {"mode": "count", "context": 2}, {"mode": "count", "context_before": 1},
         {"mode": "count", "context_after": 1}, {"max_output_bytes": 0}, {"max_output_bytes": MAX_BYTES + 1}, {"max_output_lines": "3"}]),
-    *({"mode": "files", name: value} for name, value in [("ignore_case", True), ("fixed_strings", True), ("word_regexp", True), ("files_only", True), ("context", 2),
-                                                         ("context_before", 1), ("context_after", 1), ("max_count", 5)])]])
+    *({"mode": "files", name: value} for name, value in [("ignore_case", True), ("fixed_strings", True), ("word_regexp", True), ("files_only", True), ("multiline", True),
+                                                         ("multiline_dotall", True), ("context", 2), ("context_before", 1), ("context_after", 1), ("max_count", 5)])]])
 
 calls("arguments", "read_log_and_config", [
     *(("read_log", arguments) for arguments in [
@@ -191,6 +193,7 @@ SEARCH_FILES = {
     "repo/src/alpha.rs": "before_1\nbefore_2\nfn foo() {}\nafter_1\nafter_2\nlet foobar = 1;\nfoo();\n", "repo/src/beta.txt": "foo in txt\n", "repo/skip/ignored.rs": "foo in skip\n",
     "hid/.git/HEAD": "", "hid/.gitignore": "ignored.txt\n.hidden_ignored.txt\n", "hid/visible.txt": "NEEDLE visible\n", "hid/.hidden.txt": "NEEDLE hidden\n",
     "hid/ignored.txt": "NEEDLE ignored\n", "hid/.hidden_ignored.txt": "NEEDLE both\n", "lit.rs": "Mutex<HashMap<String, X>>\n\"--no-daemon\"\n-flag\n",
+    "multi/block.rs": "fn multi(\n    arg: i32,\n) -> i32 {\n    arg + 1\n}\n",
     **{f"many/extra_{i:02}.rs": "x\nx\n" for i in range(1, 9)}}
 
 
@@ -208,7 +211,15 @@ def modes_filters_and_context(s):
             dict(mode="files", hidden=True, no_ignore=True, cwd=hid), dict(pattern="Mutex<HashMap<String, X>>", fixed_strings=True, cwd=s.dir),
             dict(pattern="--no-daemon", fixed_strings=True, cwd=s.dir, path="lit.rs"), dict(mode="count", pattern="-flag", cwd=s.dir),
             dict(mode="files", glob="*.rs", max_output_lines=5, cwd=s.path("many")), dict(mode="count", pattern="x", max_output_lines=5, cwd=s.path("many")),
-            dict(pattern="x", max_output_lines=5, cwd=s.path("many")), dict(pattern="x", max_output_bytes=60, cwd=s.path("many")), dict(pattern="x", cwd=r"C:\axish-nowhere")]:
+            dict(pattern="x", max_output_lines=5, cwd=s.path("many")), dict(pattern="x", max_output_bytes=60, cwd=s.path("many")), dict(pattern="x", cwd=r"C:\axish-nowhere"),
+            dict(pattern=r"fn multi\(\n\s+arg: i32", multiline=True, cwd=s.path("multi")),
+            dict(pattern=r"fn multi.*arg \+ 1", multiline=True, multiline_dotall=True, cwd=s.path("multi")),
+            dict(pattern=r"fn multi.*arg \+ 1", multiline=True, cwd=s.path("multi")),
+            dict(pattern=r"fn multi\(\n\s+arg: i32", multiline=True, offset=1, head_limit=1, cwd=s.path("multi")),
+            dict(pattern="x", head_limit=3, cwd=s.path("many")), dict(pattern="x", offset=2, head_limit=3, cwd=s.path("many")),
+            dict(pattern="x", offset=12, cwd=s.path("many")), dict(pattern="x", offset=16, cwd=s.path("many")), dict(pattern="x", offset=99, cwd=s.path("many")),
+            dict(mode="files", glob="*.rs", offset=2, head_limit=3, cwd=s.path("many")), dict(mode="count", pattern="x", offset=2, head_limit=3, cwd=s.path("many")),
+            dict(pattern="x", offset=1, head_limit=10, max_output_lines=3, cwd=s.path("many"))]:
         s.call("search", **arguments)
 
 

@@ -533,9 +533,83 @@ fn Core.job_input(c: Core, call: core.JobInput, caller: core.Caller) -> core.Res
     job_text_answer(got)
 }
 
+struct LineSlicer {
+    offset: u64
+    stop_at: Option<u64>
+    line_idx: u64 = 0
+    kept: u64 = 0
+    in_line: bool = false
+}
+fn LineSlicer.new(offset: u64, head_limit: Option<u64>) -> LineSlicer {
+    LineSlicer { offset, stop_at: if head_limit is .Some(lim) { .Some(offset.saturating_add(lim)) } else { .None } }
+}
+fn LineSlicer.done(s: LineSlicer) -> bool {
+    if s.stop_at is .Some(end) { s.line_idx >= end } else { false }
+}
+fn LineSlicer.step(mut s: LineSlicer, view: [u8], i: u64) -> (u64, bool) {
+    let n = view.len()
+    let nl = std.bytes.find_byte(view, i, n, '\n')
+    let has_nl = nl < n
+    let seg_end = if has_nl { nl + 1 } else { n }
+    let take = s.line_idx >= s.offset && (if s.stop_at is .Some(end) { s.line_idx < end } else { true })
+    if take && !s.in_line { s.kept += 1 }
+    if has_nl {
+        s.line_idx += 1
+        s.in_line = false
+    } else {
+        s.in_line = true
+    }
+    (seg_end, take)
+}
+fn LineSlicer.finish(mut s: LineSlicer) {
+    if s.in_line {
+        s.line_idx += 1
+        s.in_line = false
+    }
+}
+
+struct SlicedSpill { out: win.Spill, total_lines: u64, past_end: bool }
+
+fn slice_rg_lines(move src: win.Spill, offset: u64, head_limit: Option<u64>) -> SlicedSpill needs { win.Sys } {
+    let dst = win.Spill.new()
+    let slicer = LineSlicer.new(offset, head_limit)
+    let chunk: Vec<u8> = Vec.filled(std.num.min(65_536, src.len()), 0)
+    let pos: u64 = 0
+    while pos < src.len() && !slicer.done() {
+        let n = src.read(pos, mut chunk)
+        if n == 0 { break }
+        pos += n
+        let view = chunk.view_of()[0..n]
+        let i: u64 = 0
+        while i < n && !slicer.done() {
+            let (seg_end, take) = slicer.step(view, i)
+            if take { dst.push(view[i..seg_end]) }
+            i = seg_end
+        }
+    }
+    slicer.finish()
+    src.close()
+    SlicedSpill { out: move dst, total_lines: slicer.line_idx, past_end: slicer.kept == 0 }
+}
+
+fn Core.finish_rg(c: Core, move done: shell.Done, mode: Option<core.RgMode>, call: core.ExecRg, began: u64, config: core.Config, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let offset = call.offset ?? 0
+    if done.code == 0 && !done.out.is_empty() && (offset > 0 || call.head_limit.is_some()) {
+        let sliced = slice_rg_lines(move done.out, offset, call.head_limit)
+        if sliced.past_end {
+            sliced.out.close()
+            done.out = win.Spill.of_text("[AXI: offset $offset exceeds total output lines (${sliced.total_lines})]\n")
+        } else {
+            done.out = move sliced.out
+        }
+    }
+    c.finish(move done, mode, call.raw_output, win.now_ms() - began, call.output_budget, config, caller)
+}
+
 fn Core.exec_rg(c: Core, call: core.ExecRg, caller: core.Caller) -> core.Response needs { win.Sys } {
     let began = win.now_ms()
     if budget_problem(call.output_budget, call.raw_output) is .Some(r) { return r }
+    if call.head_limit is .Some(0) { return config_error("[AXI: invalid_config] 'head_limit' must be a positive integer") }
     let config = c.resolve(call.cwd).config
     if config.refuses_directory(call.cwd) is .Some(why) { return blocked(why) }
     if config.blocked_in("rg", []) is .Some(name) { return blocked(core.blocked_command_text(name)) }
@@ -544,10 +618,18 @@ fn Core.exec_rg(c: Core, call: core.ExecRg, caller: core.Caller) -> core.Respons
     let code = c.world.with { w => search.rg(call.args, call.cwd, mut input, mut out, mut err, win.Stop.after(limit, 0), w.caches) }
     if code is .Some(n) {
         let done = shell.Done { code: n, out: out.finish(), err: err.finish(), route: "rg-inproc" }
-        return c.finish(move done, .Some(rg_mode(call.args)), call.raw_output, win.now_ms() - began, call.output_budget, config, caller)
+        return c.finish_rg(move done, .Some(rg_mode(call.args)), call, began, config, caller)
     }
     let ran = c.world.with { w => try win.run(win.Launch { program: "rg", args: call.args.clone(), cwd: call.cwd.clone() }, win.process_env(), .None, win.Stop.after(limit, 0), win.Modes {}, w.programs) }
-    c.ended(move ran, "[AXI: rg_fallback_error]", 2, call.raw_output, began, call.output_budget, config, caller)
+    match move ran {
+        .Ok(.Finished(f)) => c.finish_rg(shell.Done { code: f.code, out: move f.out, err: move f.err, timed_out: f.timed_out, cancelled: f.cancelled, route: "fallback" }, .None, call, began, config, caller)
+        // Without `detach` nothing is left running.
+        .Ok(.Running(r)) => {
+            r.close()
+            core.Response { exit_code: 2, route: "fallback", duration_ms: win.now_ms() - began }
+        }
+        .Err(e) => core.Response { exit_code: 2, stderr: "[AXI: rg_fallback_error] ${e.text()}\n", route: "fallback", duration_ms: win.now_ms() - began }
+    }
 }
 
 /// The answer for a program that was run to its end.
