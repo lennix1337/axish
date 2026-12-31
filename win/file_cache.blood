@@ -112,8 +112,16 @@ fn turn(c: FileCache, ms: u32) -> bool needs { Sys } {
     if Ports.next(c.port, mut size, mut key, mut at, ms) == 0 && at == 0 { return false }
     if key == SYNC {
         // The kernel queues the packet of a break on this thread before the thread runs again, so every break before the question is in the port by now.
-        while turn(c, 0) {}
-        set(at)
+        // Drain iteratively and defer `DROP_EVENT` closes until after all `SYNC` events are signaled, avoiding recursion and use-after-close on timed-out syncs.
+        let syncs: Vec<u64> = [at]
+        let drops: Vec<u64> = []
+        while true {
+            let (s2, k2, a2): (u32, u64, u64) = (0, INVALID, 0)
+            if Ports.next(c.port, mut s2, mut k2, mut a2, 0) == 0 && a2 == 0 { break }
+            if k2 == SYNC { syncs.push(a2) } else if k2 == DROP_EVENT { drops.push(a2) } else if k2 == GUARD { guard_asked(c) } else if k2 == CLOSE { close_dead(c) } else if k2 >= FIRST { ended(c, k2 - FIRST) }
+        }
+        for h in syncs { set(h) }
+        for h in drops { close(h) }
     } else if key == GUARD { guard_asked(c) } else if key == CLOSE { close_dead(c) } else if key == DROP_EVENT { close(at) } else if key >= FIRST { ended(c, key - FIRST) }
     true
 }

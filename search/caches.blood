@@ -448,6 +448,12 @@ fn refresh(s: Store, id: u64, base: str, mut st: RootState) -> bool needs { win.
     if !visible { for t in touched { drop_touched(s, base, mut st, t) } }
     true
 }
+/// True when `name` may lie beneath `below` under Windows case-insensitive path rules.
+fn under_below(name: str, below: str) -> bool {
+    if below.is_empty() { return true }
+    if !std.text.is_ascii(below) || !std.text.is_ascii(name) { return true }
+    name.len() >= below.len() && std.text.eq_ignore_ascii_case(name[0..below.len()], below)
+}
 /// Saving a file touches its attributes, and those alone alter a list only when they hide or show it. So a list stays when it has the file and the file is still a plain one that is not hidden.
 fn drop_touched(s: Store, base: str, mut st: RootState, name: str) needs { win.Sys } {
     let now = win.attributes("$base$name")
@@ -455,7 +461,7 @@ fn drop_touched(s: Store, base: str, mut st: RootState, name: str) needs { win.S
     let k = st.lists.len_linear()
     while k > 0 {
         k -= 1
-        let stays = plain && st.lists[k].list.with { l => !name.starts_with(l.below) || has_file(l, st.lists[k].order, name) }
+        let stays = plain && st.lists[k].list.with { l => !under_below(name, l.below) || has_file(l, st.lists[k].order, name) }
         if !stays { match move (try st.lists.remove(k)) {
             .Ok(gone) => {
                 let _ = s.found.fetch_sub(gone.files_len, .AcqRel)

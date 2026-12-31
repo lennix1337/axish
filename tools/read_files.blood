@@ -252,7 +252,7 @@ fn wc(args: [str], cwd: str, mut input: win.In, mut out: win.Out, mut err: win.O
             lines.at = lines.end - waits
         }
         if stop.hit() {
-            win.close(s.file)
+            inputs.done(move s, mut input, mut err)
             break
         }
         let _ = words.feed(lines.room.view_of()[lines.at..lines.end], true)

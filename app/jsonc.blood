@@ -8,11 +8,13 @@ enum JsonKind { Object { members: Vec<JsonMember> }, List { items: Vec<JsonMembe
 struct JsonMember { key: str, key_at: u64, value: JsonNode, comma: Option<u64> }
 struct BadJson { text: str }
 
+const MAX_JSONC_DEPTH: u64 = 128
+
 fn jsonc_parse(src: str) -> JsonNode fails { BadJson } {
     let at: u64 = if src.starts_with("\u{feff}") { 3 } else { 0 }
     jsonc_skip(src, mut at)?
     if at >= src.len() { fail BadJson { text: "unexpected end of JSON input" } }
-    let root = jsonc_value(src, mut at)?
+    let root = jsonc_value(src, mut at, 0)?
     jsonc_skip(src, mut at)?
     if at < src.len() { fail bad_at(src, at, "trailing characters after JSON value") }
     root
@@ -39,14 +41,15 @@ fn jsonc_skip(src: str, mut at: u64) fails { BadJson } {
     }
 }
 
-fn jsonc_value(src: str, mut at: u64) -> JsonNode fails { BadJson } {
+fn jsonc_value(src: str, mut at: u64, depth: u64) -> JsonNode fails { BadJson } {
     jsonc_skip(src, mut at)?
     if at >= src.len() { fail bad_at(src, at, "unexpected end of JSON input") }
     let from = at
     let c = src.byte(at)
+    if (c == '{' || c == '[') && depth >= MAX_JSONC_DEPTH { fail bad_at(src, at, "recursion limit exceeded") }
     let kind: JsonKind = match c {
-        '{' => jsonc_object(src, mut at)?
-        '[' => jsonc_list(src, mut at)?
+        '{' => jsonc_object(src, mut at, depth + 1)?
+        '[' => jsonc_list(src, mut at, depth + 1)?
         '"' => .Text(jsonc_text(src, mut at)?)
         't' => jsonc_word(src, mut at, "true", .True)?
         'f' => jsonc_word(src, mut at, "false", .Other)?
@@ -104,20 +107,20 @@ fn jsonc_comma(src: str, mut at: u64, close: u8, said: str) -> Option<u64> fails
     at += 1
     .Some(at - 1)
 }
-fn jsonc_list(src: str, mut at: u64) -> JsonKind fails { BadJson } {
+fn jsonc_list(src: str, mut at: u64, depth: u64) -> JsonKind fails { BadJson } {
     let items: Vec<JsonMember> = []
     at += 1
     while true {
         jsonc_skip(src, mut at)?
         if at >= src.len() { fail bad_at(src, at, "unterminated array") }
         if src.byte(at) == ']' { break }
-        let value = jsonc_value(src, mut at)?
+        let value = jsonc_value(src, mut at, depth)?
         items.push(JsonMember { key: "", key_at: value.from, value: move value, comma: jsonc_comma(src, mut at, ']', "expected ',' or ']' in array")? })
     }
     at += 1
     .List(items)
 }
-fn jsonc_object(src: str, mut at: u64) -> JsonKind fails { BadJson } {
+fn jsonc_object(src: str, mut at: u64, depth: u64) -> JsonKind fails { BadJson } {
     let members: Vec<JsonMember> = []
     at += 1
     while true {
@@ -130,7 +133,7 @@ fn jsonc_object(src: str, mut at: u64) -> JsonKind fails { BadJson } {
         jsonc_skip(src, mut at)?
         if byte_at(src, at) != ':' { fail bad_at(src, at, "expected ':' after object key") }
         at += 1
-        let value = jsonc_value(src, mut at)?
+        let value = jsonc_value(src, mut at, depth)?
         members.push(JsonMember { key, key_at, value: move value, comma: jsonc_comma(src, mut at, '}', "expected ',' or '}' in object")? })
     }
     at += 1

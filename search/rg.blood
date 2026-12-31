@@ -340,6 +340,8 @@ fn rg_input(p: RgPlan, move plan: SearchPlan, move f: Finder, mut input: win.In,
     let from = source_from(std.mem.replace(mut input, win.In.empty()))
     let b = Rolling.new()
     let _ = s.stream(mut from, mut b, stop, true, mut out)
+    let Source { rest, .. } = move from
+    input = move rest
     if s.shown == 0 { return 1 }
     if p.quiet { return 0 }
     if p.list { let _ = out.text("<stdin>\n") } else if p.count { let _ = out.text(if named { "<stdin>:${s.shown}\n" } else { "${s.shown}\n" }) }
