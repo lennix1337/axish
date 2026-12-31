@@ -1,0 +1,74 @@
+namespace win
+
+fn make_test_held() -> Held {
+    Held { slots: Vec.new_linear<Slot>(), by_key: Map.new(), by_root: Map.new() }
+}
+
+fn free_test_held(move h: Held) {
+    let Held { slots, .. } = move h
+    slots.drain_with { move s => drop_slot(move s) }
+}
+
+test "by_root intrusive index unlinks head middle tail and sole slot" {
+    let h = make_test_held()
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let (_, s0) = settle(mut h, 1, content_key(1, "a.txt"), Wanted { path: "a", name: "a.txt" }, 0, 0)
+    let (_, s1) = settle(mut h, 1, content_key(1, "b.txt"), Wanted { path: "b", name: "b.txt" }, 0, 0)
+    let (_, s2) = settle(mut h, 1, content_key(1, "c.txt"), Wanted { path: "c", name: "c.txt" }, 0, 0)
+    let (_, s3) = settle(mut h, 2, content_key(2, "d.txt"), Wanted { path: "d", name: "d.txt" }, 0, 0)
+
+    // Unlink middle (s1), head (s2), tail (s0) for root 1.
+    unlink(mut h, s1, mut gone)
+    assert h.by_root.contains(1)
+    unlink(mut h, s2, mut gone)
+    assert h.by_root.lookup(1) == .Some(s0)
+    unlink(mut h, s0, mut gone)
+    assert !h.by_root.contains(1)
+
+    // Root 2 is untouched.
+    assert h.by_root.lookup(2) == .Some(s3)
+    assert h.slots[s3].live
+    let visited = unlink_root_where(mut h, 2, { _ => true }, mut gone)
+    assert visited == 1
+    assert !h.by_root.contains(2)
+    assert !h.slots[s3].live
+
+    release_all(move gone)
+    free_test_held(move h)
+}
+
+test "forget_root visits only target root slots among 10000+ slots" {
+    let h = make_test_held()
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    // Populate 10,000 live slots in root 1 and 12 live slots in root 2.
+    for i in 0..10_000u64 {
+        let name = "file_$i.txt"
+        let _ = settle(mut h, 1, content_key(1, name), Wanted { path: name.clone(), name }, 0, 0)
+    }
+    for i in 0..12u64 {
+        let name = "other_$i.txt"
+        let _ = settle(mut h, 2, content_key(2, name), Wanted { path: name.clone(), name }, 0, 0)
+    }
+    assert h.by_key.len() == 10_012
+
+    // Forgetting root 2 must touch ONLY its 12 slots, not all 10,012!
+    let visited2 = unlink_root_where(mut h, 2, { _ => true }, mut gone)
+    assert visited2 == 12
+    assert !h.by_root.contains(2)
+    assert h.by_key.len() == 10_000
+
+    // Forgetting an empty/nonexistent root visits 0 slots.
+    let visited_none = unlink_root_where(mut h, 99, { _ => true }, mut gone)
+    assert visited_none == 0
+
+    // Compacting after partial vacate preserves root 1's index.
+    compact(mut h)
+    assert h.by_root.contains(1)
+    let visited1 = unlink_root_where(mut h, 1, { _ => true }, mut gone)
+    assert visited1 == 10_000
+    assert !h.by_root.contains(1)
+    assert h.by_key.len() == 0
+
+    release_all(move gone)
+    free_test_held(move h)
+}
