@@ -1,0 +1,38 @@
+/// Unit tests for config CLI argument parsing (scopes, cwd, trust/untrust).
+namespace axish
+
+test "config get/set/reset parse scope and cwd flags" {
+    assert parse_args(["config", "get"])? == .ConfigGet { key: .None, scope: .None, cwd: .None }
+    assert parse_args(["config", "get", "max_lines"])? == .ConfigGet { key: .Some("max_lines"), scope: .None, cwd: .None }
+    assert parse_args(["config", "get", "--project"])? == .ConfigGet { key: .None, scope: .Some(.Project), cwd: .None }
+    assert parse_args(["config", "get", "--local", "--cwd", "C:\\repo", "max_lines"])? == .ConfigGet { key: .Some("max_lines"), scope: .Some(.Local), cwd: .Some("C:\\repo") }
+    assert parse_args(["config", "set", "max_lines", "300"])? == .ConfigSet { key: "max_lines", value: "300", scope: .Global, cwd: .None }
+    assert parse_args(["config", "set", "--local", "max_lines", "400"])? == .ConfigSet { key: "max_lines", value: "400", scope: .Local, cwd: .None }
+    assert parse_args(["config", "set", "--project", "--cwd=C:\\repo", "default_shell", "bash"])? == .ConfigSet { key: "default_shell", value: "bash", scope: .Project, cwd: .Some("C:\\repo") }
+    assert parse_args(["config", "reset"])? == .ConfigReset { scope: .Global, cwd: .None }
+    assert parse_args(["config", "reset", "--local"])? == .ConfigReset { scope: .Local, cwd: .None }
+}
+
+test "config trust and untrust parse subcommands and flags" {
+    assert parse_args(["config", "trust"])? == .ConfigTrustAdd { path: .None, allow_security_keys: false }
+    assert parse_args(["config", "trust", "list"])? == .ConfigTrustList
+    assert parse_args(["config", "trust", "C:\\repo"])? == .ConfigTrustAdd { path: .Some("C:\\repo"), allow_security_keys: false }
+    assert parse_args(["config", "trust", "--allow-security-keys", "C:\\repo"])? == .ConfigTrustAdd { path: .Some("C:\\repo"), allow_security_keys: true }
+    assert parse_args(["config", "trust", "add", "C:\\repo", "--allow-security-keys"])? == .ConfigTrustAdd { path: .Some("C:\\repo"), allow_security_keys: true }
+    assert parse_args(["config", "trust", "remove", "C:\\repo"])? == .ConfigTrustRemove { path: .Some("C:\\repo") }
+    assert parse_args(["config", "untrust"])? == .ConfigTrustRemove { path: .None }
+    assert parse_args(["config", "untrust", "C:\\repo"])? == .ConfigTrustRemove { path: .Some("C:\\repo") }
+}
+
+test "config rejects invalid flags and extra arguments" {
+    assert (try parse_args(["config"])).is_err()
+    assert (try parse_args(["config", "unknown"])).is_err()
+    assert (try parse_args(["config", "get", "a", "b"])).is_err()
+    assert (try parse_args(["config", "get", "--project", "--local"])).is_err()
+    assert (try parse_args(["config", "set", "max_lines"])).is_err()
+    assert (try parse_args(["config", "set", "max_lines", "1", "extra"])).is_err()
+    assert (try parse_args(["config", "reset", "extra"])).is_err()
+    assert (try parse_args(["config", "trust", "list", "extra"])).is_err()
+    assert (try parse_args(["config", "trust", "--unknown"])).is_err()
+    assert (try parse_args(["config", "untrust", "a", "b"])).is_err()
+}

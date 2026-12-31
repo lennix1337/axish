@@ -15,7 +15,7 @@ fn usage_of(name: str) -> str {
         "shim" => "axish shim install [target_dir]"
         "hook" => "axish hook <claude | uninstall>"
         "daemon" => "axish daemon <status | start | stop [--force]>"
-        "config" => "axish config <get [key] | set <key> <value> | reset>"
+        "config" => "axish config <get [--global|--project|--local] [--cwd <dir>] [key] | set [--global|--project|--local] [--cwd <dir>] <key> <value> | reset [--global|--project|--local] [--cwd <dir>] | trust [list | add [path] | remove [path] | [path]] [--allow-security-keys] | untrust [path]>"
         "doctor" => "axish doctor [--json]"
         _ => ""
     }
@@ -219,11 +219,19 @@ fn command_help(name: str) -> str {
               $usage
 
             Arguments:
-              get [key]                Print the full active configuration or a single key
+              get [key]                Print the effective merged configuration (or a single key / scope layer)
               set <key> <value>        Validate, persist, and apply a configuration key
-              reset                    Reset config.json back to built-in defaults
+              reset                    Reset global config.json to defaults, or remove a --project/--local overlay
+              trust [path]             Trust a repository root so axishd loads its .axish/ config layers
+              trust list               List locally trusted repository roots
+              trust remove [path]      Revoke trust for a repository root (alias: untrust [path])
 
             Options:
+              --global                 Target global %LOCALAPPDATA%\\axish\\config.json (default for set/reset)
+              --project                Target committed .axish/config.json in the repository root
+              --local                  Target personal .axish/config.local.json (intended to remain untracked in Git)
+              --cwd <dir>              Resolve project layers relative to <dir> instead of the current directory
+              --allow-security-keys    With trust: also allow SECURITY_KEYS overrides in this repository's config files
               -h, --help               Print help information
 
             """

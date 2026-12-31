@@ -11,8 +11,12 @@ fn key_index(key: str) -> Option<u64> {
 }
 /// The environment policy: a change of one has to reach the waiting workers.
 pub fn is_env_key(key: str) -> bool { key.starts_with("env_") && key_index(key).is_some() }
+/// Daemon-wide settings that can never be overridden in project or local config files.
+pub fn is_daemon_only_key(key: str) -> bool { key == "idle_secs" || key == "allow_mcp_security_edits" }
 /// What MCP cannot change unless `allow_mcp_security_edits` is on.
 pub fn is_security_key(key: str) -> bool { is_env_key(key) || key == "blocked_commands" || key == "allowed_directories" || key == "allow_mcp_security_edits" }
+/// Security keys that are blocked in project config files unless security overrides are enabled locally for that repository.
+pub fn is_project_security_key(key: str) -> bool { is_security_key(key) && !is_daemon_only_key(key) }
 
 fn json_error(e: JsonError, all: [u8]) -> ConfigError { .Invalid(e.text(all)) }
 

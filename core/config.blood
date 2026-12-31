@@ -47,6 +47,20 @@ pub fn ShellKind.is_powershell(k: ShellKind) -> bool { k is .Pwsh | .PowerShell 
     pub env: EnvPolicy = EnvPolicy {}
 }
 
+@derive(Copy, Eq, bind.Pack) pub enum ConfigScope { Global, Project, Local }
+pub fn ConfigScope.parse(raw: str) -> ConfigScope fails { ConfigError } {
+    match trim_lower(raw) {
+        "global" => .Global
+        "project" => .Project
+        "local" => .Local
+        _ => fail .Invalid("invalid config scope '$raw'; expected one of: global, project, local")
+    }
+}
+pub fn ConfigScope.text(s: ConfigScope) -> str {
+    match s { .Global => "global", .Project => "project", .Local => "local" }
+}
+
 /// `%LOCALAPPDATA%\axish`: settings, logs, statistics and jobs.
 pub fn data_dir() -> str needs { win.Sys } { win.join(win.env_var("LOCALAPPDATA") ?? win.temp_dir(), "axish") }
 pub fn config_path() -> str needs { win.Sys } { win.join(data_dir(), "config.json") }
+pub fn trust_path() -> str needs { win.Sys } { win.join(data_dir(), "trusted_projects.json") }

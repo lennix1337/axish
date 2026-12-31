@@ -27,9 +27,12 @@ namespace axish
     DaemonStatus
     DaemonStart
     DaemonStop { force: bool }
-    ConfigGet { key: Option<str> }
-    ConfigSet { key: str, value: str }
-    ConfigReset
+    ConfigGet { key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str> }
+    ConfigSet { key: str, value: str, scope: core.ConfigScope, cwd: Option<str> }
+    ConfigReset { scope: core.ConfigScope, cwd: Option<str> }
+    ConfigTrustList
+    ConfigTrustAdd { path: Option<str>, allow_security_keys: bool }
+    ConfigTrustRemove { path: Option<str> }
     Doctor { json: bool }
 }
 /// `command` is `-` when the script comes from stdin.
@@ -474,22 +477,107 @@ fn daemon_args(args: [str], usage: str) -> Action fails { Usage } {
     }
 }
 
+fn set_scope(mut scope: Option<core.ConfigScope>, next: core.ConfigScope, flag: str, usage: str) fails { Usage } {
+    if scope.is_some() { fail wrong("conflicting or duplicate scope flag '$flag'; pass at most one of --global, --project, --local; usage: $usage") }
+    scope = .Some(next)
+}
+
 fn config_args(args: [str], usage: str) -> Action fails { Usage } {
     let verb = if args.len() == 0 { "" } else { args[0].clone() }
-    let most: u64 = match verb {
-        "get" => 2
-        "set" => 3
-        "reset" => 1
+    match verb {
+        "get" | "set" | "reset" => ()
+        "trust" => return config_trust_args(args[1..], usage)?
+        "untrust" => return config_untrust_args(args[1..], usage)?
         _ => fail wrong(usage)
     }
-    if args.len() > most { fail wrong("unexpected argument '${args[most]}' for 'config $verb'; usage: $usage") }
-    if verb == "set" && args.len() < 3 { fail wrong(usage) }
-    if args.len() > 1 && args[1].starts_with("-") { fail wrong("unknown flag '${args[1]}' for 'config $verb'; usage: $usage") }
-    match verb {
-        "get" => .ConfigGet(if args.len() == 2 { .Some(args[1].clone()) } else { .None })
-        "set" => .ConfigSet { key: args[1].clone(), value: args[2].clone() }
-        _ => .ConfigReset
+    let scope: Option<core.ConfigScope> = .None
+    let cwd: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        let (flag, inline) = split_flag(arg, ["--cwd"])
+        match flag {
+            "--global" => {
+                set_scope(mut scope, .Global, flag, usage)?
+                i += 1
+            }
+            "--project" => {
+                set_scope(mut scope, .Project, flag, usage)?
+                i += 1
+            }
+            "--local" => {
+                set_scope(mut scope, .Local, flag, usage)?
+                i += 1
+            }
+            "--cwd" => {
+                once(cwd.is_some(), flag, usage)?
+                let (val, step) = flag_value(args, i, inline, flag, usage)?
+                if val.is_empty() { fail wrong("empty value for '--cwd'; usage: $usage") }
+                cwd = .Some(val)
+                i += step
+            }
+            _ => {
+                if arg.starts_with("-") && !(verb == "set" && pos.len() == 1) {
+                    fail wrong("unknown flag '$arg' for 'config $verb'; usage: $usage")
+                }
+                pos.push(arg)
+                i += 1
+            }
+        }
     }
+    match verb {
+        "get" => {
+            if pos.len() > 1 { fail wrong("unexpected argument '${pos[1]}' for 'config get'; usage: $usage") }
+            .ConfigGet { key: if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }, scope, cwd }
+        }
+        "set" => {
+            if pos.len() < 2 { fail wrong(usage) }
+            if pos.len() > 2 { fail wrong("unexpected argument '${pos[2]}' for 'config set'; usage: $usage") }
+            .ConfigSet { key: pos[0].clone(), value: pos[1].clone(), scope: scope ?? .Global, cwd }
+        }
+        _ => {
+            if pos.len() > 0 { fail wrong("unexpected argument '${pos[0]}' for 'config reset'; usage: $usage") }
+            .ConfigReset { scope: scope ?? .Global, cwd }
+        }
+    }
+}
+
+fn config_trust_args(args: [str], usage: str) -> Action fails { Usage } {
+    if args.len() > 0 && args[0] == "list" {
+        if args.len() > 1 { fail wrong("unexpected argument '${args[1]}' for 'config trust list'; usage: $usage") }
+        return .ConfigTrustList
+    }
+    if args.len() > 0 && (args[0] == "remove" || args[0] == "untrust") {
+        return config_untrust_args(args[1..], usage)?
+    }
+    let start: u64 = if args.len() > 0 && args[0] == "add" { 1 } else { 0 }
+    let path: Option<str> = .None
+    let allow_sec = false
+    for i in start..args.len() {
+        let arg = args[i].clone()
+        if arg == "--allow-security-keys" {
+            once(allow_sec, arg, usage)?
+            allow_sec = true
+        } else if arg.starts_with("-") {
+            fail wrong("unknown flag '$arg' for 'config trust'; usage: $usage")
+        } else if path.is_some() {
+            fail wrong("unexpected argument '$arg' for 'config trust'; usage: $usage")
+        } else {
+            path = .Some(arg)
+        }
+    }
+    .ConfigTrustAdd { path, allow_security_keys: allow_sec }
+}
+
+fn config_untrust_args(args: [str], usage: str) -> Action fails { Usage } {
+    let path: Option<str> = .None
+    for arg in args {
+        if arg.starts_with("-") { fail wrong("unknown flag '$arg' for 'config untrust'; usage: $usage") }
+        if path.is_some() { fail wrong("unexpected argument '$arg' for 'config untrust'; usage: $usage") }
+        path = .Some(arg.clone())
+    }
+    .ConfigTrustRemove { path }
 }
 
 fn doctor_args(args: [str], usage: str) -> Action fails { Usage } {
