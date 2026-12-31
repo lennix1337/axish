@@ -8,7 +8,7 @@ pub fn eval(command: str, cwd: str, move env: win.Env, stop: win.Stop, config: c
     if kind != core.ShellKind.Auto { return run_named_shell(command, cwd, env, stop, kind, options, w) }
     if options.tty.is_some() { return run_on_console(command, cwd, move env, stop, config, options, w) }
 
-    // Inside bash nobody looks at where `cd` goes, so with allowed folders only what cannot run here goes there.
+    // External shells do not check where `cd` goes, so with allowed folders only in-process evaluation runs.
     let restricted = !config.allowed_directories.is_empty()
     let (line, bodies): (str, Vec<str>) = match move extract_heredocs(command) {
         .Some(h) => {
@@ -22,7 +22,7 @@ pub fn eval(command: str, cwd: str, move env: win.Env, stop: win.Stop, config: c
     let bash = match parsed {
         // The rest of a line cannot be handed off, so one that may become a job runs whole in one bash.
         .Ok(list) => !restricted && !cmdlet && (options.detach || needs_bash(line, list))
-        .Err(_) => !looks_like_powershell(command)
+        .Err(_) => !restricted && !looks_like_powershell(command)
     }
     // jq is a program of its own, and its lines run without a process too.
     if !restricted && bodies.is_empty() && (bash || command.starts_with("jq ")) {
@@ -30,12 +30,18 @@ pub fn eval(command: str, cwd: str, move env: win.Env, stop: win.Stop, config: c
             return .Done(Done { code: answer.code, out: win.Spill.of(answer.out.clone()), route: "inproc" })
         }
     }
-    if bash && git_root(w) is .Some(root) { return run_git_bash(root, command, cwd, env, stop, options, w) }
+    if !restricted && bash && git_root(w) is .Some(root) { return run_git_bash(root, command, cwd, env, stop, options, w) }
     match move parsed {
         // PowerShell, or bash text on a PC without Git Bash.
-        .Err(e) => run_other_shell(command, cwd, env, stop, .Some("[AXI: parse_error] ${e.text()}\n"), config, options, w)
+        .Err(e) => {
+            if restricted { return blocked(EXTERNAL_SHELL_BLOCKED) }
+            run_other_shell(command, cwd, env, stop, .Some("[AXI: parse_error] ${e.text()}\n"), config, options, w)
+        }
         .Ok(list) => {
-            if cmdlet { return run_other_shell(command, cwd, env, stop, .None, config, options, w) }
+            if cmdlet {
+                if restricted { return blocked(EXTERNAL_SHELL_BLOCKED) }
+                return run_other_shell(command, cwd, env, stop, .None, config, options, w)
+            }
             run_here(list, move bodies, cwd, move env, stop, config, options, w)
         }
     }
@@ -65,6 +71,8 @@ fn route_of(routes: Vec<str>) -> str {
     if routes.len() == 1 { return routes[0].clone() }
     if routes.contains("external") || routes.contains("fallback") { std.text.join(routes, "+") } else { "pipeline-inproc" }
 }
+
+const EXTERNAL_SHELL_BLOCKED: str = "[AXI: blocked_directory] external shell fallback cannot enforce allowed_directories\n"
 
 fn failed(code: i32, route: str, err: str) -> Outcome { .Done(Done { code, err: win.Spill.of_text(err), route: route.clone() }) }
 fn blocked(why: str) -> Outcome { failed(BLOCKED, "blocked", why) }
@@ -169,9 +177,12 @@ fn run_git_bash(root: str, command: str, cwd: str, env: win.Env, stop: win.Stop,
 
 /// The whole line in one tree with a pseudoconsole.
 fn run_on_console(command: str, cwd: str, move env: win.Env, stop: win.Stop, config: core.Config, options: Options, w: Shared<World>) -> Outcome needs { win.Sys } {
-    let plan = match move plan(command, cwd, move env, .Auto, true, w) {
+    let plan = match move plan(command, cwd, move env, config, .Auto, true, w) {
         .Ok(p) => move p
-        .Err(why) => return failed(NOT_FOUND, if why.contains("[AXI: shell_not_found]") { "shell-not-found" } else { "spawn-error" }, why)
+        .Err(why) => {
+            if why.contains("[AXI: blocked_directory]") { return blocked(why) }
+            return failed(NOT_FOUND, if why.contains("[AXI: shell_not_found]") { "shell-not-found" } else { "spawn-error" }, why)
+        }
     }
     if config.refuses_directory(plan.launch.cwd) is .Some(why) { return blocked(why) }
     if config.blocked_in(plan.launch.program, plan.launch.args) is .Some(name) { return blocked(core.blocked_command_text(name)) }
@@ -180,6 +191,7 @@ fn run_on_console(command: str, cwd: str, move env: win.Env, stop: win.Stop, con
 
 /// PowerShell for a line that is not bash. `parse_error`: why it did not run here.
 fn run_other_shell(command: str, cwd: str, env: win.Env, stop: win.Stop, parse_error: Option<str>, config: core.Config, options: Options, w: Shared<World>) -> Outcome needs { win.Sys } {
+    if !config.allowed_directories.is_empty() { return blocked(EXTERNAL_SHELL_BLOCKED) }
     if config.blocked_in_raw_line(command) is .Some(name) { return blocked(core.blocked_command_text(name)) }
     let .Some((name, exe)) = powershell_of(env, w) else { return failed(2, "parse-error", parse_error ?? "[AXI: pwsh not found]\n") }
     // Agents write `2>/dev/null` out of habit.

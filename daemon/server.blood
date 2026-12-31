@@ -436,9 +436,12 @@ fn Core.start_job(c: Core, move call: core.JobStart, caller: core.Caller) -> cor
     let kind = shell_of(call.shell, config) catch { e => return config_error(e.axi()) }
     if shell.guardrails(config, call.command, kind) is .Some(why) { return blocked(why) }
     let env = config.env.apply(call.env, call.env_overrides)
-    let plan = match move shell.plan_background(call.command, call.cwd, move env, kind, c.world) {
+    let plan = match move shell.plan_background(call.command, call.cwd, move env, config, kind, c.world) {
         .Ok(p) => move p
-        .Err(why) => return core.Response { exit_code: 127, route: if why.contains("[AXI: shell_not_found]") { "shell-not-found" } else { "job" }, stderr: move why }
+        .Err(why) => {
+            if why.contains("[AXI: blocked_directory]") { return blocked(move why) }
+            return core.Response { exit_code: 127, route: if why.contains("[AXI: shell_not_found]") { "shell-not-found" } else { "job" }, stderr: move why }
+        }
     }
     if config.refuses_directory(plan.launch.cwd) is .Some(why) { return blocked(why) }
     if config.blocked_in(plan.launch.program, plan.launch.args) is .Some(name) { return blocked(core.blocked_command_text(name)) }
