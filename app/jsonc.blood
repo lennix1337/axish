@@ -18,9 +18,12 @@ fn jsonc_parse(src: str) -> JsonNode fails { BadJson } {
     root
 }
 fn bad_at(src: str, at: u64, said: str) -> BadJson {
-    let (line, column) = line_of(src, at)
+    let (line, column) = core.line_col(src, at)
     BadJson { text: "$said at line $line column $column" }
 }
+/// Zero at the end; a zero in the text is wrong wherever this is asked.
+fn byte_at(src: [u8], at: u64) -> u8 { if at < src.len() { src[at] } else { 0 } }
+fn blanks(src: [u8], mut at: u64) { while at < src.len() && std.json.is_ws(src[at]) { at += 1 } }
 
 /// Blanks and comments.
 fn jsonc_skip(src: str, mut at: u64) fails { BadJson } {
@@ -57,8 +60,8 @@ fn jsonc_value(src: str, mut at: u64) -> JsonNode fails { BadJson } {
             }
             while at < src.len() && ((src.byte(at) >= '0' && src.byte(at) <= '9') || src.byte(at) == '-' || src.byte(at) == '+' || src.byte(at) == '.' || (src.byte(at) | 32) == 'e') { at += 1 }
             let raw = src[from..at].clone()
-            if json_fault(raw) is .Some(why) {
-                let (line, column) = line_of(src, from)
+            if core.json_fault(raw) is .Some(why) {
+                let (line, column) = core.line_col(src, from)
                 fail BadJson { text: "invalid number '$raw' at line $line column $column: $why" }
             }
             .Other
@@ -79,13 +82,14 @@ fn jsonc_text(src: str, mut at: u64) -> str fails { BadJson } {
         let c = src.byte(at)
         at += 1
         if c == '"' {
-            let raw = src[from..at].clone()
-            if json_fault(raw) is .Some(why) {
-                let (line, column) = line_of(src, from)
-                fail BadJson { text: "invalid string at line $line column $column: $why" }
+            let bytes: [u8] = src
+            return match core.json_decode_str(bytes[from..at]) {
+                .Ok(s) => s
+                .Err(why) => {
+                    let (line, column) = core.line_col(src, from)
+                    fail BadJson { text: "invalid string at line $line column $column: $why" }
+                }
             }
-            let inner: u64 = 1
-            return strict_text(raw, mut inner) ?? ""
         }
         if c == '\\' { at = std.num.min(at + 1, src.len()) } else if c < 32 { fail bad_at(src, at, "unescaped control character in string") }
     }

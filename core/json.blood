@@ -3,14 +3,19 @@ namespace core
 
 /// `at` is the place that the error names: how many bytes come before its line and column.
 struct JsonError { why: str, at: u64 }
-fn JsonError.text(e: JsonError, all: [u8]) -> str {
-    let end = std.num.min(e.at, all.len())
+/// Both from 1; a column counts bytes.
+pub fn line_col(src: [u8], at: u64) -> (u64, u64) {
+    let end = std.num.min(at, src.len())
     let (line, start): (u64, u64) = (1, 0)
-    for i in 0..end { if all[i] == '\n' {
+    for i in 0..end { if src[i] == '\n' {
         line += 1
         start = i + 1
     } }
-    "${e.why} at line $line column ${end - start}"
+    (line, end - start + 1)
+}
+fn JsonError.text(e: JsonError, all: [u8]) -> str {
+    let (line, column) = line_col(all, e.at)
+    "${e.why} at line $line column ${column - 1}"
 }
 
 /// A value of one setting. `Number` is one that no setting takes: negative, with a fraction or too long.
@@ -44,8 +49,8 @@ fn JsonReader.word(mut r: JsonReader, rest: [u8]) fails { JsonError } {
     }
 }
 
-/// At a digit or `-`.
-fn JsonReader.number(mut r: JsonReader) -> Json fails { JsonError } {
+/// At a digit or `-`. Scans the syntax of one JSON number and returns `(from, negative, whole_end)`.
+fn JsonReader.scan_number(mut r: JsonReader) -> (u64, bool, u64) fails { JsonError } {
     let from = r.at
     let negative = r.byte() == '-'
     if negative { r.at += 1 }
@@ -75,6 +80,15 @@ fn JsonReader.number(mut r: JsonReader) -> Json fails { JsonError } {
             fail r.here("invalid number")
         }
     }
+    (from, negative, whole)
+}
+fn JsonReader.check_number(mut r: JsonReader) fails { JsonError } {
+    let (from, _, _) = r.scan_number()?
+    let x = std.num.parse_f64(std.bytes.to_str(r.all[from..r.at]) ?? "") ?? 0.0
+    if !x.is_finite() { fail r.here("number out of range") }
+}
+fn JsonReader.number(mut r: JsonReader) -> Json fails { JsonError } {
+    let (from, negative, whole) = r.scan_number()?
     let text = lossy(r.all[from..r.at])
     if whole == r.at {
         if !negative { if (try std.num.parse_u64(text)).ok() is .Some(n) { return .Count(n) } } else if (try std.num.parse_i64(text)).ok() is .Some(n) { if n != 0 { return .Number("integer `$n`") } }
@@ -89,32 +103,33 @@ fn JsonReader.number(mut r: JsonReader) -> Json fails { JsonError } {
 }
 
 /// After the opening quote. `checked` is off for a value that nobody uses: only its shape counts.
-fn JsonReader.text(mut r: JsonReader, checked: bool) -> str fails { JsonError } {
+fn JsonReader.text(mut r: JsonReader, checked: bool) -> str fails { JsonError } { r.text_into(checked, true)? }
+priv fn JsonReader.text_into(mut r: JsonReader, checked: bool, keep: bool) -> str fails { JsonError } {
     let out: Vec<u8> = []
     r.at += 1
     while true {
         if r.ended() { fail r.here("EOF while parsing a string") }
         let c = r.byte()
         r.at += 1
-        if c == '"' { return lossy(out) }
+        if c == '"' { return if keep { lossy(out) } else { "" } }
         if c < 32 {
             if !checked { r.at -= 1 }
             fail r.here("control character (\\u0000-\\u001F) found while parsing a string")
         }
         if c != '\\' {
-            out.push(c)
+            if keep { out.push(c) }
             continue
         }
         if r.ended() { fail r.here("EOF while parsing a string") }
         let e = r.byte()
         r.at += 1
         match e {
-            '"' | '\\' | '/' => out.push(e)
-            'b' => out.push(8)
-            'f' => out.push(12)
-            'n' => out.push('\n')
-            'r' => out.push('\r')
-            't' => out.push('\t')
+            '"' | '\\' | '/' => if keep { out.push(e) }
+            'b' => if keep { out.push(8) }
+            'f' => if keep { out.push(12) }
+            'n' => if keep { out.push('\n') }
+            'r' => if keep { out.push('\r') }
+            't' => if keep { out.push('\t') }
             'u' => {
                 let u = r.hex4()?
                 if checked {
@@ -129,7 +144,7 @@ fn JsonReader.text(mut r: JsonReader, checked: bool) -> str fails { JsonError } 
                         if low < 0xDC00 || low >= 0xE000 { fail r.here("lone leading surrogate in hex escape") }
                         u = 0x10000 + ((u - 0xD800) << 10 | (low - 0xDC00))
                     }
-                    out.push_bytes(std.text.from_scalar(u))
+                    if keep { out.push_bytes(std.text.from_scalar(u)) }
                 }
             }
             _ => fail r.here("invalid escape")
@@ -234,6 +249,64 @@ fn JsonReader.scalar(mut r: JsonReader) -> Json fails { JsonError } {
         '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => r.number()?
         _ => fail r.next("expected value")
     }
+}
+
+/// Validates one strict JSON value without allocating a `Json` tree.
+fn JsonReader.check(mut r: JsonReader, depth: u64) fails { JsonError } {
+    let c = r.peek()
+    if r.ended() { fail r.next("EOF while parsing a value") }
+    if (c == '[' || c == '{') && depth >= 127 { fail r.next("recursion limit exceeded") }
+    match c {
+        '[' => {
+            r.at += 1
+            let first = true
+            while r.more(first, ']')? {
+                first = false
+                r.check(depth + 1)?
+            }
+            r.at += 1
+        }
+        '{' => {
+            r.at += 1
+            let first = true
+            while r.more(first, '}')? {
+                first = false
+                let _ = r.text_into(true, false)?
+                r.colon()?
+                r.check(depth + 1)?
+            }
+            r.at += 1
+        }
+        '"' => { let _ = r.text_into(true, false)? }
+        'n' => r.word("ull")?
+        't' => r.word("rue")?
+        'f' => r.word("alse")?
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => r.check_number()?
+        _ => fail r.next("expected value")
+    }
+}
+
+/// What is wrong with the text, with its line and column; none when it is one strict JSON value.
+pub fn json_fault(src: [u8]) -> Option<str> {
+    let r = JsonReader { all: src }
+    try {
+        r.check(0)?
+        r.end()?
+        .None
+    } catch { e => .Some(e.text(src)) }
+}
+
+/// Validates and decodes one quoted JSON string in one pass; on failure, returns the formatted error.
+pub fn json_decode_str(src: [u8]) -> Result<str, str> {
+    let r = JsonReader { all: src }
+    try {
+        let c = r.peek()
+        if r.ended() { fail r.next("EOF while parsing a value") }
+        if c != '"' { fail r.next("expected value") }
+        let s = r.text(true)?
+        r.end()?
+        .Ok(s)
+    } catch { e => .Err(e.text(src)) }
 }
 
 /// The value is not what the setting takes.

@@ -144,7 +144,7 @@ fn start_answer(id: [u8], more: u64) -> std.bytes.Bytes {
 fn parse_error(message: [u8]) -> std.bytes.Bytes {
     let out = start_answer("null", 256)
     out.push_str(r#","error":{"code":-32700,"message":"#)
-    std.json.push_str(mut out, "Parse error: ${json_fault(message) ?? "invalid JSON"}")
+    std.json.push_str(mut out, "Parse error: ${core.json_fault(message) ?? "invalid JSON"}")
     out.push_str("}}\n")
     out
 }
