@@ -39,6 +39,23 @@ jobs:
           path: dist/axish.exe
           if-no-files-found: error
 
+  blood-test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ hashFiles('build.ps1') }}-windows
+
+      - name: Run Blood unit tests
+        shell: pwsh
+        run: ./build.ps1 -Test
+
   test:
     needs: build
     strategy:

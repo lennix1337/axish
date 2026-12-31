@@ -64,6 +64,7 @@ One package per folder; each file starts with a comment that says what it holds.
 
 ```powershell
 ./build.ps1                                             # builds axish.exe; `blood check --all-errors` while you edit
+./build.ps1 -Test                                       # Blood unit tests (native, release)
 python -m unittest discover -s test -t .                # end to end
 python bench\git_bash_parity.py axish.exe          # after a change to the evaluator, a tool or the routes
 python bench\side_by_side.py <released.exe> axish.exe

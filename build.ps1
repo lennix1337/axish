@@ -1,6 +1,6 @@
-# Builds axish.exe: .\build.ps1 [-Out <path\axish.exe>]
+# Builds axish.exe or runs Blood unit tests: .\build.ps1 [-Out <path\axish.exe>] [-Test]
 # Needs Visual C++ (Build Tools are enough), Clang 16+ and, to download the packages the first time, a Git newer than 2.56.0.windows.1. The compiler comes by itself.
-param([string]$Out = (Join-Path $PSScriptRoot 'axish.exe'))
+param([string]$Out = (Join-Path $PSScriptRoot 'axish.exe'), [switch]$Test)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -32,10 +32,13 @@ $gits = @(@($env:AXISH_GIT) + @(Get-Command git.exe -All -ErrorAction Ignore | F
 $git = $gits | Where-Object { "$(& $_ --version)" -match '(\d+)\.(\d+)\.(\d+)\.windows\.(\d+)' -and [version]"$($Matches[1]).$($Matches[2]).$($Matches[3]).$($Matches[4])" -gt [version]'2.56.0.1' } | Select-Object -First 1
 $gitHelp = 'No Git newer than 2.56.0.windows.1 was found (tried: ' + ($gits -join ', ') + '). It is needed when the packages are not in the cache yet: update Git, or set AXISH_GIT to the git.exe of a newer one (MinGit is enough).'
 
-$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
-New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
-# Always the same name, because it is in the program and so in its hash.
-$new = "$Out.new.exe"
+$new = $null
+if (-not $Test) {
+    $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+    New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
+    # Always the same name, because it is in the program and so in its hash.
+    $new = "$Out.new.exe"
+}
 $before = @{ PATH = $env:PATH }
 $self = Get-Process -Id $PID
 $priority = $self.PriorityClass
@@ -49,6 +52,12 @@ try {
     $env:PATH = "$toolchain\bin;$clang;$(if ($git) { "$(Split-Path $git);" })$env:PATH"
     # The compiler and the linker inherit it.
     $self.PriorityClass = 'BelowNormal'
+    if ($Test) {
+        Push-Location $PSScriptRoot
+        try { blood test --engine native --release } finally { Pop-Location }
+        if ($LASTEXITCODE) { throw "Blood unit tests failed.$(if (-not $git) { " $gitHelp" })" }
+        return
+    }
     Push-Location $PSScriptRoot
     try { blood build axish.main -o $new } finally { Pop-Location }
     if ($LASTEXITCODE -or -not (Test-Path $new)) { throw "Blood did not build axish.$(if (-not $git) { " $gitHelp" })" }
@@ -69,5 +78,5 @@ try {
 } finally {
     $self.PriorityClass = $priority
     foreach ($k in $before.Keys) { if ($null -eq $before[$k]) { Remove-Item "env:$k" -ErrorAction Ignore } else { Set-Item "env:$k" $before[$k] } }
-    if (Test-Path $new) { Remove-Item -Force $new }
+    if ($new -and (Test-Path $new)) { Remove-Item -Force $new }
 }
