@@ -165,7 +165,7 @@ fn matcher_of(pattern: Option<str>, ignore_case: bool, what: str) -> Option<sear
 fn check_budget(b: Option<core.Budget>) fails { JobError } { if b is .Some(asked) { if asked.problem() is .Some(why) { fail JobError { why } } } }
 
 /// Starts `plan` with a supervisor of its own and waits as the call asks. Only the block of the new process gets `env`.
-pub fn Jobs.start(j: Jobs, call: core.JobStart, plan: win.Launch, env: win.Env, stop: win.Stop, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+pub fn Jobs.start(j: Jobs, call: core.JobStart, plan: win.Launch, env: win.Env, stop: win.Stop, caller: core.Caller) -> JobText needs { win.Sys } fails { JobError } {
     let matcher = matcher_of(call.wait_for, false, "wait_for")?
     let size: Option<(u16, u16)> = if call.tty { .Some(tty_size(call.cols, call.rows)) } else { .None }
     if size is .Some(s) { if win.size_error(s.0, s.1) is .Some(why) { fail JobError { why } } }
@@ -183,11 +183,11 @@ pub fn Jobs.start(j: Jobs, call: core.JobStart, plan: win.Launch, env: win.Env, 
     // The new processes need this time anyway.
     j.sweep()
     let mode: WaitMode = if wants_prompt(call.wait_for_prompt, matcher.is_some(), interactive) { .Prompt } else { .End }
-    let (note, _) = j.wait(JobWait { id: r.id.clone(), matcher: move matcher, pattern: call.wait_for.clone(), ms: call.wait_ms, mode, cancel: stop.cancel })
+    let (note, cancelled) = j.wait(JobWait { id: r.id.clone(), matcher: move matcher, pattern: call.wait_for.clone(), ms: call.wait_ms, mode, cancel: stop.cancel })
     let (text, live) = j.render(r.id, .None, TAIL_LINES, .None, caller)?
     text.push(note)
     if live { text.push(start_hint(r.id, caller, interactive)) }
-    text
+    JobText { text, cancelled }
 }
 fn Jobs.start_host(j: Jobs, id: str, plan: win.Launch, env: win.Env) needs { win.Sys } fails { JobError } {
     let spec = Spec { program: plan.program.clone(), args: plan.args.clone(), cwd: plan.cwd.clone(), verbatim: plan.verbatim.clone() }
@@ -433,7 +433,7 @@ pub fn Jobs.output(j: Jobs, call: core.JobOutput, stop: win.Stop, caller: core.C
 }
 
 /// Writes to the input of a job, and gives what the job wrote since.
-pub fn Jobs.input(j: Jobs, call: core.JobInput, stop: win.Stop, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
+pub fn Jobs.input(j: Jobs, call: core.JobInput, stop: win.Stop, caller: core.Caller) -> JobText needs { win.Sys } fails { JobError } {
     check_budget(call.output_budget)?
     let matcher = matcher_of(call.wait_for, false, "wait_for")?
     let r = j.find(call.id)?
@@ -448,12 +448,12 @@ pub fn Jobs.input(j: Jobs, call: core.JobInput, stop: win.Stop, caller: core.Cal
     let x = j.index(r.id)
     j.ask(r, JobFrame { data: move data, eof: call.eof })?
     let mode: WaitMode = if matcher.is_some() || call.eof { .End } else if wants_prompt(call.wait_for_prompt, false, true) { .Prompt } else { .Quiet }
-    let (note, _) = j.wait(JobWait {
+    let (note, cancelled) = j.wait(JobWait {
         id: r.id.clone(), matcher: move matcher, pattern: call.wait_for.clone(), matched: x.lines, matched_size: x.size, size: x.size, ms: call.wait_ms ?? INPUT_WAIT_MS, mode, cancel: stop.cancel
     })
     let text = j.render(r.id, .Some(x.lines), MAX_JOB_LINES, call.output_budget, caller)?.0
     text.push(note)
-    text
+    JobText { text, cancelled }
 }
 
 pub fn Jobs.resize(j: Jobs, id: str, cols: u16, rows: u16, caller: core.Caller) -> str needs { win.Sys } fails { JobError } {
