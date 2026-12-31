@@ -7,8 +7,8 @@ const WORKERS_IDLE_MS: u64 = 45_000
 /// How long a cancellation waits for the command it names.
 const EARLY_CANCEL_MS: u64 = 60_000
 
-/// The event that stops one request. `raised_ms` is zero until somebody cancels.
-@derive(Copy) struct Flight { event: u64, raised_ms: u64 }
+/// The event that stops one request. `active` while boarded; `raised_ms` is non-zero only for unboarded early cancellations.
+@derive(Copy) struct Flight { event: u64, raised_ms: u64, active: bool = false }
 
 struct Settings {
     persisted: core.Config
@@ -93,21 +93,20 @@ fn Core.save_stats(c: Core) -> u64 needs { win.Sys } {
 }
 
 /// Why this daemon does not run on `config.json`, if so. When a startup error is present and the file now parses cleanly, reloads it into persisted and effective state.
-fn Core.config_error(c: Core) -> Option<str> needs { win.Sys } {
-    match try core.Config.try_load(core.config_path()) {
+fn Settings.check_file(mut s: Settings, path: str) -> Option<str> needs { win.Sys } {
+    match try core.Config.try_load(path) {
         .Err(e) => .Some(e.text().to_owned())
         .Ok(repaired) => {
-            c.settings.with { mut s =>
-                if s.startup_error.is_some() {
-                    s.persisted = move repaired
-                    s.effective = s.env_overrides.effective(s.persisted)
-                    s.startup_error = .None
-                }
+            if s.startup_error.is_some() {
+                s.persisted = move repaired
+                s.effective = s.env_overrides.effective(s.persisted)
+                s.startup_error = .None
             }
             .None
         }
     }
 }
+fn Core.config_error(c: Core) -> Option<str> needs { win.Sys } { c.settings.with { mut s => s.check_file(core.config_path()) } }
 
 fn Core.diagnostics(c: Core) -> core.Diagnostics needs { win.Sys } {
     let config_error = c.config_error()
@@ -317,35 +316,33 @@ fn Core.shut_down(c: Core, force: bool) -> core.Response needs { win.Sys } {
 
 fn Core.set_config(c: Core, key: str, value: str, caller: core.Caller) -> core.Response needs { win.Sys } {
     let path = core.config_path()
-    let broken = c.config_error()
-    let wanted = c.settings.with { mut s => s.persisted.clone() }
-    if (try wanted.set_key(key, value, caller)).err() is .Some(e) { return config_error(e.axi()) }
-    if broken is .Some(why) { return core.Response.error("config", core.config_load_error(path, why)) }
-    if (try wanted.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
-    let shown = c.settings.with { mut s =>
+    c.settings.with { mut s =>
+        let broken = s.check_file(path)
+        let wanted = s.persisted.clone()
+        if (try wanted.set_key(key, value, caller)).err() is .Some(e) { return config_error(e.axi()) }
+        if broken is .Some(why) { return core.Response.error("config", core.config_load_error(path, why)) }
+        if (try wanted.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
         if key == "default_timeout_ms" { s.env_overrides.default_timeout_ms = .None }
         if key == "idle_secs" { s.env_overrides.idle_secs = .None }
         s.persisted = move wanted
         s.effective = s.env_overrides.effective(s.persisted)
-        s.effective.json(0)
+        core.Response.ok("config", s.effective.json(0))
     }
-    core.Response.ok("config", move shown)
 }
 fn Core.reset_config(c: Core, caller: core.Caller) -> core.Response needs { win.Sys } {
     let path = core.config_path()
-    if caller is .Mcp && !c.settings.with({ mut s => s.effective.allow_mcp_security_edits }) {
-        return config_error("[AXI: permission_denied] MCP cannot reset config while allow_mcp_security_edits is false; run 'axish config reset' locally")
-    }
-    let fresh = core.Config {}
-    if (try fresh.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
-    let shown = c.settings.with { mut s =>
+    c.settings.with { mut s =>
+        if caller is .Mcp && !s.effective.allow_mcp_security_edits {
+            return config_error("[AXI: permission_denied] MCP cannot reset config while allow_mcp_security_edits is false; run 'axish config reset' locally")
+        }
+        let fresh = core.Config {}
+        if (try fresh.save(path)).err() is .Some(e) { return config_error("[AXI: config_save_error] $path: ${e.text()}") }
         s.persisted = fresh.clone()
         s.env_overrides = core.EnvOverrides {}
         s.effective = move fresh
         s.startup_error = .None
-        s.effective.json(0)
+        core.Response.ok("config", s.effective.json(0))
     }
-    core.Response.ok("config", move shown)
 }
 fn Core.set_scoped_config(c: Core, key: str, value: str, scope: core.ConfigScope, cwd: Option<str>, caller: core.Caller) -> core.Response needs { win.Sys } {
     let global = c.config()
@@ -370,9 +367,8 @@ fn Core.reset_scoped_config(c: Core, scope: core.ConfigScope, cwd: Option<str>, 
 fn Core.board(c: Core, key: Option<str>) -> u64 needs { win.Sys } {
     let .Some(k) = key else { return 0 }
     c.flights.with { mut all =>
-        if all.get_view(k) is .Some(f) { return f.event }
-        let event = win.event()
-        all.insert(k.clone(), Flight { event, raised_ms: 0 })
+        let event = if all.get_view(k) is .Some(f) { f.event } else { win.event() }
+        all.insert(k.clone(), Flight { event, raised_ms: 0, active: true })
         event
     }
 }
@@ -385,11 +381,11 @@ fn Core.cancel(c: Core, move key: str) -> core.Response needs { win.Sys } {
     c.flights.with { mut all =>
         // Cancellations whose command never came. Another one can have got here first with a later time.
         let old: Vec<str> = []
-        all.for_each { k, f => if f.raised_ms != 0 && now.saturating_sub(f.raised_ms) > EARLY_CANCEL_MS { old.push(k.clone()) } }
+        all.for_each { k, f => if !f.active && f.raised_ms != 0 && now.saturating_sub(f.raised_ms) > EARLY_CANCEL_MS { old.push(k.clone()) } }
         for k in old { if all.remove(k) is .Some(f) { win.close(f.event) } }
-        let event = if all.get_view(key) is .Some(f) { f.event } else { win.event() }
+        let (event, active) = if all.get_view(key) is .Some(f) { (f.event, f.active) } else { (win.event(), false) }
         win.set(event)
-        all.insert(move key, Flight { event, raised_ms: std.num.max(now, 1) })
+        all.insert(move key, Flight { event, raised_ms: if active { 0 } else { std.num.max(now, 1) }, active })
     }
     core.Response.ok("cancel", "cancelled")
 }

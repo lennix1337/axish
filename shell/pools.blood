@@ -61,10 +61,21 @@ pub fn Pools.answered(p: Pools) needs { win.Sys } {
 }
 /// Ends all waiting processes and forgets their environments. The next command starts its own, as the first one did.
 pub fn Pools.release(p: Pools) needs { win.Sys } {
-    let all = p.shelves.with { mut s => std.mem.take(mut s.all) }
-    if all.is_empty() { return }
+    let (any, close_now) = p.shelves.with { mut s =>
+        let all = std.mem.take(mut s.all)
+        let ready: Vec<win.Running> = []
+        if all.is_empty() { return (false, move ready) }
+        for f in move all {
+            for w in move f.workers {
+                // The keeper may be waiting on a `.Starting` worker's event handle, so only the keeper closes it.
+                if s.keeper && w.phase == .Starting { s.dead.push(w.run) } else { ready.push(w.run) }
+            }
+        }
+        (true, move ready)
+    }
+    if !any { return }
     win.set(p.wake)
-    for f in move all { for w in move f.workers { w.run.close() } }
+    for r in move close_now { r.close() }
 }
 /// How many python, bash and pwsh wait now.
 pub fn Pools.warm(p: Pools) -> (u64, u64, u64) {
