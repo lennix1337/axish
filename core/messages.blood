@@ -76,10 +76,10 @@ pub fn TimeoutPolicy.text(p: TimeoutPolicy) -> str { if p is .Kill { "kill" } el
     Ping
     Shutdown { force: bool }
     Stats
-    GetConfig
+    GetConfig { cwd: Option<str> = .None }
     /// `value` is JSON.
-    SetConfig { key: str, value: str }
-    ResetConfig
+    SetConfig { key: str, value: str, scope: ConfigScope = .Global, cwd: Option<str> = .None }
+    ResetConfig { scope: ConfigScope = .Global, cwd: Option<str> = .None }
     Diagnostics
     ExecShell { call: ExecShell }
     /// Stops the `ExecShell` or `JobOutput` with this key, with all its processes.

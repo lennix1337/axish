@@ -162,8 +162,8 @@ Cursor (`~/.cursor/mcp.json`) takes the same entry under `mcpServers`.
 | `search` | The `rg` engine with `mode` (`content`, `files`, `count`; `count` gives matching lines per file, not occurrences), `cwd`, `path`, `glob` (string or array), `type`, `type_not`, `fixed_strings`, `word_regexp`, `ignore_case`, `context`, `context_before`, `context_after`, `max_count`, `files_only`, `hidden`, `no_ignore`, and optional per-call `max_output_lines` / `max_output_bytes`. |
 | `read_log` | Read a truncated output by `run_id`: a line range, or every line that matches `pattern`. |
 | `job` | `list`, `output` (`since_line` for new lines or `tail`, optional blocking wait with `wait_ms`/`wait_for`/`wait_for_prompt`, regex filtering with `pattern`/`ignore_case`, and optional per-call `max_output_lines` / `max_output_bytes`), `input` (text, control bytes such as `\u0003` for Ctrl+C on `tty=true` jobs, and `eof` for `interactive=true` jobs, with `wait_for`/`wait_for_prompt`/`wait_ms` and optional per-call `max_output_lines` / `max_output_bytes`), `resize` (`cols` and `rows` for `tty=true` ConPTY jobs), `kill` (whole process tree). Live interactive jobs parked at a recognized shell/REPL prompt report `waiting_for_input` with the detected prompt in `[AXI: job ...]` headers. |
-| `get_config` | Active limits, timeouts and guardrails, plus daemon diagnostics (Python pool, jobs, shells). |
-| `set_config` | Change a runtime limit without a restart. Security keys are locked by default. |
+| `get_config` | Active limits, timeouts and guardrails, plus daemon diagnostics (Python pool, jobs, shells). Pass optional `cwd` to inspect effective layered project config, active source files, and trust state. |
+| `set_config` | Change a runtime limit without a restart. Supports optional `scope` (`global`, `project`, `local`) and `cwd` for trusted project layers. Security keys are locked by default. |
 
 The server negotiates MCP protocol `2025-06-18`, `2025-03-26` or `2024-11-05`, and sends usage `instructions` in `initialize`, so agents learn about `read_log` and background jobs without extra prompt text.
 
@@ -323,12 +323,24 @@ axish config set env_include_only "RUST_*,CARGO_*"
 axish config set env_exclude "*PASSWORD*"
 axish config set env_set "NODE_ENV=test,RUST_LOG=debug"
 
-# Reset config.json back to defaults
+# Reset config.json back to defaults (or remove a --project / --local overlay)
 axish config reset
+axish config reset --local
+
+# Layered project config (.axish/config.json committed, .axish/config.local.json untracked)
+axish config trust                                 # trust the current repository root
+axish config trust --allow-security-keys           # also allow SECURITY_KEYS in this repo's config
+axish config trust list                            # list trusted repository roots
+axish config untrust                               # revoke trust for the current repository root
+axish config set --project default_shell bash      # write .axish/config.json
+axish config set --local max_lines 400             # write .axish/config.local.json (keep untracked)
+axish config get                                   # effective merged config + active source layers
 
 # Inspect daemon health, config path, PythonPool status, active jobs, and detected shells
 axish daemon status
 ```
+
+- **Layered project config & trust gate**: `axishd` resolves configuration per request working directory by merging global `%LOCALAPPDATA%\axish\config.json`, committed `.axish/config.json` files walked from the repository root (`.git`) to `cwd`, untracked `.axish/config.local.json` files walked from root to `cwd`, and per-call request flags. Project files are ignored until the repository root is explicitly trusted locally via `axish config trust` (stored in `%LOCALAPPDATA%\axish\trusted_projects.json`; MCP clients can never edit trust). Daemon-wide keys (`idle_secs`, `allow_mcp_security_edits`) are always rejected in project files, and `SECURITY_KEYS` are blocked unless `--allow-security-keys` is enabled locally for that repository. Parsed overlay files are cached by canonical path and modification timestamp.
 
 - **Default Windows blocklist**: `diskpart`, `format`, `bcdedit`, `reg`, `netsh`, `sc`, `shutdown`, `takeown`, `cipher` (advisory safety guardrail against accidental destructive commands across the in-process evaluator, Git Bash, PowerShell, and background jobs).
 - **Broken `config.json`**: a file that cannot be parsed or validated is ignored and the defaults apply. When only a value is wrong, its `blocked_commands` and `allowed_directories` stay in force; when it is not JSON, they cannot be read. `axish daemon status` and `axish config get` report it, and `config set` refuses to overwrite it. A running daemon does not read the file again, so fix the file and run `axish daemon stop` (the next command starts a new daemon), or discard its settings with `axish config reset`.

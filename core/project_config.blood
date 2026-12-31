@@ -1,0 +1,626 @@
+/// Layered project configuration (`.axish/config.json` and `.axish/config.local.json`), local trust registry, and mtime-based overlay caching.
+namespace core
+
+pub const PROJECT_DIR: str = ".axish"
+pub const PROJECT_CONFIG_FILE: str = "config.json"
+pub const LOCAL_CONFIG_FILE: str = "config.local.json"
+
+/// A partial configuration layer read from `.axish/config.json` or `.axish/config.local.json`.
+/// `present` is a bitmask indexed by `KEYS`.
+@derive(Eq) pub struct ConfigOverlay {
+    pub present: u64 = 0
+    pub values: Config = Config {}
+}
+
+fn check_project_key(key: str, allow_security: bool) fails { ConfigError } {
+    if is_daemon_only_key(key) {
+        fail .Invalid("'$key' is a daemon-wide setting and cannot be set in project or local config")
+    }
+    if is_project_security_key(key) && !allow_security {
+        fail .PermissionDenied("security key '$key' is blocked in project config unless security overrides are enabled locally with 'axish config trust --allow-security-keys'")
+    }
+}
+
+/// Parses a partial project config JSON object.
+pub fn ConfigOverlay.parse(text: [u8], allow_security: bool) -> ConfigOverlay fails { ConfigError } {
+    let r = JsonReader { all: text }
+    let values = Config {}
+    let (shell, inherit) = ("auto", "all")
+    let seen: u64 = 0
+    let _ = try {
+        let first = r.peek()
+        if r.ended() { fail r.next("EOF while parsing a value") }
+        if first != '{' { fail r.wrong("struct ProjectConfigOverlay") }
+        r.at += 1
+        let is_first = true
+        while r.more(is_first, '}')? {
+            is_first = false
+            let name = r.text(true)?
+            let k = key_index(name)
+            if k is .Some(i) {
+                if seen & (1u64 << i) != 0 { fail r.here("duplicate field `$name`") }
+                seen |= 1u64 << i
+            }
+            r.colon()?
+            if k is .Some(i) {
+                values.read(i, mut r, mut shell, mut inherit)?
+            } else {
+                r.skip()?
+            }
+        }
+        r.at += 1
+        r.end()?
+    } catch { e => fail json_error(e, text) }
+
+    // Enforce daemon-only and security key restrictions on all present fields.
+    for i in 0..KEYS.len() {
+        if seen & (1u64 << i) != 0 {
+            check_project_key(KEYS[i], allow_security)?
+        }
+    }
+
+    // Validate present fields individually.
+    if seen & (1u64 << 0) != 0 && values.max_lines == 0 { fail .Invalid("max_lines must be greater than 0") }
+    if seen & (1u64 << 3) != 0 && values.max_bytes == 0 { fail .Invalid("max_bytes must be greater than 0") }
+    if seen & (1u64 << 4) != 0 && values.default_timeout_ms == 0 { fail .Invalid("default_timeout_ms must be greater than 0") }
+    if seen & (1u64 << 6) != 0 { values.default_shell = ShellKind.parse(shell)? }
+    if seen & (1u64 << 10) != 0 { values.env.inherit = EnvInherit.parse(inherit)? }
+    values.tidy()
+    if seen & ((1u64 << 12) | (1u64 << 13) | (1u64 << 14)) != 0 { values.check_env()? }
+    ConfigOverlay { present: seen, values: move values }
+}
+
+/// Applies only the fields present in this overlay on top of `base` and validates the merged config.
+pub fn ConfigOverlay.apply(overlay: ConfigOverlay, base: Config) -> Config fails { ConfigError } {
+    if overlay.present == 0 { return base.clone() }
+    let merged = base.clone()
+    let p = overlay.present
+    if p & (1u64 << 0) != 0 { merged.max_lines = overlay.values.max_lines }
+    if p & (1u64 << 1) != 0 { merged.head_lines = overlay.values.head_lines }
+    if p & (1u64 << 2) != 0 { merged.tail_lines = overlay.values.tail_lines }
+    if p & (1u64 << 3) != 0 { merged.max_bytes = overlay.values.max_bytes }
+    if p & (1u64 << 4) != 0 { merged.default_timeout_ms = overlay.values.default_timeout_ms }
+    if p & (1u64 << 6) != 0 { merged.default_shell = overlay.values.default_shell }
+    if p & (1u64 << 7) != 0 { merged.blocked_commands = overlay.values.blocked_commands.clone() }
+    if p & (1u64 << 8) != 0 { merged.allowed_directories = overlay.values.allowed_directories.clone() }
+    if p & (1u64 << 10) != 0 { merged.env.inherit = overlay.values.env.inherit }
+    if p & (1u64 << 11) != 0 { merged.env.ignore_default_excludes = overlay.values.env.ignore_default_excludes }
+    if p & (1u64 << 12) != 0 { merged.env.exclude = overlay.values.env.exclude.clone() }
+    if p & (1u64 << 13) != 0 { merged.env.include_only = overlay.values.env.include_only.clone() }
+    if p & (1u64 << 14) != 0 { merged.env.set = overlay.values.env.set.clone() }
+    merged.tidy()
+    merged.check_numbers()?
+    merged.check_env()?
+    merged
+}
+
+/// Loads an overlay file; a missing file returns an empty overlay.
+pub fn ConfigOverlay.try_load(path: str, allow_security: bool) -> ConfigOverlay needs { win.Sys } fails { ConfigError } {
+    let raw = win.read_file(path) catch { e => {
+        if e.is_missing() { return ConfigOverlay {} }
+        fail .Invalid(e.text())
+    } }
+    if !raw.view_of().is_valid_utf8() { fail .Invalid("stream did not contain valid UTF-8") }
+    ConfigOverlay.parse(raw, allow_security)?
+}
+
+/// Sets a single key in this overlay, validating bounds against `effective_base` before mutating.
+pub fn ConfigOverlay.set_key(mut overlay: ConfigOverlay, key: str, value: str, allow_security: bool, effective_base: Config) fails { ConfigError } {
+    let .Some(i) = key_index(key) else { fail unknown_key(key) }
+    check_project_key(key, allow_security)?
+    let v = read_json(value) catch { e => fail json_error(e, value) }
+    let next = overlay.clone()
+    match i {
+        0 => next.values.max_lines = as_count(key, v)?
+        1 => next.values.head_lines = as_count(key, v)?
+        2 => next.values.tail_lines = as_count(key, v)?
+        3 => next.values.max_bytes = as_count(key, v)?
+        4 => next.values.default_timeout_ms = as_count(key, v)?
+        6 => {
+            let .Text(s) = v else { fail .Invalid("'$key' expects a string value ($SHELLS)") }
+            next.values.default_shell = ShellKind.parse(s)?
+        }
+        7 => next.values.blocked_commands = as_strs(key, v)?
+        8 => next.values.allowed_directories = as_strs(key, v)?
+        10 => {
+            let .Text(s) = v else { fail .Invalid("'$key' expects a string value (all, core, none)") }
+            next.values.env.inherit = EnvInherit.parse(s)?
+        }
+        11 => next.values.env.ignore_default_excludes = as_bool(key, v)?
+        12 => next.values.env.exclude = as_strs(key, v)?
+        13 => next.values.env.include_only = as_strs(key, v)?
+        14 => {
+            let .Object { names, values } = v else { fail .Invalid("'$key' expects an object mapping variable names to string values") }
+            let vars = win.Env.new()
+            for n in 0..names.len() {
+                let .Text(s) = values[n] else { fail .Invalid("'$key' values must be strings") }
+                put_env(mut vars, names[n], s)
+            }
+            check_env(vars)?
+            next.values.env.set = move vars
+        }
+        _ => fail .Invalid("'$key' is a daemon-wide setting and cannot be set in project or local config")
+    }
+    next.present |= 1u64 << i
+    next.values.tidy()
+    let _ = next.apply(effective_base)?
+    overlay = move next
+}
+
+/// Serializes only the fields present in this overlay.
+pub fn ConfigOverlay.json(overlay: ConfigOverlay, indent: u64) -> str {
+    let items: Vec<str> = []
+    for i in 0..KEYS.len() {
+        if overlay.present & (1u64 << i) != 0 {
+            items.push("\"${KEYS[i]}\": ${overlay.values.shown(i, indent + 2)}")
+        }
+    }
+    json_block("{", items, "}", indent)
+}
+
+/// Returns one key from this overlay as JSON, or `null` if not set in this layer.
+pub fn ConfigOverlay.get_key(overlay: ConfigOverlay, key: str) -> str fails { ConfigError } {
+    let .Some(i) = key_index(key) else { fail unknown_key(key) }
+    if overlay.present & (1u64 << i) == 0 { return "null" }
+    overlay.values.shown(i, 0)
+}
+
+/// Atomically writes the overlay file, creating `.axish` if needed.
+pub fn ConfigOverlay.save(overlay: ConfigOverlay, path: str) needs { win.Sys } fails { win.Error } {
+    if win.parent(path) is .Some(dir) { win.create_dir_all(dir)? }
+    win.replace_file(path, overlay.json(0))?
+}
+
+/// One trusted repository root in `%LOCALAPPDATA%\axish\trusted_projects.json`.
+@derive(Eq) pub struct TrustedProject {
+    pub path: str
+    pub allow_security_keys: bool = false
+}
+
+/// Local-only trust registry controlling which repository roots may apply `.axish/` config layers.
+@derive(Eq) pub struct TrustRegistry {
+    pub entries: Vec<TrustedProject> = []
+}
+
+pub fn TrustRegistry.parse(text: [u8]) -> TrustRegistry fails { ConfigError } {
+    let v = read_json(text) catch { e => fail json_error(e, text) }
+    let .Object { names, values } = v else { fail .Invalid("trusted_projects.json must be a JSON object") }
+    let entries: Vec<TrustedProject> = []
+    for i in 0..names.len() {
+        if names[i] != "trusted" { continue }
+        let .List(items) = values[i] else { fail .Invalid("'trusted' must be an array") }
+        for item in items {
+            let .Object { names: fn_names, values: fn_vals } = item else { fail .Invalid("trusted project entry must be an object") }
+            let path = ""
+            let allow_sec = false
+            let has_path = false
+            for j in 0..fn_names.len() {
+                if fn_names[j] == "path" {
+                    let .Text(s) = fn_vals[j] else { fail .Invalid("trusted entry 'path' must be a string") }
+                    path = s.clone()
+                    has_path = true
+                } else if fn_names[j] == "allow_security_keys" {
+                    let .Bool(b) = fn_vals[j] else { fail .Invalid("trusted entry 'allow_security_keys' must be a boolean") }
+                    allow_sec = b
+                }
+            }
+            if !has_path || trimmed(path).is_empty() { fail .Invalid("trusted entry missing non-empty 'path'") }
+            let key = canonical_key(path)
+            let updated = false
+            for k in 0..entries.len() {
+                if canonical_key(entries[k].path) == key {
+                    entries[k].path = path.clone()
+                    entries[k].allow_security_keys = allow_sec
+                    updated = true
+                    break
+                }
+            }
+            if !updated { entries.push(TrustedProject { path: move path, allow_security_keys: allow_sec }) }
+        }
+    }
+    TrustRegistry { entries: move entries }
+}
+
+pub fn TrustRegistry.try_load(path: str) -> TrustRegistry needs { win.Sys } fails { ConfigError } {
+    let raw = win.read_file(path) catch { e => {
+        if e.is_missing() { return TrustRegistry {} }
+        fail .Invalid(e.text())
+    } }
+    if !raw.view_of().is_valid_utf8() { fail .Invalid("stream did not contain valid UTF-8") }
+    TrustRegistry.parse(raw)?
+}
+
+pub fn TrustRegistry.save(reg: TrustRegistry, path: str) needs { win.Sys } fails { win.Error } {
+    if win.parent(path) is .Some(dir) { win.create_dir_all(dir)? }
+    win.replace_file(path, reg.json(0))?
+}
+
+pub fn TrustRegistry.find(reg: TrustRegistry, canonical_root: str) -> Option<TrustedProject> {
+    let want = canonical_key(canonical_root)
+    for e in reg.entries {
+        if canonical_key(e.path) == want { return .Some(e.clone()) }
+    }
+    .None
+}
+
+pub fn TrustRegistry.trust(mut reg: TrustRegistry, canonical_root: str, allow_security_keys: bool) {
+    let want = canonical_key(canonical_root)
+    for i in 0..reg.entries.len() {
+        if canonical_key(reg.entries[i].path) == want {
+            reg.entries[i].path = canonical_root.clone()
+            reg.entries[i].allow_security_keys = allow_security_keys
+            return
+        }
+    }
+    reg.entries.push(TrustedProject { path: canonical_root.clone(), allow_security_keys })
+}
+
+pub fn TrustRegistry.untrust(mut reg: TrustRegistry, canonical_root: str) -> bool {
+    let want = canonical_key(canonical_root)
+    let kept: Vec<TrustedProject> = []
+    let removed = false
+    for e in reg.entries {
+        if canonical_key(e.path) == want { removed = true } else { kept.push(e.clone()) }
+    }
+    reg.entries = move kept
+    removed
+}
+
+pub fn TrustRegistry.json(reg: TrustRegistry, indent: u64) -> str {
+    let items: Vec<str> = []
+    for e in reg.entries {
+        items.push(json_block("{", ["\"path\": ${json_str(e.path)}", "\"allow_security_keys\": ${e.allow_security_keys}"], "}", indent + 4))
+    }
+    json_block("{", ["\"trusted\": ${json_block("[", items, "]", indent + 2)}"], "}", indent)
+}
+
+/// Cached parse result for one project overlay file, keyed by canonical path and mtime/size.
+struct CachedOverlay {
+    written: u64
+    size: u64
+    allow_security: bool
+    overlay: Option<ConfigOverlay>
+    error: Option<str>
+}
+
+/// Cached trust registry state, invalidated automatically when `trusted_projects.json` changes on disk.
+struct CachedTrust {
+    loaded: bool = false
+    exists: bool = false
+    written: u64 = 0
+    size: u64 = 0
+    registry: TrustRegistry = TrustRegistry {}
+    error: Option<str> = .None
+}
+
+/// Per-daemon cache of parsed project overlay files and the local trust registry.
+pub struct ProjectConfigCache {
+    priv overlays: Map<str, CachedOverlay>
+    priv trust: CachedTrust
+}
+
+pub fn ProjectConfigCache.new() -> ProjectConfigCache {
+    ProjectConfigCache { overlays: Map.new(), trust: CachedTrust {} }
+}
+
+pub fn ProjectConfigCache.clear(mut c: ProjectConfigCache) {
+    c.overlays = Map.new()
+    c.trust = CachedTrust {}
+}
+
+pub fn ProjectConfigCache.invalidate_overlay(mut c: ProjectConfigCache, path: str) {
+    let _ = c.overlays.remove(canonical_key(path))
+}
+
+fn ProjectConfigCache.load_trust(mut c: ProjectConfigCache) -> (TrustRegistry, Option<str>) needs { win.Sys } {
+    let path = trust_path()
+    match try win.meta(path) {
+        .Err(e) => {
+            if e.is_missing() {
+                if !c.trust.loaded || c.trust.exists {
+                    c.trust = CachedTrust { loaded: true, exists: false }
+                }
+                return (TrustRegistry {}, .None)
+            }
+            return (TrustRegistry {}, .Some("failed to stat $path: ${e.text()}"))
+        }
+        .Ok(m) => {
+            if c.trust.loaded && c.trust.exists && c.trust.written == m.written && c.trust.size == m.size {
+                return (c.trust.registry.clone(), c.trust.error.clone())
+            }
+            match try TrustRegistry.try_load(path) {
+                .Ok(reg) => {
+                    c.trust = CachedTrust { loaded: true, exists: true, written: m.written, size: m.size, registry: reg.clone(), error: .None }
+                    (move reg, .None)
+                }
+                .Err(err) => {
+                    let msg = err.text().to_owned()
+                    c.trust = CachedTrust { loaded: true, exists: true, written: m.written, size: m.size, registry: TrustRegistry {}, error: .Some(msg.clone()) }
+                    (TrustRegistry {}, .Some(msg))
+                }
+            }
+        }
+    }
+}
+
+fn ProjectConfigCache.load_overlay(mut c: ProjectConfigCache, path: str, allow_security: bool) -> Result<ConfigOverlay, str> needs { win.Sys } {
+    let key = canonical_key(path)
+    let m = win.meta(path) catch { e => {
+        let _ = c.overlays.remove(key)
+        return .Err(e.text())
+    } }
+    if c.overlays.get_view(key) is .Some(hit) {
+        if hit.written == m.written && hit.size == m.size && hit.allow_security == allow_security {
+            if hit.overlay is .Some(o) { return .Ok(o.clone()) }
+            return .Err(hit.error.clone() ?? "invalid project config")
+        }
+    }
+    match try ConfigOverlay.try_load(path, allow_security) {
+        .Ok(o) => {
+            c.overlays.insert(move key, CachedOverlay { written: m.written, size: m.size, allow_security, overlay: .Some(o.clone()), error: .None })
+            .Ok(move o)
+        }
+        .Err(e) => {
+            let msg = e.text().to_owned()
+            c.overlays.insert(move key, CachedOverlay { written: m.written, size: m.size, allow_security, overlay: .None, error: .Some(msg.clone()) })
+            .Err(move msg)
+        }
+    }
+}
+
+/// An error loading or applying one project config file (or the trust registry).
+@derive(Eq) pub struct LayerError {
+    pub path: str
+    pub error: str
+}
+
+/// Effective configuration resolved for a working directory, along with active layers and trust metadata.
+@derive(Eq) pub struct ResolvedConfig {
+    pub config: Config
+    pub cwd: str
+    pub project_root: Option<str> = .None
+    pub trusted: bool = false
+    pub allow_security_keys: bool = false
+    pub sources: Vec<str> = []
+    pub ignored_files: Vec<str> = []
+    pub layer_errors: Vec<LayerError> = []
+}
+
+fn user_home_key() -> Option<str> needs { win.Sys } {
+    let raw = win.env_var("USERPROFILE") ?? win.env_var("HOME") ?? return .None
+    if canonical_dir(raw) is .Some(h) { .Some(canonical_key(h)) } else { .None }
+}
+
+/// Walks up from canonical `cwd` until a `.git` root, user home boundary, or filesystem root is reached.
+/// Returns `(dirs_root_to_cwd, git_root)`.
+fn walk_project_dirs(canonical_cwd: str) -> (Vec<str>, Option<str>) needs { win.Sys } {
+    let home = user_home_key()
+    let rev: Vec<str> = []
+    let git_root: Option<str> = .None
+    let cur = canonical_cwd.clone()
+    let depth: u64 = 0
+    while depth < 256 {
+        depth += 1
+        let has_git = win.exists(win.join(cur, ".git"))
+        if has_git {
+            rev.push(cur.clone())
+            git_root = .Some(cur)
+            break
+        }
+        // Stop at the user home boundary (do not traverse into or above home unless it is itself a git repo).
+        if home is .Some(h) && canonical_key(cur) == h {
+            break
+        }
+        rev.push(cur.clone())
+        let .Some(up) = win.parent(cur) else { break }
+        if canonical_key(up) == canonical_key(cur) { break }
+        cur = move up
+    }
+    let dirs: Vec<str> = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        dirs.push(rev[i].clone())
+    }
+    (move dirs, move git_root)
+}
+
+/// Resolves the canonical target directory for `--project`/`--local` writes and the trust root for `cwd`.
+/// Returns `(canonical_target_dir, git_or_project_root)`.
+pub fn project_target_dir(cwd: str) -> Result<str, ConfigError> needs { win.Sys } {
+    let .Some(canon) = canonical_dir(cwd) else { return .Err(.Invalid("cannot resolve directory '$cwd'")) }
+    let (dirs, git_root) = walk_project_dirs(canon)
+    if git_root is .Some(r) { return .Ok(r) }
+    // If not in a git repo, check if an ancestor within the boundary already has `.axish/`.
+    for d in dirs {
+        let ax = win.join(d, PROJECT_DIR)
+        if win.is_file(win.join(ax, PROJECT_CONFIG_FILE)) || win.is_file(win.join(ax, LOCAL_CONFIG_FILE)) {
+            return .Ok(d.clone())
+        }
+    }
+    .Ok(canon)
+}
+
+/// Returns the config file path for a project or local scope inside `root_dir`.
+pub fn scope_file_path(root_dir: str, scope: ConfigScope) -> str {
+    let name = if scope is .Project { PROJECT_CONFIG_FILE } else { LOCAL_CONFIG_FILE }
+    win.join(win.join(root_dir, PROJECT_DIR), name)
+}
+
+/// Resolves effective configuration for `cwd` by layering global config, committed `.axish/config.json` files
+/// (root to `cwd`), and untracked `.axish/config.local.json` files (root to `cwd`), gated by local trust.
+pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: ProjectConfigCache) -> ResolvedConfig needs { win.Sys } {
+    let resolved = ResolvedConfig { config: global.clone(), cwd: cwd.clone(), sources: [global_path.clone()] }
+    let .Some(canon_cwd) = canonical_dir(cwd) else { return resolved }
+    resolved.cwd = canon_cwd.clone()
+
+    let (dirs, git_root) = walk_project_dirs(canon_cwd)
+    let committed: Vec<str> = []
+    let locals: Vec<str> = []
+    let first_axish_dir: Option<str> = .None
+    for d in dirs {
+        let ax = win.join(d, PROJECT_DIR)
+        let proj_path = win.join(ax, PROJECT_CONFIG_FILE)
+        let local_path = win.join(ax, LOCAL_CONFIG_FILE)
+        let has_proj = win.is_file(proj_path)
+        let has_local = win.is_file(local_path)
+        if (has_proj || has_local) && first_axish_dir.is_none() {
+            first_axish_dir = .Some(d.clone())
+        }
+        if has_proj { committed.push(canonical_dir(proj_path) ?? proj_path) }
+        if has_local { locals.push(canonical_dir(local_path) ?? local_path) }
+    }
+
+    let root: Option<str> = if git_root is .Some(r) { .Some(r) } else { first_axish_dir }
+    resolved.project_root = root.clone()
+
+    let .Some(project_root) = root else { return resolved }
+
+    let (reg, trust_err) = cache.load_trust()
+    if trust_err is .Some(why) {
+        resolved.layer_errors.push(LayerError { path: trust_path(), error: why })
+    }
+    if reg.find(project_root) is .Some(entry) {
+        resolved.trusted = true
+        resolved.allow_security_keys = entry.allow_security_keys
+    } else {
+        for p in committed { resolved.ignored_files.push(p.clone()) }
+        for p in locals { resolved.ignored_files.push(p.clone()) }
+        return resolved
+    }
+
+    // Apply committed `.axish/config.json` layers root -> cwd, then `.axish/config.local.json` layers root -> cwd.
+    let ordered: Vec<str> = []
+    for p in committed { ordered.push(p.clone()) }
+    for p in locals { ordered.push(p.clone()) }
+
+    for file in ordered {
+        match cache.load_overlay(file, resolved.allow_security_keys) {
+            .Err(why) => resolved.layer_errors.push(LayerError { path: file.clone(), error: why })
+            .Ok(overlay) => {
+                match try overlay.apply(resolved.config) {
+                    .Ok(next) => {
+                        resolved.config = move next
+                        resolved.sources.push(file.clone())
+                    }
+                    .Err(e) => resolved.layer_errors.push(LayerError { path: file.clone(), error: e.text().to_owned() })
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Validates and updates a key in a `.Project` or `.Local` overlay file.
+/// Enforces daemon-only key restrictions, MCP trust gate, and `SECURITY_KEYS` restrictions.
+pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str, scope: ConfigScope, cwd: str, caller: Caller, mut cache: ProjectConfigCache) -> Result<str, ConfigError> needs { win.Sys } {
+    if key_index(key).is_none() { return .Err(unknown_key(key)) }
+    if is_daemon_only_key(key) {
+        return .Err(.Invalid("'$key' is a daemon-wide setting and cannot be set in project or local config"))
+    }
+    let root = match project_target_dir(cwd) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let (reg, trust_err) = cache.load_trust()
+    if trust_err is .Some(why) {
+        return .Err(.Invalid("cannot read trust registry: $why"))
+    }
+    let trusted_entry = reg.find(root)
+    if caller is .Mcp && trusted_entry.is_none() {
+        return .Err(.PermissionDenied("MCP cannot edit ${scope.text()} config in untrusted repository '$root'; trust it locally with 'axish config trust'"))
+    }
+    let allow_sec = if trusted_entry is .Some(e) { e.allow_security_keys } else { false }
+    if caller is .Mcp && is_security_key(key) && !global.allow_mcp_security_edits {
+        return .Err(.PermissionDenied("MCP cannot modify security key '$key' while allow_mcp_security_edits is false; edit it locally with 'axish config set $key <value>'"))
+    }
+    if is_project_security_key(key) && !allow_sec {
+        return .Err(.PermissionDenied("security key '$key' is blocked in project config unless security overrides are enabled locally with 'axish config trust --allow-security-keys'"))
+    }
+
+    let target = scope_file_path(root, scope)
+    let overlay = match try ConfigOverlay.try_load(target, allow_sec) {
+        .Ok(o) => o
+        .Err(e) => return .Err(.Invalid("$target cannot be loaded: ${e.text()}"))
+    }
+    // Validate merged invariants against the current effective config for this directory.
+    let effective = resolve_for_cwd(global, global_path, cwd, mut cache).config
+    if (try overlay.set_key(key, value, allow_sec, effective)).err() is .Some(e) {
+        return .Err(e)
+    }
+    if (try overlay.save(target)).err() is .Some(e) {
+        return .Err(.Invalid("failed to save $target: ${e.text()}"))
+    }
+    cache.invalidate_overlay(target)
+    .Ok(overlay.json(0))
+}
+
+/// Resets (removes) a `.Project` or `.Local` overlay file.
+pub fn reset_scoped_config(scope: ConfigScope, cwd: str, caller: Caller, mut cache: ProjectConfigCache) -> Result<str, ConfigError> needs { win.Sys } {
+    let root = match project_target_dir(cwd) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let (reg, trust_err) = cache.load_trust()
+    if trust_err is .Some(why) {
+        return .Err(.Invalid("cannot read trust registry: $why"))
+    }
+    if caller is .Mcp && reg.find(root).is_none() {
+        return .Err(.PermissionDenied("MCP cannot reset ${scope.text()} config in untrusted repository '$root'; trust it locally with 'axish config trust'"))
+    }
+    let target = scope_file_path(root, scope)
+    if win.exists(target) {
+        if (try win.delete_file(target)).err() is .Some(e) {
+            return .Err(.Invalid("failed to remove $target: ${e.text()}"))
+        }
+    }
+    cache.invalidate_overlay(target)
+    .Ok("{}")
+}
+
+/// Trust metadata JSON block for `get_config` and CLI output.
+pub fn ResolvedConfig.trust_json(r: ResolvedConfig, indent: u64) -> str {
+    let items: Vec<str> = [
+        "\"project_root\": ${if r.project_root is .Some(p) { json_str(p) } else { "null" }}"
+        "\"trusted\": ${r.trusted}"
+        "\"allow_security_keys\": ${r.allow_security_keys}"
+    ]
+    if !r.ignored_files.is_empty() {
+        items.push("\"ignored_files\": ${json_strs(r.ignored_files, indent + 2)}")
+    }
+    if !r.layer_errors.is_empty() {
+        let errs: Vec<str> = []
+        for e in r.layer_errors {
+            errs.push(json_block("{", ["\"path\": ${json_str(e.path)}", "\"error\": ${json_str(e.error)}"], "}", indent + 4))
+        }
+        items.push("\"errors\": ${json_block("[", errs, "]", indent + 2)}")
+    }
+    json_block("{", items, "}", indent)
+}
+
+/// Whether this resolution has any project layer activity (loaded overlays, ignored untrusted files, or layer errors).
+pub fn ResolvedConfig.has_project_layers(r: ResolvedConfig) -> bool {
+    r.sources.len() > 1 || !r.ignored_files.is_empty() || !r.layer_errors.is_empty()
+}
+
+/// CLI `axish config get` JSON: keeps all 15 config keys at top level; includes `sources` and `trust` when project layers or diagnostics are present.
+pub fn ResolvedConfig.cli_json(r: ResolvedConfig) -> str {
+    if !r.has_project_layers() { return r.config.json(0) }
+    let items: Vec<str> = []
+    for i in 0..KEYS.len() { items.push("\"${KEYS[i]}\": ${r.config.shown(i, 2)}") }
+    items.push("\"sources\": ${json_strs(r.sources, 2)}")
+    items.push("\"trust\": ${r.trust_json(2)}")
+    json_block("{", items, "}", 0)
+}
+
+/// Answer to `GetConfig { cwd: Some(...) }` for MCP and daemon-backed CLI queries.
+pub fn snapshot_resolved_json(r: ResolvedConfig, d: Diagnostics) -> str {
+    json_block("{", [
+        "\"config_path\": ${json_str(d.config_path)}"
+        "\"cwd\": ${json_str(r.cwd)}"
+        "\"config\": ${r.config.json(2)}"
+        "\"sources\": ${json_strs(r.sources, 2)}"
+        "\"trust\": ${r.trust_json(2)}"
+        "\"diagnostics\": ${d.json(2)}"
+    ], "}", 0)
+}

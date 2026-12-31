@@ -17,11 +17,19 @@ fn run_tool(client: daemon.Client, name: str, args: std.json.DocNode, key: str) 
             "search" => search_tool(client, args)?
             "read_log" => read_log_tool(args)?
             "job" => ask_for_text(client, job_request(args, key)?)?
-            "get_config" => ask_for_text(client, .GetConfig)?
+            "get_config" => {
+                let cwd = text_arg(args, "cwd")?
+                ask_for_text(client, .GetConfig { cwd })?
+            }
             "set_config" => {
                 let setting = need_text(args, "key")?
                 let .Some(value) = args.get("value") else { fail refusal("missing required argument: value") }
-                ask_for_text(client, .SetConfig { key: setting, value: std.text.from_utf8_lossy(value.raw_bytes()) })?
+                let scope = match text_arg(args, "scope")? {
+                    .Some(raw) => core.ConfigScope.parse(raw) catch { e => fail refusal(e.axi()) }
+                    .None => core.ConfigScope.Global
+                }
+                let cwd: Option<str> = if scope is .Global { text_arg(args, "cwd")? } else { .Some(text_arg(args, "cwd")? ?? win.current_dir()) }
+                ask_for_text(client, .SetConfig { key: setting, value: std.text.from_utf8_lossy(value.raw_bytes()), scope, cwd })?
             }
             _ => fail refusal("unknown tool: $name")
         }

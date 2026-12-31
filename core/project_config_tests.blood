@@ -1,0 +1,125 @@
+/// Unit tests for layered project config overlays, trust registry, and serialization.
+namespace core
+
+test "overlay parses valid partial keys and applies over global defaults" {
+    let global = Config {}
+    let proj = ConfigOverlay.parse(r#"{"default_shell": "bash", "default_timeout_ms": 300000, "max_lines": 250}"#, false)?
+    let local = ConfigOverlay.parse(r#"{"max_lines": 400, "max_bytes": 32768}"#, false)?
+
+    let after_proj = proj.apply(global)?
+    assert after_proj.default_shell == .Bash
+    assert after_proj.default_timeout_ms == 300_000
+    assert after_proj.max_lines == 250
+    assert after_proj.max_bytes == 16_384
+    assert after_proj.head_lines == 60
+    assert after_proj.tail_lines == 100
+
+    let after_local = local.apply(after_proj)?
+    assert after_local.default_shell == .Bash
+    assert after_local.default_timeout_ms == 300_000
+    assert after_local.max_lines == 400
+    assert after_local.max_bytes == 32_768
+}
+
+test "overlay always blocks daemon-only keys" {
+    let r1 = try ConfigOverlay.parse(r#"{"idle_secs": 600}"#, false)
+    assert r1.is_err()
+    let r2 = try ConfigOverlay.parse(r#"{"idle_secs": 600}"#, true)
+    assert r2.is_err()
+    let r3 = try ConfigOverlay.parse(r#"{"allow_mcp_security_edits": true}"#, false)
+    assert r3.is_err()
+    let r4 = try ConfigOverlay.parse(r#"{"allow_mcp_security_edits": true}"#, true)
+    assert r4.is_err()
+}
+
+test "overlay blocks security keys unless allow_security is true" {
+    for snippet in [
+        r#"{"blocked_commands": []}"#
+        r#"{"allowed_directories": ["C:\\work"]}"#
+        r#"{"env_inherit": "none"}"#
+        r#"{"env_ignore_default_excludes": false}"#
+        r#"{"env_exclude": ["*SECRET*"]}"#
+        r#"{"env_include_only": ["PATH"]}"#
+        r#"{"env_set": {"FOO": "bar"}}"#
+    ] {
+        let denied = try ConfigOverlay.parse(snippet, false)
+        assert denied.is_err()
+        let allowed = try ConfigOverlay.parse(snippet, true)
+        assert allowed.is_ok()
+    }
+}
+
+test "overlay rejects malformed json, zero bounds, and combined line overflow" {
+    assert (try ConfigOverlay.parse(r#"{"max_lines": 0}"#, false)).is_err()
+    assert (try ConfigOverlay.parse(r#"{"max_bytes": 0}"#, false)).is_err()
+    assert (try ConfigOverlay.parse(r#"{"default_timeout_ms": 0}"#, false)).is_err()
+    assert (try ConfigOverlay.parse(r#"{"default_shell": "zsh"}"#, false)).is_err()
+    assert (try ConfigOverlay.parse(r#"[180]"#, false)).is_err()
+    assert (try ConfigOverlay.parse(r#"{"max_lines": 200,}"#, false)).is_err()
+
+    // Global defaults have head_lines=60, tail_lines=100; setting only max_lines=100 must fail apply.
+    let small = ConfigOverlay.parse(r#"{"max_lines": 100}"#, false)?
+    assert (try small.apply(Config {})).is_err()
+}
+
+test "overlay set_key validates bounds and serializes only present keys" {
+    let base = Config {}
+    let o = ConfigOverlay {}
+    o.set_key("max_lines", "400", false, base)?
+    o.set_key("default_shell", "\"bash\"", false, base)?
+    assert o.get_key("max_lines")? == "400"
+    assert o.get_key("default_shell")? == "\"bash\""
+    assert o.get_key("max_bytes")? == "null"
+
+    // Daemon-only and security keys rejected by set_key.
+    assert (try o.set_key("idle_secs", "900", true, base)).is_err()
+    assert (try o.set_key("blocked_commands", "[]", false, base)).is_err()
+
+    // Round-trip serialized overlay JSON.
+    let round = ConfigOverlay.parse(o.json(0), false)?
+    assert round.present == o.present
+    assert round.values.max_lines == 400
+    assert round.values.default_shell == .Bash
+}
+
+test "trust registry round-trips and normalizes Windows paths case-insensitively" {
+    let reg = TrustRegistry {}
+    reg.trust("C:\\Users\\Dev\\RepoA", false)
+    reg.trust("D:\\Work\\RepoB", true)
+
+    assert reg.find("c:/users/dev/repoa/") == .Some(TrustedProject { path: "C:\\Users\\Dev\\RepoA", allow_security_keys: false })
+    assert reg.find("\\\\?\\D:\\work\\repob") == .Some(TrustedProject { path: "D:\\Work\\RepoB", allow_security_keys: true })
+    assert reg.find("C:\\Users\\Dev\\Untrusted").is_none()
+
+    // Updating existing entry toggles allow_security_keys without duplicating.
+    reg.trust("c:\\users\\dev\\repoa", true)
+    assert reg.entries.len() == 2
+    assert reg.find("C:\\Users\\Dev\\RepoA") == .Some(TrustedProject { path: "c:\\users\\dev\\repoa", allow_security_keys: true })
+
+    // JSON round-trip.
+    let parsed = TrustRegistry.parse(reg.json(0))?
+    assert parsed == reg
+
+    // Untrust removes entry.
+    assert reg.untrust("C:/Users/Dev/RepoA/")
+    assert !reg.untrust("C:/Users/Dev/RepoA/")
+    assert reg.entries.len() == 1
+    assert reg.find("C:\\Users\\Dev\\RepoA").is_none()
+}
+
+test "resolved cli_json matches global-only format when no project layers exist" {
+    let global = Config {}
+    let r = ResolvedConfig { config: global.clone(), cwd: "C:\\work", sources: ["C:\\Users\\dev\\AppData\\Local\\axish\\config.json"] }
+    assert !r.has_project_layers()
+    assert r.cli_json() == global.json(0)
+
+    // With a loaded project layer, cli_json includes sources and trust while preserving top-level keys.
+    r.project_root = .Some("C:\\work")
+    r.trusted = true
+    r.sources.push("C:\\work\\.axish\\config.json")
+    let out = r.cli_json()
+    assert out.contains("\"max_lines\": 180")
+    assert out.contains("\"sources\":")
+    assert out.contains("\"trust\":")
+    assert out.contains("\"trusted\": true")
+}

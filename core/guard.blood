@@ -720,21 +720,37 @@ pub fn Config.refuses_directory(c: Config, dir: str) -> Option<str> needs { win.
     }
     .Some("[AXI: blocked_directory] '$dir' is outside allowed_directories. To allow it, update allowed_directories locally via: axish config set allowed_directories <list>\n")
 }
-/// Where a folder is, in lower case, without links. For one that does not exist the links before the missing part are followed; None is a link that leads nowhere.
-fn real_folder(path: str) -> Option<str> needs { win.Sys } {
+/// Lowercase normalized path key for case-insensitive Windows comparisons.
+pub fn canonical_key(path: str) -> str {
+    let p = win.normalize(win.strip_verbatim(path))
+    let floor = win.root_len(p)
+    let end = p.len()
+    while end > floor && (p.byte(end - 1) == '\\' || p.byte(end - 1) == '/') { end -= 1 }
+    std.text.ascii_lower_str(p[0..end].clone())
+}
+/// Canonical path with symlinks and junctions resolved, without `\\?\`, preserving original casing.
+/// For a path that does not exist yet, links in its existing prefix are followed; None is a broken link.
+pub fn canonical_dir(path: str) -> Option<str> needs { win.Sys } {
     let full = win.full_path(path) ?? return .None
     let at = win.normalize(win.strip_verbatim(full))
     let rest = ""
     while true {
         if (try win.canonical(at)).ok() is .Some(real) {
             let whole = if rest.is_empty() { real } else { win.join(real, rest) }
-            return .Some(std.text.ascii_lower_str(whole))
+            let floor = win.root_len(whole)
+            let end = whole.len()
+            while end > floor && (whole.byte(end - 1) == '\\' || whole.byte(end - 1) == '/') { end -= 1 }
+            return .Some(whole[0..end].clone())
         }
         if (try win.link_meta(at)).ok() is .Some(m) { if m.is_link() { return .None } }
         let name = win.file_name(at)
-        let .Some(up) = win.parent(at) else { return .Some(std.text.ascii_lower_str(if rest.is_empty() { at } else { win.join(at, rest) })) }
+        let .Some(up) = win.parent(at) else { return .Some(if rest.is_empty() { at } else { win.join(at, rest) }) }
         rest = if rest.is_empty() { name } else { "$name\\$rest" }
         at = up
     }
     .None
+}
+/// Where a folder is, in lower case, without links. For one that does not exist the links before the missing part are followed; None is a link that leads nowhere.
+fn real_folder(path: str) -> Option<str> needs { win.Sys } {
+    if canonical_dir(path) is .Some(real) { .Some(std.text.ascii_lower_str(real)) } else { .None }
 }

@@ -28,6 +28,7 @@ pub struct Core {
     priv flights: Mutex<Map<str, Flight>>
     priv world: Shared<shell.World>
     priv formatted: core.Formatted
+    priv project_cache: Mutex<core.ProjectConfigCache>
     priv jobs: Jobs
     priv crew: win.Crew
 }
@@ -45,13 +46,18 @@ fn Core.new() -> Core needs { win.Sys } {
         settings: Mutex.new(Settings { config: move config, startup_error: move startup_error, idle_ms: .None })
         stats: Mutex.new(core.Stats.load(core.stats_path())), last_ms: Atomic.new(win.now_ms())
         active: Mutex.new(.Some(0)), stopping: Atomic.new(false), closed: win.event(), flights: Mutex.new(Map.new())
-        world: shell.World.new(true), formatted: core.Formatted.new(), jobs: Jobs.new(win.join(core.data_dir(), "jobs")), crew: win.Crew.new()
+        world: shell.World.new(true), formatted: core.Formatted.new(), project_cache: Mutex.new(core.ProjectConfigCache.new()), jobs: Jobs.new(win.join(core.data_dir(), "jobs")), crew: win.Crew.new()
     }
     c.formatted.sweep(c.log_dir)
     c
 }
 
 fn Core.config(c: Core) -> core.Config { c.settings.with { mut s => s.config.clone() } }
+fn Core.resolve(c: Core, cwd: str) -> core.ResolvedConfig needs { win.Sys } {
+    let global = c.config()
+    let path = core.config_path()
+    c.project_cache.with { mut cache => core.resolve_for_cwd(global, path, cwd, mut cache) }
+}
 fn Core.touch(c: Core) { c.last_ms.store(win.now_ms(), .SeqCst) }
 fn Core.is_closed(c: Core) -> bool { c.active.with { mut a => a.is_none() } }
 fn Core.is_idle(c: Core) -> bool { c.active.with { mut a => a == .Some(0) } && c.jobs.in_daemon_count() == 0 }
@@ -117,6 +123,7 @@ fn keep_house(c: Core, idle_ms: u64) needs { win.Sys } {
             gave = true
             c.world.with { w => w.caches.release() }
             c.formatted.release()
+            c.project_cache.with { mut cache => cache.clear() }
         }
         if workers != last && quiet >= WORKERS_IDLE_MS {
             workers = last
@@ -230,9 +237,19 @@ fn Core.answer(c: Core, move said: core.Envelope, mut env: win.Env) -> core.Resp
         }
         .Ping => core.Response.ok("ping", "pong")
         .Stats => core.Response.ok("stats", c.stats.with { mut s => std.json.encode_pretty(s) })
-        .GetConfig => core.Response.ok("config", core.snapshot_json(c.config(), c.diagnostics()))
-        .SetConfig { key, value } => c.set_config(key, value, caller)
-        .ResetConfig => c.reset_config(caller)
+        .GetConfig { cwd } => {
+            if cwd is .Some(dir) {
+                core.Response.ok("config", core.snapshot_resolved_json(c.resolve(dir), c.diagnostics()))
+            } else {
+                core.Response.ok("config", core.snapshot_json(c.config(), c.diagnostics()))
+            }
+        }
+        .SetConfig { key, value, scope, cwd } => {
+            if scope is .Global { c.set_config(key, value, caller) } else { c.set_scoped_config(key, value, scope, cwd, caller) }
+        }
+        .ResetConfig { scope, cwd } => {
+            if scope is .Global { c.reset_config(caller) } else { c.reset_scoped_config(scope, cwd, caller) }
+        }
         .Diagnostics => core.Response.ok("diagnostics", c.diagnostics().json(0))
         .Cancel(request_key) => c.cancel(move request_key)
         .JobStart(call) => c.start_job(move call, caller)
@@ -301,6 +318,24 @@ fn Core.reset_config(c: Core, caller: core.Caller) -> core.Response needs { win.
         core.Response.ok("config", s.config.json(0))
     }
 }
+fn Core.set_scoped_config(c: Core, key: str, value: str, scope: core.ConfigScope, cwd: Option<str>, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let global = c.config()
+    let path = core.config_path()
+    let dir = cwd ?? win.current_dir()
+    let res = c.project_cache.with { mut cache => core.set_scoped_config(global, path, key, value, scope, dir, caller, mut cache) }
+    match move res {
+        .Ok(json) => core.Response.ok("config", move json)
+        .Err(e) => config_error(e.axi())
+    }
+}
+fn Core.reset_scoped_config(c: Core, scope: core.ConfigScope, cwd: Option<str>, caller: core.Caller) -> core.Response needs { win.Sys } {
+    let dir = cwd ?? win.current_dir()
+    let res = c.project_cache.with { mut cache => core.reset_scoped_config(scope, dir, caller, mut cache) }
+    match move res {
+        .Ok(json) => core.Response.ok("config", move json)
+        .Err(e) => config_error(e.axi())
+    }
+}
 
 /// The event of one request, which a `Cancel` with its key sets.
 fn Core.board(c: Core, key: Option<str>) -> u64 needs { win.Sys } {
@@ -354,7 +389,7 @@ fn Core.exec(c: Core, move call: core.ExecShell, env: win.Env, caller: core.Call
     let began = began_ns / 1_000_000
     if budget_problem(call.output_budget, call.raw_output) is .Some(r) { return r }
     if !call.tty && (call.cols.is_some() || call.rows.is_some()) { return invalid("'cols' and 'rows' require tty=true") }
-    let config = c.config()
+    let config = c.resolve(call.cwd).config
     let kind = shell_of(call.shell, config) catch { e => return config_error(e.axi()) }
     // `cmd &` asks for a background process. PowerShell gets its script whole.
     if !(kind is .PwshAuto) && shell.strip_single_async(call.command) is .Some(alone) {
@@ -431,7 +466,7 @@ fn Core.finish(c: Core, move done: shell.Done, mode: Option<core.RgMode>, raw: b
 
 fn Core.start_job(c: Core, move call: core.JobStart, caller: core.Caller) -> core.Response needs { win.Sys } {
     if (try core.check_env(call.env_overrides)).err() is .Some(e) { return config_error(e.axi()) }
-    let config = c.config()
+    let config = c.resolve(call.cwd).config
     if config.refuses_directory(call.cwd) is .Some(why) { return blocked(why) }
     let kind = shell_of(call.shell, config) catch { e => return config_error(e.axi()) }
     if shell.guardrails(config, call.command, kind) is .Some(why) { return blocked(why) }
@@ -460,16 +495,17 @@ fn Core.job_output(c: Core, call: core.JobOutput, caller: core.Caller) -> core.R
 fn Core.exec_rg(c: Core, call: core.ExecRg, caller: core.Caller) -> core.Response needs { win.Sys } {
     let began = win.now_ms()
     if budget_problem(call.output_budget, call.raw_output) is .Some(r) { return r }
-    let config = c.config()
+    let config = c.resolve(call.cwd).config
     if config.refuses_directory(call.cwd) is .Some(why) { return blocked(why) }
     if config.blocked_in("rg", []) is .Some(name) { return blocked(core.blocked_command_text(name)) }
     let (input, out, err) = (win.In.empty(), win.Out.kept(), win.Out.kept())
-    let code = c.world.with { w => search.rg(call.args, call.cwd, mut input, mut out, mut err, win.Stop.after(120_000, 0), w.caches) }
+    let limit = std.num.max(config.default_timeout_ms, 1)
+    let code = c.world.with { w => search.rg(call.args, call.cwd, mut input, mut out, mut err, win.Stop.after(limit, 0), w.caches) }
     if code is .Some(n) {
         let done = shell.Done { code: n, out: out.finish(), err: err.finish(), route: "rg-inproc" }
         return c.finish(move done, .Some(rg_mode(call.args)), call.raw_output, win.now_ms() - began, call.output_budget, config, caller)
     }
-    let ran = c.world.with { w => try win.run(win.Launch { program: "rg", args: call.args.clone(), cwd: call.cwd.clone() }, win.process_env(), .None, win.Stop.after(120_000, 0), win.Modes {}, w.programs) }
+    let ran = c.world.with { w => try win.run(win.Launch { program: "rg", args: call.args.clone(), cwd: call.cwd.clone() }, win.process_env(), .None, win.Stop.after(limit, 0), win.Modes {}, w.programs) }
     c.ended(move ran, "[AXI: rg_fallback_error]", 2, call.raw_output, began, call.output_budget, config, caller)
 }
 
@@ -489,7 +525,7 @@ fn Core.ended(c: Core, move ran: Result<win.Ran, win.Error>, tag: str, code: i32
 
 fn Core.exec_python(c: Core, move call: core.ExecPython, caller: core.Caller) -> core.Response needs { win.Sys } {
     let began = win.now_ms()
-    let config = c.config()
+    let config = c.resolve(call.cwd).config
     if config.refuses_directory(call.cwd) is .Some(why) { return blocked(why) }
     if config.blocked_in("python", []) is .Some(name) { return blocked(core.blocked_command_text(name)) }
     let env = config.env.apply(call.env, win.Env.new())
