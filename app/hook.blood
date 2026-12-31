@@ -6,7 +6,7 @@ fn hook_settings(home: str) -> str { win.join(home, ".claude\\settings.json") }
 /// The settings and their tree. Claude Code reads strict JSON, so anything else is refused.
 fn read_settings(path: str) -> (str, JsonNode) needs { win.Sys } fails { Failure } {
     let text = read_config(path)?
-    if json_fault(text) is .Some(why) { fail Failure { text: "parse $path: $why" } }
+    if core.json_fault(text) is .Some(why) { fail Failure { text: "parse $path: $why" } }
     let root = parse_config(path, text)?
     (text, root)
 }
