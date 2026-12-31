@@ -338,6 +338,10 @@ axish config get                                   # effective merged config + a
 
 # Inspect daemon health, config path, PythonPool status, active jobs, and detected shells
 axish daemon status
+
+# Run read-only diagnostics across binary, daemon, config, shells, MCP clients, hooks, and shims
+axish doctor
+axish doctor --json
 ```
 
 - **Layered project config & trust gate**: `axishd` resolves configuration per request working directory by merging global `%LOCALAPPDATA%\axish\config.json`, committed `.axish/config.json` files walked from the repository root (`.git`) to `cwd`, untracked `.axish/config.local.json` files walked from root to `cwd`, and per-call request flags. Project files are ignored until the repository root is explicitly trusted locally via `axish config trust` (stored in `%LOCALAPPDATA%\axish\trusted_projects.json`; MCP clients can never edit trust). Daemon-wide keys (`idle_secs`, `allow_mcp_security_edits`) are always rejected in project files, and `SECURITY_KEYS` are blocked unless `--allow-security-keys` is enabled locally for that repository. Parsed overlay files are cached by canonical path and modification timestamp.

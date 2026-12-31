@@ -39,11 +39,14 @@ const FIRST: u64 = 16
 
 /// What the kernel writes until the oplock ends: OVERLAPPED at 0, the request at 32 (12 bytes), the answer at 64 (24 bytes, the level that is left at 8).
 const BLOCK: u64 = 96
+const NO_SLOT: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 /// `serial` is zero in a free slot. A slot stays taken until the kernel is done with its block, and only the guardian closes handles.
 struct Slot {
     serial: u64 = 0
     root: u64 = 0
+    root_prev: u64 = NO_SLOT
+    root_next: u64 = NO_SLOT
     key: str = ""
     name: str = ""
     handle: u64 = 0
@@ -59,6 +62,7 @@ struct Held {
     slots: Vec<Slot>
     free: Vec<u64> = []
     by_key: Map<str, u64>
+    by_root: Map<u64, u64>
     asked: Vec<u64> = []
     closing: Vec<u64> = []
     serial: u64 = 0
@@ -85,7 +89,7 @@ pub fn FileCache.start() -> Option<Shared<FileCache>> needs { Sys } {
     if port == 0 { return .None }
     let c = Shared.new(FileCache {
         port, answer: auto_event(), crew: Crew.new()
-        held: Mutex.new(Held { slots: Vec.new_linear<Slot>(), by_key: Map.new() })
+        held: Mutex.new(Held { slots: Vec.new_linear<Slot>(), by_key: Map.new(), by_root: Map.new() })
     })
     let started = c.with { x => match move x.crew.go(c.share(), { move mine =>
         mine.with { y => while true { let _ = turn(y, 30_000) } }
@@ -120,6 +124,18 @@ fn unlink(mut h: Held, i: u64, mut gone: Vec<Shared<Content>>) {
     h.slots[i].live = false
     h.removed += 1
     let _ = h.by_key.remove(h.slots[i].key)
+    let prev = h.slots[i].root_prev
+    let next = h.slots[i].root_next
+    h.slots[i].root_prev = NO_SLOT
+    h.slots[i].root_next = NO_SLOT
+    if prev != NO_SLOT {
+        h.slots[prev].root_next = next
+    } else if next != NO_SLOT {
+        h.by_root.insert(h.slots[i].root, next)
+    } else {
+        let _ = h.by_root.remove(h.slots[i].root)
+    }
+    if next != NO_SLOT { h.slots[next].root_prev = prev }
     let data = std.mem.replace(mut h.slots[i].data, .None)
     match move data {
         .Some(d) => {
@@ -132,6 +148,9 @@ fn unlink(mut h: Held, i: u64, mut gone: Vec<Shared<Content>>) {
 }
 fn vacate(mut h: Held, i: u64) {
     h.slots[i].serial = 0
+    h.slots[i].root = 0
+    h.slots[i].root_prev = NO_SLOT
+    h.slots[i].root_next = NO_SLOT
     h.slots[i].key = ""
     h.slots[i].name = ""
     h.slots[i].handle = 0
@@ -162,6 +181,9 @@ fn compact(mut h: Held) {
     let map: Map<str, u64> = Map.new()
     h.by_key.for_each { k, v => map.insert(k.clone(), v) }
     h.by_key = move map
+    let roots: Map<u64, u64> = Map.new()
+    h.by_root.for_each { k, v => roots.insert(k, v) }
+    h.by_root = move roots
 }
 fn drop_slot(move s: Slot) {
     let Slot { data, .. } = move s
@@ -268,6 +290,27 @@ fn FileCache.drop_where(c: FileCache, chosen: Slot -> bool) needs { Sys } {
     if any { let _ = Ports.post(c.port, 0, CLOSE, 0) }
     release_all(move gone)
 }
+/// Ends live contents belonging to `root` that `chosen` picks, walking only `root`'s indexed slots.
+fn unlink_root_where(mut h: Held, root: u64, chosen: Slot -> bool, mut gone: Vec<Shared<Content>>) -> u64 {
+    let visited: u64 = 0
+    let cur = h.by_root.lookup(root) ?? NO_SLOT
+    while cur != NO_SLOT {
+        visited += 1
+        let next = h.slots[cur].root_next
+        if h.slots[cur].live && chosen(h.slots[cur]) { unlink(mut h, cur, mut gone) }
+        cur = next
+    }
+    visited
+}
+fn FileCache.drop_root_where(c: FileCache, root: u64, chosen: Slot -> bool) needs { Sys } {
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let any = c.held.with { mut h =>
+        let _ = unlink_root_where(mut h, root, chosen, mut gone)
+        !h.closing.is_empty()
+    }
+    if any { let _ = Ports.post(c.port, 0, CLOSE, 0) }
+    release_all(move gone)
+}
 
 /// Call it at the start of a search: afterwards nothing that changed before the call is given out. False when the guardian does not answer, and then the cache must not be used.
 pub fn FileCache.sync(c: FileCache) -> bool needs { Sys } {
@@ -301,7 +344,7 @@ pub fn FileCache.forget(c: FileCache, root: u64, changes: Vec<Change>) needs { S
     }
     if any { let _ = Ports.post(c.port, 0, CLOSE, 0) }
     release_all(move gone)
-    if !unclear.is_empty() { c.drop_where({ s => s.root == root && unclear.any({ n => may_name(n, s.name) }) }) }
+    if !unclear.is_empty() { c.drop_root_where(root, { s => unclear.any({ n => may_name(n, s.name) }) }) }
 }
 /// `PROGRA~1` can be any file, and Windows may report that name instead of the long one.
 fn has_short_name(name: str) -> bool {
@@ -320,7 +363,7 @@ fn loose(name: str) -> Vec<u8> {
     out
 }
 /// The watch of `root` ended.
-pub fn FileCache.forget_root(c: FileCache, root: u64) needs { Sys } { c.drop_where({ s => s.root == root }) }
+pub fn FileCache.forget_root(c: FileCache, root: u64) needs { Sys } { c.drop_root_where(root, { _ => true }) }
 /// Gives the memory and the handles back, without the ignore files, which are few and which the kept lists stand on.
 pub fn FileCache.release(c: FileCache) needs { Sys } {
     c.held.with { mut h => h.shrink = true }
@@ -408,6 +451,11 @@ fn settle(mut h: Held, root: u64, move key: str, f: Wanted, handle: u64, block: 
     h.slots[i].live = true
     h.slots[i].granted = false
     h.slots[i].rule = f.rule
+    let head = h.by_root.lookup(root) ?? NO_SLOT
+    h.slots[i].root_prev = NO_SLOT
+    h.slots[i].root_next = head
+    if head != NO_SLOT { h.slots[head].root_prev = i }
+    h.by_root.insert(root, i)
     h.by_key.insert(move key, i)
     h.asked.push(i)
     (h.serial, i)

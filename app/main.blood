@@ -54,6 +54,7 @@ fn run(args: [str]) -> i32 needs { win.Sys } {
         .ConfigTrustList => config_trust_list()
         .ConfigTrustAdd { path, allow_security_keys } => config_trust_add(path, allow_security_keys)
         .ConfigTrustRemove { path } => config_trust_remove(path)
+        .Doctor(json) => run_doctor(json)
     }
 }
 

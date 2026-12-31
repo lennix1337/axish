@@ -33,6 +33,7 @@ namespace axish
     ConfigTrustList
     ConfigTrustAdd { path: Option<str>, allow_security_keys: bool }
     ConfigTrustRemove { path: Option<str> }
+    Doctor { json: bool }
 }
 /// `command` is `-` when the script comes from stdin.
 @derive(Eq) pub struct ShellAsk { pub command: str, pub powershell: bool, pub raw: bool, pub no_daemon: bool }
@@ -90,6 +91,7 @@ pub fn parse_args(args: [str]) -> Action fails { Usage } {
                 "hook" => hook_args(rest, usage)?
                 "daemon" => daemon_args(rest, usage)?
                 "config" => config_args(rest, usage)?
+                "doctor" => doctor_args(rest, usage)?
                 _ => {
                     if rest.len() > 0 { fail wrong("unexpected argument '${rest[0]}'; usage: $usage") }
                     .Stats
@@ -576,6 +578,16 @@ fn config_untrust_args(args: [str], usage: str) -> Action fails { Usage } {
         path = .Some(arg.clone())
     }
     .ConfigTrustRemove { path }
+}
+
+fn doctor_args(args: [str], usage: str) -> Action fails { Usage } {
+    let json = false
+    for arg in args {
+        if arg != "--json" { fail wrong("unexpected argument '$arg'; usage: $usage") }
+        once(json, "--json", usage)?
+        json = true
+    }
+    .Doctor(json)
 }
 
 fn shell_args(args: [str]) -> Action fails { Usage } {

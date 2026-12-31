@@ -1,0 +1,136 @@
+namespace search
+
+fn make_test_list(root: str, below: str, rels: [str]) -> List {
+    let walked = Walked {}
+    for rel in rels { walked.files.push("$root$rel") }
+    let cut = if root.ends_with("\\") || root.ends_with("/") { root.len() } else { root.len() + 1 }
+    List { walked: move walked, id: 1, cut, below: below.clone() }
+}
+
+fn make_dummy_root(id: u64, key: str, used_ms: u64) -> Shared<Root> {
+    Shared.new(Root {
+        id, base: key.clone(), key: key.clone(), place: "", volume: 1, index: id
+        used_ms: Atomic.new(used_ms), state: Mutex.new(RootState { watch: .None, lists: Vec.new_linear<Known>() })
+    })
+}
+
+test "has_file sorted list avoids extra index allocation" {
+    let l = make_test_list("C:\\repo\\", "", ["a.txt", "dir\\b.txt", "dir\\c.txt", "z.txt"])
+    let order = build_path_index(l)
+    assert order.is_empty()
+    assert has_file(l, order, "a.txt")
+    assert has_file(l, order, "dir\\b.txt")
+    assert has_file(l, order, "z.txt")
+    assert !has_file(l, order, "missing.txt")
+    assert !has_file(l, order, "dir\\a.txt")
+}
+
+test "has_file unsorted list builds sorted index and respects below prefix" {
+    let l = make_test_list("C:\\repo\\sub\\", "sub\\", ["z.rs", "a.rs", "m\\mid.rs", "b.rs"])
+    let order = build_path_index(l)
+    assert order.len() == 4
+    assert has_file(l, order, "sub\\a.rs")
+    assert has_file(l, order, "sub\\b.rs")
+    assert has_file(l, order, "sub\\m\\mid.rs")
+    assert has_file(l, order, "sub\\z.rs")
+    assert !has_file(l, order, "sub\\missing.rs")
+    assert !has_file(l, order, "x")
+}
+
+test "has_file indexed lookup on 10000 files" {
+    let walked = Walked {}
+    let n: u64 = 10_000
+    // Insert in reverse order to exercise unsorted index construction too.
+    let i = n
+    while i > 0 {
+        i -= 1
+        let d = i / 100
+        walked.files.push("C:\\repo\\dir$d\\file_$i.txt")
+    }
+    let l = List { walked: move walked, id: 1, cut: 8, below: "" }
+    let order = build_path_index(l)
+    assert order.len() == n
+    assert has_file(l, order, "dir0\\file_0.txt")
+    assert has_file(l, order, "dir50\\file_5000.txt")
+    assert has_file(l, order, "dir99\\file_9999.txt")
+    assert !has_file(l, order, "dir99\\file_10000.txt")
+    assert !has_file(l, order, "nonexistent.txt")
+}
+
+test "root registry lookup swap-remove and id guards" {
+    let reg = RootRegistry.new()
+    assert reg.is_empty()
+    reg.insert("c:\\a\\", make_dummy_root(10, "c:\\a\\", 100))
+    reg.insert("c:\\b\\", make_dummy_root(20, "c:\\b\\", 200))
+    reg.insert("c:\\c\\", make_dummy_root(30, "c:\\c\\", 300))
+    assert reg.len() == 3
+
+    // Mismatched id must not remove.
+    let wrong = reg.remove_if_id("c:\\a\\", 999)
+    assert wrong.is_none()
+    if move wrong is .Some(r) { release_root(move r) }
+    assert reg.len() == 3
+
+    // Removing first entry swaps last ("c:\\c\\") into slot 0; lookup by key must still work.
+    let removed_a = reg.remove_if_id("c:\\a\\", 10)
+    assert removed_a.is_some()
+    if move removed_a is .Some(r) {
+        assert r.with({ x => x.id == 10 })
+        release_root(move r)
+    }
+    assert reg.len() == 2
+
+    let got_c = reg.get("c:\\c\\")
+    assert got_c.is_some()
+    if move got_c is .Some(r) {
+        assert r.with({ x => x.id == 30 && x.used_ms.load(.Relaxed) == 300 })
+        release_root(move r)
+    }
+
+    let removed_b = reg.remove_by_id(20)
+    assert removed_b.is_some()
+    if move removed_b is .Some(r) {
+        assert r.with({ x => x.id == 20 })
+        release_root(move r)
+    }
+    assert reg.len() == 1
+
+    let removed_c = reg.remove_by_id(30)
+    assert removed_c.is_some()
+    if move removed_c is .Some(r) { release_root(move r) }
+    assert reg.is_empty()
+    let RootRegistry { entries, .. } = move reg
+    entries.drain_with { move e => release_root(move e.root) }
+}
+
+test "per-root mutex isolates repo A while repo B state lock is held" {
+    let reg = Mutex.new(RootRegistry.new())
+    reg.with { mut r =>
+        r.insert("c:\\repo_a\\", make_dummy_root(1, "c:\\repo_a\\", 10))
+        r.insert("c:\\repo_b\\", make_dummy_root(2, "c:\\repo_b\\", 20))
+    }
+    let root_b = reg.with { mut r => r.get("c:\\repo_b\\") }
+    let .Some(rb) = move root_b else { assert false; return }
+
+    // Hold repo B's Root.state lock while looking up and locking repo A's Root.state.
+    let ok = rb.with { b => b.state.with { mut _stb =>
+        let root_a = reg.with { mut r => r.get("c:\\repo_a\\") }
+        match move root_a {
+            .Some(ra) => {
+                let touched = ra.with { a => a.state.with { mut sta =>
+                    sta.all += 1
+                    a.used_ms.store(99, .Relaxed)
+                    sta.all == 1 && a.used_ms.load(.Relaxed) == 99
+                } }
+                release_root(move ra)
+                touched
+            }
+            .None => false
+        }
+    } }
+    assert ok
+    release_root(move rb)
+
+    let RootRegistry { entries, .. } = Mutex.into_inner(move reg)
+    entries.drain_with { move e => release_root(move e.root) }
+}

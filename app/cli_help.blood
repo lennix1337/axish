@@ -16,6 +16,7 @@ fn usage_of(name: str) -> str {
         "hook" => "axish hook <claude | uninstall>"
         "daemon" => "axish daemon <status | start | stop [--force]>"
         "config" => "axish config <get [--global|--project|--local] [--cwd <dir>] [key] | set [--global|--project|--local] [--cwd <dir>] <key> <value> | reset [--global|--project|--local] [--cwd <dir>] | trust [list | add [path] | remove [path] | [path]] [--allow-security-keys] | untrust [path]>"
+        "doctor" => "axish doctor [--json]"
         _ => ""
     }
 }
@@ -56,6 +57,7 @@ fn top_help() -> str {
       hook                         Uninstall the retired Claude Code PreToolUse hook
       daemon                       Control the resident axishd daemon
       config                       Inspect or update persistent runtime configuration
+      doctor                       Run read-only installation and environment diagnostics
       help [subcommand]            Print help for axish or a specific subcommand
 
     Run 'axish help <subcommand>' or 'axish <subcommand> --help' for details.
@@ -230,6 +232,17 @@ fn command_help(name: str) -> str {
               --local                  Target personal .axish/config.local.json (intended to remain untracked in Git)
               --cwd <dir>              Resolve project layers relative to <dir> instead of the current directory
               --allow-security-keys    With trust: also allow SECURITY_KEYS overrides in this repository's config files
+              -h, --help               Print help information
+
+            """
+        "doctor" => """
+            axish doctor — Run read-only installation and environment diagnostics
+
+            Usage:
+              $usage
+
+            Options:
+              --json                   Emit machine-readable JSON diagnostics report
               -h, --help               Print help information
 
             """

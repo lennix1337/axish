@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import threading
 import time
 import unittest
 
@@ -171,6 +172,82 @@ class Daemon(unittest.TestCase):
             calls = [mcp.start("exec", command="sleep 20", timeout_ms=30000) for _ in range(16)]
             mcp.send_raw("".join(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": c}}) + "\n" for c in calls))
             self.assertIn("ping", mcp.call("exec", command="echo ping")[0])
+
+    def test_concurrent_rg_and_fd_across_two_repos_under_churn(self):
+        sb = self.sandbox("concurrent_cache")
+        repo_a = os.path.join(sb.work, "repo_a")
+        repo_b = os.path.join(sb.work, "repo_b")
+        for repo in (repo_a, repo_b):
+            os.makedirs(os.path.join(repo, ".git"), exist_ok=True)
+        for i in range(40):
+            with open(os.path.join(repo_a, f"a_{i}.txt"), "w", encoding="utf-8") as f:
+                f.write(f"alpha_static_marker_{i}\n")
+            with open(os.path.join(repo_b, f"b_{i}.txt"), "w", encoding="utf-8") as f:
+                f.write(f"beta_gen_0_{i}\n")
+
+        # Warm the daemon caches for both repositories.
+        for repo, pattern in ((repo_a, "alpha_static_marker_17"), (repo_b, "beta_gen_0_5")):
+            code, out, err = sb.run(["-c", f"rg -n {pattern}"], cwd=repo)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn(pattern, out)
+            code, out, err = sb.run(["-c", "fd ."], cwd=repo)
+            self.assertEqual(code, 0, out + err)
+
+        errors = []
+        stop = threading.Event()
+
+        def read_repo_a():
+            try:
+                for _ in range(15):
+                    code, out, err = sb.run(["-c", "rg -n alpha_static_marker_17"], cwd=repo_a)
+                    self.assertEqual(code, 0, out + err)
+                    self.assertIn("alpha_static_marker_17", out)
+                    code, out, err = sb.run(["-c", "fd a_17"], cwd=repo_a)
+                    self.assertEqual(code, 0, out + err)
+                    self.assertIn("a_17.txt", out)
+            except BaseException as exc:
+                errors.append(("repo_a", exc))
+
+        def churn_and_read_repo_b():
+            try:
+                target = os.path.join(repo_b, "b_5.txt")
+                extra = os.path.join(repo_b, "extra_churn.txt")
+                for gen in range(1, 13):
+                    with open(target, "w", encoding="utf-8") as f:
+                        f.write(f"beta_gen_{gen}_5\n")
+                    if gen % 2 == 1:
+                        with open(extra, "w", encoding="utf-8") as f:
+                            f.write(f"extra_gen_{gen}\n")
+                    elif os.path.exists(extra):
+                        os.remove(extra)
+
+                    code, out, err = sb.run(["-c", "rg -n beta_gen_"], cwd=repo_b)
+                    self.assertEqual(code, 0, out + err)
+                    self.assertIn(f"beta_gen_{gen}_5", out)
+                    self.assertNotIn(f"beta_gen_{gen - 1}_5", out)
+
+                    code, out, err = sb.run(["-c", "fd extra_churn"], cwd=repo_b)
+                    if gen % 2 == 1:
+                        self.assertEqual(code, 0, out + err)
+                        self.assertIn("extra_churn.txt", out)
+                    else:
+                        self.assertNotIn("extra_churn.txt", out)
+            except BaseException as exc:
+                errors.append(("repo_b", exc))
+            finally:
+                stop.set()
+
+        threads = [
+            threading.Thread(target=read_repo_a),
+            threading.Thread(target=read_repo_a),
+            threading.Thread(target=churn_and_read_repo_b),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+            self.assertFalse(t.is_alive(), "concurrent search thread timed out")
+        self.assertEqual(errors, [], f"concurrent cache errors: {errors}")
 
     def test_config_reset_updates_daemon_idle_timeout(self):
         sb = self.sandbox("resetidleenv")

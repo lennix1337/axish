@@ -81,6 +81,8 @@ fn find_git(p: win.Programs) -> Option<str> needs { win.Sys } {
     .None
 }
 pub fn bash_exe(root: str) -> str { win.join(root, "usr\\bin\\bash.exe") }
+/// Probes Git Bash without caching or spawning a shell.
+pub fn find_bash(p: win.Programs) -> Option<str> needs { win.Sys } { find_git(p).map({ move root => bash_exe(root) }) }
 
 /// One Git Bash that runs a script. `stdin` has the script when it is too long for a variable.
 pub struct BashCall { pub program: str, pub args: Vec<str>, pub env: win.Env, pub stdin: Option<Vec<u8>> }

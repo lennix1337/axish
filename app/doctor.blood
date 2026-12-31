@@ -1,0 +1,952 @@
+/// `axish doctor [--json]`: strictly read-only installation and environment diagnostics.
+namespace axish
+
+@derive(Copy, Eq) enum CheckStatus { Pass, Warn, Fail }
+
+fn CheckStatus.text(s: CheckStatus) -> str {
+    match s {
+        .Pass => "pass"
+        .Warn => "warn"
+        .Fail => "fail"
+    }
+}
+
+fn CheckStatus.tag(s: CheckStatus) -> str {
+    match s {
+        .Pass => "[PASS]"
+        .Warn => "[WARN]"
+        .Fail => "[FAIL]"
+    }
+}
+
+fn CheckStatus.worst(a: CheckStatus, b: CheckStatus) -> CheckStatus {
+    if a is .Fail || b is .Fail { return .Fail }
+    if a is .Warn || b is .Warn { return .Warn }
+    .Pass
+}
+
+struct CheckItem {
+    name: str
+    status: CheckStatus
+    details: str
+    path: Option<str> = .None
+    remediation: Option<str> = .None
+}
+
+struct DoctorCheck {
+    name: str
+    status: CheckStatus
+    details: str
+    path: Option<str> = .None
+    remediation: Option<str> = .None
+    items: Vec<CheckItem> = []
+}
+
+struct DoctorReport {
+    version: str
+    checks: Vec<DoctorCheck> = []
+}
+
+fn DoctorReport.overall_status(r: DoctorReport) -> CheckStatus {
+    let status = CheckStatus.Pass
+    for c in r.checks { status = CheckStatus.worst(status, c.status) }
+    status
+}
+
+fn DoctorReport.counts(r: DoctorReport) -> (u64, u64, u64) {
+    let (passed, warned, failed): (u64, u64, u64) = (0, 0, 0)
+    for c in r.checks {
+        match c.status {
+            .Pass => passed += 1
+            .Warn => warned += 1
+            .Fail => failed += 1
+        }
+    }
+    (passed, warned, failed)
+}
+
+fn DoctorReport.exit_code(r: DoctorReport) -> i32 {
+    if r.overall_status() is .Fail { 1 } else { 0 }
+}
+
+fn DoctorReport.render_text(r: DoctorReport) -> str {
+    let out = "axish doctor (${r.version})\n\n"
+    for c in r.checks {
+        out.push("${c.status.tag()} ${c.name}: ${c.details}\n")
+        if c.items.is_empty() {
+            if c.remediation is .Some(fix) { out.push("       fix: $fix\n") }
+        } else {
+            for item in c.items {
+                out.push("       ${item.status.tag()} ${item.name}: ${item.details}\n")
+                if item.remediation is .Some(fix) { out.push("              fix: $fix\n") }
+            }
+            if c.remediation is .Some(fix) {
+                let any_item_fix = false
+                for item in c.items { if item.remediation.is_some() { any_item_fix = true } }
+                if !any_item_fix { out.push("       fix: $fix\n") }
+            }
+        }
+    }
+    let (passed, warned, failed) = r.counts()
+    out.push("\nSummary: $passed passed, $warned warnings, $failed failed\n")
+    out
+}
+
+fn json_opt_str(v: Option<str>) -> str {
+    if v is .Some(s) { std.json.encode(s) } else { "null" }
+}
+
+fn CheckItem.json(item: CheckItem) -> str {
+    let parts: Vec<str> = [
+        "\"name\": ${std.json.encode(item.name)}"
+        "\"status\": ${std.json.encode(item.status.text())}"
+        "\"details\": ${std.json.encode(item.details)}"
+        "\"path\": ${json_opt_str(item.path)}"
+        "\"remediation\": ${json_opt_str(item.remediation)}"
+    ]
+    "{ ${std.text.join(parts, ", ")} }"
+}
+
+fn DoctorCheck.json(c: DoctorCheck) -> str {
+    let parts: Vec<str> = [
+        "      \"name\": ${std.json.encode(c.name)}"
+        "      \"status\": ${std.json.encode(c.status.text())}"
+        "      \"details\": ${std.json.encode(c.details)}"
+        "      \"path\": ${json_opt_str(c.path)}"
+        "      \"remediation\": ${json_opt_str(c.remediation)}"
+    ]
+    if !c.items.is_empty() {
+        let items: Vec<str> = []
+        for item in c.items { items.push("        ${item.json()}") }
+        parts.push("      \"items\": [\n${std.text.join(items, ",\n")}\n      ]")
+    }
+    "    {\n${std.text.join(parts, ",\n")}\n    }"
+}
+
+fn DoctorReport.render_json(r: DoctorReport) -> str {
+    let (passed, warned, failed) = r.counts()
+    let checks: Vec<str> = []
+    for c in r.checks { checks.push(c.json()) }
+    let body = if checks.is_empty() { "[]" } else { "[\n${std.text.join(checks, ",\n")}\n  ]" }
+    "{\n  \"version\": ${std.json.encode(r.version)},\n  \"status\": ${std.json.encode(r.overall_status().text())},\n  \"summary\": { \"pass\": $passed, \"warn\": $warned, \"fail\": $failed },\n  \"checks\": $body\n}\n"
+}
+
+/// Snapshot of a non-invasive daemon probe.
+struct DaemonProbe {
+    running: bool = false
+    build_mismatch: bool = false
+    daemon_build: Option<str> = .None
+    config_error: Option<str> = .None
+    pypool_status: Option<str> = .None
+    warm_workers: u64 = 0
+    pypool_error: Option<str> = .None
+    active_jobs: u64 = 0
+    shells: Vec<(str, Option<str>)> = []
+    parse_error: Option<str> = .None
+}
+
+fn probe_daemon(local_build: str) -> DaemonProbe needs { win.Sys } {
+    let .Some(r) = ask_running(.Diagnostics) else { return DaemonProbe {} }
+    if r.route == core.OTHER_BUILD {
+        return DaemonProbe {
+            running: true
+            build_mismatch: true
+            daemon_build: if r.build_id.is_empty() { .None } else { .Some(r.build_id.clone()) }
+        }
+    }
+    parse_daemon_diagnostics(r.stdout, local_build)
+}
+
+fn parse_daemon_diagnostics(raw: str, local_build: str) -> DaemonProbe {
+    let probe = DaemonProbe { running: true }
+    try {
+        let d = std.json.Cursor.new(raw)
+        let db = d.field("build_id")?.as_str()?
+        probe.daemon_build = .Some(db.clone())
+        if db != local_build { probe.build_mismatch = true }
+        probe.config_error = d.opt_str("config_error")?
+        let pool = d.field("pypool")?
+        probe.pypool_status = .Some(pool.field("status")?.as_str()?)
+        probe.warm_workers = pool.field("warm_workers")?.as_u64()?
+        probe.pypool_error = pool.opt_str("error")?
+        probe.active_jobs = d.field("active_jobs")?.as_u64()?
+        let all = d.field("shells")?
+        while all.next_field()? is .Some(f) {
+            let name = f.key_raw.to_str() ?? ""
+            let val: Option<str> = if f.value.kind()? is .Null { .None } else { .Some(f.value.as_str()?) }
+            probe.shells.push((name, val))
+        }
+    } catch { std.json.Bad { .. } => probe.parse_error = .Some("axishd returned unreadable diagnostics") }
+    probe
+}
+
+/// Evaluates the binary check from gathered path and build metadata.
+priv fn evaluate_binary(current_exe: str, default_exe: str, local_build: str, same_as_default: bool, default_exists: bool, daemon: DaemonProbe) -> DoctorCheck {
+    if current_exe.is_empty() {
+        return DoctorCheck {
+            name: "binary"
+            status: .Fail
+            details: "cannot resolve current executable path"
+            remediation: .Some("axish install")
+        }
+    }
+    if daemon.build_mismatch {
+        let other = daemon.daemon_build.clone() ?? "unknown"
+        return DoctorCheck {
+            name: "binary"
+            status: .Warn
+            details: "$current_exe (build $local_build does not match running axishd build $other)"
+            path: .Some(current_exe.clone())
+            remediation: .Some("axish daemon stop")
+        }
+    }
+    if same_as_default {
+        return DoctorCheck {
+            name: "binary"
+            status: .Pass
+            details: "$current_exe (build $local_build)"
+            path: .Some(current_exe.clone())
+        }
+    }
+    if default_exists {
+        DoctorCheck {
+            name: "binary"
+            status: .Warn
+            details: "running from $current_exe (build $local_build); default install exists at $default_exe"
+            path: .Some(current_exe.clone())
+            remediation: .Some("axish install")
+        }
+    } else {
+        DoctorCheck {
+            name: "binary"
+            status: .Warn
+            details: "running from $current_exe (build $local_build); not installed at $default_exe"
+            path: .Some(current_exe.clone())
+            remediation: .Some("axish install")
+        }
+    }
+}
+
+fn check_binary(local_build: str, daemon: DaemonProbe) -> (DoctorCheck, str) needs { win.Sys } {
+    let current_exe = win.current_exe()
+    let default_exe = win.join(bin_dir_of(.None), EXE)
+    let default_exists = win.exists(default_exe)
+    let same = !current_exe.is_empty() && default_exists && same_file(current_exe, default_exe)
+    let expected = if default_exists { default_exe.clone() } else { current_exe.clone() }
+    (evaluate_binary(current_exe, default_exe, local_build, same, default_exists, daemon), expected)
+}
+
+fn check_daemon(local_build: str, daemon: DaemonProbe) -> DoctorCheck {
+    if !daemon.running {
+        return DoctorCheck {
+            name: "daemon"
+            status: .Warn
+            details: "axishd stopped (starts automatically on first command)"
+            remediation: .Some("axish daemon start")
+        }
+    }
+    if daemon.build_mismatch {
+        let other = daemon.daemon_build.clone() ?? "unknown"
+        return DoctorCheck {
+            name: "daemon"
+            status: .Warn
+            details: "axishd running with mismatched build (daemon=$other, local=$local_build)"
+            remediation: .Some("axish daemon stop")
+        }
+    }
+    if daemon.parse_error is .Some(why) {
+        return DoctorCheck {
+            name: "daemon"
+            status: .Warn
+            details: why.clone()
+            remediation: .Some("axish daemon stop")
+        }
+    }
+    let build = daemon.daemon_build.clone() ?? local_build.clone()
+    let pool_status = daemon.pypool_status.clone() ?? "unknown"
+    if daemon.pypool_error is .Some(why) {
+        return DoctorCheck {
+            name: "daemon"
+            status: .Warn
+            details: "axishd running (build $build, pypool=$pool_status ($why), active_jobs=${daemon.active_jobs})"
+            remediation: .Some("axish daemon stop")
+        }
+    }
+    DoctorCheck {
+        name: "daemon"
+        status: .Pass
+        details: "axishd running (build $build, pypool=$pool_status (${daemon.warm_workers} warm workers), active_jobs=${daemon.active_jobs})"
+    }
+}
+
+fn check_config(daemon: DaemonProbe) -> DoctorCheck needs { win.Sys } {
+    let path = core.config_path()
+    let exists = win.exists(path)
+    match try core.Config.try_load(path) {
+        .Ok(cfg) => {
+            if daemon.config_error is .Some(why) {
+                return DoctorCheck {
+                    name: "config"
+                    status: .Warn
+                    details: "$path is valid on disk, but running axishd reported: $why"
+                    path: .Some(path)
+                    remediation: .Some("axish daemon stop")
+                }
+            }
+            if !exists {
+                DoctorCheck {
+                    name: "config"
+                    status: .Pass
+                    details: "$path (not found; using defaults)"
+                    path: .Some(path)
+                }
+            } else {
+                DoctorCheck {
+                    name: "config"
+                    status: .Pass
+                    details: "$path (valid, default_shell=${cfg.default_shell.text()}, max_lines=${cfg.max_lines})"
+                    path: .Some(path)
+                }
+            }
+        }
+        .Err(e) => DoctorCheck {
+            name: "config"
+            status: .Fail
+            details: "$path: ${e.text()}"
+            path: .Some(path)
+            remediation: .Some("axish config reset")
+        }
+    }
+}
+
+fn probe_shells_local() -> Vec<(str, Option<str>)> needs { win.Sys } {
+    let programs = win.Programs.new()
+    let shells: Vec<(str, Option<str>)> = [("bash", shell.find_bash(programs))]
+    for name in ["cmd", "powershell", "pwsh", "python", "rg"] {
+        shells.push((name.clone(), programs.find(name)))
+    }
+    programs.close()
+    shells
+}
+
+priv fn evaluate_shells(shells: [(str, Option<str>)], from_daemon: bool) -> DoctorCheck {
+    let parts: Vec<str> = []
+    let items: Vec<CheckItem> = []
+    let any_shell = false
+    for s in shells {
+        let name = s.0.clone()
+        let found = s.1.clone()
+        if found is .Some(p) {
+            if name == "bash" || name == "cmd" || name == "powershell" || name == "pwsh" { any_shell = true }
+            parts.push("$name=$p")
+            items.push(CheckItem { name, status: .Pass, details: p.clone(), path: .Some(p) })
+        } else {
+            parts.push("$name=missing")
+            items.push(CheckItem { name, status: .Warn, details: "missing" })
+        }
+    }
+    let source = if from_daemon { "daemon" } else { "local probe" }
+    if !any_shell {
+        return DoctorCheck {
+            name: "shells"
+            status: .Fail
+            details: "no supported shell found ($source): ${std.text.join(parts, " ")}"
+            items
+        }
+    }
+    DoctorCheck {
+        name: "shells"
+        status: .Pass
+        details: "${std.text.join(parts, " ")} ($source)"
+        items
+    }
+}
+
+fn check_shells(daemon: DaemonProbe) -> DoctorCheck needs { win.Sys } {
+    let from_daemon = daemon.running && !daemon.shells.is_empty()
+    let shells = if from_daemon { daemon.shells.clone() } else { probe_shells_local() }
+    evaluate_shells(shells, from_daemon)
+}
+
+/// Outcome of verifying a configured MCP binary path.
+enum BinCheck { Ok, NotFound, Mismatch { expected: str } }
+
+fn check_configured_bin(configured: str, expected: str) -> BinCheck needs { win.Sys } {
+    if configured.is_empty() || !win.exists(configured) { return .NotFound }
+    if !expected.is_empty() && !same_file(configured, expected) { return .Mismatch(expected.clone()) }
+    .Ok
+}
+
+struct McpTarget { label: str, path: str, fix: str }
+
+/// Audits a single MCP client config file's text (JSON, JSONC, or TOML).
+fn audit_mcp_content(c: Client, path: str, text: str, check_bin: (str) -> BinCheck) -> CheckItem {
+    let (short, display) = c.names()
+    let target = McpTarget { label: "$display ($short)", path: path.clone(), fix: "axish install --mcp=$short" }
+    if c is .Codex { return audit_codex_toml(target, text, check_bin) }
+    audit_jsonc_mcp(c, target, text, check_bin)
+}
+
+priv fn audit_bin_outcome(target: McpTarget, configured: str, has_mcp_arg: bool, disabled: bool, check_bin: (str) -> BinCheck) -> CheckItem {
+    match check_bin(configured) {
+        .NotFound => CheckItem {
+            name: target.label.clone()
+            status: .Fail
+            details: "${target.path}: stale axish binary path '$configured' (file not found)"
+            path: .Some(target.path.clone())
+            remediation: .Some(target.fix.clone())
+        }
+        .Mismatch(expected) => CheckItem {
+            name: target.label.clone()
+            status: .Fail
+            details: "${target.path}: stale axish binary path '$configured' (expected '$expected')"
+            path: .Some(target.path.clone())
+            remediation: .Some(target.fix.clone())
+        }
+        .Ok => {
+            if disabled {
+                return CheckItem {
+                    name: target.label.clone()
+                    status: .Warn
+                    details: "${target.path}: axish entry is disabled"
+                    path: .Some(target.path.clone())
+                    remediation: .Some(target.fix.clone())
+                }
+            }
+            if !has_mcp_arg {
+                return CheckItem {
+                    name: target.label.clone()
+                    status: .Warn
+                    details: "${target.path}: axish entry is missing '--mcp' argument"
+                    path: .Some(target.path.clone())
+                    remediation: .Some(target.fix.clone())
+                }
+            }
+            CheckItem {
+                name: target.label.clone()
+                status: .Pass
+                details: "registered in ${target.path} ($configured)"
+                path: .Some(target.path.clone())
+            }
+        }
+    }
+}
+
+priv fn audit_jsonc_mcp(c: Client, target: McpTarget, text: str, check_bin: (str) -> BinCheck) -> CheckItem {
+    let key = match c {
+        .OpenCode => "mcp"
+        .VsCode => "servers"
+        _ => "mcpServers"
+    }
+    let root = parse_config(target.path, text) catch { Failure { text: why } => {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: why, path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    } }
+    let top = members_of(target.path, root, key) catch { Failure { text: why } => {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: why, path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    } }
+    let .Some(k) = member_at(top, key) else {
+        return CheckItem { name: target.label.clone(), status: .Warn, details: "no axish entry in ${target.path}", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    }
+    let servers = members_of(target.path, top[k].value, key) catch { Failure { text: why } => {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: why, path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    } }
+    let .Some(a) = member_at(servers, "axish") else {
+        return CheckItem { name: target.label.clone(), status: .Warn, details: "no axish entry in ${target.path}", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    }
+    let own = members_of(target.path, servers[a].value, "$key.axish") catch { Failure { text: why } => {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: why, path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    } }
+    if c is .OpenCode {
+        let .Some(ci) = member_at(own, "command") else {
+            return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$key.axish.command' is missing", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+        }
+        let .List(cmd_items) = own[ci].value.kind else {
+            return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$key.axish.command' must be a JSON array", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+        }
+        if cmd_items.is_empty() {
+            return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$key.axish.command' is empty", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+        }
+        let .Text(bin) = cmd_items[0].value.kind else {
+            return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$key.axish.command[0]' must be a string", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+        }
+        let has_mcp = false
+        for i in 1..cmd_items.len() {
+            if cmd_items[i].value.kind is .Text(arg) && arg == "--mcp" { has_mcp = true }
+        }
+        let disabled = if member_at(own, "enabled") is .Some(ei) { !(own[ei].value.kind is .True) } else { false }
+        return audit_bin_outcome(target, bin, has_mcp, disabled, check_bin)
+    }
+    let .Some(ci) = member_at(own, "command") else {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$key.axish.command' is missing", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    }
+    let .Text(bin) = own[ci].value.kind else {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$key.axish.command' must be a string", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    }
+    let has_mcp = false
+    if member_at(own, "args") is .Some(ai) {
+        if own[ai].value.kind is .List(arg_items) {
+            for item in arg_items {
+                if item.value.kind is .Text(arg) && arg == "--mcp" { has_mcp = true }
+            }
+        }
+    }
+    audit_bin_outcome(target, bin, has_mcp, false, check_bin)
+}
+
+priv fn audit_codex_toml(target: McpTarget, raw: str, check_bin: (str) -> BinCheck) -> CheckItem {
+    let text = if raw.starts_with("\u{feff}") { raw[3..].clone() } else { raw.clone() }
+    let doc = toml.parse(text) catch { e => {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: "parse ${target.path}: ${toml_fault(text, e)}", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    } }
+    let servers = toml_servers(doc) catch { NotTable { name } => {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$name' is not a TOML table", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    } }
+    let .Some(s) = servers else {
+        return CheckItem { name: target.label.clone(), status: .Warn, details: "no axish entry in ${target.path}", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    }
+    let .Some(axish) = s.get("axish") else {
+        return CheckItem { name: target.label.clone(), status: .Warn, details: "no axish entry in ${target.path}", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    }
+    if !(axish is .Table(_)) {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$TOML_SERVERS.axish' is not a TOML table", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    }
+    let .Some(bin) = axish.get_str("command") else {
+        return CheckItem { name: target.label.clone(), status: .Fail, details: "${target.path}: '$TOML_SERVERS.axish.command' is missing or not a string", path: .Some(target.path.clone()), remediation: .Some(target.fix.clone()) }
+    }
+    let has_mcp = false
+    if axish.get_array("args") is .Some(args) {
+        for arg in args {
+            if arg is .Str(v) && v == "--mcp" { has_mcp = true }
+        }
+    }
+    audit_bin_outcome(target, bin, has_mcp, false, check_bin)
+}
+
+fn summarize_mcp(move items: Vec<CheckItem>, detected_count: u64) -> DoctorCheck {
+    if detected_count == 0 {
+        return DoctorCheck {
+            name: "mcp"
+            status: .Pass
+            details: "no supported MCP clients detected (checked ${CLIENTS.len()} clients)"
+        }
+    }
+    let status = CheckStatus.Pass
+    let (passed, warned, failed): (u64, u64, u64) = (0, 0, 0)
+    let first_fix: Option<str> = .None
+    for item in items {
+        status = CheckStatus.worst(status, item.status)
+        match item.status {
+            .Pass => passed += 1
+            .Warn => warned += 1
+            .Fail => failed += 1
+        }
+        if first_fix.is_none() && item.remediation.is_some() { first_fix = item.remediation.clone() }
+    }
+    let summary = if failed > 0 {
+        "$failed error(s), $warned warning(s), $passed ok across $detected_count detected client(s)"
+    } else if warned > 0 {
+        "$warned warning(s), $passed ok across $detected_count detected client(s)"
+    } else {
+        "$passed/$detected_count detected client(s) configured"
+    }
+    let remediation: Option<str> = if status is .Pass { .None } else if first_fix is .Some(f) { .Some(f) } else { .Some("axish install --mcp") }
+    DoctorCheck {
+        name: "mcp"
+        status
+        details: summary
+        remediation
+        items
+    }
+}
+
+fn check_mcp(expected_bin: str) -> DoctorCheck needs { win.Sys } {
+    let .Some(roots) = Roots.of_user() else {
+        return DoctorCheck {
+            name: "mcp"
+            status: .Fail
+            details: "USERPROFILE not set; cannot locate MCP client config directories"
+        }
+    }
+    let items: Vec<CheckItem> = []
+    let detected: u64 = 0
+    for c in CLIENTS {
+        if !is_detected(c, roots) { continue }
+        detected += 1
+        let (short, display) = c.names()
+        let label = "$display ($short)"
+        let fix = "axish install --mcp=$short"
+        let paths = config_paths(c, roots) catch { Failure { text: why } => {
+            items.push(CheckItem { name: label, status: .Fail, details: why, remediation: .Some(fix) })
+            continue
+        } }
+        let any_file = false
+        for path in paths {
+            if !win.exists(path) { continue }
+            any_file = true
+            let text = read_config(path) catch { Failure { text: why } => {
+                items.push(CheckItem { name: label.clone(), status: .Fail, details: why, path: .Some(path.clone()), remediation: .Some(fix.clone()) })
+                continue
+            } }
+            items.push(audit_mcp_content(c, path, text, { configured => check_configured_bin(configured, expected_bin) }))
+        }
+        if !any_file {
+            items.push(CheckItem {
+                name: label
+                status: .Warn
+                details: "config not found (${paths[0]})"
+                path: .Some(paths[0].clone())
+                remediation: .Some(fix)
+            })
+        }
+    }
+    summarize_mcp(move items, detected)
+}
+
+priv fn evaluate_hooks(path: str, exists: bool, found: bool) -> DoctorCheck {
+    if !exists {
+        return DoctorCheck {
+            name: "hooks"
+            status: .Pass
+            details: "no retired Claude Code hook ($path not found)"
+            path: .Some(path.clone())
+        }
+    }
+    if found {
+        DoctorCheck {
+            name: "hooks"
+            status: .Warn
+            details: "retired axish PreToolUse hook found in $path"
+            path: .Some(path.clone())
+            remediation: .Some("axish hook uninstall")
+        }
+    } else {
+        DoctorCheck {
+            name: "hooks"
+            status: .Pass
+            details: "no retired axish hook in $path"
+            path: .Some(path.clone())
+        }
+    }
+}
+
+fn check_hooks() -> DoctorCheck needs { win.Sys } {
+    let .Some(roots) = Roots.of_user() else {
+        return DoctorCheck {
+            name: "hooks"
+            status: .Warn
+            details: "USERPROFILE not set; cannot check ~/.claude/settings.json"
+        }
+    }
+    let path = hook_settings(roots.home)
+    let exists = win.exists(path)
+    let found = exists && has_claude_hook(roots.home)
+    evaluate_hooks(path, exists, found)
+}
+
+/// Splits a Windows PATH string by `;`, honoring double quotes around entries.
+fn split_path_entries(path_env: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !path_env.contains("\"") {
+        for d in path_env.split(";") { if !d.is_empty() { out.push(d.clone()) } }
+        return out
+    }
+    let (now, quoted) = (std.bytes.Bytes.new(), false)
+    let bytes: [u8] = path_env
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || (bytes[i] == ';' && !quoted) {
+            if !now.is_empty() { out.push(now.to_str() ?? "") }
+            now.clear()
+        } else if bytes[i] == '"' {
+            quoted = !quoted
+        } else {
+            now.push_byte(bytes[i])
+        }
+    }
+    out
+}
+
+fn norm_dir_key(dir: str) -> str {
+    let s = win.normalize(dir)
+    let end = s.len()
+    let floor = win.root_len(s)
+    while end > floor && s.byte(end - 1) == '\\' { end -= 1 }
+    std.text.ascii_lower_str(s[0..end].clone())
+}
+
+/// Pure check for whether `dir` appears in a Windows PATH string.
+fn path_contains_dir(path_env: str, dir: str) -> bool {
+    let target = norm_dir_key(dir)
+    if target.is_empty() { return false }
+    for entry in split_path_entries(path_env) {
+        if norm_dir_key(entry) == target { return true }
+    }
+    false
+}
+
+priv fn evaluate_shims(dir: str, present_shims: [str], has_mark: bool, on_path: bool) -> DoctorCheck {
+    let missing: Vec<str> = []
+    for name in SHIMS {
+        let found = false
+        for p in present_shims { if std.text.eq_ignore_ascii_case(p, name) { found = true } }
+        if !found { missing.push(name.clone()) }
+    }
+    if !has_mark { missing.push(SHIM_MARK.clone()) }
+    let path_note = if on_path { "on PATH" } else { "not on PATH" }
+    if present_shims.is_empty() && !has_mark {
+        if on_path {
+            return DoctorCheck {
+                name: "shims"
+                status: .Warn
+                details: "shim directory $dir is on PATH, but no shims are installed"
+                path: .Some(dir.clone())
+                remediation: .Some("axish shim install")
+            }
+        }
+        return DoctorCheck {
+            name: "shims"
+            status: .Pass
+            details: "not installed ($dir; optional, $path_note)"
+            path: .Some(dir.clone())
+        }
+    }
+    if !missing.is_empty() {
+        return DoctorCheck {
+            name: "shims"
+            status: .Warn
+            details: "incomplete shims in $dir (missing: ${std.text.join(missing, ", ")}; $path_note)"
+            path: .Some(dir.clone())
+            remediation: .Some("axish shim install")
+        }
+    }
+    DoctorCheck {
+        name: "shims"
+        status: .Pass
+        details: "installed in $dir (${std.text.join(present_shims.to_vec(), ", ")}; $path_note)"
+        path: .Some(dir.clone())
+    }
+}
+
+fn check_shims() -> DoctorCheck needs { win.Sys } {
+    let dir = shim_dir()
+    let present: Vec<str> = []
+    for name in SHIMS {
+        if win.exists(win.join(dir, name)) { present.push(name.clone()) }
+    }
+    let has_mark = win.exists(win.join(dir, SHIM_MARK))
+    let path_env = win.env_var("PATH") ?? ""
+    let on_path = path_contains_dir(path_env, dir)
+    if !on_path && win.is_dir(dir) {
+        for entry in split_path_entries(path_env) {
+            if same_file(entry, dir) {
+                on_path = true
+                break
+            }
+        }
+    }
+    evaluate_shims(dir, present, has_mark, on_path)
+}
+
+/// `axish doctor [--json]`: runs all read-only diagnostic checks and returns 0 (no failures) or 1 (any failure).
+pub fn run_doctor(as_json: bool) -> i32 needs { win.Sys } {
+    let local_build = core.build_id()
+    let daemon = probe_daemon(local_build)
+    let (binary_check, expected_bin) = check_binary(local_build, daemon)
+    let report = DoctorReport {
+        version: VERSION
+        checks: [
+            binary_check
+            check_daemon(local_build, daemon)
+            check_config(daemon)
+            check_shells(daemon)
+            check_mcp(expected_bin)
+            check_hooks()
+            check_shims()
+        ]
+    }
+    if as_json { win.print(report.render_json()) } else { win.print(report.render_text()) }
+    report.exit_code()
+}
+
+// --- Unit tests (pure logic, run via `blood test`) ---
+
+test "doctor cli parsing" {
+    assert parse_args(["doctor"])? == .Doctor(false)
+    assert parse_args(["doctor", "--json"])? == .Doctor(true)
+    assert (try parse_args(["doctor", "--help"])).ok() is .Some(.Help(_))
+    assert (try parse_args(["doctor", "-h"])).ok() is .Some(.Help(_))
+    assert (try parse_args(["help", "doctor"])).ok() is .Some(.Help(_))
+    assert (try parse_args(["doctor", "--json", "--json"])).is_err()
+    assert (try parse_args(["doctor", "--unknown"])).is_err()
+}
+
+test "doctor mcp json and jsonc audits" {
+    // Valid Claude Code JSON
+    let claude_ok = audit_mcp_content(
+        .Claude, "C:\\Users\\u\\.claude.json"
+        "{\"mcpServers\":{\"axish\":{\"type\":\"stdio\",\"command\":\"C:\\\\axish.exe\",\"args\":[\"--mcp\"]}}}"
+        { _ => .Ok }
+    )
+    assert claude_ok.status == .Pass
+    assert claude_ok.remediation.is_none()
+
+    // Valid VS Code JSONC (comments + trailing commas + `servers` key)
+    let vscode_ok = audit_mcp_content(
+        .VsCode, "C:\\Users\\u\\AppData\\Roaming\\Code\\User\\mcp.json"
+        "{\n  // user comment\n  \"servers\": {\n    \"axish\": {\n      \"type\": \"stdio\",\n      \"command\": \"C:\\\\axish.exe\",\n      \"args\": [\"--mcp\",],\n    },\n  },\n}\n"
+        { _ => .Ok }
+    )
+    assert vscode_ok.status == .Pass
+
+    // Valid OpenCode JSON (`mcp` key + array `command`)
+    let opencode_ok = audit_mcp_content(
+        .OpenCode, "C:\\Users\\u\\.config\\opencode\\opencode.json"
+        "{\"mcp\":{\"axish\":{\"type\":\"local\",\"command\":[\"C:\\\\axish.exe\",\"--mcp\"],\"enabled\":true}}}"
+        { _ => .Ok }
+    )
+    assert opencode_ok.status == .Pass
+
+    // Malformed JSONC reports path, error, and remediation
+    let bad_json = audit_mcp_content(.Cursor, "C:\\Users\\u\\.cursor\\mcp.json", "{ invalid json", { _ => .Ok })
+    assert bad_json.status == .Fail
+    assert bad_json.details.contains(".cursor\\mcp.json")
+    assert bad_json.remediation == .Some("axish install --mcp=cursor")
+
+    // Stale binary path (missing on disk)
+    let stale1 = audit_mcp_content(
+        .Gemini, "C:\\Users\\u\\.gemini\\settings.json"
+        "{\"mcpServers\":{\"axish\":{\"command\":\"C:\\\\old\\\\axish.exe\",\"args\":[\"--mcp\"]}}}"
+        { _ => .NotFound }
+    )
+    assert stale1.status == .Fail
+    assert stale1.details.contains("stale axish binary path")
+    assert stale1.remediation == .Some("axish install --mcp=gemini")
+
+    // Stale binary path (mismatch with installed binary)
+    let stale2 = audit_mcp_content(
+        .Claude, "C:\\Users\\u\\.claude.json"
+        "{\"mcpServers\":{\"axish\":{\"command\":\"C:\\\\build\\\\axish.exe\",\"args\":[\"--mcp\"]}}}"
+        { _ => .Mismatch("C:\\Users\\u\\AppData\\Local\\axish\\bin\\axish.exe") }
+    )
+    assert stale2.status == .Fail
+    assert stale2.details.contains("expected")
+    assert stale2.remediation == .Some("axish install --mcp=claude")
+
+    // Missing axish entry is a warning with remediation
+    let no_entry = audit_mcp_content(.Windsurf, "C:\\Users\\u\\.codeium\\windsurf\\mcp_config.json", "{\"mcpServers\":{}}", { _ => .Ok })
+    assert no_entry.status == .Warn
+    assert no_entry.remediation == .Some("axish install --mcp=windsurf")
+}
+
+test "doctor mcp toml audit" {
+    // Valid Codex TOML with UTF-8 BOM
+    let codex_ok = audit_mcp_content(
+        .Codex, "C:\\Users\\u\\.codex\\config.toml"
+        "\u{feff}# user comment\n[mcp_servers.axish]\ncommand = 'C:\\axish.exe'\nargs = [\"--mcp\"]\n"
+        { _ => .Ok }
+    )
+    assert codex_ok.status == .Pass
+
+    // Malformed TOML
+    let codex_bad = audit_mcp_content(.Codex, "C:\\Users\\u\\.codex\\config.toml", "[mcp_servers.axish\ncommand = 1\n", { _ => .Ok })
+    assert codex_bad.status == .Fail
+    assert codex_bad.details.contains("config.toml")
+    assert codex_bad.remediation == .Some("axish install --mcp=codex")
+
+    // Stale binary in TOML
+    let codex_stale = audit_mcp_content(
+        .Codex, "C:\\Users\\u\\.codex\\config.toml"
+        "[mcp_servers.axish]\ncommand = 'C:\\missing\\axish.exe'\nargs = [\"--mcp\"]\n"
+        { _ => .NotFound }
+    )
+    assert codex_stale.status == .Fail
+    assert codex_stale.details.contains("stale axish binary path")
+    assert codex_stale.remediation == .Some("axish install --mcp=codex")
+}
+
+test "doctor stopped daemon and build mismatch" {
+    let stopped = check_daemon("1.0.1-abc", DaemonProbe {})
+    assert stopped.status == .Warn
+    assert stopped.details.contains("stopped")
+    assert stopped.remediation == .Some("axish daemon start")
+
+    let diag_json = "{\"build_id\":\"1.0.1-abc\",\"config_path\":\"C:\\\\cfg\",\"pypool\":{\"status\":\"ready\",\"warm_workers\":1},\"active_jobs\":2,\"shells\":{\"bash\":\"C:\\\\Git\\\\usr\\\\bin\\\\bash.exe\",\"cmd\":\"C:\\\\Windows\\\\System32\\\\cmd.exe\",\"pwsh\":null}}"
+    let parsed = parse_daemon_diagnostics(diag_json, "1.0.1-abc")
+    assert parsed.running
+    assert !parsed.build_mismatch
+    assert parsed.active_jobs == 2
+    assert parsed.warm_workers == 1
+    let running_check = check_daemon("1.0.1-abc", parsed)
+    assert running_check.status == .Pass
+    assert running_check.details.contains("active_jobs=2")
+
+    let mismatch_probe = parse_daemon_diagnostics(diag_json, "1.0.1-zzz")
+    assert mismatch_probe.build_mismatch
+    let bin_mismatch = evaluate_binary("C:\\bin\\axish.exe", "C:\\bin\\axish.exe", "1.0.1-zzz", true, true, mismatch_probe)
+    assert bin_mismatch.status == .Warn
+    assert bin_mismatch.remediation == .Some("axish daemon stop")
+}
+
+test "doctor retired hook detection" {
+    let path = "C:\\Users\\u\\.claude\\settings.json"
+    let with_hook = "{\"model\":\"x\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"\\\"C:/axish/bin/axish.exe\\\" hook claude\"}]}]}}"
+    let root1 = parse_config(path, with_hook)?
+    let warned = evaluate_hooks(path, true, without_hook(with_hook, root1).is_some())
+    assert warned.status == .Warn
+    assert warned.remediation == .Some("axish hook uninstall")
+
+    let clean_text = "{\"model\":\"x\"}"
+    let root2 = parse_config(path, clean_text)?
+    let clean = evaluate_hooks(path, true, without_hook(clean_text, root2).is_some())
+    assert clean.status == .Pass
+    assert clean.remediation.is_none()
+
+    let absent = evaluate_hooks(path, false, false)
+    assert absent.status == .Pass
+}
+
+test "doctor shims and path matching" {
+    let dir = "C:\\Users\\u\\AppData\\Local\\axish\\shims"
+    assert path_contains_dir("C:\\Windows;\"C:\\Users\\u\\AppData\\Local\\axish\\shims\\\";C:\\bin", dir)
+    assert path_contains_dir("c:/users/u/appdata/local/axish/shims", dir)
+    assert !path_contains_dir("C:\\Windows;C:\\bin", dir)
+
+    let none_off = evaluate_shims(dir, [], false, false)
+    assert none_off.status == .Pass
+
+    let partial = evaluate_shims(dir, ["rg.exe"], true, false)
+    assert partial.status == .Warn
+    assert partial.details.contains("python.exe")
+    assert partial.remediation == .Some("axish shim install")
+
+    let complete = evaluate_shims(dir, ["rg.exe", "python.exe", "python3.exe"], true, true)
+    assert complete.status == .Pass
+    assert complete.details.contains("on PATH")
+}
+
+test "doctor report json and exit codes" {
+    let ok_report = DoctorReport {
+        version: "1.0.1"
+        checks: [
+            DoctorCheck { name: "binary", status: .Pass, details: "ok" }
+            DoctorCheck { name: "daemon", status: .Warn, details: "stopped", remediation: .Some("axish daemon start") }
+        ]
+    }
+    assert ok_report.exit_code() == 0
+    let json = ok_report.render_json()
+    let cursor = std.json.Cursor.new(json)
+    assert cursor.field("status")?.as_str()? == "warn"
+    assert cursor.field("summary")?.field("pass")?.as_u64()? == 1
+    assert cursor.field("summary")?.field("warn")?.as_u64()? == 1
+    assert cursor.field("summary")?.field("fail")?.as_u64()? == 0
+
+    let fail_report = DoctorReport {
+        version: "1.0.1"
+        checks: [
+            DoctorCheck { name: "config", status: .Fail, details: "broken", path: .Some("C:\\cfg.json"), remediation: .Some("axish config reset") }
+        ]
+    }
+    assert fail_report.exit_code() == 1
+    let text = fail_report.render_text()
+    assert text.contains("[FAIL] config: broken")
+    assert text.contains("fix: axish config reset")
+}
