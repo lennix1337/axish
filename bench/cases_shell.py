@@ -176,13 +176,23 @@ def other_folders_are_refused(s):
 @case("shell", own=True)
 def allowed_folder_and_its_neighbours(s):
     s.write("in/x.txt", "x\n")
+    s.write("in/sub/z.txt", "z\n")
     s.write("in-other/y.txt", "y\n")
     s.cli(["config", "set", "allowed_directories", s.path("in")])
     for shell in ("auto", "bash", "pwsh", "powershell", "cmd"):
         s.exec("cd ..", shell=shell, cwd=s.path("in"))
-    for command in ("echo ok", "cat x.txt", "cd .. && cat in-other/y.txt", "cat ../in-other/y.txt", "(cd ..; ls)", "cd /c; ls"):
+    for command in ("echo ok", "cat x.txt", "cd .. && cat in-other/y.txt", "cat ../in-other/y.txt", "(cd ..; ls)", "cd /c; ls",
+                    "if true; then cd ..; pwd; fi", "Set-Location ..", "echo hi | cat &"):
         s.exec(command, cwd=s.path("in"))
         s.cli(["--no-daemon", "-c", command], cwd=s.path("in"))
+    for command in ("cd ..; pwd", "echo hi | cat", "if true; then cd ..; pwd; fi", "Set-Location ..",
+                    'cd .. && cd in && python -c "print(1)"'):
+        s.exec(command, background=True, wait_ms=4000, cwd=s.path("in"))
+    for command in ("echo a; echo b", "echo hi | cat", "if true; then cd ..; pwd; fi", "Set-Location ..",
+                    'cd .. && cd in && python -c "print(1)"'):
+        s.exec(command, tty=True, cwd=s.path("in"))
+    s.exec('cd sub && python -c "print(\'bg-ok\')"', background=True, wait_ms=8000, cwd=s.path("in"))
+    s.exec('cd sub && python -c "print(\'tty-ok\')"', tty=True, cwd=s.path("in"))
     s.exec("echo ok", cwd=s.path("in-other"))
     s.exec("echo ok", cwd=s.path("in", "missing"))
     s.call("search", pattern="y", path="../in-other", cwd=s.path("in"))

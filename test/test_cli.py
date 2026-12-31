@@ -266,6 +266,56 @@ class Cli(unittest.TestCase):
         code, out, err = sb.run(["-c", "danger"])
         self.assertEqual(code, 126, (out, err))
 
+    def test_allowed_directories_blocks_external_shell_fallbacks(self):
+        sb = self.sandbox("alloweddir")
+        allowed = os.path.join(sb.work, "in")
+        sub = os.path.join(allowed, "sub")
+        os.makedirs(sub)
+        self.assertEqual(sb.run(["config", "set", "allowed_directories", allowed])[0], 0)
+
+        # CLI (daemon and --no-daemon): parse-error bash and PowerShell cmdlets must return BLOCKED (126).
+        for command in ("if true; then cd ..; pwd; fi", "Set-Location .."):
+            for extra in ([], ["--no-daemon"]):
+                code, out, err = sb.run([*extra, "-c", command], cwd=allowed)
+                self.assertEqual(code, 126, (extra, command, out, err))
+                self.assertIn("[AXI: blocked_directory]", err, (extra, command, out, err))
+
+        # Trailing `&` routed through Core.start_job -> plan_background.
+        code, out, err = sb.run(["-c", "echo hi | cat &"], cwd=allowed)
+        self.assertEqual(code, 126, (out, err))
+        self.assertIn("[AXI: blocked_directory]", err, (out, err))
+
+        # MCP: all four fallback categories (parse-error, cmdlet, background/trailing-&, tty=true) and intermediate cd.
+        session = sb.mcp()
+        for command, kwargs in [
+            ("if true; then cd ..; pwd; fi", {}),
+            ("Set-Location ..", {}),
+            ("cd ..; pwd", {"background": True, "wait_ms": 4000}),
+            ("echo hi | cat", {"background": True, "wait_ms": 4000}),
+            ("echo hi | cat &", {}),
+            ('cd .. && cd in && python -c "print(1)"', {"background": True, "wait_ms": 4000}),
+            ("echo a; echo b", {"tty": True}),
+            ("echo hi | cat", {"tty": True}),
+            ("if true; then cd ..; pwd; fi", {"tty": True}),
+            ("Set-Location ..", {"tty": True}),
+            ('cd .. && cd in && python -c "print(1)"', {"tty": True}),
+        ]:
+            reply, is_error = session.call("exec", command=command, cwd=allowed, **kwargs)
+            self.assertTrue(is_error, (command, kwargs, reply))
+            self.assertIn("[AXI: blocked_directory]", reply, (command, kwargs, reply))
+            if not kwargs.get("background"):
+                self.assertIn("[AXI: exit 126]", reply, (command, kwargs, reply))
+
+        # Legitimate single-program background and ConPTY launches inside allowed_directories still work.
+        bg_reply, bg_err = session.call("exec", command='cd sub && python -c "print(\'bg-ok\')"',
+                                        cwd=allowed, background=True, wait_ms=10000)
+        self.assertFalse(bg_err, bg_reply)
+        self.assertIn("bg-ok", bg_reply)
+        tty_reply, tty_err = session.call("exec", command='cd sub && python -c "print(\'tty-ok\')"',
+                                          cwd=allowed, tty=True)
+        self.assertFalse(tty_err, tty_reply)
+        self.assertIn("tty-ok", tty_reply)
+
     def test_doctor_stopped_daemon_is_read_only_and_exits_zero(self):
         sb = self.sandbox("docstop")
         code, out, err = sb.run(["doctor"], env={"AXISH_SECRET_TOKEN": "super-secret-value-123"})

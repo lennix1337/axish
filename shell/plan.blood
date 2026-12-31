@@ -5,10 +5,12 @@ namespace shell
 pub struct BackgroundPlan { pub launch: win.Launch, pub env: win.Env }
 
 /// With `Auto`, `cd dir && export K=V && K2=V2 program args` starts `program` itself, so that its output comes at once and its tree can be ended; anything else runs in Git Bash, or in PowerShell when it is that. A named shell is that one or an error, whose text is for the agent.
-pub fn plan_background(command: str, cwd: str, move env: win.Env, kind: core.ShellKind, w: Shared<World>) -> Result<BackgroundPlan, str> needs { win.Sys } { plan(command, cwd, move env, kind, false, w) }
+pub fn plan_background(command: str, cwd: str, move env: win.Env, config: core.Config, kind: core.ShellKind, w: Shared<World>) -> Result<BackgroundPlan, str> needs { win.Sys } { plan(command, cwd, move env, config, kind, false, w) }
 
-fn plan(command: str, cwd: str, move env: win.Env, kind: core.ShellKind, on_console: bool, w: Shared<World>) -> Result<BackgroundPlan, str> needs { win.Sys } {
+fn plan(command: str, cwd: str, move env: win.Env, config: core.Config, kind: core.ShellKind, on_console: bool, w: Shared<World>) -> Result<BackgroundPlan, str> needs { win.Sys } {
+    let restricted = !config.allowed_directories.is_empty()
     if kind != core.ShellKind.Auto {
+        if restricted { return .Err("[AXI: blocked_directory] explicit shells cannot enforce allowed_directories\n") }
         let exe = match find_shell(kind, env, w) {
             .Ok(exe) => exe.clone()
             .Err(why) => return .Err(why.clone())
@@ -29,9 +31,11 @@ fn plan(command: str, cwd: str, move env: win.Env, kind: core.ShellKind, on_cons
         .Err(_) => looks_like_powershell(command)
     }
     if !powershell {
-        if parsed is .Ok(list) && !needs_bash(command, list) && plan_program(list, cwd, env, w) is .Some(p) { return .Ok(p) }
+        if parsed is .Ok(list) && !needs_bash(command, list) && plan_program(list, cwd, env, config, w) is .Some(p) { return .Ok(p) }
+        if restricted { return .Err(EXTERNAL_SHELL_BLOCKED) }
         if git_root(w) is .Some(root) && plan_bash(root, command, cwd, env) is .Some(p) { return .Ok(p) }
     }
+    if restricted { return .Err(EXTERNAL_SHELL_BLOCKED) }
     let program = if powershell_of(env, w) is .Some(p) { p.0.clone() } else { "pwsh" }
     .Ok(BackgroundPlan { launch: win.Launch { program, args: powershell_args(command, on_console), cwd: cwd.clone() }, env: move env })
 }
@@ -43,11 +47,11 @@ fn plan_bash(root: str, command: str, cwd: str, env: win.Env) -> Option<Backgrou
 }
 
 /// The one program of the line, after the `cd`, `export`, `unset` and values before it.
-fn plan_program(list: SequentialList, cwd: str, env: win.Env, w: Shared<World>) -> Option<BackgroundPlan> needs { win.Sys } {
+fn plan_program(list: SequentialList, cwd: str, env: win.Env, config: core.Config, w: Shared<World>) -> Option<BackgroundPlan> needs { win.Sys } {
     if list.items.len() != 1 || list.items[0].is_async { return .None }
     let item = list.items[0]
     for next in item.rest { if next.op != BooleanOp.And { return .None } }
-    let sh = Shell.new(cwd, env.clone(), win.Stop.after(5000, 0), core.Config {})
+    let sh = Shell.new(cwd, env.clone(), win.Stop.after(5000, 0), config)
     let (none, out, err) = (win.In.empty(), win.Out.kept(), win.Out.kept())
     let count = item.rest.len() + 1
     for i in 0..count {
