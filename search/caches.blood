@@ -20,13 +20,14 @@ pub struct Asked {
 /// `Caches.off()` for a process that keeps nothing, `Caches.start()` in the daemon.
 pub struct Caches { priv store: Option<Shared<Store>> = .None }
 struct Store {
-    roots: Mutex<Vec<Watched>>
+    roots: Mutex<RootRegistry>
     files: Shared<win.FileCache>
     jobs: Mutex<Vec<Later>>
     /// Set when the loader has something to do.
     wake: u64
     answering: Atomic<u64>
     next_root: Atomic<u64>
+    found: Atomic<u64>
     crew: win.Crew
 }
 
@@ -41,7 +42,7 @@ const YIELD_MS: u64 = 500
 const MOST_TOUCHED: u64 = 16
 
 /// A Git repository that is watched. Only there: a watch blocks the rename of the folders above, and the folders inside a repository are renamed all the time.
-struct Watched {
+struct Root {
     /// Never used twice, so a content that another watch saw is not taken for one of this.
     id: u64
     /// With a final `\`, and in lower case in `key`.
@@ -51,14 +52,66 @@ struct Watched {
     place: str
     volume: u32
     index: u64
-    watch: win.Watch
+    used_ms: Atomic<u64>
+    state: Mutex<RootState>
+}
+struct RootState {
+    watch: Option<win.Watch>
     /// Counts of the changes of names: all, and those that a list without hidden files can show.
     all: u64 = 0
     visible: u64 = 0
     touches: u64 = 0
-    used_ms: u64 = 0
     lists: Vec<Known>
 }
+struct RootEntry { key: str, root: Shared<Root> }
+struct RootRegistry { by_key: Map<str, u64>, entries: Vec<RootEntry> }
+
+fn RootRegistry.new() -> RootRegistry { RootRegistry { by_key: Map.new(), entries: Vec.new_linear<RootEntry>() } }
+fn RootRegistry.is_empty(reg: RootRegistry) -> bool { reg.entries.is_empty_linear() }
+fn RootRegistry.len(reg: RootRegistry) -> u64 { reg.entries.len_linear() }
+fn RootRegistry.get(reg: RootRegistry, key: str) -> Option<Shared<Root>> {
+    let .Some(at) = reg.by_key.index_of_str_opt(key) else { return .None }
+    .Some(reg.entries[reg.by_key.values_view()[at]].root.share())
+}
+fn RootRegistry.get_by_id(reg: RootRegistry, id: u64) -> Option<Shared<Root>> {
+    for i in 0..reg.entries.len_linear() {
+        if reg.entries[i].root.with({ r => r.id == id }) { return .Some(reg.entries[i].root.share()) }
+    }
+    .None
+}
+fn RootRegistry.insert(mut reg: RootRegistry, key: str, move root: Shared<Root>) {
+    let idx = reg.entries.len_linear()
+    reg.entries.push_linear(RootEntry { key: key.clone(), root: move root })
+    reg.by_key.insert(key.clone(), idx)
+}
+fn RootRegistry.remove_at(mut reg: RootRegistry, idx: u64) -> Option<Shared<Root>> {
+    match move (try reg.entries.swap_remove(idx)) {
+        .Ok(gone) => {
+            let RootEntry { key, root } = move gone
+            let _ = reg.by_key.remove(key)
+            if idx < reg.entries.len_linear() { reg.by_key.insert(reg.entries[idx].key.clone(), idx) }
+            .Some(move root)
+        }
+        .Err(_) => .None
+    }
+}
+fn RootRegistry.remove_if_id(mut reg: RootRegistry, key: str, id: u64) -> Option<Shared<Root>> {
+    let .Some(at) = reg.by_key.index_of_str_opt(key) else { return .None }
+    let idx = reg.by_key.values_view()[at]
+    if reg.entries[idx].root.with({ r => r.id == id }) { reg.remove_at(idx) } else { .None }
+}
+fn RootRegistry.remove_by_id(mut reg: RootRegistry, id: u64) -> Option<Shared<Root>> {
+    for i in 0..reg.entries.len_linear() {
+        if reg.entries[i].root.with({ r => r.id == id }) { return reg.remove_at(i) }
+    }
+    .None
+}
+fn RootRegistry.snapshot(reg: RootRegistry) -> Vec<Shared<Root>> {
+    let out: Vec<Shared<Root>> = Vec.new_linear<Shared<Root>>()
+    for i in 0..reg.entries.len_linear() { out.push_linear(reg.entries[i].root.share()) }
+    out
+}
+
 /// A list that stands as long as no name changes and its ignore files are the same: `rules` inside the repository, by the serials of their kept contents, and `far` outside it, by their bytes.
 struct Known {
     key: str
@@ -68,6 +121,8 @@ struct Known {
     rules: Vec<(str, u64)>
     far: Vec<Rule>
     list: Shared<List>
+    order: Vec<u64>
+    files_len: u64
     kept: Shared<win.Gathered>
 }
 /// What must still hold for a list that was read from the disk to be kept.
@@ -83,8 +138,8 @@ pub fn Caches.start() -> Caches needs { win.Sys } {
         .None => Caches {}
         .Some(f) => {
             let s = Shared.new(Store {
-                roots: Mutex.new(Vec.new_linear<Watched>()), files: move f, jobs: Mutex.new(Vec.new_linear<Later>()), wake: win.auto_event()
-                answering: Atomic.new(0), next_root: Atomic.new(1), crew: win.Crew.new()
+                roots: Mutex.new(RootRegistry.new()), files: move f, jobs: Mutex.new(Vec.new_linear<Later>()), wake: win.auto_event()
+                answering: Atomic.new(0), next_root: Atomic.new(1), found: Atomic.new(0), crew: win.Crew.new()
             })
             let _ = s.with { x => match move x.crew.go(s.share(), { move mine =>
                 mine.with { y => while true { loader_turn(y) } }
@@ -111,9 +166,18 @@ pub fn Caches.end(c: Caches) needs { win.Sys } {
 /// Gives back the contents, for a daemon that has nothing to do. The lists and their ignore files are small and stay for a minute.
 pub fn Caches.release(c: Caches) needs { win.Sys } {
     if c.store is .Some(s) { s.with { x =>
-        x.roots.with { mut all => for r in 0..all.len_linear() { for k in 0..all[r].lists.len_linear() {
-            free_kept(std.mem.replace(mut all[r].lists[k].kept, Shared.new(win.Gathered.none())))
-        } } }
+        let roots = x.roots.with { mut reg => reg.snapshot() }
+        roots.drain_with { move root =>
+            let dropped: Vec<Shared<win.Gathered>> = root.with { r => r.state.with { mut st =>
+                let out: Vec<Shared<win.Gathered>> = Vec.new_linear<Shared<win.Gathered>>()
+                for k in 0..st.lists.len_linear() {
+                    out.push_linear(std.mem.replace(mut st.lists[k].kept, Shared.new(win.Gathered.none())))
+                }
+                out
+            } }
+            dropped.drain_with { move g => free_kept(move g) }
+            release_root(move root)
+        }
         x.files.with { f => f.release() }
     } }
 }
@@ -197,11 +261,19 @@ fn kept_now(s: Store, root: u64, list: Shared<List>, move old: Shared<win.Gather
     free_kept(move old)
     let now = Shared.new(move g)
     let id = list.with { l => l.id }
-    let spare = s.roots.with { mut all =>
-        for r in 0..all.len_linear() { for k in 0..all[r].lists.len_linear() {
-            if all[r].lists[k].list.with({ l => l.id == id }) { return Option.Some(std.mem.replace(mut all[r].lists[k].kept, now.share())) }
-        } }
-        Option<Shared<win.Gathered>>.None
+    let target = s.roots.with { mut reg => reg.get_by_id(root) }
+    let spare = match move target {
+        .Some(r) => {
+            let old_kept = r.with { x => x.state.with { mut st =>
+                for k in 0..st.lists.len_linear() {
+                    if st.lists[k].list.with({ l => l.id == id }) { return Option.Some(std.mem.replace(mut st.lists[k].kept, now.share())) }
+                }
+                Option<Shared<win.Gathered>>.None
+            } }
+            release_root(move r)
+            old_kept
+        }
+        .None => Option<Shared<win.Gathered>>.None
     }
     match move spare {
         .Some(x) => free_kept(move x)
@@ -251,41 +323,79 @@ fn look(s: Store, a: Asked, base: str, below: str) -> Option<Visit> needs { win.
     let key = std.text.ascii_lower_str(base)
     let outside = if a.ignores { rules_outside(base, a.excludes) } else { "" }
     let list_key = "${a.key}|${a.root}"
-    s.roots.with { mut all =>
-        let at: u64 = 0
-        while at < all.len_linear() && all[at].key != key { at += 1 }
-        if at < all.len_linear() && (all[at].volume != it.volume || all[at].index != it.index || all[at].place != place || !refresh(s, mut all[at])) {
-            // Another folder at this path, or lost changes: watch it from here on.
-            end_watch(s, mut all, at)
-            at = all.len_linear()
-        }
-        if at == all.len_linear() {
-            if !win.can_watch(base) { return .None }
-            if at >= MOST_ROOTS {
-                let oldest: u64 = 0
-                for i in 0..at { if all[i].used_ms < all[oldest].used_ms { oldest = i } }
-                end_watch(s, mut all, oldest)
-                at = all.len_linear()
+    // A folder inside `.git` shows what changes there.
+    let hidden = a.hidden || in_git(below)
+    let candidate = s.roots.with { mut reg => reg.get(key) }
+    for _ in 0..2 {
+        if move candidate is .Some(root) {
+            let (id, same) = root.with { r => (r.id, r.volume == it.volume && r.index == it.index && r.place == place) }
+            if same {
+                let found: Option<Visit> = root.with { r => r.state.with { mut st =>
+                    if !refresh(s, id, r.base, mut st) { return .None }
+                    r.used_ms.store(win.now_ms(), .Relaxed)
+                    let names = if hidden { st.all } else { st.visible }
+                    let k: u64 = 0
+                    while k < st.lists.len_linear() {
+                        let l = st.lists[k]
+                        if l.key == list_key && l.names == names && l.hidden == hidden && l.outside == outside { break }
+                        k += 1
+                    }
+                    let hit = if k < st.lists.len_linear() { Option.Some(Hit { rules: st.lists[k].rules.clone(), far: st.lists[k].far.clone(), list: st.lists[k].list.share(), kept: st.lists[k].kept.share() }) } else { Option<Hit>.None }
+                    .Some(Visit {
+                        root: id, base: base.clone(), place: place.clone(), below: below.clone(), hit: move hit
+                        ticket: Ticket { key: list_key.clone(), outside: outside.clone(), ignores: a.ignores, excludes: a.excludes.clone(), hidden, names, touches: st.touches }
+                    })
+                } }
+                if move found is .Some(v) {
+                    release_root(move root)
+                    return .Some(move v)
+                }
             }
-            let watch = win.Watch.open(folder, win.NAMES, true) catch { _ => return .None }
-            all.push_linear(Watched { id: s.next_root.fetch_add(1, .Relaxed), base: base.clone(), key: key.clone(), place: place.clone(), volume: it.volume, index: it.index, watch, lists: Vec.new_linear<Known>() })
+            release_root(move root)
+            // Another folder at this path, or lost changes: detach and close off-lock, then watch from here on.
+            let detached = s.roots.with { mut reg => reg.remove_if_id(key, id) }
+            if move detached is .Some(gone) { close_root(s, move gone) }
         }
-        all[at].used_ms = win.now_ms()
-        // A folder inside `.git` shows what changes there.
-        let hidden = a.hidden || in_git(below)
-        let names = if hidden { all[at].all } else { all[at].visible }
-        let k: u64 = 0
-        while k < all[at].lists.len_linear() {
-            let l = all[at].lists[k]
-            if l.key == list_key && l.names == names && l.hidden == hidden && l.outside == outside { break }
-            k += 1
+        if !win.can_watch(base) { return .None }
+        let watch = win.Watch.open(folder, win.NAMES, true) catch { _ => return .None }
+        let id = s.next_root.fetch_add(1, .Relaxed)
+        let fresh_root = Shared.new(Root {
+            id, base: base.clone(), key: key.clone(), place: place.clone(), volume: it.volume, index: it.index
+            used_ms: Atomic.new(win.now_ms()), state: Mutex.new(RootState { watch: .Some(move watch), lists: Vec.new_linear<Known>() })
+        })
+        let (winner, dup, evicted): (Option<Shared<Root>>, Option<Shared<Root>>, Option<Shared<Root>>) = s.roots.with { mut reg =>
+            if reg.get(key) is .Some(existing) {
+                return (.Some(move existing), .Some(move fresh_root), .None)
+            }
+            let ev: Option<Shared<Root>> = if reg.len() >= MOST_ROOTS {
+                let oldest: u64 = 0
+                let oldest_ms = reg.entries[0].root.with { r => r.used_ms.load(.Relaxed) }
+                for i in 1..reg.len() {
+                    let ms = reg.entries[i].root.with { r => r.used_ms.load(.Relaxed) }
+                    if ms < oldest_ms {
+                        oldest = i
+                        oldest_ms = ms
+                    }
+                }
+                reg.remove_at(oldest)
+            } else { .None }
+            reg.insert(key, move fresh_root)
+            (.None, .None, move ev)
         }
-        let hit = if k < all[at].lists.len_linear() { Option.Some(Hit { rules: all[at].lists[k].rules.clone(), far: all[at].lists[k].far.clone(), list: all[at].lists[k].list.share(), kept: all[at].lists[k].kept.share() }) } else { Option<Hit>.None }
-        .Some(Visit {
-            root: all[at].id, base: base.clone(), place: place.clone(), below: below.clone(), hit: move hit
-            ticket: Ticket { key: move list_key, outside: move outside, ignores: a.ignores, excludes: a.excludes.clone(), hidden, names, touches: all[at].touches }
+        if move evicted is .Some(old) { close_root(s, move old) }
+        if move dup is .Some(extra) {
+            close_root(s, move extra)
+            candidate = move winner
+            continue
+        }
+        if move winner is .Some(w) { release_root(move w) }
+        return .Some(Visit {
+            root: id, base: base.clone(), place: place.clone(), below: below.clone(), hit: .None
+            ticket: Ticket { key: move list_key, outside: move outside, ignores: a.ignores, excludes: a.excludes.clone(), hidden, names: 0, touches: 0 }
         })
     }
+    if move candidate is .Some(leftover) { release_root(move leftover) }
+    .None
 }
 
 /// Which ignore files there are outside the repository. A new one there is seen by no watch.
@@ -315,10 +425,11 @@ fn behind_git(name: str) -> bool {
 }
 
 /// Applies the changes that Windows kept for us. False when some were lost.
-fn refresh(s: Store, mut w: Watched) -> bool needs { win.Sys } {
-    let .Some(changes) = w.watch.drain() else { return false }
+fn refresh(s: Store, id: u64, base: str, mut st: RootState) -> bool needs { win.Sys } {
+    let .Some(watch) = st.watch else { return false }
+    let .Some(changes) = watch.drain() else { return false }
     if changes.is_empty() { return true }
-    s.files.with { f => f.forget(w.id, changes) }
+    s.files.with { f => f.forget(id, changes) }
     let (all, visible): (bool, bool) = (false, false)
     let touched: Vec<str> = []
     for c in changes {
@@ -330,31 +441,64 @@ fn refresh(s: Store, mut w: Watched) -> bool needs { win.Sys } {
             visible = visible || !hidden
         }
     }
-    if !touched.is_empty() { w.touches += 1 }
+    if !touched.is_empty() { st.touches += 1 }
     if touched.len() > MOST_TOUCHED { visible = true }
-    if visible || all { w.all += 1 }
-    if visible { w.visible += 1 }
-    if !visible { for t in touched { drop_touched(mut w, t) } }
+    if visible || all { st.all += 1 }
+    if visible { st.visible += 1 }
+    if !visible { for t in touched { drop_touched(s, base, mut st, t) } }
     true
 }
 /// Saving a file touches its attributes, and those alone alter a list only when they hide or show it. So a list stays when it has the file and the file is still a plain one that is not hidden.
-fn drop_touched(mut w: Watched, name: str) needs { win.Sys } {
-    let now = win.attributes("${w.base}$name")
+fn drop_touched(s: Store, base: str, mut st: RootState, name: str) needs { win.Sys } {
+    let now = win.attributes("$base$name")
     let plain = now != win.NO_ATTRIBUTES && now & (win.ATTR_HIDDEN | win.ATTR_DIRECTORY | win.ATTR_REPARSE) == 0
-    let k = w.lists.len_linear()
+    let k = st.lists.len_linear()
     while k > 0 {
         k -= 1
-        let stays = plain && w.lists[k].list.with { l => !name.starts_with(l.below) || has_file(l, name) }
-        if !stays { match move (try w.lists.remove(k)) {
-            .Ok(gone) => free_known(move gone)
+        let stays = plain && st.lists[k].list.with { l => !name.starts_with(l.below) || has_file(l, st.lists[k].order, name) }
+        if !stays { match move (try st.lists.remove(k)) {
+            .Ok(gone) => {
+                let _ = s.found.fetch_sub(gone.files_len, .AcqRel)
+                free_known(move gone)
+            }
             .Err(_) => ()
         } }
     }
 }
-fn has_file(l: List, name: str) -> bool {
+fn list_part(l: List, i: u64) -> [u8] from { l } {
+    let s: [u8] = l.walked.files.at(i)
+    let cut = std.num.min(l.cut, s.len())
+    s[cut..]
+}
+/// Builds a sorted index of file positions in `l` for O(log n) `has_file` lookups. Returns empty when `l.walked.files` is already byte-sorted.
+fn build_path_index(l: List) -> Vec<u64> {
+    let n = l.walked.files.len()
+    if n <= 1 { return [] }
+    let sorted = for i in 1..n {
+        if std.bytes.cmp(list_part(l, i - 1), list_part(l, i)) is .Greater { break false }
+    } else { true }
+    if sorted { return [] }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_unstable_by({ a, b => std.bytes.cmp(list_part(l, a), list_part(l, b)) })
+    order
+}
+fn has_file(l: List, order: [u64], name: str) -> bool {
+    if name.len() < l.below.len() { return false }
     let b: [u8] = name
     let part = b[l.below.len()..]
-    for i in 0..l.walked.files.len() { if part.eq(l.walked.files.at(i)[l.cut..]) { return true } }
+    let n = l.walked.files.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let idx = if order.is_empty() { mid } else { order[mid] }
+        match std.bytes.cmp(list_part(l, idx), part) {
+            .Equal => return true
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
     false
 }
 
@@ -363,16 +507,46 @@ fn free_known(move k: Known) {
     list.release()
     free_kept(move kept)
 }
-fn end_watch(s: Store, mut all: Vec<Watched>, at: u64) needs { win.Sys } {
-    match move (try all.swap_remove(at)) {
-        .Ok(w) => {
-            let Watched { id, watch, lists, .. } = move w
-            watch.close()
-            s.files.with { f => f.forget_root(id) }
-            lists.drain_with { move k => free_known(move k) }
-        }
-        .Err(_) => ()
+fn release_root(move r: Shared<Root>) {
+    r.release_with { move root =>
+        let Root { state, .. } = move root
+        let RootState { lists, .. } = Mutex.into_inner(move state)
+        lists.drain_with { move k => free_known(move k) }
     }
+}
+/// Closes a detached root's watch, forgets its cached file contents, and releases its lists outside `Store.roots`.
+fn close_root(s: Store, move root: Shared<Root>) needs { win.Sys } {
+    let (id, watch, lists, dropped) = root.with { r =>
+        let (w, ls, count) = r.state.with { mut st =>
+            let w = std.mem.replace(mut st.watch, .None)
+            let ls = std.mem.replace(mut st.lists, Vec.new_linear<Known>())
+            let count: u64 = 0
+            for i in 0..ls.len_linear() { count += ls[i].files_len }
+            (move w, move ls, count)
+        }
+        (r.id, move w, move ls, count)
+    }
+    if dropped > 0 { let _ = s.found.fetch_sub(dropped, .AcqRel) }
+    match move watch {
+        .Some(w) => {
+            w.close()
+            s.files.with { f => f.forget_root(id) }
+        }
+        .None => ()
+    }
+    lists.drain_with { move k => free_known(move k) }
+    release_root(move root)
+}
+fn try_reserve_found(s: Store, add: u64) -> bool {
+    let cur = s.found.load(.Relaxed)
+    while true {
+        let next = cur.saturating_add(add)
+        if next > MOST_FOUND { return false }
+        let (prev, ok) = s.found.compare_exchange(cur, next, .AcqRel, .Relaxed)
+        if ok { return true }
+        cur = prev
+    }
+    false
 }
 
 /// Puts work off until the reply is sent. The same work is not put off twice.
@@ -393,7 +567,7 @@ fn free_later(move j: Later) {
 }
 
 fn loader_turn(s: Store) needs { win.Sys } {
-    let watching = s.roots.with { mut all => !all.is_empty_linear() }
+    let watching = s.roots.with { mut reg => !reg.is_empty() }
     if !win.wait(s.wake, if watching { (WATCH_IDLE_MS / 4).to_u32() } else { win.FOREVER }) {
         close_unused(s)
         return
@@ -405,13 +579,19 @@ fn loader_turn(s: Store) needs { win.Sys } {
 }
 fn close_unused(s: Store) needs { win.Sys } {
     let now = win.now_ms()
-    s.roots.with { mut all =>
-        let i = all.len_linear()
+    let idle = s.roots.with { mut reg =>
+        let out: Vec<Shared<Root>> = Vec.new_linear<Shared<Root>>()
+        let i = reg.len()
         while i > 0 {
             i -= 1
-            if now.saturating_sub(all[i].used_ms) >= WATCH_IDLE_MS { end_watch(s, mut all, i) }
+            let used = reg.entries[i].root.with { r => r.used_ms.load(.Relaxed) }
+            if now.saturating_sub(used) >= WATCH_IDLE_MS {
+                if reg.remove_at(i) is .Some(gone) { out.push_linear(move gone) }
+            }
         }
+        out
     }
+    idle.drain_with { move gone => close_root(s, move gone) }
 }
 /// Waits while a command is answered: the same disk and processors serve both. `left` is what the job may still wait.
 fn give_way(s: Store, mut left: u64) needs { win.Sys } {
@@ -472,25 +652,33 @@ fn keep_list(s: Store, j: Later, t: Ticket) needs { win.Sys } {
     }
     if proven && t.ignores { proven = rules_outside(j.base, t.excludes) == t.outside }
     if !proven { return }
-    s.roots.with { mut all =>
-        let at: u64 = 0
-        while at < all.len_linear() && all[at].id != j.root { at += 1 }
-        if at == all.len_linear() { return }
-        if !refresh(s, mut all[at]) { return end_watch(s, mut all, at) }
-        if (if t.hidden { all[at].all } else { all[at].visible }) != t.names || all[at].touches != t.touches { return }
-        let k = all[at].lists.len_linear()
+    let (order, files_len) = j.list.with { l => (build_path_index(l), l.walked.files.len()) }
+    let .Some(root) = s.roots.with({ mut reg => reg.get_by_id(j.root) }) else { return }
+    let (alive, dropped): (bool, Vec<Known>) = root.with { r => r.state.with { mut st =>
+        let out: Vec<Known> = Vec.new_linear<Known>()
+        if !refresh(s, r.id, r.base, mut st) { return (false, move out) }
+        if (if t.hidden { st.all } else { st.visible }) != t.names || st.touches != t.touches { return (true, move out) }
+        let k = st.lists.len_linear()
         while k > 0 {
             k -= 1
             // The one that this replaces, and those that can never be right again.
-            let l = all[at].lists[k]
-            if l.key == t.key || l.names != (if l.hidden { all[at].all } else { all[at].visible }) || all[at].lists.len_linear() >= MOST_LISTS { match move (try all[at].lists.remove(k)) {
-                .Ok(gone) => free_known(move gone)
+            let l = st.lists[k]
+            if l.key == t.key || l.names != (if l.hidden { st.all } else { st.visible }) || st.lists.len_linear() >= MOST_LISTS { match move (try st.lists.remove(k)) {
+                .Ok(gone) => {
+                    let _ = s.found.fetch_sub(gone.files_len, .AcqRel)
+                    out.push_linear(move gone)
+                }
                 .Err(_) => ()
             } }
         }
-        let size = j.list.with { l => l.walked.files.len() }
-        for r in 0..all.len_linear() { for x in 0..all[r].lists.len_linear() { size += all[r].lists[x].list.with { l => l.walked.files.len() } } }
-        if size > MOST_FOUND { return }
-        all[at].lists.push_linear(Known { key: t.key.clone(), outside: t.outside.clone(), hidden: t.hidden, names: t.names, rules: move rules, far: move far, list: j.list.share(), kept: Shared.new(win.Gathered.none()) })
+        if !try_reserve_found(s, files_len) { return (true, move out) }
+        st.lists.push_linear(Known { key: t.key.clone(), outside: t.outside.clone(), hidden: t.hidden, names: t.names, rules: std.mem.take(mut rules), far: std.mem.take(mut far), list: j.list.share(), order: std.mem.take(mut order), files_len, kept: Shared.new(win.Gathered.none()) })
+        (true, move out)
+    } }
+    dropped.drain_with { move k => free_known(move k) }
+    release_root(move root)
+    if !alive {
+        let detached = s.roots.with { mut reg => reg.remove_by_id(j.root) }
+        if move detached is .Some(gone) { close_root(s, move gone) }
     }
 }
