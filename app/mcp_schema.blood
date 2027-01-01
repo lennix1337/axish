@@ -27,7 +27,7 @@ const TOOLS: [str; 85] = [
         r#","wait_ms":{"type":"integer","minimum":0,"description":"With background: how long to wait for wait_for, prompt detection, or early exit. Default: 30000 with wait_for, else 2000."}"#
         r#","wait_for_prompt":{"type":"boolean","description":"With background: return early as soon as a shell or REPL prompt is detected (ignored when wait_for is set). Default: true when interactive=true or tty=true, else false."}"#
         r#","persist":{"type":"boolean","description":"With background or detached jobs: keep the job running after this agent session ends. Default: the job stops with the session."}"#
-    r#"},"required":["command"]}}"#
+    r#"},"required":["command"],"additionalProperties":false}}"#
     r#",{"name":"search","title":"Search code (ripgrep)","description":"In-process ripgrep: respects .gitignore. Supports mode=\"content\" (default, prints path:line:text), mode=\"files\" (list files without a pattern), and mode=\"count\" (matching lines per file, not occurrences). Large results are compacted with a run_id for read_log.""#
     r#","inputSchema":{"type":"object","properties":{"#
         r#""mode":{"type":"string","enum":["content","files","count"],"description":"Search mode: \"content\" (default, matching lines), \"files\" (list files matching path/glob/type filters without a pattern), or \"count\" (matching lines per file, not occurrences)."}"#
@@ -53,7 +53,7 @@ const TOOLS: [str; 85] = [
         r#","head_limit":{"type":"integer","minimum":1,"description":"Return at most N output lines after offset."}"#
         r#","max_output_lines":{"type":"integer","minimum":1,"maximum":10000,"description":"Optional per-call maximum number of output lines before AXI grouping/truncation (1..=10000)."}"#
         r#","max_output_bytes":{"type":"integer","minimum":1,"maximum":4194304,"description":"Optional per-call maximum number of output bytes before AXI grouping/truncation (1..=4194304)."}"#
-    r#"},"required":[]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}"#
+    r#"},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}"#
     r#",{"name":"read_log","title":"Read truncated output","description":"Read the full output of a truncated command by run_id: a line range, or every line matching `pattern` (regex) with its line number.""#
     r#","inputSchema":{"type":"object","properties":{"#
         r#""run_id":{"type":"string"}"#
@@ -61,7 +61,7 @@ const TOOLS: [str; 85] = [
         r#","end_line":{"type":"integer","minimum":1,"description":"Last line. Default start_line + 199."}"#
         r#","pattern":{"type":"string","description":"Regex: return only matching lines (max 200)."}"#
         r#","ignore_case":{"type":"boolean"}"#
-    r#"},"required":["run_id"]},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}"#
+    r#"},"required":["run_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}"#
     r#",{"name":"job","title":"Manage background jobs","description":"Background jobs started by exec background=true. action=list shows all jobs; action=output returns new lines after since_line (or the last `tail` lines), optionally blocking with wait_ms/wait_for or regex-filtering with pattern/ignore_case; action=input writes text or raw control bytes (e.g. \\u0003 for Ctrl+C on tty=true jobs) and optional EOF to an interactive job and returns incremental output; action=resize updates the ConPTY dimensions of a tty=true job; action=kill stops the job and its whole process tree.""#
     r#","inputSchema":{"type":"object","properties":{"#
         r#""action":{"type":"string","enum":["list","output","input","resize","kill"]}"#
@@ -79,16 +79,16 @@ const TOOLS: [str; 85] = [
         r#","wait_for_prompt":{"type":"boolean","description":"For output or input: return early as soon as a shell or REPL prompt is detected instead of settling on the 150ms quiet window (ignored when wait_for is set). Default: true for interactive/tty jobs, else false."}"#
         r#","max_output_lines":{"type":"integer","minimum":1,"maximum":10000,"description":"For output or input: optional per-call maximum number of lines returned (1..=10000)."}"#
         r#","max_output_bytes":{"type":"integer","minimum":1,"maximum":4194304,"description":"For output or input: optional per-call maximum number of bytes returned (1..=4194304)."}"#
-    r#"},"required":["action"]}}"#
+    r#"},"required":["action"],"additionalProperties":false}}"#
     r#",{"name":"get_config","title":"Get configuration and diagnostics","description":"Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories, env_* environment policy) and live daemon diagnostics (PythonPool health, active background jobs, detected shells). Pass optional cwd to inspect the effective merged configuration, active source layers, and trust state for a directory.""#
     r#","inputSchema":{"type":"object","properties":{"#
         r#""cwd":{"type":"string","description":"Optional working directory to resolve effective layered project config, active source files, and trust state."}"#
-    r#"},"required":[]},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}"#
+    r#"},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}"#
     r#",{"name":"set_config","title":"Update runtime configuration","description":"Update a runtime configuration key in axishd and persist it to global config.json or a trusted project layer (.axish/config.json or .axish/config.local.json). Changes take effect on the next command without restarting. Daemon-wide keys (idle_secs, allow_mcp_security_edits) cannot be set in project/local layers, and security keys (blocked_commands, allowed_directories, allow_mcp_security_edits, env_*) cannot be modified over MCP unless allowed locally.""#
     r#","inputSchema":{"type":"object","properties":{"#
         r#""key":{"type":"string","enum":["max_lines","head_lines","tail_lines","max_bytes","default_timeout_ms","idle_secs","default_shell","blocked_commands","allowed_directories","allow_mcp_security_edits","env_inherit","env_ignore_default_excludes","env_exclude","env_include_only","env_set"],"description":"Configuration key to update."}"#
         r#","value":{"description":"New value for the key (string, integer, boolean, array of strings, or object of string values depending on key)."}"#
         r#","scope":{"type":"string","enum":["global","project","local"],"description":"Target config layer: \"global\" (default), \"project\" (.axish/config.json), or \"local\" (.axish/config.local.json). Project and local scopes require a locally trusted repository."}"#
         r#","cwd":{"type":"string","description":"Working directory used to locate the repository root when scope is \"project\" or \"local\". Default: the MCP server's directory."}"#
-    r#"},"required":["key","value"]}}]}"#
+    r#"},"required":["key","value"],"additionalProperties":false}}]}"#
 ]
