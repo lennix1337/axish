@@ -59,10 +59,13 @@ fn Core.new() -> Core needs { win.Sys } {
 }
 
 fn Core.config(c: Core) -> core.Config { c.settings.with { mut s => s.effective.clone() } }
+/// Outside the lock: disk I/O for discovery, trust, and overlays never holds `project_cache`.
 fn Core.resolve(c: Core, cwd: str) -> core.ResolvedConfig needs { win.Sys } {
-    let global = c.config()
-    let path = core.config_path()
-    c.project_cache.with { mut cache => core.resolve_for_cwd(global, path, cwd, mut cache) }
+    core.resolve_for_cwd_shared(c.config(), core.config_path(), cwd, c.project_cache, true)
+}
+/// Fresh discovery for explicit `GetConfig` inspections: bypasses the discovery TTL so new `.axish` files appear immediately.
+fn Core.resolve_fresh(c: Core, cwd: str) -> core.ResolvedConfig needs { win.Sys } {
+    core.resolve_for_cwd_shared(c.config(), core.config_path(), cwd, c.project_cache, false)
 }
 fn Core.touch(c: Core) { c.last_ms.store(win.now_ms(), .SeqCst) }
 fn Core.is_closed(c: Core) -> bool { c.active.with { mut a => a.is_none() } }
@@ -256,7 +259,7 @@ fn Core.answer(c: Core, move said: core.Envelope, mut env: win.Env) -> core.Resp
         .GetConfig { cwd } => {
             let diag = c.diagnostics()
             if cwd is .Some(dir) {
-                core.Response.ok("config", core.snapshot_resolved_json(c.resolve(dir), diag))
+                core.Response.ok("config", core.snapshot_resolved_json(c.resolve_fresh(dir), diag))
             } else {
                 core.Response.ok("config", core.snapshot_json(c.config(), diag))
             }
@@ -348,16 +351,14 @@ fn Core.set_scoped_config(c: Core, key: str, value: str, scope: core.ConfigScope
     let global = c.config()
     let path = core.config_path()
     let dir = cwd ?? win.current_dir()
-    let res = c.project_cache.with { mut cache => core.set_scoped_config(global, path, key, value, scope, dir, caller, mut cache) }
-    match move res {
+    match core.set_scoped_config_shared(global, path, key, value, scope, dir, caller, c.project_cache) {
         .Ok(json) => core.Response.ok("config", move json)
         .Err(e) => config_error(e.axi())
     }
 }
 fn Core.reset_scoped_config(c: Core, scope: core.ConfigScope, cwd: Option<str>, caller: core.Caller) -> core.Response needs { win.Sys } {
     let dir = cwd ?? win.current_dir()
-    let res = c.project_cache.with { mut cache => core.reset_scoped_config(scope, dir, caller, mut cache) }
-    match move res {
+    match core.reset_scoped_config_shared(scope, dir, caller, c.project_cache) {
         .Ok(json) => core.Response.ok("config", move json)
         .Err(e) => config_error(e.axi())
     }

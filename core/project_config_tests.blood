@@ -123,3 +123,140 @@ test "resolved cli_json matches global-only format when no project layers exist"
     assert out.contains("\"trust\":")
     assert out.contains("\"trusted\": true")
 }
+
+test "discovery cache hits within ttl, expires at ttl boundary, and handles clock skew via saturating_sub" {
+    let cache = ProjectConfigCache.new()
+    let layout = CachedDiscovery {
+        canonical_cwd: "C:\\work\\repo\\a\\b\\c\\d"
+        project_root: .Some("C:\\work\\repo")
+        committed_paths: ["C:\\work\\repo\\.axish\\config.json"]
+        local_paths: []
+        cached_at_ms: 10_000
+    }
+    cache.put_discovery("C:\\work\\repo\\a\\b\\c\\d", layout.clone())
+    assert cache.discovery_len() == 1
+
+    // Hit at exact timestamp, right before TTL, and when a caller read now_ms before acquiring the lock.
+    assert cache.get_discovery("C:\\work\\repo\\a\\b\\c\\d", 10_000) == .Some(layout.clone())
+    assert cache.get_discovery("C:\\work\\repo\\a\\b\\c\\d", 10_000 + DISCOVERY_TTL_MS - 1) == .Some(layout.clone())
+    assert cache.get_discovery("C:\\work\\repo\\a\\b\\c\\d", 9_500) == .Some(layout)
+
+    // Expired at TTL boundary and evicted from the map.
+    assert cache.get_discovery("C:\\work\\repo\\a\\b\\c\\d", 10_000 + DISCOVERY_TTL_MS).is_none()
+    assert cache.discovery_len() == 0
+}
+
+test "discovery cache enforces bounded entry cap with clear-on-overflow" {
+    let cache = ProjectConfigCache.new()
+    for i in 0..DISCOVERY_MAX_ENTRIES {
+        let cwd = "C:\\work\\dir_$i"
+        cache.put_discovery(cwd, CachedDiscovery {
+            canonical_cwd: cwd.clone()
+            project_root: .None
+            committed_paths: []
+            local_paths: []
+            cached_at_ms: 1_000
+        })
+    }
+    assert cache.discovery_len() == DISCOVERY_MAX_ENTRIES
+
+    // Updating an existing entry does not overflow or clear the map.
+    cache.put_discovery("C:\\work\\dir_0", CachedDiscovery {
+        canonical_cwd: "C:\\work\\dir_0"
+        project_root: .Some("C:\\work")
+        committed_paths: []
+        local_paths: []
+        cached_at_ms: 1_100
+    })
+    assert cache.discovery_len() == DISCOVERY_MAX_ENTRIES
+
+    // Inserting a new entry beyond DISCOVERY_MAX_ENTRIES clears and keeps only the new entry.
+    cache.put_discovery("C:\\work\\overflow", CachedDiscovery {
+        canonical_cwd: "C:\\work\\overflow"
+        project_root: .None
+        committed_paths: []
+        local_paths: []
+        cached_at_ms: 1_200
+    })
+    assert cache.discovery_len() == 1
+    assert cache.get_discovery("C:\\work\\overflow", 1_200).is_some()
+    assert cache.get_discovery("C:\\work\\dir_0", 1_200).is_none()
+}
+
+test "home key cache stores value once per idle cycle and resets on clear" {
+    let cache = ProjectConfigCache.new()
+    assert cache.get_home_key().is_none()
+
+    cache.put_home_key(.Some("c:\\users\\dev"))
+    assert cache.get_home_key() == .Some(.Some("c:\\users\\dev"))
+
+    cache.put_home_key(.None)
+    assert cache.get_home_key() == .Some(.None)
+
+    cache.clear()
+    assert cache.get_home_key().is_none()
+}
+
+test "three-phase trust cache validates mtime and size and resets on missing or clear" {
+    let cache = ProjectConfigCache.new()
+    assert cache.get_trust_if_fresh(100, 50).is_none()
+
+    let reg = TrustRegistry {}
+    reg.trust("C:\\work\\repo", false)
+    cache.put_trust(100, 50, reg.clone(), .None)
+
+    assert cache.get_trust_if_fresh(100, 50) == .Some((reg.clone(), .None))
+    assert cache.get_trust_if_fresh(101, 50).is_none()
+    assert cache.get_trust_if_fresh(100, 51).is_none()
+
+    cache.set_trust_missing()
+    assert cache.get_trust_if_fresh(100, 50).is_none()
+
+    cache.put_trust(200, 60, reg, .None)
+    cache.clear()
+    assert cache.get_trust_if_fresh(200, 60).is_none()
+}
+
+test "three-phase overlay cache and invalidate_for_root evict only affected root entries" {
+    let cache = ProjectConfigCache.new()
+    let ov_a = ConfigOverlay.parse(r#"{"max_lines": 250}"#, false)?
+    let ov_b = ConfigOverlay.parse(r#"{"max_lines": 500}"#, false)?
+    let path_a = "C:\\Work\\RepoA\\.axish\\config.json"
+    let path_b = "C:\\Work\\RepoB\\.axish\\config.json"
+
+    cache.put_overlay(canonical_key(path_a), 10, 20, false, .Some(ov_a.clone()), .None)
+    cache.put_overlay(canonical_key(path_b), 30, 40, false, .Some(ov_b.clone()), .None)
+
+    // Exact (written, size, allow_security) match hits; any mismatch misses.
+    assert cache.get_overlay_if_fresh(canonical_key(path_a), 10, 20, false) == .Some(.Ok(ov_a))
+    assert cache.get_overlay_if_fresh(canonical_key(path_a), 11, 20, false).is_none()
+    assert cache.get_overlay_if_fresh(canonical_key(path_a), 10, 21, false).is_none()
+    assert cache.get_overlay_if_fresh(canonical_key(path_a), 10, 20, true).is_none()
+
+    // Populate discoveries for RepoA, nested sub, symlink into RepoA, sibling RepoA2 (prefix collision check), and RepoB.
+    cache.put_discovery("C:\\Work\\RepoA", CachedDiscovery { canonical_cwd: "C:\\Work\\RepoA", project_root: .Some("C:\\Work\\RepoA"), committed_paths: [path_a.clone()], local_paths: [], cached_at_ms: 5_000 })
+    cache.put_discovery("C:\\Work\\RepoA\\pkg\\sub", CachedDiscovery { canonical_cwd: "C:\\Work\\RepoA\\pkg\\sub", project_root: .Some("C:\\Work\\RepoA"), committed_paths: [path_a.clone()], local_paths: [], cached_at_ms: 5_000 })
+    cache.put_discovery("C:\\Links\\AliasA", CachedDiscovery { canonical_cwd: "C:\\Work\\RepoA\\nested", project_root: .None, committed_paths: [], local_paths: [], cached_at_ms: 5_000 })
+    cache.put_discovery("C:\\Work\\RepoA2", CachedDiscovery { canonical_cwd: "C:\\Work\\RepoA2", project_root: .Some("C:\\Work\\RepoA2"), committed_paths: [], local_paths: [], cached_at_ms: 5_000 })
+    cache.put_discovery("C:\\Work\\RepoB", CachedDiscovery { canonical_cwd: "C:\\Work\\RepoB", project_root: .Some("C:\\Work\\RepoB"), committed_paths: [path_b.clone()], local_paths: [], cached_at_ms: 5_000 })
+    assert cache.discovery_len() == 5
+
+    cache.invalidate_for_root("c:/work/repoa/", path_a)
+
+    // RepoA overlay and all RepoA discoveries (including symlinked canonical_cwd) are evicted.
+    assert cache.get_overlay_if_fresh(canonical_key(path_a), 10, 20, false).is_none()
+    assert cache.get_discovery("C:\\Work\\RepoA", 5_100).is_none()
+    assert cache.get_discovery("C:\\Work\\RepoA\\pkg\\sub", 5_100).is_none()
+    assert cache.get_discovery("C:\\Links\\AliasA", 5_100).is_none()
+
+    // Sibling prefix RepoA2 and unrelated RepoB stay cached.
+    assert cache.discovery_len() == 2
+    assert cache.get_discovery("C:\\Work\\RepoA2", 5_100).is_some()
+    assert cache.get_discovery("C:\\Work\\RepoB", 5_100).is_some()
+    assert cache.get_overlay_if_fresh(canonical_key(path_b), 30, 40, false) == .Some(.Ok(ov_b))
+
+    // Idle clear wipes all maps.
+    cache.clear()
+    assert cache.discovery_len() == 0
+    assert cache.get_overlay_if_fresh(canonical_key(path_b), 30, 40, false).is_none()
+}

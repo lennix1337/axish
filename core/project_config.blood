@@ -274,6 +274,13 @@ pub fn TrustRegistry.json(reg: TrustRegistry, indent: u64) -> str {
     json_block("{", ["\"trusted\": ${json_block("[", items, "]", indent + 2)}"], "}", indent)
 }
 
+/// Short-TTL cache window for `(raw_cwd -> canonical_cwd, project_root, committed_paths, local_paths)` discovery.
+pub const DISCOVERY_TTL_MS: u64 = 1_500
+/// Bounded cap on cached working-directory discovery entries (clear-on-overflow).
+pub const DISCOVERY_MAX_ENTRIES: u64 = 64
+/// Bounded cap on cached parsed overlay entries (clear-on-overflow).
+pub const OVERLAY_MAX_ENTRIES: u64 = 128
+
 /// Cached parse result for one project overlay file, keyed by canonical path and mtime/size.
 struct CachedOverlay {
     written: u64
@@ -293,23 +300,156 @@ struct CachedTrust {
     error: Option<str> = .None
 }
 
-/// Per-daemon cache of parsed project overlay files and the local trust registry.
+/// Cached canonicalized user home boundary key (`USERPROFILE` / `HOME`), resolved once per idle cycle.
+struct CachedHome {
+    loaded: bool = false
+    key: Option<str> = .None
+}
+
+/// Cached directory discovery layout for a raw working directory.
+@derive(Eq) pub struct CachedDiscovery {
+    pub canonical_cwd: str
+    pub project_root: Option<str>
+    pub committed_paths: Vec<str>
+    pub local_paths: Vec<str>
+    pub cached_at_ms: u64
+}
+
+/// Per-daemon cache of parsed project overlay files, local trust registry, user home boundary, and short-TTL directory discovery.
 pub struct ProjectConfigCache {
     priv overlays: Map<str, CachedOverlay>
     priv trust: CachedTrust
+    priv home: CachedHome
+    priv discoveries: Map<str, CachedDiscovery>
 }
 
 pub fn ProjectConfigCache.new() -> ProjectConfigCache {
-    ProjectConfigCache { overlays: Map.new(), trust: CachedTrust {} }
+    ProjectConfigCache { overlays: Map.new(), trust: CachedTrust {}, home: CachedHome {}, discoveries: Map.new() }
 }
 
 pub fn ProjectConfigCache.clear(mut c: ProjectConfigCache) {
     c.overlays = Map.new()
     c.trust = CachedTrust {}
+    c.home = CachedHome {}
+    c.discoveries = Map.new()
 }
 
 pub fn ProjectConfigCache.invalidate_overlay(mut c: ProjectConfigCache, path: str) {
     let _ = c.overlays.remove(canonical_key(path))
+}
+
+fn path_within_key(path: str, root_key: str) -> bool {
+    let key = canonical_key(path)
+    if key == root_key { return true }
+    if root_key.ends_with("\\") { return key.starts_with(root_key) }
+    key.len() > root_key.len() && key.starts_with(root_key) && key.byte(root_key.len()) == '\\'
+}
+
+/// Invalidates the modified overlay entry and all cached discovery layouts under `root`.
+pub fn ProjectConfigCache.invalidate_for_root(mut c: ProjectConfigCache, root: str, target_overlay: str) {
+    let _ = c.overlays.remove(canonical_key(target_overlay))
+    let root_key = canonical_key(root)
+    let stale: Vec<str> = []
+    c.discoveries.for_each { k, entry =>
+        let matches_root = if entry.project_root is .Some(pr) { canonical_key(pr) == root_key } else { false }
+        if matches_root || path_within_key(entry.canonical_cwd, root_key) {
+            stale.push(k.clone())
+        }
+    }
+    for k in stale {
+        let _ = c.discoveries.remove(k)
+    }
+}
+
+pub fn ProjectConfigCache.invalidate_discovery(mut c: ProjectConfigCache, raw_cwd: str) {
+    let _ = c.discoveries.remove(raw_cwd)
+}
+
+fn ProjectConfigCache.get_home_key(c: ProjectConfigCache) -> Option<Option<str>> {
+    if c.home.loaded { .Some(c.home.key.clone()) } else { .None }
+}
+
+fn ProjectConfigCache.put_home_key(mut c: ProjectConfigCache, key: Option<str>) {
+    c.home = CachedHome { loaded: true, key: key.clone() }
+}
+
+fn ProjectConfigCache.get_discovery(mut c: ProjectConfigCache, raw_cwd: str, now_ms: u64) -> Option<CachedDiscovery> {
+    if c.discoveries.get_view(raw_cwd) is .Some(entry) {
+        if now_ms.saturating_sub(entry.cached_at_ms) < DISCOVERY_TTL_MS {
+            return .Some(entry.to_owned())
+        }
+        let _ = c.discoveries.remove(raw_cwd)
+    }
+    .None
+}
+
+fn ProjectConfigCache.put_discovery(mut c: ProjectConfigCache, raw_cwd: str, move entry: CachedDiscovery) {
+    if c.discoveries.len() >= DISCOVERY_MAX_ENTRIES && c.discoveries.get_view(raw_cwd).is_none() {
+        c.discoveries = Map.new()
+    }
+    c.discoveries.insert(raw_cwd.clone(), move entry)
+}
+
+fn ProjectConfigCache.discovery_len(c: ProjectConfigCache) -> u64 {
+    c.discoveries.len()
+}
+
+fn ProjectConfigCache.set_trust_missing(mut c: ProjectConfigCache) {
+    if !c.trust.loaded || c.trust.exists {
+        c.trust = CachedTrust { loaded: true, exists: false }
+    }
+}
+
+fn ProjectConfigCache.get_trust_if_fresh(c: ProjectConfigCache, written: u64, size: u64) -> Option<(TrustRegistry, Option<str>)> {
+    if c.trust.loaded && c.trust.exists && c.trust.written == written && c.trust.size == size {
+        return .Some((c.trust.registry.clone(), c.trust.error.clone()))
+    }
+    .None
+}
+
+fn ProjectConfigCache.put_trust(mut c: ProjectConfigCache, written: u64, size: u64, move registry: TrustRegistry, error: Option<str>) {
+    c.trust = CachedTrust { loaded: true, exists: true, written, size, registry: move registry, error: error.clone() }
+}
+
+fn ProjectConfigCache.remove_overlay_key(mut c: ProjectConfigCache, key: str) {
+    let _ = c.overlays.remove(key)
+}
+
+fn ProjectConfigCache.get_overlay_if_fresh(c: ProjectConfigCache, key: str, written: u64, size: u64, allow_security: bool) -> Option<Result<ConfigOverlay, str>> {
+    if c.overlays.get_view(key) is .Some(hit) {
+        if hit.written == written && hit.size == size && hit.allow_security == allow_security {
+            if hit.overlay is .Some(o) { return .Some(.Ok(o.clone())) }
+            return .Some(.Err(hit.error.clone() ?? "invalid project config"))
+        }
+    }
+    .None
+}
+
+fn ProjectConfigCache.put_overlay(mut c: ProjectConfigCache, move key: str, written: u64, size: u64, allow_security: bool, move overlay: Option<ConfigOverlay>, error: Option<str>) {
+    if c.overlays.len() >= OVERLAY_MAX_ENTRIES && c.overlays.get_view(key).is_none() {
+        c.overlays = Map.new()
+    }
+    c.overlays.insert(move key, CachedOverlay { written, size, allow_security, overlay: move overlay, error: error.clone() })
+}
+
+enum OverlayLoad {
+    Loaded(ConfigOverlay)
+    Missing
+    Failed(str)
+}
+
+fn load_home_key_local(mut c: ProjectConfigCache) -> Option<str> needs { win.Sys } {
+    if c.get_home_key() is .Some(cached) { return cached }
+    let home = user_home_key()
+    c.put_home_key(home.clone())
+    home
+}
+
+fn load_home_key_shared(cache: Mutex<ProjectConfigCache>) -> Option<str> needs { win.Sys } {
+    if cache.with({ mut c => c.get_home_key() }) is .Some(cached) { return cached }
+    let home = user_home_key()
+    cache.with { mut c => c.put_home_key(home.clone()) }
+    home
 }
 
 fn ProjectConfigCache.load_trust(mut c: ProjectConfigCache) -> (TrustRegistry, Option<str>) needs { win.Sys } {
@@ -317,25 +457,23 @@ fn ProjectConfigCache.load_trust(mut c: ProjectConfigCache) -> (TrustRegistry, O
     match try win.meta(path) {
         .Err(e) => {
             if e.is_missing() {
-                if !c.trust.loaded || c.trust.exists {
-                    c.trust = CachedTrust { loaded: true, exists: false }
-                }
+                c.set_trust_missing()
                 return (TrustRegistry {}, .None)
             }
             return (TrustRegistry {}, .Some("failed to stat $path: ${e.text()}"))
         }
         .Ok(m) => {
-            if c.trust.loaded && c.trust.exists && c.trust.written == m.written && c.trust.size == m.size {
-                return (c.trust.registry.clone(), c.trust.error.clone())
+            if c.get_trust_if_fresh(m.written, m.size) is .Some(hit) {
+                return hit
             }
             match try TrustRegistry.try_load(path) {
                 .Ok(reg) => {
-                    c.trust = CachedTrust { loaded: true, exists: true, written: m.written, size: m.size, registry: reg.clone(), error: .None }
+                    c.put_trust(m.written, m.size, reg.clone(), .None)
                     (move reg, .None)
                 }
                 .Err(err) => {
                     let msg = err.text().to_owned()
-                    c.trust = CachedTrust { loaded: true, exists: true, written: m.written, size: m.size, registry: TrustRegistry {}, error: .Some(msg.clone()) }
+                    c.put_trust(m.written, m.size, TrustRegistry {}, .Some(msg.clone()))
                     (TrustRegistry {}, .Some(msg))
                 }
             }
@@ -343,27 +481,85 @@ fn ProjectConfigCache.load_trust(mut c: ProjectConfigCache) -> (TrustRegistry, O
     }
 }
 
-fn ProjectConfigCache.load_overlay(mut c: ProjectConfigCache, path: str, allow_security: bool) -> Result<ConfigOverlay, str> needs { win.Sys } {
+/// Three-phase lock-free trust loader: stat outside lock, check cache under brief lock, read/parse outside lock, insert under brief lock.
+fn load_trust_shared(cache: Mutex<ProjectConfigCache>) -> (TrustRegistry, Option<str>) needs { win.Sys } {
+    let path = trust_path()
+    match try win.meta(path) {
+        .Err(e) => {
+            if e.is_missing() {
+                cache.with { mut c => c.set_trust_missing() }
+                return (TrustRegistry {}, .None)
+            }
+            return (TrustRegistry {}, .Some("failed to stat $path: ${e.text()}"))
+        }
+        .Ok(m) => {
+            if cache.with({ mut c => c.get_trust_if_fresh(m.written, m.size) }) is .Some(hit) {
+                return hit
+            }
+            match try TrustRegistry.try_load(path) {
+                .Ok(reg) => {
+                    cache.with { mut c => c.put_trust(m.written, m.size, reg.clone(), .None) }
+                    (move reg, .None)
+                }
+                .Err(err) => {
+                    let msg = err.text().to_owned()
+                    cache.with { mut c => c.put_trust(m.written, m.size, TrustRegistry {}, .Some(msg.clone())) }
+                    (TrustRegistry {}, .Some(msg))
+                }
+            }
+        }
+    }
+}
+
+fn ProjectConfigCache.load_overlay(mut c: ProjectConfigCache, path: str, allow_security: bool) -> OverlayLoad needs { win.Sys } {
     let key = canonical_key(path)
     let m = win.meta(path) catch { e => {
-        let _ = c.overlays.remove(key)
-        return .Err(e.text())
+        c.remove_overlay_key(key)
+        if e.is_missing() { return .Missing }
+        return .Failed(e.text())
     } }
-    if c.overlays.get_view(key) is .Some(hit) {
-        if hit.written == m.written && hit.size == m.size && hit.allow_security == allow_security {
-            if hit.overlay is .Some(o) { return .Ok(o.clone()) }
-            return .Err(hit.error.clone() ?? "invalid project config")
+    if c.get_overlay_if_fresh(key, m.written, m.size, allow_security) is .Some(hit) {
+        return match move hit {
+            .Ok(o) => .Loaded(move o)
+            .Err(msg) => .Failed(move msg)
         }
     }
     match try ConfigOverlay.try_load(path, allow_security) {
         .Ok(o) => {
-            c.overlays.insert(move key, CachedOverlay { written: m.written, size: m.size, allow_security, overlay: .Some(o.clone()), error: .None })
-            .Ok(move o)
+            c.put_overlay(move key, m.written, m.size, allow_security, .Some(o.clone()), .None)
+            .Loaded(move o)
         }
         .Err(e) => {
             let msg = e.text().to_owned()
-            c.overlays.insert(move key, CachedOverlay { written: m.written, size: m.size, allow_security, overlay: .None, error: .Some(msg.clone()) })
-            .Err(move msg)
+            c.put_overlay(move key, m.written, m.size, allow_security, .None, .Some(msg.clone()))
+            .Failed(move msg)
+        }
+    }
+}
+
+/// Three-phase lock-free overlay loader: stat outside lock, check cache under brief lock, read/parse outside lock, insert under brief lock.
+fn load_overlay_shared(cache: Mutex<ProjectConfigCache>, path: str, allow_security: bool) -> OverlayLoad needs { win.Sys } {
+    let key = canonical_key(path)
+    let m = win.meta(path) catch { e => {
+        cache.with { mut c => c.remove_overlay_key(key) }
+        if e.is_missing() { return .Missing }
+        return .Failed(e.text())
+    } }
+    if cache.with({ mut c => c.get_overlay_if_fresh(key, m.written, m.size, allow_security) }) is .Some(hit) {
+        return match move hit {
+            .Ok(o) => .Loaded(move o)
+            .Err(msg) => .Failed(move msg)
+        }
+    }
+    match try ConfigOverlay.try_load(path, allow_security) {
+        .Ok(o) => {
+            cache.with { mut c => c.put_overlay(move key, m.written, m.size, allow_security, .Some(o.clone()), .None) }
+            .Loaded(move o)
+        }
+        .Err(e) => {
+            let msg = e.text().to_owned()
+            cache.with { mut c => c.put_overlay(move key, m.written, m.size, allow_security, .None, .Some(msg.clone())) }
+            .Failed(move msg)
         }
     }
 }
@@ -393,8 +589,7 @@ fn user_home_key() -> Option<str> needs { win.Sys } {
 
 /// Walks up from canonical `cwd` until a `.git` root, user home boundary, or filesystem root is reached.
 /// Returns `(dirs_root_to_cwd, git_root)`.
-fn walk_project_dirs(canonical_cwd: str) -> (Vec<str>, Option<str>) needs { win.Sys } {
-    let home = user_home_key()
+fn walk_project_dirs_with_home(canonical_cwd: str, home: Option<str>) -> (Vec<str>, Option<str>) needs { win.Sys } {
     let rev: Vec<str> = []
     let git_root: Option<str> = .None
     let cur = canonical_cwd.clone()
@@ -425,11 +620,13 @@ fn walk_project_dirs(canonical_cwd: str) -> (Vec<str>, Option<str>) needs { win.
     (move dirs, move git_root)
 }
 
-/// Resolves the canonical target directory for `--project`/`--local` writes and the trust root for `cwd`.
-/// Returns `(canonical_target_dir, git_or_project_root)`.
-pub fn project_target_dir(cwd: str) -> Result<str, ConfigError> needs { win.Sys } {
+fn walk_project_dirs(canonical_cwd: str) -> (Vec<str>, Option<str>) needs { win.Sys } {
+    walk_project_dirs_with_home(canonical_cwd, user_home_key())
+}
+
+fn project_target_dir_with_home(cwd: str, home: Option<str>) -> Result<str, ConfigError> needs { win.Sys } {
     let .Some(canon) = canonical_dir(cwd) else { return .Err(.Invalid("cannot resolve directory '$cwd'")) }
-    let (dirs, git_root) = walk_project_dirs(canon)
+    let (dirs, git_root) = walk_project_dirs_with_home(canon, home)
     if git_root is .Some(r) { return .Ok(r) }
     // If not in a git repo, check if an ancestor within the boundary already has `.axish/`.
     for d in dirs {
@@ -441,20 +638,22 @@ pub fn project_target_dir(cwd: str) -> Result<str, ConfigError> needs { win.Sys 
     .Ok(canon)
 }
 
+/// Resolves the canonical target directory for `--project`/`--local` writes and the trust root for `cwd`.
+/// Returns `(canonical_target_dir, git_or_project_root)`.
+pub fn project_target_dir(cwd: str) -> Result<str, ConfigError> needs { win.Sys } {
+    project_target_dir_with_home(cwd, user_home_key())
+}
+
 /// Returns the config file path for a project or local scope inside `root_dir`.
 pub fn scope_file_path(root_dir: str, scope: ConfigScope) -> str {
     let name = if scope is .Project { PROJECT_CONFIG_FILE } else { LOCAL_CONFIG_FILE }
     win.join(win.join(root_dir, PROJECT_DIR), name)
 }
 
-/// Resolves effective configuration for `cwd` by layering global config, committed `.axish/config.json` files
-/// (root to `cwd`), and untracked `.axish/config.local.json` files (root to `cwd`), gated by local trust.
-pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: ProjectConfigCache) -> ResolvedConfig needs { win.Sys } {
-    let resolved = ResolvedConfig { config: global.clone(), cwd: cwd.clone(), sources: [global_path.clone()] }
-    let .Some(canon_cwd) = canonical_dir(cwd) else { return resolved }
-    resolved.cwd = canon_cwd.clone()
-
-    let (dirs, git_root) = walk_project_dirs(canon_cwd)
+/// Performs synchronous filesystem discovery for `cwd` outside any cache lock.
+fn discover_project_layout(cwd: str, home: Option<str>, now_ms: u64) -> Option<CachedDiscovery> needs { win.Sys } {
+    let .Some(canon_cwd) = canonical_dir(cwd) else { return .None }
+    let (dirs, git_root) = walk_project_dirs_with_home(canon_cwd, home)
     let committed: Vec<str> = []
     let locals: Vec<str> = []
     let first_axish_dir: Option<str> = .None
@@ -470,11 +669,19 @@ pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: Pr
         if has_proj { committed.push(canonical_dir(proj_path) ?? proj_path) }
         if has_local { locals.push(canonical_dir(local_path) ?? local_path) }
     }
-
     let root: Option<str> = if git_root is .Some(r) { .Some(r) } else { first_axish_dir }
-    resolved.project_root = root.clone()
+    .Some(CachedDiscovery {
+        canonical_cwd: move canon_cwd
+        project_root: move root
+        committed_paths: move committed
+        local_paths: move locals
+        cached_at_ms: now_ms
+    })
+}
 
-    let .Some(project_root) = root else { return resolved }
+fn apply_discovered_local(global: Config, global_path: str, layout: CachedDiscovery, mut cache: ProjectConfigCache, allow_retry_missing: bool) -> Option<ResolvedConfig> needs { win.Sys } {
+    let resolved = ResolvedConfig { config: global.clone(), cwd: layout.canonical_cwd.clone(), sources: [global_path.clone()], project_root: layout.project_root.clone() }
+    let .Some(project_root) = layout.project_root else { return .Some(resolved) }
 
     let (reg, trust_err) = cache.load_trust()
     if trust_err is .Some(why) {
@@ -484,20 +691,23 @@ pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: Pr
         resolved.trusted = true
         resolved.allow_security_keys = entry.allow_security_keys
     } else {
-        for p in committed { resolved.ignored_files.push(p.clone()) }
-        for p in locals { resolved.ignored_files.push(p.clone()) }
-        return resolved
+        for p in layout.committed_paths { resolved.ignored_files.push(p.clone()) }
+        for p in layout.local_paths { resolved.ignored_files.push(p.clone()) }
+        return .Some(resolved)
     }
 
     // Apply committed `.axish/config.json` layers root -> cwd, then `.axish/config.local.json` layers root -> cwd.
     let ordered: Vec<str> = []
-    for p in committed { ordered.push(p.clone()) }
-    for p in locals { ordered.push(p.clone()) }
+    for p in layout.committed_paths { ordered.push(p.clone()) }
+    for p in layout.local_paths { ordered.push(p.clone()) }
 
     for file in ordered {
         match cache.load_overlay(file, resolved.allow_security_keys) {
-            .Err(why) => resolved.layer_errors.push(LayerError { path: file.clone(), error: why })
-            .Ok(overlay) => {
+            .Missing => {
+                if allow_retry_missing { return .None }
+            }
+            .Failed(why) => resolved.layer_errors.push(LayerError { path: file.clone(), error: why })
+            .Loaded(overlay) => {
                 match try overlay.apply(resolved.config) {
                     .Ok(next) => {
                         resolved.config = move next
@@ -508,7 +718,87 @@ pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: Pr
             }
         }
     }
-    resolved
+    .Some(resolved)
+}
+
+fn apply_discovered_shared(global: Config, global_path: str, layout: CachedDiscovery, cache: Mutex<ProjectConfigCache>, allow_retry_missing: bool) -> Option<ResolvedConfig> needs { win.Sys } {
+    let resolved = ResolvedConfig { config: global.clone(), cwd: layout.canonical_cwd.clone(), sources: [global_path.clone()], project_root: layout.project_root.clone() }
+    let .Some(project_root) = layout.project_root else { return .Some(resolved) }
+
+    let (reg, trust_err) = load_trust_shared(cache)
+    if trust_err is .Some(why) {
+        resolved.layer_errors.push(LayerError { path: trust_path(), error: why })
+    }
+    if reg.find(project_root) is .Some(entry) {
+        resolved.trusted = true
+        resolved.allow_security_keys = entry.allow_security_keys
+    } else {
+        for p in layout.committed_paths { resolved.ignored_files.push(p.clone()) }
+        for p in layout.local_paths { resolved.ignored_files.push(p.clone()) }
+        return .Some(resolved)
+    }
+
+    // Apply committed `.axish/config.json` layers root -> cwd, then `.axish/config.local.json` layers root -> cwd.
+    let ordered: Vec<str> = []
+    for p in layout.committed_paths { ordered.push(p.clone()) }
+    for p in layout.local_paths { ordered.push(p.clone()) }
+
+    for file in ordered {
+        match load_overlay_shared(cache, file, resolved.allow_security_keys) {
+            .Missing => {
+                if allow_retry_missing { return .None }
+            }
+            .Failed(why) => resolved.layer_errors.push(LayerError { path: file.clone(), error: why })
+            .Loaded(overlay) => {
+                match try overlay.apply(resolved.config) {
+                    .Ok(next) => {
+                        resolved.config = move next
+                        resolved.sources.push(file.clone())
+                    }
+                    .Err(e) => resolved.layer_errors.push(LayerError { path: file.clone(), error: e.text().to_owned() })
+                }
+            }
+        }
+    }
+    .Some(resolved)
+}
+
+/// Resolves effective configuration for `cwd` by layering global config, committed `.axish/config.json` files
+/// (root to `cwd`), and untracked `.axish/config.local.json` files (root to `cwd`), gated by local trust.
+/// Used directly by single-threaded CLI callers without a `Mutex` wrapper.
+pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: ProjectConfigCache) -> ResolvedConfig needs { win.Sys } {
+    let fallback = ResolvedConfig { config: global.clone(), cwd: cwd.clone(), sources: [global_path.clone()] }
+    let now_ms = win.now_ms()
+    if cache.get_discovery(cwd, now_ms) is .Some(hit) {
+        if apply_discovered_local(global, global_path, hit, mut cache, true) is .Some(resolved) {
+            return resolved
+        }
+        cache.invalidate_discovery(cwd)
+    }
+    let home = load_home_key_local(mut cache)
+    let .Some(layout) = discover_project_layout(cwd, home, win.now_ms()) else { return fallback }
+    cache.put_discovery(cwd, layout.clone())
+    apply_discovered_local(global, global_path, layout, mut cache, false) ?? fallback
+}
+
+/// Lock-free daemon resolution using a shared `Mutex<ProjectConfigCache>`.
+/// All filesystem I/O runs outside the mutex; only in-memory map reads and writes acquire `cache`.
+/// Set `use_discovery_cache` to `false` on explicit `GetConfig` inspections to bypass the discovery TTL.
+pub fn resolve_for_cwd_shared(global: Config, global_path: str, cwd: str, cache: Mutex<ProjectConfigCache>, use_discovery_cache: bool) -> ResolvedConfig needs { win.Sys } {
+    let fallback = ResolvedConfig { config: global.clone(), cwd: cwd.clone(), sources: [global_path.clone()] }
+    if use_discovery_cache {
+        let now_ms = win.now_ms()
+        if cache.with({ mut c => c.get_discovery(cwd, now_ms) }) is .Some(hit) {
+            if apply_discovered_shared(global, global_path, hit, cache, true) is .Some(resolved) {
+                return resolved
+            }
+            cache.with { mut c => c.invalidate_discovery(cwd) }
+        }
+    }
+    let home = load_home_key_shared(cache)
+    let .Some(layout) = discover_project_layout(cwd, home, win.now_ms()) else { return fallback }
+    cache.with { mut c => c.put_discovery(cwd, layout.clone()) }
+    apply_discovered_shared(global, global_path, layout, cache, false) ?? fallback
 }
 
 /// Validates and updates a key in a `.Project` or `.Local` overlay file.
@@ -518,7 +808,8 @@ pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str,
     if is_daemon_only_key(key) {
         return .Err(.Invalid("'$key' is a daemon-wide setting and cannot be set in project or local config"))
     }
-    let root = match project_target_dir(cwd) {
+    let home = load_home_key_local(mut cache)
+    let root = match project_target_dir_with_home(cwd, home) {
         .Ok(r) => r
         .Err(e) => return .Err(e)
     }
@@ -551,13 +842,58 @@ pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str,
     if (try overlay.save(target)).err() is .Some(e) {
         return .Err(.Invalid("failed to save $target: ${e.text()}"))
     }
-    cache.invalidate_overlay(target)
+    cache.invalidate_for_root(root, target)
+    .Ok(overlay.json(0))
+}
+
+/// Lock-free daemon variant of `set_scoped_config`: all disk I/O runs outside `cache`.
+pub fn set_scoped_config_shared(global: Config, global_path: str, key: str, value: str, scope: ConfigScope, cwd: str, caller: Caller, cache: Mutex<ProjectConfigCache>) -> Result<str, ConfigError> needs { win.Sys } {
+    if key_index(key).is_none() { return .Err(unknown_key(key)) }
+    if is_daemon_only_key(key) {
+        return .Err(.Invalid("'$key' is a daemon-wide setting and cannot be set in project or local config"))
+    }
+    let home = load_home_key_shared(cache)
+    let root = match project_target_dir_with_home(cwd, home) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let (reg, trust_err) = load_trust_shared(cache)
+    if trust_err is .Some(why) {
+        return .Err(.Invalid("cannot read trust registry: $why"))
+    }
+    let trusted_entry = reg.find(root)
+    if caller is .Mcp && trusted_entry.is_none() {
+        return .Err(.PermissionDenied("MCP cannot edit ${scope.text()} config in untrusted repository '$root'; trust it locally with 'axish config trust'"))
+    }
+    let allow_sec = if trusted_entry is .Some(e) { e.allow_security_keys } else { false }
+    if caller is .Mcp && is_security_key(key) && !global.allow_mcp_security_edits {
+        return .Err(.PermissionDenied("MCP cannot modify security key '$key' while allow_mcp_security_edits is false; edit it locally with 'axish config set $key <value>'"))
+    }
+    if is_project_security_key(key) && !allow_sec {
+        return .Err(.PermissionDenied("security key '$key' is blocked in project config unless security overrides are enabled locally with 'axish config trust --allow-security-keys'"))
+    }
+
+    let target = scope_file_path(root, scope)
+    let overlay = match try ConfigOverlay.try_load(target, allow_sec) {
+        .Ok(o) => o
+        .Err(e) => return .Err(.Invalid("$target cannot be loaded: ${e.text()}"))
+    }
+    // Validate merged invariants against the current fresh effective config for this directory.
+    let effective = resolve_for_cwd_shared(global, global_path, cwd, cache, false).config
+    if (try overlay.set_key(key, value, allow_sec, effective)).err() is .Some(e) {
+        return .Err(e)
+    }
+    if (try overlay.save(target)).err() is .Some(e) {
+        return .Err(.Invalid("failed to save $target: ${e.text()}"))
+    }
+    cache.with { mut c => c.invalidate_for_root(root, target) }
     .Ok(overlay.json(0))
 }
 
 /// Resets (removes) a `.Project` or `.Local` overlay file.
 pub fn reset_scoped_config(scope: ConfigScope, cwd: str, caller: Caller, mut cache: ProjectConfigCache) -> Result<str, ConfigError> needs { win.Sys } {
-    let root = match project_target_dir(cwd) {
+    let home = load_home_key_local(mut cache)
+    let root = match project_target_dir_with_home(cwd, home) {
         .Ok(r) => r
         .Err(e) => return .Err(e)
     }
@@ -574,7 +910,31 @@ pub fn reset_scoped_config(scope: ConfigScope, cwd: str, caller: Caller, mut cac
             return .Err(.Invalid("failed to remove $target: ${e.text()}"))
         }
     }
-    cache.invalidate_overlay(target)
+    cache.invalidate_for_root(root, target)
+    .Ok("{}")
+}
+
+/// Lock-free daemon variant of `reset_scoped_config`: all disk I/O runs outside `cache`.
+pub fn reset_scoped_config_shared(scope: ConfigScope, cwd: str, caller: Caller, cache: Mutex<ProjectConfigCache>) -> Result<str, ConfigError> needs { win.Sys } {
+    let home = load_home_key_shared(cache)
+    let root = match project_target_dir_with_home(cwd, home) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let (reg, trust_err) = load_trust_shared(cache)
+    if trust_err is .Some(why) {
+        return .Err(.Invalid("cannot read trust registry: $why"))
+    }
+    if caller is .Mcp && reg.find(root).is_none() {
+        return .Err(.PermissionDenied("MCP cannot reset ${scope.text()} config in untrusted repository '$root'; trust it locally with 'axish config trust'"))
+    }
+    let target = scope_file_path(root, scope)
+    if win.exists(target) {
+        if (try win.delete_file(target)).err() is .Some(e) {
+            return .Err(.Invalid("failed to remove $target: ${e.text()}"))
+        }
+    }
+    cache.with { mut c => c.invalidate_for_root(root, target) }
     .Ok("{}")
 }
 

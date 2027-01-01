@@ -192,3 +192,81 @@ class ProjectConfig(unittest.TestCase):
         out, is_err = mcp.call("exec", command="diskpart /?", cwd=repo)
         self.assertTrue(is_err, out)
         self.assertIn("[AXI: blocked_command]", out)
+
+    def test_get_config_bypasses_discovery_ttl_and_scoped_edits_invalidate_cache(self):
+        sb = self.sandbox("ttl_invalidation")
+        repo = make_repo(sb.work, "ttl_repo")
+        sub = os.path.join(repo, "a", "b", "c")
+        os.makedirs(sub, exist_ok=True)
+        self.assertEqual(sb.run(["config", "trust", repo])[0], 0)
+
+        mcp = sb.mcp()
+        # Warm the discovery cache for `sub` while no .axish/config.json exists yet.
+        out, is_err = mcp.call("exec", command="echo warm", cwd=sub)
+        self.assertFalse(is_err, out)
+
+        # Immediately create .axish/config.json on disk (well within discovery TTL).
+        write(os.path.join(repo, ".axish", "config.json"), json.dumps({"max_lines": 275}))
+
+        # Explicit get_config must bypass discovery TTL and reflect the new file immediately.
+        raw, is_err = mcp.call("get_config", cwd=sub)
+        self.assertFalse(is_err, raw)
+        snap = json.loads(raw)
+        self.assertEqual(snap["config"]["max_lines"], 275)
+        self.assertEqual(len(snap["sources"]), 2)
+
+        # set_config via MCP invalidates affected discovery + overlay entries immediately.
+        out, is_err = mcp.call("set_config", key="max_lines", value=325, scope="local", cwd=sub)
+        self.assertFalse(is_err, out)
+        raw, is_err = mcp.call("get_config", cwd=sub)
+        self.assertFalse(is_err, raw)
+        self.assertEqual(json.loads(raw)["config"]["max_lines"], 325)
+
+        # reset --local immediately invalidates cached discovery and overlay entries.
+        code, out, err = sb.run(["config", "reset", "--local"], cwd=sub)
+        self.assertEqual(code, 0, out + err)
+        raw, is_err = mcp.call("get_config", cwd=sub)
+        self.assertFalse(is_err, raw)
+        self.assertEqual(json.loads(raw)["config"]["max_lines"], 275)
+
+    def test_concurrent_requests_across_deep_directories(self):
+        import concurrent.futures
+
+        sb = self.sandbox("concurrent_deep")
+        repo_a = make_repo(sb.work, "deep_a")
+        repo_b = make_repo(sb.work, "deep_b")
+        deep_a = os.path.join(repo_a, "d1", "d2", "d3", "d4", "d5", "d6")
+        deep_b = os.path.join(repo_b, "d1", "d2", "d3", "d4", "d5", "d6")
+        os.makedirs(deep_a, exist_ok=True)
+        os.makedirs(deep_b, exist_ok=True)
+
+        write(os.path.join(repo_a, ".axish", "config.json"),
+              json.dumps({"max_lines": 6, "head_lines": 2, "tail_lines": 2, "default_timeout_ms": 210000}))
+        write(os.path.join(repo_b, ".axish", "config.json"),
+              json.dumps({"max_lines": 400, "default_timeout_ms": 220000}))
+        write(os.path.join(deep_a, "sample.txt"), "alpha_needle\n")
+        write(os.path.join(deep_b, "sample.txt"), "beta_needle\n")
+
+        self.assertEqual(sb.run(["config", "trust", repo_a])[0], 0)
+        self.assertEqual(sb.run(["config", "trust", repo_b])[0], 0)
+
+        # Warm the daemon.
+        self.assertEqual(sb.run(["-c", "echo ready"], cwd=deep_a)[0], 0)
+
+        def worker(idx):
+            cwd = deep_a if idx % 2 == 0 else deep_b
+            expected_lines = 6 if idx % 2 == 0 else 400
+            needle = "alpha_needle" if idx % 2 == 0 else "beta_needle"
+            for _ in range(5):
+                code, out, err = sb.run(["-c", f"rg -n {needle}"], cwd=cwd)
+                if code != 0 or needle not in out:
+                    return f"rg failed in {cwd}: code={code} out={out!r} err={err!r}"
+                code, out, err = sb.run(["config", "get", "max_lines"], cwd=cwd)
+                if code != 0 or out.strip() != str(expected_lines):
+                    return f"config mismatch in {cwd}: got {out!r}, expected {expected_lines}"
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(worker, range(6)))
+        failures = [r for r in results if r is not None]
+        self.assertEqual(failures, [])
