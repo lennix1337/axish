@@ -1,0 +1,104 @@
+/// Unit tests for spill log tail reading and search context lines.
+namespace core
+
+priv struct NoErr {}
+
+fn feed_lines(lines: [str], take: (u64, [u8]) -> bool) fails { NoErr } {
+    for i in 0..lines.len() {
+        if !take(i + 1, std.bytes.of_str(lines[i])) { return }
+    }
+}
+
+fn contains_bytes(haystack: [u8], needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    std.bytes.find(haystack, 0, haystack.len(), n) < haystack.len()
+}
+
+test "read_log_tail returns last N lines with total line count" {
+    let lines = ["one", "two", "three", "four", "five"]
+    let out = read_log_tail_from<NoErr>("run1", 2, LOG_READ_BYTES, .Cli, { take => feed_lines(lines, take)? })?
+    assert out == "4: four\n5: five\n[AXI: showing lines 4..5 of 5 total]\n"
+}
+
+test "read_log_tail handles tail larger than file and empty log" {
+    let lines = ["alpha", "beta", "gamma"]
+    let out = read_log_tail_from<NoErr>("run2", 50, LOG_READ_BYTES, .Mcp, { take => feed_lines(lines, take)? })?
+    assert out == "1: alpha\n2: beta\n3: gamma\n[AXI: showing lines 1..3 of 3 total]\n"
+
+    let empty: [str; 0] = []
+    let out_empty = read_log_tail_from<NoErr>("run3", 10, LOG_READ_BYTES, .Cli, { take => feed_lines(empty, take)? })?
+    assert out_empty == "[AXI: 0 lines total]\n"
+}
+
+test "read_log_tail caps bytes and appends range_hint and total line count" {
+    let lines = ["l1", "l2", "l3", "l4", "line five text", "line six text", "line seven text", "line eight text"]
+    // Tail of 4 starts at line 5 ("5: line five text\n" = 18 bytes, "6: line six text\n" = 17 bytes -> 35 bytes <= 40; line 7 pushes over 40).
+    let cli = read_log_tail_from<NoErr>("cap1", 4, 40, .Cli, { take => feed_lines(lines, take)? })?
+    assert cli.starts_with("5: line five text\n6: line six text\n")
+    assert cli.contains("axish log cap1 --lines 7..8")
+    assert cli.ends_with("[AXI: showing lines 5..6 of 8 total]\n")
+
+    let mcp = read_log_tail_from<NoErr>("cap1", 4, 40, .Mcp, { take => feed_lines(lines, take)? })?
+    assert mcp.contains("read_log(run_id=\"cap1\", start_line=7, end_line=8)")
+    assert mcp.ends_with("[AXI: showing lines 5..6 of 8 total]\n")
+}
+
+test "search_log without context preserves single-line match output without separators" {
+    let lines = ["a", "ERR one", "b", "c", "ERR two", "d"]
+    let out = search_log_from<NoErr>("s0", .None, std.u64.MAX, LOG_READ_BYTES, .Cli, "ERR", false, 0, 0, { t => contains_bytes(t, "ERR") }, { take => feed_lines(lines, take)? })?
+    assert out == "2: ERR one\n5: ERR two\n"
+
+    let none = search_log_from<NoErr>("s0", .None, std.u64.MAX, LOG_READ_BYTES, .Cli, "MISSING", false, 2, 2, { t => contains_bytes(t, "MISSING") }, { take => feed_lines(lines, take)? })?
+    assert none == "(no matches)"
+}
+
+test "search_log emits symmetric and asymmetric context with group separators" {
+    let lines = ["l1", "ERR a", "l3", "l4", "l5", "ERR b", "l7"]
+    // Disjoint windows with -C 1: lines 1..3 and 5..7 separated by --
+    let sym = search_log_from<NoErr>("s1", .None, std.u64.MAX, LOG_READ_BYTES, .Cli, "ERR", false, 1, 1, { t => contains_bytes(t, "ERR") }, { take => feed_lines(lines, take)? })?
+    assert sym == "1- l1\n2: ERR a\n3- l3\n--\n5- l5\n6: ERR b\n7- l7\n"
+
+    // Asymmetric: before=1, after=0
+    let bef = search_log_from<NoErr>("s1", .None, std.u64.MAX, LOG_READ_BYTES, .Cli, "ERR", false, 1, 0, { t => contains_bytes(t, "ERR") }, { take => feed_lines(lines, take)? })?
+    assert bef == "1- l1\n2: ERR a\n--\n5- l5\n6: ERR b\n"
+
+    // Asymmetric: before=0, after=1
+    let aft = search_log_from<NoErr>("s1", .None, std.u64.MAX, LOG_READ_BYTES, .Cli, "ERR", false, 0, 1, { t => contains_bytes(t, "ERR") }, { take => feed_lines(lines, take)? })?
+    assert aft == "2: ERR a\n3- l3\n--\n6: ERR b\n7- l7\n"
+}
+
+test "search_log deduplicates overlapping and adjacent context windows without spurious separators" {
+    // Overlapping: matches at 2 and 4 with before=2, after=2 -> line 3 printed once, no --
+    let overlap_lines = ["a", "ERR 1", "mid", "ERR 2", "e", "f"]
+    let overlap = search_log_from<NoErr>("ov", .None, std.u64.MAX, LOG_READ_BYTES, .Mcp, "ERR", false, 2, 2, { t => contains_bytes(t, "ERR") }, { take => feed_lines(overlap_lines, take)? })?
+    assert overlap == "1- a\n2: ERR 1\n3- mid\n4: ERR 2\n5- e\n6- f\n"
+
+    // Adjacent: matches at 2 and 5 with before=1, after=1 -> lines 1..3 then 4..6 are contiguous, no --
+    let adj_lines = ["a", "ERR 1", "c", "d", "ERR 2", "f"]
+    let adj = search_log_from<NoErr>("adj", .None, std.u64.MAX, LOG_READ_BYTES, .Mcp, "ERR", false, 1, 1, { t => contains_bytes(t, "ERR") }, { take => feed_lines(adj_lines, take)? })?
+    assert adj == "1- a\n2: ERR 1\n3- c\n4- d\n5: ERR 2\n6- f\n"
+}
+
+test "search_log preserves context flags in byte-cap and MAX_LOG_MATCHES continuation hints" {
+    let lines = ["p1", "ERR first", "p3", "p4", "p5", "ERR second", "p7"]
+    // Cap after first group (1- p1\n2: ERR first\n3- p3\n = 25 bytes); second group won't fit in 30 bytes and must not leave a trailing --.
+    let cli_sym = search_log_from<NoErr>("h1", .None, std.u64.MAX, 30, .Cli, "ERR", true, 1, 1, { t => contains_bytes(t, "ERR") }, { take => feed_lines(lines, take)? })?
+    assert cli_sym.starts_with("1- p1\n2: ERR first\n3- p3\n[AXI:")
+    assert !cli_sym.contains("--\n[AXI:")
+    assert cli_sym.contains("--lines 5.. --pattern \"ERR\" -i -C 1")
+
+    // With after=2 and most=30, line 4 (second after-context line) exceeds 30 bytes (25 + 6 = 31), so continuation starts at 4.
+    let mcp_asym = search_log_from<NoErr>("h1", .Some(7), 7, 30, .Mcp, "ERR", false, 1, 2, { t => contains_bytes(t, "ERR") }, { take => feed_lines(lines, take)? })?
+    assert mcp_asym.contains("read_log(run_id=\"h1\", start_line=4, end_line=7, pattern=\"ERR\", context_before=1, context_after=2)")
+
+    // MAX_LOG_MATCHES counts only matching lines, not context lines.
+    let many: Vec<str> = []
+    for i in 0..(MAX_LOG_MATCHES + 5) {
+        many.push("before $i")
+        many.push("ERR $i")
+        many.push("after $i")
+    }
+    let capped = search_log_from<NoErr>("h2", .None, std.u64.MAX, 1_000_000, .Mcp, "ERR", false, 1, 1, { t => contains_bytes(t, "ERR") }, { take => feed_lines(many, take)? })?
+    assert capped.contains("[AXI: ${MAX_LOG_MATCHES + 5} matches, first $MAX_LOG_MATCHES shown -> continue: read_log(run_id=\"h2\", start_line=")
+    assert capped.contains("context=1)")
+}

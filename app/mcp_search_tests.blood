@@ -82,21 +82,71 @@ test "search_pagination validates offset and head_limit" {
     }
 }
 
-test "TOOLS schema parses as valid JSON with search multiline and pagination properties" {
+test "TOOLS schema parses as valid JSON with search and read_log properties" {
     let full = ""
     for piece in TOOLS { full.push(piece) }
     let bytes = std.bytes.of_str(full)
     let doc = parse_doc(bytes)?
     let root = doc.root()
-    let found = false
+    let found_search = false
+    let found_read_log = false
     if root.get("tools") is .Some(tools) {
         let it = tools.elems()
         while it.next(tools) is .Some(t) {
-            if t.get("name") is .Some(n) && (n.as_str() ?? "") == "search" {
-                found = true
-                assert t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) && props.get("multiline").is_some() && props.get("multiline_dotall").is_some() && props.get("offset").is_some() && props.get("head_limit").is_some()
+            if t.get("name") is .Some(n) {
+                let name = n.as_str() ?? ""
+                if name == "search" {
+                    found_search = true
+                    assert t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) && props.get("multiline").is_some() && props.get("multiline_dotall").is_some() && props.get("offset").is_some() && props.get("head_limit").is_some()
+                } else if name == "read_log" {
+                    found_read_log = true
+                    assert t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) && props.get("tail").is_some() && props.get("context").is_some() && props.get("context_before").is_some() && props.get("context_after").is_some()
+                }
             }
         }
     }
-    assert found
+    assert found_search
+    assert found_read_log
+}
+
+test "parse_read_log_args validates tail, context overrides, and mutual exclusions" {
+    let b1 = std.bytes.of_str(r#"{"run_id":"r1","tail":30}"#)
+    let d1 = parse_doc(b1)?
+    assert parse_read_log_args(d1.root())? == ReadLogRequest { run_id: "r1", tail: .Some(30) }
+
+    let b2 = std.bytes.of_str(r#"{"run_id":"r1","pattern":"err","context":2}"#)
+    let d2 = parse_doc(b2)?
+    assert parse_read_log_args(d2.root())? == ReadLogRequest { run_id: "r1", pattern: .Some("err"), before: 2, after: 2 }
+
+    let b3 = std.bytes.of_str(r#"{"run_id":"r1","pattern":"err","context":3,"context_before":1}"#)
+    let d3 = parse_doc(b3)?
+    assert parse_read_log_args(d3.root())? == ReadLogRequest { run_id: "r1", pattern: .Some("err"), before: 1, after: 3 }
+
+    let b4 = std.bytes.of_str(r#"{"run_id":"r1","pattern":"err","context":3,"context_after":0}"#)
+    let d4 = parse_doc(b4)?
+    assert parse_read_log_args(d4.root())? == ReadLogRequest { run_id: "r1", pattern: .Some("err"), before: 3, after: 0 }
+
+    let b5 = std.bytes.of_str(r#"{"run_id":"r1","start_line":10,"end_line":20}"#)
+    let d5 = parse_doc(b5)?
+    assert parse_read_log_args(d5.root())? == ReadLogRequest { run_id: "r1", start: 10, end: .Some(20) }
+
+    for bad in [
+        r#"{"run_id":"r1","tail":0}"#
+        r#"{"run_id":"r1","tail":-5}"#
+        r#"{"run_id":"r1","tail":"10"}"#
+        r#"{"run_id":"r1","tail":10,"start_line":1}"#
+        r#"{"run_id":"r1","tail":10,"end_line":20}"#
+        r#"{"run_id":"r1","tail":10,"pattern":"err"}"#
+        r#"{"run_id":"r1","tail":10,"context":2}"#
+        r#"{"run_id":"r1","context":2}"#
+        r#"{"run_id":"r1","context_before":1}"#
+        r#"{"run_id":"r1","context_after":1}"#
+        r#"{"run_id":"r1","pattern":"err","context":-1}"#
+        r#"{"run_id":"r1","pattern":"err","context_before":"2"}"#
+        r#"{"run_id":"r1","pattern":"err","context_after":-1}"#
+    ] {
+        let bytes = std.bytes.of_str(bad)
+        let doc = parse_doc(bytes)?
+        assert (try parse_read_log_args(doc.root())).is_err()
+    }
 }

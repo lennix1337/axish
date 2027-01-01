@@ -98,11 +98,17 @@ pub fn pattern_hint(run_id: str, caller: Caller) -> str {
         .Mcp => "read_log(run_id=\"$run_id\", pattern=\"<regex>\")"
     }
 }
-fn search_hint(run_id: str, first: u64, last: Option<u64>, pattern: str, ignore_case: bool, caller: Caller) -> str {
+fn search_hint(run_id: str, first: u64, last: Option<u64>, pattern: str, ignore_case: bool, before: u64, after: u64, caller: Caller) -> str {
     let quoted = escaped(pattern)
     match caller {
-        .Cli => "axish log $run_id --lines $first..${if last is .Some(n) { "$n" } else { "" }} --pattern \"$quoted\"${if ignore_case { " -i" } else { "" }}"
-        .Mcp => "read_log(run_id=\"$run_id\", start_line=$first${if last is .Some(n) { ", end_line=$n" } else { "" }}, pattern=\"$quoted\"${if ignore_case { ", ignore_case=true" } else { "" }})"
+        .Cli => {
+            let ctx = if before > 0 && before == after { " -C $before" } else { "${if before > 0 { " -B $before" } else { "" }}${if after > 0 { " -A $after" } else { "" }}" }
+            "axish log $run_id --lines $first..${if last is .Some(n) { "$n" } else { "" }} --pattern \"$quoted\"${if ignore_case { " -i" } else { "" }}$ctx"
+        }
+        .Mcp => {
+            let ctx = if before > 0 && before == after { ", context=$before" } else { "${if before > 0 { ", context_before=$before" } else { "" }}${if after > 0 { ", context_after=$after" } else { "" }}" }
+            "read_log(run_id=\"$run_id\", start_line=$first${if last is .Some(n) { ", end_line=$n" } else { "" }}, pattern=\"$quoted\"${if ignore_case { ", ignore_case=true" } else { "" }}$ctx)"
+        }
     }
 }
 fn escaped(s: str) -> str {
@@ -166,10 +172,18 @@ fn each_log_line(dir: str, run_id: str, first: u64, last: u64, take: (u64, [u8])
 /// Lines of a log on their way to the agent, with their numbers, up to `most` bytes.
 priv struct Page { out: Vec<u8> = [], most: u64, last: u64 = 0, cut_line: bool = false, next: Option<u64> = .None }
 
+/// A buffered log line with its 1-based line number.
+priv struct LogLine { line: u64, text: Vec<u8> }
+
 /// False when the page is full. A first line longer than the page is cut.
-fn Page.add(mut p: Page, line: u64, text: [u8]) -> bool {
-    let label = "$line: "
-    if p.out.len() + label.len() + text.len() + 1 <= p.most {
+fn Page.add(mut p: Page, line: u64, text: [u8]) -> bool { p.add_entry(line, ": ", text, false) }
+
+/// False when the page is full. Adds `--\n` before the line when `group_sep` is true, without leaving a dangling separator on cap.
+fn Page.add_entry(mut p: Page, line: u64, sep: str, text: [u8], group_sep: bool) -> bool {
+    let label = "$line$sep"
+    let prefix: u64 = if group_sep { 3 } else { 0 }
+    if p.out.len() + prefix + label.len() + text.len() + 1 <= p.most {
+        if group_sep { p.out.push_bytes("--\n") }
         p.out.push_bytes(label)
         p.out.push_bytes(text)
         p.out.push('\n')
@@ -204,17 +218,112 @@ pub fn read_log(dir: str, run_id: str, start: u64, end: Option<u64>, most: u64, 
     text_of(std.mem.take(mut page.out))
 }
 
-/// The lines of a log that `matches` accepts, from `start` to `end` or to the last. `pattern` and `ignore_case` are what `matches` came from, for the call that goes on.
-pub fn search_log(dir: str, run_id: str, start: u64, end: Option<u64>, most: u64, caller: Caller, pattern: str, ignore_case: bool, matches: [u8] -> bool) -> str needs { win.Sys } fails { LogError } {
+/// The last `tail` lines of a log, with its total line count.
+pub fn read_log_tail(dir: str, run_id: str, tail: u64, most: u64, caller: Caller) -> str needs { win.Sys } fails { LogError } {
+    read_log_tail_from<LogError>(run_id, tail, most, caller, { take => each_log_line(dir, run_id, 1, std.u64.MAX, take)? })?
+}
+
+fn read_log_tail_from<E>(run_id: str, tail: u64, most: u64, caller: Caller, feed: ((u64, [u8]) -> bool) -> () fails E) -> str fails E {
+    let keep = std.num.min(std.num.max(tail, 1), std.num.max(most, 256))
+    let max_buf_bytes = std.num.max(most.saturating_mul(4), 1_048_576)
+    let line_cap = most.saturating_add(1)
+    let buf: std.VecDeque<LogLine> = std.VecDeque.new<LogLine>()
+    let buf_bytes: u64 = 0
+    let total: u64 = 0
+    feed({ line, text =>
+        total = line
+        while buf.len() >= keep {
+            if buf.pop_front() is .Some(old) { buf_bytes = buf_bytes.saturating_sub(old.text.len()) }
+        }
+        let clipped = text[0..floor_boundary(text, line_cap)].to_vec()
+        buf_bytes += clipped.len()
+        buf.push_back(LogLine { line, text: move clipped })
+        while buf.len() > 1 && buf_bytes > max_buf_bytes {
+            if buf.pop_front() is .Some(old) { buf_bytes = buf_bytes.saturating_sub(old.text.len()) }
+        }
+        true
+    })?
+    if total == 0 { return "[AXI: 0 lines total]\n" }
+    let page = Page { most }
+    let first_shown: u64 = 0
+    while buf.pop_front() is .Some(item) {
+        if first_shown == 0 { first_shown = item.line }
+        if !page.add(item.line, item.text) { break }
+    }
+    if page.next is .Some(n) { page.note_cut(if n <= total { Option.Some(range_hint(run_id, n, page_end(n, total), caller)) } else { .None }, run_id, caller) }
+    page.out.push_bytes("[AXI: showing lines $first_shown..${page.last} of $total total]\n")
+    text_of(std.mem.take(mut page.out))
+}
+
+/// The lines of a log that `matches` accepts, from `start` to `end` or to the last, with optional `before` and `after` context lines.
+pub fn search_log(dir: str, run_id: str, start: u64, end: Option<u64>, most: u64, caller: Caller, pattern: str, ignore_case: bool, before: u64, after: u64, matches: [u8] -> bool) -> str needs { win.Sys } fails { LogError } {
+    let first = std.num.max(start, 1)
     let last = end ?? std.u64.MAX
+    search_log_from<LogError>(run_id, end, last, most, caller, pattern, ignore_case, before, after, matches, { take => each_log_line(dir, run_id, first, last, take)? })?
+}
+
+fn search_log_from<E>(run_id: str, end: Option<u64>, last: u64, most: u64, caller: Caller, pattern: str, ignore_case: bool, before: u64, after: u64, matches: [u8] -> bool, feed: ((u64, [u8]) -> bool) -> () fails E) -> str fails E {
+    let has_context = before > 0 || after > 0
+    let keep_before = std.num.min(before, std.num.max(most, 256))
+    let max_prev_bytes = std.num.max(most.saturating_mul(2), 65_536)
+    let line_cap = most.saturating_add(1)
     let page = Page { most }
     let hits: u64 = 0
-    each_log_line(dir, run_id, std.num.max(start, 1), last, { line, text =>
-        if !matches(text) { return true }
-        hits += 1
-        hits > MAX_LOG_MATCHES || page.add(line, text)
+    let prev: std.VecDeque<LogLine> = std.VecDeque.new<LogLine>()
+    let prev_bytes: u64 = 0
+    let after_left: u64 = 0
+    let emitted_any = false
+    let last_emitted: u64 = 0
+    feed({ line, text =>
+        if matches(text) {
+            hits += 1
+            if hits > MAX_LOG_MATCHES {
+                after_left = 0
+                prev = std.VecDeque.new<LogLine>()
+                prev_bytes = 0
+                return true
+            }
+            while prev.pop_front() is .Some(b) {
+                prev_bytes = prev_bytes.saturating_sub(b.text.len())
+                if b.line <= last_emitted { continue }
+                let need_sep = has_context && emitted_any && b.line > last_emitted + 1
+                if !page.add_entry(b.line, "- ", b.text, need_sep) { return false }
+                emitted_any = true
+                last_emitted = b.line
+            }
+            let need_sep = has_context && emitted_any && line > last_emitted + 1
+            if !page.add_entry(line, ": ", text, need_sep) { return false }
+            emitted_any = true
+            last_emitted = line
+            after_left = after
+            return true
+        }
+        if hits >= MAX_LOG_MATCHES && after_left == 0 { return true }
+        if after_left > 0 {
+            after_left -= 1
+            if !page.add_entry(line, "- ", text, false) { return false }
+            emitted_any = true
+            last_emitted = line
+            return true
+        }
+        if keep_before > 0 {
+            while prev.len() >= keep_before {
+                if prev.pop_front() is .Some(old) { prev_bytes = prev_bytes.saturating_sub(old.text.len()) }
+            }
+            let clipped = text[0..floor_boundary(text, line_cap)].to_vec()
+            prev_bytes += clipped.len()
+            prev.push_back(LogLine { line, text: move clipped })
+            while prev.len() > 1 && prev_bytes > max_prev_bytes {
+                if prev.pop_front() is .Some(old) { prev_bytes = prev_bytes.saturating_sub(old.text.len()) }
+            }
+        }
+        true
     })?
     if hits == 0 { return "(no matches)" }
-    if page.next is .Some(n) { page.note_cut(if n <= last { Option.Some(search_hint(run_id, n, end, pattern, ignore_case, caller)) } else { .None }, run_id, caller) } else if hits > MAX_LOG_MATCHES { page.out.push_bytes("[AXI: $hits matches, first $MAX_LOG_MATCHES shown -> continue: ${search_hint(run_id, page.last + 1, end, pattern, ignore_case, caller)} or narrow the pattern]\n") }
+    if page.next is .Some(n) {
+        page.note_cut(if n <= last { Option.Some(search_hint(run_id, n, end, pattern, ignore_case, before, after, caller)) } else { .None }, run_id, caller)
+    } else if hits > MAX_LOG_MATCHES {
+        page.out.push_bytes("[AXI: $hits matches, first $MAX_LOG_MATCHES shown -> continue: ${search_hint(run_id, page.last + 1, end, pattern, ignore_case, before, after, caller)} or narrow the pattern]\n")
+    }
     text_of(std.mem.take(mut page.out))
 }

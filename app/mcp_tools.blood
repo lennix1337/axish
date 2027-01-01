@@ -249,19 +249,50 @@ fn globs_arg(args: std.json.DocNode) -> Vec<str> fails { Refused } {
     out
 }
 
-/// The daemon has no part in it.
-fn read_log_tool(args: std.json.DocNode) -> Answer needs { win.Sys } fails { Refused } {
+@derive(Eq) struct ReadLogRequest {
+    run_id: str
+    start: u64 = 1
+    end: Option<u64> = .None
+    tail: Option<u64> = .None
+    pattern: Option<str> = .None
+    ignore_case: bool = false
+    before: u64 = 0
+    after: u64 = 0
+}
+
+fn parse_read_log_args(args: std.json.DocNode) -> ReadLogRequest fails { Refused } {
     let run_id = need_text(args, "run_id")?
-    let start = number_arg(args, "start_line", 1, refusal("'start_line' must be a positive integer (>= 1)"))? ?? 1
+    let start_opt = number_arg(args, "start_line", 1, refusal("'start_line' must be a positive integer (>= 1)"))?
     let end = number_arg(args, "end_line", 1, refusal("'end_line' must be a positive integer (>= 1)"))?
-    if end is .Some(e) && e < start { fail refusal("invalid line range: 'end_line' ($e) must be >= 'start_line' ($start) (expected 1 <= start_line <= end_line)") }
+    let tail = number_arg(args, "tail", 1, refusal("'tail' must be a positive integer (>= 1)"))?
     let pattern = text_arg(args, "pattern")?
     let ignore_case = flag_arg(args, "ignore_case")?
+    let context = count_arg(args, "context")?
+    let context_before = count_arg(args, "context_before")?
+    let context_after = count_arg(args, "context_after")?
+    if tail.is_some() && (start_opt.is_some() || end.is_some() || pattern.is_some()) {
+        fail refusal("'tail' cannot be combined with 'start_line', 'end_line', or 'pattern'")
+    }
+    if pattern.is_none() && (context.is_some() || context_before.is_some() || context_after.is_some()) {
+        fail refusal("'context', 'context_before', and 'context_after' require 'pattern'")
+    }
+    let start = start_opt ?? 1
+    if end is .Some(e) && e < start { fail refusal("invalid line range: 'end_line' ($e) must be >= 'start_line' ($start) (expected 1 <= start_line <= end_line)") }
+    let before = context_before ?? context ?? 0
+    let after = context_after ?? context ?? 0
+    ReadLogRequest { run_id, start, end, tail, pattern, ignore_case, before, after }
+}
+
+/// The daemon has no part in it.
+fn read_log_tool(args: std.json.DocNode) -> Answer needs { win.Sys } fails { Refused } {
+    let req = parse_read_log_args(args)?
     let dir = core.Policy.default().log_dir
-    let read = if pattern is .Some(p) {
-        let lines = search.LineMatcher.new(p, ignore_case) catch { e => fail refusal("invalid pattern: ${e.text}") }
-        try core.search_log(dir, run_id, start, end, core.LOG_READ_BYTES, .Mcp, p, ignore_case, { line => lines.is_match(line) })
-    } else { try core.read_log(dir, run_id, start, end, core.LOG_READ_BYTES, .Mcp) }
+    let read = if req.tail is .Some(n) {
+        try core.read_log_tail(dir, req.run_id, n, core.LOG_READ_BYTES, .Mcp)
+    } else if req.pattern is .Some(p) {
+        let lines = search.LineMatcher.new(p, req.ignore_case) catch { e => fail refusal("invalid pattern: ${e.text}") }
+        try core.search_log(dir, req.run_id, req.start, req.end, core.LOG_READ_BYTES, .Mcp, p, req.ignore_case, req.before, req.after, { line => lines.is_match(line) })
+    } else { try core.read_log(dir, req.run_id, req.start, req.end, core.LOG_READ_BYTES, .Mcp) }
     match read {
         .Ok(text) => Answer { text: text.clone() }
         .Err(e) => fail refusal("read_log failed: ${e.text()}")
