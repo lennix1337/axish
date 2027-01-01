@@ -82,13 +82,15 @@ test "search_pagination validates offset and head_limit" {
     }
 }
 
-test "TOOLS schema parses as valid JSON with search and read_log properties" {
+test "TOOLS schema parses as valid JSON with search, get_config, set_config and read_log properties" {
     let full = ""
     for piece in TOOLS { full.push(piece) }
     let bytes = std.bytes.of_str(full)
     let doc = parse_doc(bytes)?
     let root = doc.root()
     let found_search = false
+    let found_get_config = false
+    let found_set_config = false
     let found_read_log = false
     if root.get("tools") is .Some(tools) {
         let it = tools.elems()
@@ -98,6 +100,12 @@ test "TOOLS schema parses as valid JSON with search and read_log properties" {
                 if name == "search" {
                     found_search = true
                     assert t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) && props.get("multiline").is_some() && props.get("multiline_dotall").is_some() && props.get("offset").is_some() && props.get("head_limit").is_some()
+                } else if name == "get_config" {
+                    found_get_config = true
+                    assert t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) && props.get("cwd").is_some() && props.get("scope").is_some()
+                } else if name == "set_config" {
+                    found_set_config = true
+                    assert t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) && props.get("here").is_some()
                 } else if name == "read_log" {
                     found_read_log = true
                     assert t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) && props.get("tail").is_some() && props.get("context").is_some() && props.get("context_before").is_some() && props.get("context_after").is_some()
@@ -105,8 +113,32 @@ test "TOOLS schema parses as valid JSON with search and read_log properties" {
             }
         }
     }
-    assert found_search
-    assert found_read_log
+    assert found_search && found_get_config && found_set_config && found_read_log
+}
+
+test "MCP get_config scope and set_config here argument validation" {
+    let g0 = std.bytes.of_str(r#"{}"#)
+    assert !parse_get_config_scope(parse_doc(g0)?.root())?
+
+    let g1 = std.bytes.of_str(r#"{"scope":"effective"}"#)
+    assert !parse_get_config_scope(parse_doc(g1)?.root())?
+
+    let g2 = std.bytes.of_str(r#"{"scope":"global"}"#)
+    assert parse_get_config_scope(parse_doc(g2)?.root())?
+
+    let g3 = std.bytes.of_str(r#"{"scope":"project"}"#)
+    assert (try parse_get_config_scope(parse_doc(g3)?.root())).is_err()
+
+    let s0 = std.bytes.of_str(r#"{}"#)
+    assert !parse_set_config_here(parse_doc(s0)?.root(), .Global)?
+
+    let s1 = std.bytes.of_str(r#"{"here":true}"#)
+    assert parse_set_config_here(parse_doc(s1)?.root(), .Project)?
+    assert parse_set_config_here(parse_doc(s1)?.root(), .Local)?
+    assert (try parse_set_config_here(parse_doc(s1)?.root(), .Global)).is_err()
+
+    let s2 = std.bytes.of_str(r#"{"here":"yes"}"#)
+    assert (try parse_set_config_here(parse_doc(s2)?.root(), .Project)).is_err()
 }
 
 test "parse_read_log_args validates tail, context overrides, and mutual exclusions" {
@@ -218,7 +250,9 @@ test "validate_tool_args accepts valid keys, null optional values, and non-objec
         ("job", r#"{"action":"output","id":"j1","tail":20}"#)
         ("get_config", r#"{}"#)
         ("get_config", r#"{"cwd":null}"#)
+        ("get_config", r#"{"scope":"global"}"#)
         ("set_config", r#"{"key":"max_lines","value":200,"scope":"global"}"#)
+        ("set_config", r#"{"key":"max_lines","value":200,"scope":"project","here":true}"#)
         // Non-object DocNodes (omitted or null arguments) are skipped by unknown-key validation.
         ("get_config", "null")
         ("exec", "null")

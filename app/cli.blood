@@ -27,9 +27,9 @@ namespace axish
     DaemonStatus
     DaemonStart
     DaemonStop { force: bool }
-    ConfigGet { key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str> }
-    ConfigSet { key: str, value: str, scope: core.ConfigScope, cwd: Option<str> }
-    ConfigReset { scope: core.ConfigScope, cwd: Option<str> }
+    ConfigGet { key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str>, here: bool = false }
+    ConfigSet { key: str, value: str, scope: core.ConfigScope, cwd: Option<str>, here: bool = false }
+    ConfigReset { scope: core.ConfigScope, cwd: Option<str>, here: bool = false }
     ConfigTrustList
     ConfigTrustAdd { path: Option<str>, allow_security_keys: bool }
     ConfigTrustRemove { path: Option<str> }
@@ -531,6 +531,7 @@ fn config_args(args: [str], usage: str) -> Action fails { Usage } {
     }
     let scope: Option<core.ConfigScope> = .None
     let cwd: Option<str> = .None
+    let here = false
     let pos: Vec<str> = []
     let i: u64 = 1
     while i < args.len() {
@@ -547,6 +548,11 @@ fn config_args(args: [str], usage: str) -> Action fails { Usage } {
             }
             "--local" => {
                 set_scope(mut scope, .Local, flag, usage)?
+                i += 1
+            }
+            "--here" => {
+                once(here, flag, usage)?
+                here = true
                 i += 1
             }
             "--cwd" => {
@@ -567,17 +573,28 @@ fn config_args(args: [str], usage: str) -> Action fails { Usage } {
     }
     match verb {
         "get" => {
+            if here && !(scope is .Some(.Project) || scope is .Some(.Local)) {
+                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            }
             if pos.len() > 1 { fail wrong("unexpected argument '${pos[1]}' for 'config get'; usage: $usage") }
-            .ConfigGet { key: if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }, scope, cwd }
+            .ConfigGet { key: if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }, scope, cwd, here }
         }
         "set" => {
+            let sc = scope ?? .Global
+            if here && sc is .Global {
+                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            }
             if pos.len() < 2 { fail wrong(usage) }
             if pos.len() > 2 { fail wrong("unexpected argument '${pos[2]}' for 'config set'; usage: $usage") }
-            .ConfigSet { key: pos[0].clone(), value: pos[1].clone(), scope: scope ?? .Global, cwd }
+            .ConfigSet { key: pos[0].clone(), value: pos[1].clone(), scope: sc, cwd, here }
         }
         _ => {
+            let sc = scope ?? .Global
+            if here && sc is .Global {
+                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            }
             if pos.len() > 0 { fail wrong("unexpected argument '${pos[0]}' for 'config reset'; usage: $usage") }
-            .ConfigReset { scope: scope ?? .Global, cwd }
+            .ConfigReset { scope: sc, cwd, here }
         }
     }
 }

@@ -15,8 +15,8 @@ const EXEC_ARGS: [str; 19] = ["command", "cwd", "env", "shell", "timeout_ms", "y
 const SEARCH_ARGS: [str; 23] = ["mode", "pattern", "path", "cwd", "glob", "type", "type_not", "fixed_strings", "word_regexp", "ignore_case", "context", "context_before", "context_after", "max_count", "files_only", "hidden", "no_ignore", "multiline", "multiline_dotall", "offset", "head_limit", "max_output_lines", "max_output_bytes"]
 const READ_LOG_ARGS: [str; 9] = ["run_id", "start_line", "end_line", "tail", "pattern", "ignore_case", "context", "context_before", "context_after"]
 const JOB_ARGS: [str; 15] = ["action", "id", "since_line", "tail", "pattern", "ignore_case", "input", "eof", "cols", "rows", "wait_for", "wait_ms", "wait_for_prompt", "max_output_lines", "max_output_bytes"]
-const GET_CONFIG_ARGS: [str; 1] = ["cwd"]
-const SET_CONFIG_ARGS: [str; 4] = ["key", "value", "scope", "cwd"]
+const GET_CONFIG_ARGS: [str; 2] = ["cwd", "scope"]
+const SET_CONFIG_ARGS: [str; 5] = ["key", "value", "scope", "cwd", "here"]
 
 fn has_arg_name(allowed: [str], name: str) -> bool {
     for k in allowed { if k == name { return true } }
@@ -57,7 +57,8 @@ fn run_tool(client: daemon.Client, name: str, args: std.json.DocNode, key: str) 
             "read_log" => read_log_tool(args)?
             "job" => ask_for_text(client, job_request(args, key)?)?
             "get_config" => {
-                let cwd = text_arg(args, "cwd")?
+                let global_only = parse_get_config_scope(args)?
+                let cwd: Option<str> = if global_only { .None } else { .Some(text_arg(args, "cwd")? ?? win.current_dir()) }
                 ask_for_text(client, .GetConfig { cwd })?
             }
             "set_config" => {
@@ -67,8 +68,9 @@ fn run_tool(client: daemon.Client, name: str, args: std.json.DocNode, key: str) 
                     .Some(raw) => core.ConfigScope.parse(raw) catch { e => fail refusal(e.axi()) }
                     .None => core.ConfigScope.Global
                 }
+                let here = parse_set_config_here(args, scope)?
                 let cwd: Option<str> = if scope is .Global { text_arg(args, "cwd")? } else { .Some(text_arg(args, "cwd")? ?? win.current_dir()) }
-                ask_for_text(client, .SetConfig { key: setting, value: std.text.from_utf8_lossy(value.raw_bytes()), scope, cwd })?
+                ask_for_text(client, .SetConfig { key: setting, value: std.text.from_utf8_lossy(value.raw_bytes()), scope, cwd, here })?
             }
             _ => fail refusal("unknown tool: $name")
         }
@@ -214,12 +216,33 @@ fn search_pagination(args: std.json.DocNode) -> (Option<u64>, Option<u64>) fails
     (offset, head_limit)
 }
 
+fn parse_get_config_scope(args: std.json.DocNode) -> bool fails { Refused } {
+    let .Some(raw) = text_arg(args, "scope")? else { return false }
+    let low = core.trim_lower(raw)
+    match low {
+        "effective" => false
+        "global" => true
+        _ => fail invalid("invalid 'scope': ${core.debug_text(raw)} (expected \"effective\" or \"global\")")
+    }
+}
+
+fn parse_set_config_here(args: std.json.DocNode, scope: core.ConfigScope) -> bool fails { Refused } {
+    let here = flag_arg(args, "here")?
+    if here && scope is .Global {
+        fail invalid("'here' requires scope \"project\" or \"local\"")
+    }
+    here
+}
+
 fn search_tool(client: daemon.Client, args: std.json.DocNode) -> Answer needs { win.Sys } fails { Refused } {
     let rg = rg_args(args)?
     let (offset, head_limit) = search_pagination(args)?
     let cwd = text_arg(args, "cwd")? ?? win.current_dir()
     let core.Response { exit_code, stdout, stderr, .. } = ask_daemon(client, .ExecRg(core.ExecRg { args: rg, cwd, output_budget: budget_arg(args)?, offset, head_limit }))?
-    if stdout.is_empty() && exit_code == 1 { return Answer { text: "(no matches)" } }
+    if stdout.is_empty() && exit_code == 1 {
+        if stderr.is_empty() { return Answer { text: "(no matches)" } }
+        return Answer { text: "(no matches)\n$stderr" }
+    }
     stdout.push(stderr)
     Answer { text: move stdout, wrong: exit_code > 1 }
 }

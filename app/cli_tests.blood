@@ -1,16 +1,18 @@
 /// Unit tests for config CLI argument parsing (scopes, cwd, trust/untrust).
 namespace axish
 
-test "config get/set/reset parse scope and cwd flags" {
-    assert parse_args(["config", "get"])? == .ConfigGet { key: .None, scope: .None, cwd: .None }
-    assert parse_args(["config", "get", "max_lines"])? == .ConfigGet { key: .Some("max_lines"), scope: .None, cwd: .None }
-    assert parse_args(["config", "get", "--project"])? == .ConfigGet { key: .None, scope: .Some(.Project), cwd: .None }
-    assert parse_args(["config", "get", "--local", "--cwd", "C:\\repo", "max_lines"])? == .ConfigGet { key: .Some("max_lines"), scope: .Some(.Local), cwd: .Some("C:\\repo") }
-    assert parse_args(["config", "set", "max_lines", "300"])? == .ConfigSet { key: "max_lines", value: "300", scope: .Global, cwd: .None }
-    assert parse_args(["config", "set", "--local", "max_lines", "400"])? == .ConfigSet { key: "max_lines", value: "400", scope: .Local, cwd: .None }
-    assert parse_args(["config", "set", "--project", "--cwd=C:\\repo", "default_shell", "bash"])? == .ConfigSet { key: "default_shell", value: "bash", scope: .Project, cwd: .Some("C:\\repo") }
-    assert parse_args(["config", "reset"])? == .ConfigReset { scope: .Global, cwd: .None }
-    assert parse_args(["config", "reset", "--local"])? == .ConfigReset { scope: .Local, cwd: .None }
+test "config get/set/reset parse scope, here, and cwd flags" {
+    assert parse_args(["config", "get"])? == .ConfigGet { key: .None, scope: .None, cwd: .None, here: false }
+    assert parse_args(["config", "get", "max_lines"])? == .ConfigGet { key: .Some("max_lines"), scope: .None, cwd: .None, here: false }
+    assert parse_args(["config", "get", "--project"])? == .ConfigGet { key: .None, scope: .Some(.Project), cwd: .None, here: false }
+    assert parse_args(["config", "get", "--project", "--here"])? == .ConfigGet { key: .None, scope: .Some(.Project), cwd: .None, here: true }
+    assert parse_args(["config", "get", "--local", "--cwd", "C:\\repo", "max_lines"])? == .ConfigGet { key: .Some("max_lines"), scope: .Some(.Local), cwd: .Some("C:\\repo"), here: false }
+    assert parse_args(["config", "set", "max_lines", "300"])? == .ConfigSet { key: "max_lines", value: "300", scope: .Global, cwd: .None, here: false }
+    assert parse_args(["config", "set", "--local", "max_lines", "400"])? == .ConfigSet { key: "max_lines", value: "400", scope: .Local, cwd: .None, here: false }
+    assert parse_args(["config", "set", "--project", "--here", "--cwd=C:\\repo\\pkg", "default_shell", "bash"])? == .ConfigSet { key: "default_shell", value: "bash", scope: .Project, cwd: .Some("C:\\repo\\pkg"), here: true }
+    assert parse_args(["config", "reset"])? == .ConfigReset { scope: .Global, cwd: .None, here: false }
+    assert parse_args(["config", "reset", "--local"])? == .ConfigReset { scope: .Local, cwd: .None, here: false }
+    assert parse_args(["config", "reset", "--project", "--here"])? == .ConfigReset { scope: .Project, cwd: .None, here: true }
 }
 
 test "config trust and untrust parse subcommands and flags" {
@@ -29,8 +31,15 @@ test "config rejects invalid flags and extra arguments" {
     assert (try parse_args(["config", "unknown"])).is_err()
     assert (try parse_args(["config", "get", "a", "b"])).is_err()
     assert (try parse_args(["config", "get", "--project", "--local"])).is_err()
+    assert (try parse_args(["config", "get", "--here"])).is_err()
+    assert (try parse_args(["config", "get", "--global", "--here"])).is_err()
+    assert (try parse_args(["config", "get", "--project", "--here", "--here"])).is_err()
     assert (try parse_args(["config", "set", "max_lines"])).is_err()
+    assert (try parse_args(["config", "set", "--here", "max_lines", "1"])).is_err()
+    assert (try parse_args(["config", "set", "--global", "--here", "max_lines", "1"])).is_err()
     assert (try parse_args(["config", "set", "max_lines", "1", "extra"])).is_err()
+    assert (try parse_args(["config", "reset", "--here"])).is_err()
+    assert (try parse_args(["config", "reset", "--global", "--here"])).is_err()
     assert (try parse_args(["config", "reset", "extra"])).is_err()
     assert (try parse_args(["config", "trust", "list", "extra"])).is_err()
     assert (try parse_args(["config", "trust", "--unknown"])).is_err()

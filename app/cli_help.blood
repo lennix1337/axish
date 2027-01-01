@@ -15,7 +15,7 @@ fn usage_of(name: str) -> str {
         "shim" => "axish shim install [target_dir]"
         "hook" => "axish hook <claude | uninstall>"
         "daemon" => "axish daemon <status | start | stop [--force]>"
-        "config" => "axish config <get [--global|--project|--local] [--cwd <dir>] [key] | set [--global|--project|--local] [--cwd <dir>] <key> <value> | reset [--global|--project|--local] [--cwd <dir>] | trust [list | add [path] | remove [path] | [path]] [--allow-security-keys] | untrust [path]>"
+        "config" => "axish config <get [--global|--project|--local] [--here] [--cwd <dir>] [key] | set [--global|--project|--local] [--here] [--cwd <dir>] <key> <value> | reset [--global|--project|--local] [--here] [--cwd <dir>] | trust [list | add [path] | remove [path] | [path]] [--allow-security-keys] | untrust [path]>"
         "doctor" => "axish doctor [--json]"
         _ => ""
     }
@@ -234,6 +234,7 @@ fn command_help(name: str) -> str {
               --global                 Target global %LOCALAPPDATA%\\axish\\config.json (default for set/reset)
               --project                Target committed .axish/config.json in the repository root
               --local                  Target personal .axish/config.local.json (intended to remain untracked in Git)
+              --here                   With --project/--local: target cwd directly instead of snapping to the repository root
               --cwd <dir>              Resolve project layers relative to <dir> instead of the current directory
               --allow-security-keys    With trust: also allow SECURITY_KEYS overrides in this repository's config files
               -h, --help               Print help information

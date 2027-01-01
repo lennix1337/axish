@@ -78,8 +78,8 @@ pub fn TimeoutPolicy.text(p: TimeoutPolicy) -> str { if p is .Kill { "kill" } el
     Stats
     GetConfig { cwd: Option<str> = .None }
     /// `value` is JSON.
-    SetConfig { key: str, value: str, scope: ConfigScope = .Global, cwd: Option<str> = .None }
-    ResetConfig { scope: ConfigScope = .Global, cwd: Option<str> = .None }
+    SetConfig { key: str, value: str, scope: ConfigScope = .Global, cwd: Option<str> = .None, here: bool = false }
+    ResetConfig { scope: ConfigScope = .Global, cwd: Option<str> = .None, here: bool = false }
     Diagnostics
     ExecShell { call: ExecShell }
     /// Stops the `ExecShell` (with all its processes) or cancels the wait of the `JobStart`, `JobOutput`, or `JobInput` with this key.
