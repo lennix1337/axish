@@ -47,16 +47,22 @@ struct DoctorReport {
     checks: Vec<DoctorCheck> = []
 }
 
+fn DoctorCheck.effective_status(c: DoctorCheck) -> CheckStatus {
+    let status = c.status
+    for item in c.items { status = CheckStatus.worst(status, item.status) }
+    status
+}
+
 fn DoctorReport.overall_status(r: DoctorReport) -> CheckStatus {
     let status = CheckStatus.Pass
-    for c in r.checks { status = CheckStatus.worst(status, c.status) }
+    for c in r.checks { status = CheckStatus.worst(status, c.effective_status()) }
     status
 }
 
 fn DoctorReport.counts(r: DoctorReport) -> (u64, u64, u64) {
     let (passed, warned, failed): (u64, u64, u64) = (0, 0, 0)
     for c in r.checks {
-        match c.status {
+        match c.effective_status() {
             .Pass => passed += 1
             .Warn => warned += 1
             .Fail => failed += 1
@@ -72,7 +78,7 @@ fn DoctorReport.exit_code(r: DoctorReport) -> i32 {
 fn DoctorReport.render_text(r: DoctorReport) -> str {
     let out = "axish doctor (${r.version})\n\n"
     for c in r.checks {
-        out.push("${c.status.tag()} ${c.name}: ${c.details}\n")
+        out.push("${c.effective_status().tag()} ${c.name}: ${c.details}\n")
         if c.items.is_empty() {
             if c.remediation is .Some(fix) { out.push("       fix: $fix\n") }
         } else {
@@ -110,7 +116,7 @@ fn CheckItem.json(item: CheckItem) -> str {
 fn DoctorCheck.json(c: DoctorCheck) -> str {
     let parts: Vec<str> = [
         "      \"name\": ${std.json.encode(c.name)}"
-        "      \"status\": ${std.json.encode(c.status.text())}"
+        "      \"status\": ${std.json.encode(c.effective_status().text())}"
         "      \"details\": ${std.json.encode(c.details)}"
         "      \"path\": ${json_opt_str(c.path)}"
         "      \"remediation\": ${json_opt_str(c.remediation)}"
@@ -279,44 +285,176 @@ fn check_daemon(local_build: str, daemon: DaemonProbe) -> DoctorCheck {
     }
 }
 
-fn check_config(daemon: DaemonProbe) -> DoctorCheck needs { win.Sys } {
-    let path = core.config_path()
-    let exists = win.exists(path)
-    match try core.Config.try_load(path) {
-        .Ok(cfg) => {
-            if daemon.config_error is .Some(why) {
-                return DoctorCheck {
-                    name: "config"
-                    status: .Warn
-                    details: "$path is valid on disk, but running axishd reported: $why"
-                    path: .Some(path)
-                    remediation: .Some("axish daemon stop")
-                }
-            }
-            if !exists {
-                DoctorCheck {
-                    name: "config"
-                    status: .Pass
-                    details: "$path (not found; using defaults)"
-                    path: .Some(path)
-                }
-            } else {
-                DoctorCheck {
-                    name: "config"
-                    status: .Pass
-                    details: "$path (valid, default_shell=${cfg.default_shell.text()}, max_lines=${cfg.max_lines})"
-                    path: .Some(path)
-                }
-            }
-        }
-        .Err(e) => DoctorCheck {
-            name: "config"
+priv fn evaluate_config(
+    global_path: str
+    global_exists: bool
+    global_result: Result<core.Config, str>
+    daemon_config_error: Option<str>
+    trust_path: str
+    trust_error: Option<str>
+    resolved: core.ResolvedConfig
+) -> DoctorCheck {
+    let items: Vec<CheckItem> = []
+    let global_item = match global_result {
+        .Err(why) => CheckItem {
+            name: "global"
             status: .Fail
-            details: "$path: ${e.text()}"
-            path: .Some(path)
+            details: "$global_path: $why"
+            path: .Some(global_path.clone())
             remediation: .Some("axish config reset")
         }
+        .Ok(cfg) => {
+            if daemon_config_error is .Some(why) {
+                CheckItem {
+                    name: "global"
+                    status: .Warn
+                    details: "$global_path is valid on disk, but running axishd reported: $why"
+                    path: .Some(global_path.clone())
+                    remediation: .Some("axish daemon stop")
+                }
+            } else if !global_exists {
+                CheckItem {
+                    name: "global"
+                    status: .Pass
+                    details: "$global_path (not found; using defaults)"
+                    path: .Some(global_path.clone())
+                }
+            } else {
+                CheckItem {
+                    name: "global"
+                    status: .Pass
+                    details: "$global_path (valid, default_shell=${cfg.default_shell.text()}, max_lines=${cfg.max_lines})"
+                    path: .Some(global_path.clone())
+                }
+            }
+        }
     }
+    let global_details = global_item.details.clone()
+    items.push(global_item)
+
+    let trust_key = norm_dir_key(trust_path)
+    let has_trust_err = false
+    for err in resolved.layer_errors {
+        if norm_dir_key(err.path) == trust_key { has_trust_err = true }
+    }
+    if trust_error is .Some(why) && !has_trust_err {
+        items.push(CheckItem {
+            name: "trust registry"
+            status: .Fail
+            details: "$trust_path: $why"
+            path: .Some(trust_path.clone())
+            remediation: .Some("fix or remove invalid JSON in $trust_path")
+        })
+    }
+
+    if resolved.sources.len() > 1 {
+        for i in 1..resolved.sources.len() {
+            let src = resolved.sources[i]
+            let label = if std.text.ascii_lower_str(src).ends_with(core.LOCAL_CONFIG_FILE) { "local overlay" } else { "project overlay" }
+            items.push(CheckItem {
+                name: label
+                status: .Pass
+                details: "$src (active)"
+                path: .Some(src.clone())
+            })
+        }
+    }
+
+    for ignored in resolved.ignored_files {
+        items.push(CheckItem {
+            name: "untrusted overlay"
+            status: .Warn
+            details: "$ignored (ignored; project is not trusted)"
+            path: .Some(ignored.clone())
+            remediation: .Some("axish config trust")
+        })
+    }
+
+    for err in resolved.layer_errors {
+        if norm_dir_key(err.path) == trust_key {
+            items.push(CheckItem {
+                name: "trust registry"
+                status: .Fail
+                details: "${err.path}: ${err.error}"
+                path: .Some(err.path.clone())
+                remediation: .Some("fix or remove invalid JSON in ${err.path}")
+            })
+        } else {
+            let is_local = std.text.ascii_lower_str(err.path).ends_with(core.LOCAL_CONFIG_FILE)
+            let label = if is_local { "local overlay" } else { "project overlay" }
+            let fix = if err.error.contains("axish config trust --allow-security-keys") {
+                "axish config trust --allow-security-keys"
+            } else if is_local {
+                "fix ${err.path} or run 'axish config reset --local'"
+            } else {
+                "fix ${err.path} or run 'axish config reset --project'"
+            }
+            items.push(CheckItem {
+                name: label
+                status: .Fail
+                details: "${err.path}: ${err.error}"
+                path: .Some(err.path.clone())
+                remediation: .Some(fix)
+            })
+        }
+    }
+
+    let status = CheckStatus.Pass
+    let (passed, warned, failed): (u64, u64, u64) = (0, 0, 0)
+    let first_fix: Option<str> = .None
+    for item in items {
+        status = CheckStatus.worst(status, item.status)
+        match item.status {
+            .Pass => passed += 1
+            .Warn => warned += 1
+            .Fail => failed += 1
+        }
+        if first_fix.is_none() && item.remediation.is_some() { first_fix = item.remediation.clone() }
+    }
+
+    let details = if items.len() == 1 {
+        global_details
+    } else if failed > 0 {
+        "$failed error(s), $warned warning(s), $passed ok across ${items.len()} config layer(s)"
+    } else if warned > 0 {
+        "$warned warning(s), $passed ok across ${items.len()} config layer(s)"
+    } else {
+        "${resolved.sources.len()} active config layer(s) (default_shell=${resolved.config.default_shell.text()}, max_lines=${resolved.config.max_lines})"
+    }
+
+    let remediation: Option<str> = if status is .Pass { .None } else { first_fix }
+    DoctorCheck {
+        name: "config"
+        status
+        details
+        path: .Some(global_path.clone())
+        remediation
+        items
+    }
+}
+
+fn check_config(daemon: DaemonProbe) -> (DoctorCheck, core.Config) needs { win.Sys } {
+    let path = core.config_path()
+    let exists = win.exists(path)
+    let trust = core.trust_path()
+    let cwd = win.current_dir()
+    let (global_res, base_cfg): (Result<core.Config, str>, core.Config) = match try core.Config.try_load(path) {
+        .Ok(cfg) => (.Ok(cfg.clone()), cfg)
+        .Err(e) => (.Err(e.text().to_owned()), core.Config {})
+    }
+    let cache = core.ProjectConfigCache.new()
+    let resolved = core.resolve_for_cwd(base_cfg, path, cwd, mut cache)
+    let trust_err: Option<str> = if resolved.project_root.is_none() {
+        match try core.TrustRegistry.try_load(trust) {
+            .Ok(_) => .None
+            .Err(e) => .Some(e.text().to_owned())
+        }
+    } else {
+        .None
+    }
+    let effective = resolved.config.clone()
+    let check = evaluate_config(path, exists, global_res, daemon.config_error.clone(), trust, trust_err, resolved)
+    (check, effective)
 }
 
 fn probe_shells_local() -> Vec<(str, Option<str>)> needs { win.Sys } {
@@ -329,43 +467,99 @@ fn probe_shells_local() -> Vec<(str, Option<str>)> needs { win.Sys } {
     shells
 }
 
-priv fn evaluate_shells(shells: [(str, Option<str>)], from_daemon: bool) -> DoctorCheck {
+priv fn default_shell_name(kind: core.ShellKind) -> Option<str> {
+    match kind {
+        .Bash => .Some("bash")
+        .Cmd => .Some("cmd")
+        .PowerShell => .Some("powershell")
+        .Pwsh => .Some("pwsh")
+        _ => .None
+    }
+}
+
+priv fn evaluate_shells(shells: [(str, Option<str>)], from_daemon: bool, default_shell: core.ShellKind) -> DoctorCheck {
+    let any_shell = false
+    for s in shells {
+        if s.1.is_some() && (s.0 == "bash" || s.0 == "cmd" || s.0 == "powershell" || s.0 == "pwsh") {
+            any_shell = true
+        }
+    }
+    let wanted = default_shell_name(default_shell)
+    let saw_wanted = false
     let parts: Vec<str> = []
     let items: Vec<CheckItem> = []
-    let any_shell = false
+    let remediation: Option<str> = .None
     for s in shells {
         let name = s.0.clone()
         let found = s.1.clone()
+        let is_wanted = if wanted is .Some(w) { name == w } else { false }
+        if is_wanted { saw_wanted = true }
         if found is .Some(p) {
-            if name == "bash" || name == "cmd" || name == "powershell" || name == "pwsh" { any_shell = true }
             parts.push("$name=$p")
             items.push(CheckItem { name, status: .Pass, details: p.clone(), path: .Some(p) })
+        } else if is_wanted {
+            parts.push("$name=missing(default_shell)")
+            if any_shell {
+                let fix = "axish config set default_shell auto"
+                remediation = .Some(fix.clone())
+                items.push(CheckItem {
+                    name
+                    status: .Warn
+                    details: "missing (configured default_shell)"
+                    remediation: .Some(fix)
+                })
+            } else {
+                items.push(CheckItem {
+                    name
+                    status: .Fail
+                    details: "missing (configured default_shell)"
+                })
+            }
         } else {
             parts.push("$name=missing")
             items.push(CheckItem { name, status: .Warn, details: "missing" })
         }
     }
-    let source = if from_daemon { "daemon" } else { "local probe" }
-    if !any_shell {
-        return DoctorCheck {
-            name: "shells"
-            status: .Fail
-            details: "no supported shell found ($source): ${std.text.join(parts, " ")}"
-            items
+    if wanted is .Some(w) && !saw_wanted {
+        parts.push("$w=missing(default_shell)")
+        if any_shell {
+            let fix = "axish config set default_shell auto"
+            remediation = .Some(fix.clone())
+            items.push(CheckItem {
+                name: w.clone()
+                status: .Warn
+                details: "missing (configured default_shell)"
+                remediation: .Some(fix)
+            })
+        } else {
+            items.push(CheckItem {
+                name: w.clone()
+                status: .Fail
+                details: "missing (configured default_shell)"
+            })
         }
+    }
+    let status: CheckStatus = if !any_shell { .Fail } else { .Pass }
+    for item in items { status = CheckStatus.worst(status, item.status) }
+    let source = if from_daemon { "daemon" } else { "local probe" }
+    let details = if !any_shell {
+        "no supported shell found ($source): ${std.text.join(parts, " ")}"
+    } else {
+        "${std.text.join(parts, " ")} ($source)"
     }
     DoctorCheck {
         name: "shells"
-        status: .Pass
-        details: "${std.text.join(parts, " ")} ($source)"
+        status
+        details
+        remediation
         items
     }
 }
 
-fn check_shells(daemon: DaemonProbe) -> DoctorCheck needs { win.Sys } {
+fn check_shells(daemon: DaemonProbe, default_shell: core.ShellKind) -> DoctorCheck needs { win.Sys } {
     let from_daemon = daemon.running && !daemon.shells.is_empty()
     let shells = if from_daemon { daemon.shells.clone() } else { probe_shells_local() }
-    evaluate_shells(shells, from_daemon)
+    evaluate_shells(shells, from_daemon, default_shell)
 }
 
 /// Outcome of verifying a configured MCP binary path.
@@ -602,29 +796,36 @@ fn check_mcp(expected_bin: str) -> DoctorCheck needs { win.Sys } {
     summarize_mcp(move items, detected)
 }
 
-priv fn evaluate_hooks(path: str, exists: bool, found: bool) -> DoctorCheck {
-    if !exists {
-        return DoctorCheck {
+priv fn evaluate_hooks(path: str, state: HookState) -> DoctorCheck {
+    match state {
+        .Absent => DoctorCheck {
             name: "hooks"
             status: .Pass
             details: "no retired Claude Code hook ($path not found)"
             path: .Some(path.clone())
         }
-    }
-    if found {
-        DoctorCheck {
+        .Clean => DoctorCheck {
+            name: "hooks"
+            status: .Pass
+            details: "no retired axish hook in $path"
+            path: .Some(path.clone())
+        }
+        .RetiredHookPresent => DoctorCheck {
             name: "hooks"
             status: .Warn
             details: "retired axish PreToolUse hook found in $path"
             path: .Some(path.clone())
             remediation: .Some("axish hook uninstall")
         }
-    } else {
-        DoctorCheck {
-            name: "hooks"
-            status: .Pass
-            details: "no retired axish hook in $path"
-            path: .Some(path.clone())
+        .Unreadable(why) => {
+            let details = if why.contains(path) { "cannot inspect Claude settings ($why)" } else { "cannot inspect $path: $why" }
+            DoctorCheck {
+                name: "hooks"
+                status: .Warn
+                details
+                path: .Some(path.clone())
+                remediation: .Some("fix or remove invalid JSON in $path")
+            }
         }
     }
 }
@@ -637,10 +838,8 @@ fn check_hooks() -> DoctorCheck needs { win.Sys } {
             details: "USERPROFILE not set; cannot check ~/.claude/settings.json"
         }
     }
-    let path = hook_settings(roots.home)
-    let exists = win.exists(path)
-    let found = exists && has_claude_hook(roots.home)
-    evaluate_hooks(path, exists, found)
+    let (path, state) = inspect_claude_hook(roots.home)
+    evaluate_hooks(path, state)
 }
 
 /// Splits a Windows PATH string by `;`, honoring double quotes around entries.
@@ -718,6 +917,15 @@ priv fn evaluate_shims(dir: str, present_shims: [str], has_mark: bool, on_path: 
             remediation: .Some("axish shim install")
         }
     }
+    if !on_path {
+        return DoctorCheck {
+            name: "shims"
+            status: .Warn
+            details: "installed in $dir (${std.text.join(present_shims.to_vec(), ", ")}; $path_note)"
+            path: .Some(dir.clone())
+            remediation: .Some("Prepend to PATH: $$env:PATH = \"$dir;$$env:PATH\"")
+        }
+    }
     DoctorCheck {
         name: "shims"
         status: .Pass
@@ -751,13 +959,14 @@ pub fn run_doctor(as_json: bool) -> i32 needs { win.Sys } {
     let local_build = core.build_id()
     let daemon = probe_daemon(local_build)
     let (binary_check, expected_bin) = check_binary(local_build, daemon)
+    let (config_check, effective_cfg) = check_config(daemon)
     let report = DoctorReport {
         version: VERSION
         checks: [
             binary_check
             check_daemon(local_build, daemon)
-            check_config(daemon)
-            check_shells(daemon)
+            config_check
+            check_shells(daemon, effective_cfg.default_shell)
             check_mcp(expected_bin)
             check_hooks()
             check_shims()
@@ -889,19 +1098,29 @@ test "doctor stopped daemon and build mismatch" {
 test "doctor retired hook detection" {
     let path = "C:\\Users\\u\\.claude\\settings.json"
     let with_hook = "{\"model\":\"x\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"\\\"C:/axish/bin/axish.exe\\\" hook claude\"}]}]}}"
-    let root1 = parse_config(path, with_hook)?
-    let warned = evaluate_hooks(path, true, without_hook(with_hook, root1).is_some())
+    let warned = evaluate_hooks(path, inspect_hook_text(path, with_hook))
     assert warned.status == .Warn
     assert warned.remediation == .Some("axish hook uninstall")
 
     let clean_text = "{\"model\":\"x\"}"
-    let root2 = parse_config(path, clean_text)?
-    let clean = evaluate_hooks(path, true, without_hook(clean_text, root2).is_some())
+    let clean = evaluate_hooks(path, inspect_hook_text(path, clean_text))
     assert clean.status == .Pass
     assert clean.remediation.is_none()
 
-    let absent = evaluate_hooks(path, false, false)
+    let absent = evaluate_hooks(path, .Absent)
     assert absent.status == .Pass
+
+    // Malformed strict JSON (trailing comma or broken syntax) warns with path, error, and remediation.
+    let trailing = evaluate_hooks(path, inspect_hook_text(path, "{\"model\":\"x\",}"))
+    assert trailing.status == .Warn
+    assert trailing.details.contains("settings.json")
+    assert trailing.remediation.is_some()
+
+    let broken = evaluate_hooks(path, inspect_hook_text(path, "{ broken json"))
+    assert broken.status == .Warn
+    assert broken.details.contains("settings.json")
+    assert broken.path == .Some(path)
+    assert broken.remediation.is_some()
 }
 
 test "doctor shims and path matching" {
@@ -918,9 +1137,162 @@ test "doctor shims and path matching" {
     assert partial.details.contains("python.exe")
     assert partial.remediation == .Some("axish shim install")
 
+    // Installed shims off PATH must warn with exact PATH prepend remediation.
+    let complete_off = evaluate_shims(dir, ["rg.exe", "python.exe", "python3.exe"], true, false)
+    assert complete_off.status == .Warn
+    assert complete_off.details.contains("not on PATH")
+    assert complete_off.remediation == .Some("Prepend to PATH: $$env:PATH = \"$dir;$$env:PATH\"")
+
     let complete = evaluate_shims(dir, ["rg.exe", "python.exe", "python3.exe"], true, true)
     assert complete.status == .Pass
     assert complete.details.contains("on PATH")
+    assert complete.remediation.is_none()
+}
+
+test "doctor shells status rollup and default_shell checks" {
+    // Missing optional tool rolls up child WARN to parent WARN and summary count.
+    let partial_shells = evaluate_shells([
+        ("bash", .Some("C:\\Git\\usr\\bin\\bash.exe"))
+        ("cmd", .Some("C:\\Windows\\System32\\cmd.exe"))
+        ("rg", .None)
+    ], false, .Auto)
+    assert partial_shells.status == .Warn
+    let partial_report = DoctorReport { version: "1.0.1", checks: [partial_shells] }
+    assert partial_report.overall_status() == .Warn
+    assert partial_report.counts() == (0, 1, 0)
+    assert partial_report.exit_code() == 0
+    let partial_text = partial_report.render_text()
+    assert partial_text.contains("[WARN] shells:")
+    assert partial_text.contains("Summary: 0 passed, 1 warnings, 0 failed")
+
+    // All tools present passes cleanly.
+    let all_ok = evaluate_shells([
+        ("bash", .Some("C:\\Git\\usr\\bin\\bash.exe"))
+        ("cmd", .Some("C:\\Windows\\System32\\cmd.exe"))
+    ], true, .Bash)
+    assert all_ok.status == .Pass
+    assert all_ok.remediation.is_none()
+
+    // Missing explicit default_shell with another shell available warns with remediation.
+    let missing_default = evaluate_shells([
+        ("bash", .None)
+        ("cmd", .Some("C:\\Windows\\System32\\cmd.exe"))
+    ], false, .Bash)
+    assert missing_default.status == .Warn
+    assert missing_default.remediation == .Some("axish config set default_shell auto")
+    assert missing_default.items[0].status == .Warn
+    assert missing_default.items[0].details.contains("default_shell")
+    assert missing_default.items[0].remediation == .Some("axish config set default_shell auto")
+
+    // Missing explicit default_shell with no supported shell fails.
+    let no_shells = evaluate_shells([
+        ("bash", .None)
+        ("cmd", .None)
+        ("rg", .None)
+    ], false, .Bash)
+    assert no_shells.status == .Fail
+    assert no_shells.items[0].status == .Fail
+    assert no_shells.remediation.is_none()
+    let fail_report = DoctorReport { version: "1.0.1", checks: [no_shells] }
+    assert fail_report.exit_code() == 1
+}
+
+test "doctor report enforces parent-child status rollup" {
+    // Even if a DoctorCheck is constructed with .Pass, a .Warn or .Fail child rolls up everywhere.
+    let mismatched = DoctorReport {
+        version: "1.0.1"
+        checks: [
+            DoctorCheck {
+                name: "shells"
+                status: .Pass
+                details: "probe"
+                items: [
+                    CheckItem { name: "cmd", status: .Pass, details: "cmd.exe" }
+                    CheckItem { name: "rg", status: .Warn, details: "missing" }
+                ]
+            }
+        ]
+    }
+    assert mismatched.overall_status() == .Warn
+    assert mismatched.counts() == (0, 1, 0)
+    assert mismatched.render_text().contains("[WARN] shells:")
+    assert mismatched.render_text().contains("Summary: 0 passed, 1 warnings, 0 failed")
+    let cursor = std.json.Cursor.new(mismatched.render_json())
+    assert cursor.field("status")?.as_str()? == "warn"
+    assert cursor.field("summary")?.field("warn")?.as_u64()? == 1
+}
+
+test "doctor layered config checks" {
+    let global_path = "C:\\Users\\u\\AppData\\Local\\axish\\config.json"
+    let trust_path = "C:\\Users\\u\\AppData\\Local\\axish\\trusted_projects.json"
+    let proj_path = "C:\\repo\\.axish\\config.json"
+    let local_path = "C:\\repo\\.axish\\config.local.json"
+
+    // Untrusted project config reports WARN with axish config trust remediation.
+    let untrusted = core.ResolvedConfig {
+        config: core.Config {}
+        cwd: "C:\\repo"
+        project_root: .Some("C:\\repo")
+        trusted: false
+        sources: [global_path.clone()]
+        ignored_files: [proj_path.clone()]
+    }
+    let untrusted_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, untrusted)
+    assert untrusted_check.status == .Warn
+    assert untrusted_check.path == .Some(global_path.clone())
+    assert untrusted_check.remediation == .Some("axish config trust")
+    assert untrusted_check.items.len() == 2
+    assert untrusted_check.items[0].status == .Pass
+    assert untrusted_check.items[1].status == .Warn
+    assert untrusted_check.items[1].path == .Some(proj_path.clone())
+    assert untrusted_check.items[1].remediation == .Some("axish config trust")
+
+    // Active trusted project + local overlays report PASS.
+    let active_cfg = core.Config { max_lines: 250, default_shell: .Bash }
+    let trusted = core.ResolvedConfig {
+        config: active_cfg
+        cwd: "C:\\repo"
+        project_root: .Some("C:\\repo")
+        trusted: true
+        sources: [global_path.clone(), proj_path.clone(), local_path.clone()]
+    }
+    let trusted_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, trusted)
+    assert trusted_check.status == .Pass
+    assert trusted_check.items.len() == 3
+    assert trusted_check.items[1].status == .Pass
+    assert trusted_check.items[2].status == .Pass
+
+    // Malformed trusted_projects.json reports FAIL.
+    let bad_trust = core.ResolvedConfig {
+        config: core.Config {}
+        cwd: "C:\\repo"
+        project_root: .Some("C:\\repo")
+        trusted: false
+        sources: [global_path.clone()]
+        layer_errors: [core.LayerError { path: trust_path.clone(), error: "expected value at line 1" }]
+    }
+    let bad_trust_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, bad_trust)
+    assert bad_trust_check.status == .Fail
+    assert bad_trust_check.items[1].name == "trust registry"
+    assert bad_trust_check.items[1].status == .Fail
+    assert bad_trust_check.items[1].details.contains("trusted_projects.json")
+    assert bad_trust_check.items[1].remediation.is_some()
+
+    // Invalid project overlay reports FAIL with file path, error details, and remediation.
+    let bad_overlay = core.ResolvedConfig {
+        config: core.Config {}
+        cwd: "C:\\repo"
+        project_root: .Some("C:\\repo")
+        trusted: true
+        sources: [global_path.clone()]
+        layer_errors: [core.LayerError { path: proj_path.clone(), error: "max_lines must be greater than 0" }]
+    }
+    let bad_overlay_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, bad_overlay)
+    assert bad_overlay_check.status == .Fail
+    assert bad_overlay_check.items[1].status == .Fail
+    assert bad_overlay_check.items[1].path == .Some(proj_path)
+    assert bad_overlay_check.items[1].details.contains("max_lines must be greater than 0")
+    assert bad_overlay_check.items[1].remediation.is_some()
 }
 
 test "doctor report json and exit codes" {
