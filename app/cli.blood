@@ -27,9 +27,9 @@ namespace axish
     DaemonStatus
     DaemonStart
     DaemonStop { force: bool }
-    ConfigGet { key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str> }
-    ConfigSet { key: str, value: str, scope: core.ConfigScope, cwd: Option<str> }
-    ConfigReset { scope: core.ConfigScope, cwd: Option<str> }
+    ConfigGet { key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str>, here: bool = false }
+    ConfigSet { key: str, value: str, scope: core.ConfigScope, cwd: Option<str>, here: bool = false }
+    ConfigReset { scope: core.ConfigScope, cwd: Option<str>, here: bool = false }
     ConfigTrustList
     ConfigTrustAdd { path: Option<str>, allow_security_keys: bool }
     ConfigTrustRemove { path: Option<str> }
@@ -39,7 +39,7 @@ namespace axish
 @derive(Eq) pub struct ShellAsk { pub command: str, pub powershell: bool, pub raw: bool, pub no_daemon: bool }
 @derive(Eq) pub struct OutputAsk { pub id: str, pub since_line: Option<u64> = .None, pub tail: Option<u64> = .None, pub wait_for: Option<str> = .None, pub wait_ms: Option<u64> = .None, pub pattern: Option<str> = .None, pub ignore_case: bool = false }
 @derive(Eq) pub struct InputAsk { pub id: str, pub text: Option<str> = .None, pub eof: bool = false, pub wait_for: Option<str> = .None, pub wait_ms: Option<u64> = .None }
-@derive(Eq) pub struct LogAsk { pub run_id: str, pub start: u64 = 1, pub end: Option<u64> = .None, pub pattern: Option<str> = .None, pub ignore_case: bool = false }
+@derive(Eq) pub struct LogAsk { pub run_id: str, pub start: u64 = 1, pub end: Option<u64> = .None, pub tail: Option<u64> = .None, pub pattern: Option<str> = .None, pub ignore_case: bool = false, pub before: u64 = 0, pub after: u64 = 0 }
 @derive(Eq) pub struct InstallAsk { pub dir: Option<str> = .None, pub mcp: Option<Clients> = .None, pub shims: bool = false, pub dry_run: bool = false }
 @derive(Eq) pub struct UninstallAsk { pub dir: Option<str> = .None, pub mcp: Option<Clients> = .None, pub hooks: bool = false, pub shims: bool = false, pub binary: bool = false, pub dry_run: bool = false }
 
@@ -292,13 +292,19 @@ fn line_range(raw: str, usage: str) -> (u64, Option<u64>) fails { Usage } {
     (start, .Some(end))
 }
 
+fn context_count(raw: str, flag: str, usage: str) -> u64 fails { Usage } {
+    let .Some(n) = whole(raw) else { fail wrong("invalid $flag value '$raw' (expected non-negative integer); usage: $usage") }
+    n
+}
+
 fn log_args(args: [str], usage: str) -> Action fails { Usage } {
     let ask = LogAsk { run_id: "" }
     let (named, ranged) = (false, false)
+    let (context, before, after): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].clone()
-        let (flag, inline) = split_flag(arg, ["--lines", "--pattern"])
+        let (flag, inline) = split_flag(arg, ["--lines", "--tail", "--pattern", "-C", "--context", "-B", "--before-context", "-A", "--after-context"])
         match flag {
             "--lines" => {
                 once(ranged, flag, usage)?
@@ -308,6 +314,12 @@ fn log_args(args: [str], usage: str) -> Action fails { Usage } {
                 ask.start = start
                 ask.end = end
                 ranged = true
+                i += step
+            }
+            "--tail" => {
+                once(ask.tail.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                ask.tail = .Some(tail_count(raw, usage)?)
                 i += step
             }
             "--pattern" => {
@@ -320,6 +332,24 @@ fn log_args(args: [str], usage: str) -> Action fails { Usage } {
                 ask.ignore_case = true
                 i += 1
             }
+            "-C" | "--context" => {
+                once(context.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                context = .Some(context_count(raw, flag, usage)?)
+                i += step
+            }
+            "-B" | "--before-context" => {
+                once(before.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                before = .Some(context_count(raw, flag, usage)?)
+                i += step
+            }
+            "-A" | "--after-context" => {
+                once(after.is_some(), flag, usage)?
+                let (raw, step) = flag_value(args, i, inline, flag, usage)?
+                after = .Some(context_count(raw, flag, usage)?)
+                i += step
+            }
             _ => {
                 if arg.starts_with("-") { fail wrong("unknown flag '$arg'; usage: $usage") }
                 if named { fail wrong("unexpected positional argument '$arg'; usage: $usage") }
@@ -330,6 +360,15 @@ fn log_args(args: [str], usage: str) -> Action fails { Usage } {
         }
     }
     if !named { fail wrong(usage) }
+    if ask.tail.is_some() {
+        if ranged { fail wrong("cannot combine '--tail' and '--lines'; pass only one; usage: $usage") }
+        if ask.pattern.is_some() { fail wrong("cannot combine '--tail' and '--pattern'; pass only one; usage: $usage") }
+    }
+    if ask.pattern.is_none() && (context.is_some() || before.is_some() || after.is_some()) {
+        fail wrong("context flags (-C, -B, -A) require '--pattern'; usage: $usage")
+    }
+    ask.before = before ?? context ?? 0
+    ask.after = after ?? context ?? 0
     .Log(ask)
 }
 
@@ -492,6 +531,7 @@ fn config_args(args: [str], usage: str) -> Action fails { Usage } {
     }
     let scope: Option<core.ConfigScope> = .None
     let cwd: Option<str> = .None
+    let here = false
     let pos: Vec<str> = []
     let i: u64 = 1
     while i < args.len() {
@@ -508,6 +548,11 @@ fn config_args(args: [str], usage: str) -> Action fails { Usage } {
             }
             "--local" => {
                 set_scope(mut scope, .Local, flag, usage)?
+                i += 1
+            }
+            "--here" => {
+                once(here, flag, usage)?
+                here = true
                 i += 1
             }
             "--cwd" => {
@@ -528,17 +573,28 @@ fn config_args(args: [str], usage: str) -> Action fails { Usage } {
     }
     match verb {
         "get" => {
+            if here && !(scope is .Some(.Project) || scope is .Some(.Local)) {
+                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            }
             if pos.len() > 1 { fail wrong("unexpected argument '${pos[1]}' for 'config get'; usage: $usage") }
-            .ConfigGet { key: if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }, scope, cwd }
+            .ConfigGet { key: if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }, scope, cwd, here }
         }
         "set" => {
+            let sc = scope ?? .Global
+            if here && sc is .Global {
+                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            }
             if pos.len() < 2 { fail wrong(usage) }
             if pos.len() > 2 { fail wrong("unexpected argument '${pos[2]}' for 'config set'; usage: $usage") }
-            .ConfigSet { key: pos[0].clone(), value: pos[1].clone(), scope: scope ?? .Global, cwd }
+            .ConfigSet { key: pos[0].clone(), value: pos[1].clone(), scope: sc, cwd, here }
         }
         _ => {
+            let sc = scope ?? .Global
+            if here && sc is .Global {
+                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            }
             if pos.len() > 0 { fail wrong("unexpected argument '${pos[0]}' for 'config reset'; usage: $usage") }
-            .ConfigReset { scope: scope ?? .Global, cwd }
+            .ConfigReset { scope: sc, cwd, here }
         }
     }
 }

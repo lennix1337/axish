@@ -77,6 +77,22 @@ pub fn ConfigOverlay.try_load(path: str, allow_security: bool) -> ConfigOverlay 
     ConfigOverlay.parse(raw, allow_security)?
 }
 
+/// Loads an overlay file for read-only inspection: parses security keys while still rejecting daemon-only keys.
+pub fn ConfigOverlay.try_load_inspect(path: str) -> ConfigOverlay needs { win.Sys } fails { ConfigError } {
+    ConfigOverlay.try_load(path, true)?
+}
+
+/// Returns the names of any project security keys present in this overlay.
+pub fn ConfigOverlay.security_keys(overlay: ConfigOverlay) -> Vec<str> {
+    let keys: Vec<str> = []
+    for i in 0..KEYS.len() {
+        if overlay.present & (1u64 << i) != 0 && is_project_security_key(KEYS[i]) {
+            keys.push(KEYS[i].clone())
+        }
+    }
+    keys
+}
+
 /// Sets a single key in this overlay, validating bounds against `effective_base` before mutating.
 pub fn ConfigOverlay.set_key(mut overlay: ConfigOverlay, key: str, value: str, allow_security: bool, effective_base: Config) fails { ConfigError } {
     let .Some(i) = key_index(key) else { fail unknown_key(key) }
@@ -263,10 +279,11 @@ pub struct ProjectConfigCache {
     priv trust: CachedTrust
     priv home: CachedHome
     priv discoveries: Map<str, CachedDiscovery>
+    priv warned: Map<str, str>
 }
 
 pub fn ProjectConfigCache.new() -> ProjectConfigCache {
-    ProjectConfigCache { overlays: Map.new(), trust: CachedTrust {}, home: CachedHome {}, discoveries: Map.new() }
+    ProjectConfigCache { overlays: Map.new(), trust: CachedTrust {}, home: CachedHome {}, discoveries: Map.new(), warned: Map.new() }
 }
 
 pub fn ProjectConfigCache.clear(mut c: ProjectConfigCache) {
@@ -274,6 +291,7 @@ pub fn ProjectConfigCache.clear(mut c: ProjectConfigCache) {
     c.trust = CachedTrust {}
     c.home = CachedHome {}
     c.discoveries = Map.new()
+    c.warned = Map.new()
 }
 
 pub fn ProjectConfigCache.invalidate_overlay(mut c: ProjectConfigCache, path: str) {
@@ -581,9 +599,19 @@ fn project_target_dir_with_home(cwd: str, home: Option<str>) -> Result<str, Conf
 }
 
 /// Resolves the canonical target directory for `--project`/`--local` writes and the trust root for `cwd`.
-/// Returns `(canonical_target_dir, git_or_project_root)`.
+/// Returns the canonical repository or project root.
 pub fn project_target_dir(cwd: str) -> Result<str, ConfigError> needs { win.Sys } {
     project_target_dir_with_home(cwd, user_home_key())
+}
+
+/// Resolves the canonical directory where a `--project`/`--local` overlay file lives.
+/// When `here` is true, targets canonical `cwd` directly instead of snapping to `project_target_dir(cwd)`.
+pub fn overlay_target_dir(cwd: str, here: bool) -> Result<str, ConfigError> needs { win.Sys } {
+    if here {
+        let .Some(canon) = canonical_dir(cwd) else { return .Err(.Invalid("cannot resolve directory '$cwd'")) }
+        return .Ok(canon)
+    }
+    project_target_dir(cwd)
 }
 
 /// Returns the config file path for a project or local scope inside `root_dir`.
@@ -743,9 +771,22 @@ pub fn resolve_for_cwd_shared(global: Config, global_path: str, cwd: str, cache:
     apply_discovered_shared(global, global_path, layout, cache, false) ?? fallback
 }
 
+/// Result of saving a `.Project` or `.Local` overlay, including trust status for caller diagnostics.
+@derive(Eq) pub struct ScopedWriteResult {
+    pub json: str
+    pub project_root: str
+    pub trusted: bool
+    pub allow_security_keys: bool
+}
+
+/// Warning emitted on stderr when a CLI write saves a project/local overlay in an untrusted repository.
+pub fn untrusted_write_warning(project_root: str, scope: ConfigScope) -> str {
+    "[AXI: project_config] saved ${scope.text()} config in untrusted repository '$project_root'; changes are inactive until you run 'axish config trust'"
+}
+
 /// Validates and updates a key in a `.Project` or `.Local` overlay file.
 /// Enforces daemon-only key restrictions, MCP trust gate, and `SECURITY_KEYS` restrictions.
-pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str, scope: ConfigScope, cwd: str, caller: Caller, mut cache: ProjectConfigCache) -> Result<str, ConfigError> needs { win.Sys } {
+pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str, scope: ConfigScope, cwd: str, here: bool, caller: Caller, mut cache: ProjectConfigCache) -> Result<ScopedWriteResult, ConfigError> needs { win.Sys } {
     if key_index(key).is_none() { return .Err(unknown_key(key)) }
     if is_daemon_only_key(key) {
         return .Err(.Invalid("'$key' is a daemon-wide setting and cannot be set in project or local config"))
@@ -755,6 +796,14 @@ pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str,
         .Ok(r) => r
         .Err(e) => return .Err(e)
     }
+    let target_dir = if here {
+        match overlay_target_dir(cwd, true) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        root.clone()
+    }
     let (reg, trust_err) = cache.load_trust()
     if trust_err is .Some(why) {
         return .Err(.Invalid("cannot read trust registry: $why"))
@@ -763,6 +812,7 @@ pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str,
     if caller is .Mcp && trusted_entry.is_none() {
         return .Err(.PermissionDenied("MCP cannot edit ${scope.text()} config in untrusted repository '$root'; trust it locally with 'axish config trust'"))
     }
+    let trusted = trusted_entry.is_some()
     let allow_sec = if trusted_entry is .Some(e) { e.allow_security_keys } else { false }
     if caller is .Mcp && is_security_key(key) && !global.allow_mcp_security_edits {
         return .Err(.PermissionDenied("MCP cannot modify security key '$key' while allow_mcp_security_edits is false; edit it locally with 'axish config set $key <value>'"))
@@ -771,7 +821,7 @@ pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str,
         return .Err(.PermissionDenied("security key '$key' is blocked in project config unless security overrides are enabled locally with 'axish config trust --allow-security-keys'"))
     }
 
-    let target = scope_file_path(root, scope)
+    let target = scope_file_path(target_dir, scope)
     let overlay = match try ConfigOverlay.try_load(target, allow_sec) {
         .Ok(o) => o
         .Err(e) => return .Err(.Invalid("$target cannot be loaded: ${e.text()}"))
@@ -785,11 +835,11 @@ pub fn set_scoped_config(global: Config, global_path: str, key: str, value: str,
         return .Err(.Invalid("failed to save $target: ${e.text()}"))
     }
     cache.invalidate_for_root(root, target)
-    .Ok(overlay.json(0))
+    .Ok(ScopedWriteResult { json: overlay.json(0), project_root: root, trusted, allow_security_keys: allow_sec })
 }
 
 /// Lock-free daemon variant of `set_scoped_config`: all disk I/O runs outside `cache`.
-pub fn set_scoped_config_shared(global: Config, global_path: str, key: str, value: str, scope: ConfigScope, cwd: str, caller: Caller, cache: Mutex<ProjectConfigCache>) -> Result<str, ConfigError> needs { win.Sys } {
+pub fn set_scoped_config_shared(global: Config, global_path: str, key: str, value: str, scope: ConfigScope, cwd: str, here: bool, caller: Caller, cache: Mutex<ProjectConfigCache>) -> Result<ScopedWriteResult, ConfigError> needs { win.Sys } {
     if key_index(key).is_none() { return .Err(unknown_key(key)) }
     if is_daemon_only_key(key) {
         return .Err(.Invalid("'$key' is a daemon-wide setting and cannot be set in project or local config"))
@@ -799,6 +849,14 @@ pub fn set_scoped_config_shared(global: Config, global_path: str, key: str, valu
         .Ok(r) => r
         .Err(e) => return .Err(e)
     }
+    let target_dir = if here {
+        match overlay_target_dir(cwd, true) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        root.clone()
+    }
     let (reg, trust_err) = load_trust_shared(cache)
     if trust_err is .Some(why) {
         return .Err(.Invalid("cannot read trust registry: $why"))
@@ -807,6 +865,7 @@ pub fn set_scoped_config_shared(global: Config, global_path: str, key: str, valu
     if caller is .Mcp && trusted_entry.is_none() {
         return .Err(.PermissionDenied("MCP cannot edit ${scope.text()} config in untrusted repository '$root'; trust it locally with 'axish config trust'"))
     }
+    let trusted = trusted_entry.is_some()
     let allow_sec = if trusted_entry is .Some(e) { e.allow_security_keys } else { false }
     if caller is .Mcp && is_security_key(key) && !global.allow_mcp_security_edits {
         return .Err(.PermissionDenied("MCP cannot modify security key '$key' while allow_mcp_security_edits is false; edit it locally with 'axish config set $key <value>'"))
@@ -815,7 +874,7 @@ pub fn set_scoped_config_shared(global: Config, global_path: str, key: str, valu
         return .Err(.PermissionDenied("security key '$key' is blocked in project config unless security overrides are enabled locally with 'axish config trust --allow-security-keys'"))
     }
 
-    let target = scope_file_path(root, scope)
+    let target = scope_file_path(target_dir, scope)
     let overlay = match try ConfigOverlay.try_load(target, allow_sec) {
         .Ok(o) => o
         .Err(e) => return .Err(.Invalid("$target cannot be loaded: ${e.text()}"))
@@ -829,15 +888,23 @@ pub fn set_scoped_config_shared(global: Config, global_path: str, key: str, valu
         return .Err(.Invalid("failed to save $target: ${e.text()}"))
     }
     cache.with { mut c => c.invalidate_for_root(root, target) }
-    .Ok(overlay.json(0))
+    .Ok(ScopedWriteResult { json: overlay.json(0), project_root: root, trusted, allow_security_keys: allow_sec })
 }
 
 /// Resets (removes) a `.Project` or `.Local` overlay file.
-pub fn reset_scoped_config(scope: ConfigScope, cwd: str, caller: Caller, mut cache: ProjectConfigCache) -> Result<str, ConfigError> needs { win.Sys } {
+pub fn reset_scoped_config(scope: ConfigScope, cwd: str, here: bool, caller: Caller, mut cache: ProjectConfigCache) -> Result<str, ConfigError> needs { win.Sys } {
     let home = load_home_key_local(mut cache)
     let root = match project_target_dir_with_home(cwd, home) {
         .Ok(r) => r
         .Err(e) => return .Err(e)
+    }
+    let target_dir = if here {
+        match overlay_target_dir(cwd, true) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        root.clone()
     }
     let (reg, trust_err) = cache.load_trust()
     if trust_err is .Some(why) {
@@ -846,7 +913,7 @@ pub fn reset_scoped_config(scope: ConfigScope, cwd: str, caller: Caller, mut cac
     if caller is .Mcp && reg.find(root).is_none() {
         return .Err(.PermissionDenied("MCP cannot reset ${scope.text()} config in untrusted repository '$root'; trust it locally with 'axish config trust'"))
     }
-    let target = scope_file_path(root, scope)
+    let target = scope_file_path(target_dir, scope)
     if win.exists(target) {
         if (try win.delete_file(target)).err() is .Some(e) {
             return .Err(.Invalid("failed to remove $target: ${e.text()}"))
@@ -857,11 +924,19 @@ pub fn reset_scoped_config(scope: ConfigScope, cwd: str, caller: Caller, mut cac
 }
 
 /// Lock-free daemon variant of `reset_scoped_config`: all disk I/O runs outside `cache`.
-pub fn reset_scoped_config_shared(scope: ConfigScope, cwd: str, caller: Caller, cache: Mutex<ProjectConfigCache>) -> Result<str, ConfigError> needs { win.Sys } {
+pub fn reset_scoped_config_shared(scope: ConfigScope, cwd: str, here: bool, caller: Caller, cache: Mutex<ProjectConfigCache>) -> Result<str, ConfigError> needs { win.Sys } {
     let home = load_home_key_shared(cache)
     let root = match project_target_dir_with_home(cwd, home) {
         .Ok(r) => r
         .Err(e) => return .Err(e)
+    }
+    let target_dir = if here {
+        match overlay_target_dir(cwd, true) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        root.clone()
     }
     let (reg, trust_err) = load_trust_shared(cache)
     if trust_err is .Some(why) {
@@ -870,7 +945,7 @@ pub fn reset_scoped_config_shared(scope: ConfigScope, cwd: str, caller: Caller, 
     if caller is .Mcp && reg.find(root).is_none() {
         return .Err(.PermissionDenied("MCP cannot reset ${scope.text()} config in untrusted repository '$root'; trust it locally with 'axish config trust'"))
     }
-    let target = scope_file_path(root, scope)
+    let target = scope_file_path(target_dir, scope)
     if win.exists(target) {
         if (try win.delete_file(target)).err() is .Some(e) {
             return .Err(.Invalid("failed to remove $target: ${e.text()}"))
@@ -878,6 +953,97 @@ pub fn reset_scoped_config_shared(scope: ConfigScope, cwd: str, caller: Caller, 
     }
     cache.with { mut c => c.invalidate_for_root(root, target) }
     .Ok("{}")
+}
+
+/// Concise diagnostic summary for inactive (untrusted) or invalid project config layers.
+/// Returns `.None` when no files were ignored and no layer errors occurred.
+pub fn ResolvedConfig.warning_text(r: ResolvedConfig) -> Option<str> {
+    if r.ignored_files.is_empty() && r.layer_errors.is_empty() { return .None }
+    let lines: Vec<str> = []
+    if !r.ignored_files.is_empty() {
+        let root = r.project_root.clone() ?? r.cwd.clone()
+        lines.push("[AXI: project_config] ignored untrusted project config in '$root' (${std.text.join(r.ignored_files, ", ")}); run 'axish config trust' to enable")
+    }
+    for e in r.layer_errors {
+        lines.push("[AXI: project_config_error] ${e.path}: ${e.error}")
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// Pure deduplication helper for per-cache warning suppression.
+fn ProjectConfigCache.dedupe_warning(mut c: ProjectConfigCache, key: str, warning: Option<str>, fingerprint: str) -> Option<str> {
+    let .Some(text) = warning else {
+        let _ = c.warned.remove(key)
+        return .None
+    }
+    if c.warned.get_view(key) is .Some(prev) && prev == fingerprint {
+        return .None
+    }
+    c.warned.insert(key.clone(), fingerprint.clone())
+    .Some(text.clone())
+}
+
+fn ProjectConfigCache.trust_stamp(c: ProjectConfigCache) -> str {
+    "trust:${c.trust.exists}:${c.trust.written}:${c.trust.size}"
+}
+
+/// Returns `r.warning_text()` if it has not yet been emitted for the current cache/file state.
+pub fn ProjectConfigCache.take_warning(mut c: ProjectConfigCache, r: ResolvedConfig) -> Option<str> needs { win.Sys } {
+    let key = canonical_key(r.project_root.clone() ?? r.cwd.clone())
+    let warning = r.warning_text()
+    let .Some(text) = warning else {
+        return c.dedupe_warning(key, .None, "")
+    }
+    let parts: Vec<str> = [
+        text.clone()
+        c.trust_stamp()
+    ]
+    for p in r.ignored_files {
+        let stamp = match try win.meta(p) {
+            .Ok(m) => "${m.written}:${m.size}"
+            .Err(_) => "missing"
+        }
+        parts.push("ig:${canonical_key(p)}:$stamp")
+    }
+    for e in r.layer_errors {
+        let stamp = match try win.meta(e.path) {
+            .Ok(m) => "${m.written}:${m.size}"
+            .Err(_) => "missing"
+        }
+        parts.push("err:${canonical_key(e.path)}:$stamp")
+    }
+    let fp = std.text.join(parts, "\n")
+    c.dedupe_warning(key, .Some(text), fp)
+}
+
+/// Lock-free daemon variant of `ProjectConfigCache.take_warning`: all `win.meta` calls run outside `cache`.
+pub fn take_warning_shared(cache: Mutex<ProjectConfigCache>, r: ResolvedConfig) -> Option<str> needs { win.Sys } {
+    let key = canonical_key(r.project_root.clone() ?? r.cwd.clone())
+    let warning = r.warning_text()
+    let .Some(text) = warning else {
+        return cache.with { mut c => c.dedupe_warning(key, .None, "") }
+    }
+    let file_parts: Vec<str> = []
+    for p in r.ignored_files {
+        let stamp = match try win.meta(p) {
+            .Ok(m) => "${m.written}:${m.size}"
+            .Err(_) => "missing"
+        }
+        file_parts.push("ig:${canonical_key(p)}:$stamp")
+    }
+    for e in r.layer_errors {
+        let stamp = match try win.meta(e.path) {
+            .Ok(m) => "${m.written}:${m.size}"
+            .Err(_) => "missing"
+        }
+        file_parts.push("err:${canonical_key(e.path)}:$stamp")
+    }
+    cache.with { mut c =>
+        let parts: Vec<str> = [text.clone(), c.trust_stamp()]
+        for part in file_parts { parts.push(part.clone()) }
+        let fp = std.text.join(parts, "\n")
+        c.dedupe_warning(key, .Some(text), fp)
+    }
 }
 
 /// Trust metadata JSON block for `get_config` and CLI output.

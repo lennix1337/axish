@@ -270,3 +270,115 @@ class ProjectConfig(unittest.TestCase):
             results = list(pool.map(worker, range(6)))
         failures = [r for r in results if r is not None]
         self.assertEqual(failures, [])
+
+    def test_untrusted_overlay_inspection_and_write_warnings(self):
+        sb = self.sandbox("inspect_warn")
+        repo = make_repo(sb.work, "untrusted_sec")
+        write(
+            os.path.join(repo, ".axish", "config.json"),
+            json.dumps({"max_lines": 250, "blocked_commands": ["custom"], "env_set": {"FOO": "bar"}}),
+        )
+
+        # Read-only inspection succeeds with exit 0, valid stdout JSON, and stderr notice.
+        code, out, err = sb.run(["config", "get", "--project"], cwd=repo)
+        self.assertEqual(code, 0, out + err)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["max_lines"], 250)
+        self.assertEqual(parsed["blocked_commands"], ["custom"])
+        self.assertEqual(parsed["env_set"], {"FOO": "bar"})
+        self.assertIn("untrusted", err.lower())
+        self.assertIn("axish config trust", err)
+
+        # Trusted without --allow-security-keys still lets config get --project inspect security keys with notice.
+        self.assertEqual(sb.run(["config", "trust", repo])[0], 0)
+        code, out, err = sb.run(["config", "get", "--project"], cwd=repo)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out)["blocked_commands"], ["custom"])
+        self.assertIn("--allow-security-keys", err)
+
+        # CLI write to an untrusted repo saves overlay JSON on stdout and warns on stderr.
+        repo2 = make_repo(sb.work, "untrusted_write")
+        code, out, err = sb.run(["config", "set", "--project", "max_lines", "250"], cwd=repo2)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out), {"max_lines": 250})
+        self.assertIn("axish config trust", err)
+
+    def test_runtime_warnings_deduplicated_and_suppressed_by_raw(self):
+        sb = self.sandbox("runtime_warn")
+        repo = make_repo(sb.work, "untrusted_exec")
+        write(os.path.join(repo, ".axish", "config.json"), json.dumps({"max_lines": 250}))
+
+        # --raw suppresses project config warning and does not consume the deduplicated warning.
+        code, out, err = sb.run(["--raw", "-c", "echo raw1"], cwd=repo)
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("[AXI: project_config]", err)
+
+        # First non-raw command emits the untrusted layer warning on stderr.
+        code, out, err = sb.run(["-c", "echo first"], cwd=repo)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("[AXI: project_config]", err)
+        self.assertIn("axish config trust", err)
+
+        # Second non-raw command in the same unchanged state suppresses duplicate warning.
+        code, out, err = sb.run(["-c", "echo second"], cwd=repo)
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("[AXI: project_config]", err)
+
+    def test_mcp_get_config_defaults_to_cwd_and_supports_global_scope(self):
+        sb = self.sandbox("mcp_get_cfg")
+        repo = make_repo(sb.work, "mcp_repo")
+        write(os.path.join(repo, ".axish", "config.json"), json.dumps({"max_lines": 260}))
+        self.assertEqual(sb.run(["config", "trust", repo])[0], 0)
+
+        mcp = sb.mcp(cwd=repo)
+        # No arguments: resolves effective config for MCP server's cwd.
+        raw, is_err = mcp.call("get_config")
+        self.assertFalse(is_err, raw)
+        snap = json.loads(raw)
+        self.assertEqual(snap["config"]["max_lines"], 260)
+        self.assertTrue(snap["trust"]["trusted"])
+        self.assertEqual(len(snap["sources"]), 2)
+
+        # Explicit scope="global" returns global-only snapshot without project overrides.
+        raw_g, is_err = mcp.call("get_config", scope="global")
+        self.assertFalse(is_err, raw_g)
+        snap_g = json.loads(raw_g)
+        self.assertEqual(snap_g["config"]["max_lines"], 180)
+        self.assertNotIn("trust", snap_g)
+
+    def test_here_flag_targets_nested_subdirectory_overlay(self):
+        sb = self.sandbox("here_flag")
+        repo = make_repo(sb.work, "monorepo")
+        sub = os.path.join(repo, "packages", "api")
+        os.makedirs(sub, exist_ok=True)
+        self.assertEqual(sb.run(["config", "trust", repo])[0], 0)
+
+        # Write nested subdirectory overlay with --here.
+        code, out, err = sb.run(["config", "set", "--project", "--here", "max_lines", "300"], cwd=sub)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out), {"max_lines": 300})
+        self.assertTrue(os.path.exists(os.path.join(sub, ".axish", "config.json")))
+        self.assertFalse(os.path.exists(os.path.join(repo, ".axish", "config.json")))
+
+        # Inspect nested subdirectory overlay with --here.
+        code, out, err = sb.run(["config", "get", "--project", "--here"], cwd=sub)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out), {"max_lines": 300})
+
+        # Effective config in sub applies the nested overlay via repo root trust.
+        code, out, err = sb.run(["config", "get", "max_lines"], cwd=sub)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.strip(), "300")
+
+        # MCP set_config with here=True also targets the nested subdirectory overlay.
+        mcp = sb.mcp(cwd=sub)
+        raw_set, is_err = mcp.call("set_config", key="max_bytes", value=32768, scope="project", cwd=sub, here=True)
+        self.assertFalse(is_err, raw_set)
+        self.assertEqual(json.loads(raw_set)["max_bytes"], 32768)
+        self.assertFalse(os.path.exists(os.path.join(repo, ".axish", "config.json")))
+
+        # Reset nested subdirectory overlay with --here.
+        code, out, err = sb.run(["config", "reset", "--project", "--here"], cwd=sub)
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(os.path.join(sub, ".axish", "config.json")))
+        self.assertEqual(sb.run(["config", "get", "max_lines"], cwd=sub)[1].strip(), "180")

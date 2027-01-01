@@ -48,9 +48,9 @@ fn run(args: [str]) -> i32 needs { win.Sys } {
         .DaemonStatus => daemon_status()
         .DaemonStart => daemon_start()
         .DaemonStop(force) => daemon_stop(force)
-        .ConfigGet { key, scope, cwd } => config_get(key, scope, cwd)
-        .ConfigSet { key, value, scope, cwd } => config_set(key, value, scope, cwd)
-        .ConfigReset { scope, cwd } => config_reset(scope, cwd)
+        .ConfigGet { key, scope, cwd, here } => config_get(key, scope, cwd, here)
+        .ConfigSet { key, value, scope, cwd, here } => config_set(key, value, scope, cwd, here)
+        .ConfigReset { scope, cwd, here } => config_reset(scope, cwd, here)
         .ConfigTrustList => config_trust_list()
         .ConfigTrustAdd { path, allow_security_keys } => config_trust_add(path, allow_security_keys)
         .ConfigTrustRemove { path } => config_trust_remove(path)
@@ -140,7 +140,11 @@ fn run_shell(ask: ShellAsk) -> i32 needs { win.Sys } {
     }
     let global = core.Config.load(core.config_path())
     let cache = core.ProjectConfigCache.new()
-    let config = core.resolve_for_cwd(global, core.config_path(), cwd, mut cache).config
+    let resolved = core.resolve_for_cwd(global, core.config_path(), cwd, mut cache)
+    if !ask.raw {
+        if resolved.warning_text() is .Some(w) { win.warn(w) }
+    }
+    let config = resolved.config
     let env = config.env.apply(win.process_env(), win.Env.new())
     let world = shell.World.new(false)
     let ended = shell.eval(command, cwd, move env, win.Stop.after(limit ?? config.default_timeout_ms, 0), config, kind ?? config.default_shell, shell.Options {}, world)
@@ -233,9 +237,11 @@ fn show_log(ask: LogAsk) -> i32 needs { win.Sys } {
     let dir = win.join(core.data_dir(), "logs")
     let text = ""
     try {
-        if ask.pattern is .Some(p) {
+        if ask.tail is .Some(n) {
+            text = core.read_log_tail(dir, ask.run_id, n, core.LOG_READ_BYTES, .Cli)?
+        } else if ask.pattern is .Some(p) {
             let m = search.LineMatcher.new(p, ask.ignore_case)?
-            text = core.search_log(dir, ask.run_id, ask.start, ask.end, core.LOG_READ_BYTES, .Cli, p, ask.ignore_case, { line => m.is_match(line) })?
+            text = core.search_log(dir, ask.run_id, ask.start, ask.end, core.LOG_READ_BYTES, .Cli, p, ask.ignore_case, ask.before, ask.after, { line => m.is_match(line) })?
         } else { text = core.read_log(dir, ask.run_id, ask.start, ask.end, core.LOG_READ_BYTES, .Cli)? }
     } catch {
         search.BadPattern { text: why } => return complain("[AXI: invalid_pattern] $why", 2)
@@ -315,20 +321,44 @@ fn load_global_config() -> (core.Config, Option<str>) needs { win.Sys } {
     }
 }
 
-fn config_get(key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str>) -> i32 needs { win.Sys } {
+fn config_get(key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str>, here: bool) -> i32 needs { win.Sys } {
     let path = core.config_path()
     if scope is .Some(sc) && !(sc is .Global) {
         let dir = cwd ?? win.current_dir()
-        let root = match core.project_target_dir(dir) {
+        let trust_root = match core.project_target_dir(dir) {
             .Ok(r) => r
             .Err(e) => return complain(e.axi(), 1)
         }
+        let target_dir = if here {
+            match core.overlay_target_dir(dir, true) {
+                .Ok(d) => d
+                .Err(e) => return complain(e.axi(), 1)
+            }
+        } else {
+            trust_root.clone()
+        }
         let reg = core.TrustRegistry.try_load(core.trust_path()) ?? core.TrustRegistry {}
-        let allow_sec = if reg.find(root) is .Some(e) { e.allow_security_keys } else { false }
-        let file = core.scope_file_path(root, sc)
-        let overlay = core.ConfigOverlay.try_load(file, allow_sec) catch { e => return complain(e.axi(), 1) }
-        let .Some(k) = key else { return say("${overlay.json(0)}\n") }
-        return try { say("${overlay.get_key(k)?}\n") } catch { e => complain(e.axi(), 1) }
+        let trusted_entry = reg.find(trust_root)
+        let is_trusted = trusted_entry.is_some()
+        let allow_sec = if trusted_entry is .Some(e) { e.allow_security_keys } else { false }
+        let file = core.scope_file_path(target_dir, sc)
+        let overlay = core.ConfigOverlay.try_load_inspect(file) catch { e => return complain(e.axi(), 1) }
+        let out = if key is .Some(k) {
+            overlay.get_key(k) catch { e => return complain(e.axi(), 1) }
+        } else {
+            overlay.json(0)
+        }
+        let sec_keys = overlay.security_keys()
+        if !is_trusted {
+            if !sec_keys.is_empty() {
+                win.warn("[AXI: project_config] repository '$trust_root' is untrusted; '$file' is inactive and contains security keys (${std.text.join(sec_keys, ", ")}). To enable this file, remove those keys before running 'axish config trust', or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
+            } else {
+                win.warn("[AXI: project_config] repository '$trust_root' is untrusted; '$file' is inactive until you run 'axish config trust'")
+            }
+        } else if !allow_sec && !sec_keys.is_empty() {
+            win.warn("[AXI: project_config] repository '$trust_root' is trusted without security overrides; '$file' is inactive because it contains security keys (${std.text.join(sec_keys, ", ")}). Remove those keys or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
+        }
+        return say("$out\n")
     }
     let (global, broken) = load_global_config()
     if broken is .Some(why) { win.write_all(win.std_err(), std.bytes.of_str(core.config_load_error(path, why))) ?? () }
@@ -345,19 +375,22 @@ fn config_get(key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str
     let .Some(k) = key else { return say("${resolved.cli_json()}\n") }
     try { say("${resolved.config.get_key(k)?}\n") } catch { e => complain(e.axi(), 1) }
 }
-fn config_set(key: str, raw: str, scope: core.ConfigScope, cwd: Option<str>) -> i32 needs { win.Sys } {
+fn config_set(key: str, raw: str, scope: core.ConfigScope, cwd: Option<str>, here: bool) -> i32 needs { win.Sys } {
     let value = core.cli_value(key, raw) catch { e => return complain(e.axi(), 2) }
     if !(scope is .Global) {
         let dir = cwd ?? win.current_dir()
-        if ask_running(.SetConfig { key: key.clone(), value: value.clone(), scope, cwd: .Some(dir.clone()) }) is .Some(r) { return show(r) }
+        if ask_running(.SetConfig { key: key.clone(), value: value.clone(), scope, cwd: .Some(dir.clone()), here }) is .Some(r) { return show(r) }
         let global = core.Config.load(core.config_path())
         let cache = core.ProjectConfigCache.new()
-        return match core.set_scoped_config(global, core.config_path(), key, value, scope, dir, .Cli, mut cache) {
-            .Ok(json) => say("$json\n")
+        return match core.set_scoped_config(global, core.config_path(), key, value, scope, dir, here, .Cli, mut cache) {
+            .Ok(saved) => {
+                if !saved.trusted { win.warn(core.untrusted_write_warning(saved.project_root, scope)) }
+                say("${saved.json}\n")
+            }
             .Err(e) => complain(e.axi(), 1)
         }
     }
-    if ask_running(.SetConfig { key: key.clone(), value: value.clone(), scope: .Global, cwd: .None }) is .Some(r) { return show(r) }
+    if ask_running(.SetConfig { key: key.clone(), value: value.clone(), scope: .Global, cwd: .None, here: false }) is .Some(r) { return show(r) }
     let path = core.config_path()
     let config = core.Config.try_load(path) catch { e => {
         win.write_all(win.std_err(), std.bytes.of_str(core.config_load_error(path, e.text().to_owned()))) ?? ()
@@ -366,17 +399,17 @@ fn config_set(key: str, raw: str, scope: core.ConfigScope, cwd: Option<str>) -> 
     config.set_key(key, value, .Cli) catch { e => return complain(e.axi(), 1) }
     save_config(config, path)
 }
-fn config_reset(scope: core.ConfigScope, cwd: Option<str>) -> i32 needs { win.Sys } {
+fn config_reset(scope: core.ConfigScope, cwd: Option<str>, here: bool) -> i32 needs { win.Sys } {
     if !(scope is .Global) {
         let dir = cwd ?? win.current_dir()
-        if ask_running(.ResetConfig { scope, cwd: .Some(dir.clone()) }) is .Some(r) { return show(r) }
+        if ask_running(.ResetConfig { scope, cwd: .Some(dir.clone()), here }) is .Some(r) { return show(r) }
         let cache = core.ProjectConfigCache.new()
-        return match core.reset_scoped_config(scope, dir, .Cli, mut cache) {
+        return match core.reset_scoped_config(scope, dir, here, .Cli, mut cache) {
             .Ok(json) => say("$json\n")
             .Err(e) => complain(e.axi(), 1)
         }
     }
-    if ask_running(.ResetConfig { scope: .Global, cwd: .None }) is .Some(r) { show(r) } else { save_config(core.Config {}, core.config_path()) }
+    if ask_running(.ResetConfig { scope: .Global, cwd: .None, here: false }) is .Some(r) { show(r) } else { save_config(core.Config {}, core.config_path()) }
 }
 fn config_trust_list() -> i32 needs { win.Sys } {
     let path = core.trust_path()

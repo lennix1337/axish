@@ -261,6 +261,61 @@ test "three-phase overlay cache and invalidate_for_root evict only affected root
     assert cache.get_overlay_if_fresh(canonical_key(path_b), 30, 40, false).is_none()
 }
 
+test "overlay security_keys reports present project security keys and parse allows inspection" {
+    let clean = ConfigOverlay.parse(r#"{"max_lines": 250, "default_shell": "bash"}"#, true)?
+    assert clean.security_keys().is_empty()
+
+    let with_sec = ConfigOverlay.parse(r#"{"max_lines": 250, "blocked_commands": [], "env_set": {"FOO": "bar"}}"#, true)?
+    assert with_sec.security_keys() == ["blocked_commands", "env_set"]
+    assert with_sec.get_key("blocked_commands")? == "[]"
+    assert with_sec.get_key("env_set")?.contains("\"FOO\": \"bar\"")
+
+    // Daemon-only keys remain rejected even when allow_security is true.
+    assert (try ConfigOverlay.parse(r#"{"idle_secs": 600, "blocked_commands": []}"#, true)).is_err()
+}
+
+test "resolved warning_text and untrusted_write_warning format inactive and broken layers" {
+    let r = ResolvedConfig { config: Config {}, cwd: "C:\\work\\sub", project_root: .Some("C:\\work"), sources: ["global"] }
+    assert r.warning_text().is_none()
+
+    r.ignored_files.push("C:\\work\\.axish\\config.json")
+    let w1 = r.warning_text() ?? ""
+    assert w1.contains("[AXI: project_config]")
+    assert w1.contains("C:\\work")
+    assert w1.contains("axish config trust")
+
+    r.layer_errors.push(LayerError { path: "C:\\work\\.axish\\config.local.json", error: "trailing comma" })
+    let w2 = r.warning_text() ?? ""
+    assert w2.contains("[AXI: project_config]")
+    assert w2.contains("[AXI: project_config_error] C:\\work\\.axish\\config.local.json: trailing comma")
+
+    let write_warn = untrusted_write_warning("C:\\work", .Project)
+    assert write_warn.contains("project")
+    assert write_warn.contains("C:\\work")
+    assert write_warn.contains("axish config trust")
+}
+
+test "ProjectConfigCache.dedupe_warning suppresses repeated identical warnings and re-emits on change or clear" {
+    let cache = ProjectConfigCache.new()
+    let key = canonical_key("C:\\work")
+
+    // First emission succeeds; identical fingerprint is suppressed.
+    assert cache.dedupe_warning(key, .Some("warn1"), "fp1") == .Some("warn1")
+    assert cache.dedupe_warning(key, .Some("warn1"), "fp1").is_none()
+
+    // Fingerprint change (e.g. file mtime/size changed) emits again.
+    assert cache.dedupe_warning(key, .Some("warn1"), "fp2") == .Some("warn1")
+    assert cache.dedupe_warning(key, .Some("warn1"), "fp2").is_none()
+
+    // Clean resolution clears cached entry so a later warning emits again.
+    assert cache.dedupe_warning(key, .None, "").is_none()
+    assert cache.dedupe_warning(key, .Some("warn1"), "fp2") == .Some("warn1")
+
+    // Cache clear resets deduplication state.
+    cache.clear()
+    assert cache.dedupe_warning(key, .Some("warn1"), "fp2") == .Some("warn1")
+}
+
 test "shared config json parser keeps runtime array support and overlay error labels" {
     let arr_cfg = Config.parse("[220]")?
     assert arr_cfg.max_lines == 220
