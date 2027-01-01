@@ -33,6 +33,30 @@ fn without_hook(text: str, root: JsonNode) -> Option<str> {
     .None
 }
 
+/// Outcome of inspecting `~/.claude/settings.json` for the retired axish PreToolUse hook.
+@derive(Eq) enum HookState {
+    Absent
+    Clean
+    RetiredHookPresent
+    Unreadable { error: str }
+}
+
+/// Pure inspection of a Claude settings file's text for read-only diagnostics and unit tests.
+fn inspect_hook_text(path: str, text: str) -> HookState {
+    if core.json_fault(text) is .Some(why) { return .Unreadable("parse $path: $why") }
+    let root = parse_config(path, text) catch { Failure { text: why } => return .Unreadable(why) }
+    if without_hook(text, root).is_some() { .RetiredHookPresent } else { .Clean }
+}
+
+/// Read-only inspection of `~/.claude/settings.json`, distinguishing absent, clean, retired hook present, and unreadable/malformed JSON.
+fn inspect_claude_hook(home: str) -> (str, HookState) needs { win.Sys } {
+    let path = hook_settings(home)
+    if !win.exists(path) { return (path, .Absent) }
+    let (text, root) = read_settings(path) catch { Failure { text: why } => return (path, .Unreadable(why)) }
+    let state: HookState = if without_hook(text, root).is_some() { .RetiredHookPresent } else { .Clean }
+    (path, state)
+}
+
 /// False also when the settings cannot be read: they are not ours, and an install must not fail because of them.
 pub fn has_claude_hook(home: str) -> bool needs { win.Sys } {
     let path = hook_settings(home)

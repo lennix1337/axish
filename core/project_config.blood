@@ -23,34 +23,7 @@ fn check_project_key(key: str, allow_security: bool) fails { ConfigError } {
 
 /// Parses a partial project config JSON object.
 pub fn ConfigOverlay.parse(text: [u8], allow_security: bool) -> ConfigOverlay fails { ConfigError } {
-    let r = JsonReader { all: text }
-    let values = Config {}
-    let (shell, inherit) = ("auto", "all")
-    let seen: u64 = 0
-    let _ = try {
-        let first = r.peek()
-        if r.ended() { fail r.next("EOF while parsing a value") }
-        if first != '{' { fail r.wrong("struct ProjectConfigOverlay") }
-        r.at += 1
-        let is_first = true
-        while r.more(is_first, '}')? {
-            is_first = false
-            let name = r.text(true)?
-            let k = key_index(name)
-            if k is .Some(i) {
-                if seen & (1u64 << i) != 0 { fail r.here("duplicate field `$name`") }
-                seen |= 1u64 << i
-            }
-            r.colon()?
-            if k is .Some(i) {
-                values.read(i, mut r, mut shell, mut inherit)?
-            } else {
-                r.skip()?
-            }
-        }
-        r.at += 1
-        r.end()?
-    } catch { e => fail json_error(e, text) }
+    let (values, shell, inherit, seen) = Config.read_json_fields(text, false, "struct ProjectConfigOverlay")?
 
     // Enforce daemon-only and security key restrictions on all present fields.
     for i in 0..KEYS.len() {
@@ -124,39 +97,8 @@ pub fn ConfigOverlay.security_keys(overlay: ConfigOverlay) -> Vec<str> {
 pub fn ConfigOverlay.set_key(mut overlay: ConfigOverlay, key: str, value: str, allow_security: bool, effective_base: Config) fails { ConfigError } {
     let .Some(i) = key_index(key) else { fail unknown_key(key) }
     check_project_key(key, allow_security)?
-    let v = read_json(value) catch { e => fail json_error(e, value) }
     let next = overlay.clone()
-    match i {
-        0 => next.values.max_lines = as_count(key, v)?
-        1 => next.values.head_lines = as_count(key, v)?
-        2 => next.values.tail_lines = as_count(key, v)?
-        3 => next.values.max_bytes = as_count(key, v)?
-        4 => next.values.default_timeout_ms = as_count(key, v)?
-        6 => {
-            let .Text(s) = v else { fail .Invalid("'$key' expects a string value ($SHELLS)") }
-            next.values.default_shell = ShellKind.parse(s)?
-        }
-        7 => next.values.blocked_commands = as_strs(key, v)?
-        8 => next.values.allowed_directories = as_strs(key, v)?
-        10 => {
-            let .Text(s) = v else { fail .Invalid("'$key' expects a string value (all, core, none)") }
-            next.values.env.inherit = EnvInherit.parse(s)?
-        }
-        11 => next.values.env.ignore_default_excludes = as_bool(key, v)?
-        12 => next.values.env.exclude = as_strs(key, v)?
-        13 => next.values.env.include_only = as_strs(key, v)?
-        14 => {
-            let .Object { names, values } = v else { fail .Invalid("'$key' expects an object mapping variable names to string values") }
-            let vars = win.Env.new()
-            for n in 0..names.len() {
-                let .Text(s) = values[n] else { fail .Invalid("'$key' values must be strings") }
-                put_env(mut vars, names[n], s)
-            }
-            check_env(vars)?
-            next.values.env.set = move vars
-        }
-        _ => fail .Invalid("'$key' is a daemon-wide setting and cannot be set in project or local config")
-    }
+    next.values.apply_key_json(i, key, value)?
     next.present |= 1u64 << i
     next.values.tidy()
     let _ = next.apply(effective_base)?
