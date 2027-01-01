@@ -10,8 +10,47 @@ struct Refused { text: str }
 fn refusal(text: str) -> Refused { Refused { text: text.clone() } }
 fn invalid(text: str) -> Refused { Refused { text: "[AXI: invalid_config] $text" } }
 
+/// Top-level argument keys allowed for each MCP tool; must match `TOOLS` in `mcp_schema.blood`.
+const EXEC_ARGS: [str; 19] = ["command", "cwd", "env", "shell", "timeout_ms", "yield_ms", "on_timeout", "raw", "max_output_lines", "max_output_bytes", "background", "interactive", "tty", "cols", "rows", "wait_for", "wait_ms", "wait_for_prompt", "persist"]
+const SEARCH_ARGS: [str; 23] = ["mode", "pattern", "path", "cwd", "glob", "type", "type_not", "fixed_strings", "word_regexp", "ignore_case", "context", "context_before", "context_after", "max_count", "files_only", "hidden", "no_ignore", "multiline", "multiline_dotall", "offset", "head_limit", "max_output_lines", "max_output_bytes"]
+const READ_LOG_ARGS: [str; 9] = ["run_id", "start_line", "end_line", "tail", "pattern", "ignore_case", "context", "context_before", "context_after"]
+const JOB_ARGS: [str; 15] = ["action", "id", "since_line", "tail", "pattern", "ignore_case", "input", "eof", "cols", "rows", "wait_for", "wait_ms", "wait_for_prompt", "max_output_lines", "max_output_bytes"]
+const GET_CONFIG_ARGS: [str; 1] = ["cwd"]
+const SET_CONFIG_ARGS: [str; 4] = ["key", "value", "scope", "cwd"]
+
+fn has_arg_name(allowed: [str], name: str) -> bool {
+    for k in allowed { if k == name { return true } }
+    false
+}
+/// Refuses any top-level key in `args` that is not in `allowed`, including keys with `null` values.
+/// Non-object `DocNode`s (e.g. omitted or `null` `arguments`) are skipped so parameterless calls still work.
+fn reject_unknown_args(tool: str, args: std.json.DocNode, allowed: [str]) fails { Refused } {
+    if !args.is_object() { return }
+    let unknown: Vec<str> = []
+    let it = args.fields()
+    while it.next(args) is .Some(f) {
+        let name = f.key_str()
+        if !has_arg_name(allowed, name) && !unknown.contains(name) { unknown.push(name.clone()) }
+    }
+    if unknown.is_empty() { return }
+    let label = if unknown.len() == 1 { "unknown parameter" } else { "unknown parameters" }
+    fail refusal("$label for '$tool': ${std.text.join(unknown, ", ")}; supported parameters: ${std.text.join([k.clone() for k in allowed], ", ")}")
+}
+fn validate_tool_args(name: str, args: std.json.DocNode) fails { Refused } {
+    match name {
+        "exec" => reject_unknown_args(name, args, EXEC_ARGS)?
+        "search" => reject_unknown_args(name, args, SEARCH_ARGS)?
+        "read_log" => reject_unknown_args(name, args, READ_LOG_ARGS)?
+        "job" => reject_unknown_args(name, args, JOB_ARGS)?
+        "get_config" => reject_unknown_args(name, args, GET_CONFIG_ARGS)?
+        "set_config" => reject_unknown_args(name, args, SET_CONFIG_ARGS)?
+        _ => {}
+    }
+}
+
 fn run_tool(client: daemon.Client, name: str, args: std.json.DocNode, key: str) -> Answer needs { win.Sys } {
     try {
+        validate_tool_args(name, args)?
         match name {
             "exec" => exec_tool(client, args, key)?
             "search" => search_tool(client, args)?

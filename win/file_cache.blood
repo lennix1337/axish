@@ -12,8 +12,6 @@ shareable extern service Ports {
     fn next(port: u64, mut size: u32, mut key: u64, mut overlapped: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
     fn post(port: u64, size: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
     fn control(handle: u64, code: u32, input: u64, input_size: u32, output: u64, output_size: u32, got: u64, overlapped: u64) -> i32 = "DeviceIoControl"
-    fn read_into(handle: u64, into: u64, size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
-    fn info(handle: u64, class: i32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
 }
 
 pub struct Content { pub bytes: Vec<u8>, pub has_nul: bool, pub has_cr: bool, sieve: Vec<u64> }
@@ -478,10 +476,10 @@ const READ_PIECE: u64 = 262_144
 pub fn name_on_drive(handle: u64) -> Option<str> needs { Sys } {
     let room: Vec<u8> = Vec.filled(1024, 0)
     // FileNameInfo: the length in bytes, then the name. ERROR_MORE_DATA when it does not fit.
-    if Ports.info(handle, 2, mut room, 1024) == 0 {
+    if Kernel.get_info(handle, 2, mut room, 1024) == 0 {
         if last().code != 234 { return .None }
         room = Vec.filled(65_540, 0)
-        if Ports.info(handle, 2, mut room, 65_540) == 0 { return .None }
+        if Kernel.get_info(handle, 2, mut room, 65_540) == 0 { return .None }
     }
     let size = std.num.min(u32_at(room, 0).to_u64(), room.len() - 4)
     let units: Vec<u16> = Vec.with_capacity<u16>(size / 2)
@@ -504,7 +502,7 @@ fn read_held(handle: u64, name: str, room: u64) -> Option<Content> needs { Sys }
         // The lowest bit keeps this read out of the port of the guardian.
         head.put_u64_le(24, done | 1)
         Async.copy_in(room, head, HEAD)
-        if Ports.read_into(handle, room + HEAD, std.num.min(size - at, READ_PIECE).to_u32(), 0, room) == 0 && last().code != IO_PENDING { return .None }
+        if Async.read_into(handle, room + HEAD, std.num.min(size - at, READ_PIECE).to_u32(), 0, room) == 0 && last().code != IO_PENDING { return .None }
         let got: u32 = 0
         if Async.result(handle, room, mut got, 1) == 0 || got == 0 { return .None }
         let n = got.to_u64()
