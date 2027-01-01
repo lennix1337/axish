@@ -197,9 +197,7 @@ fn python_shim(args: [str]) -> i32 needs { win.Sys } {
     if in_daemon(.ExecPython(core.ExecPython { args: args.to_vec(), cwd: cwd.clone(), timeout_ms: limit, raw_output: true })) is .Some(code) { return code }
     let global = core.Config.load(core.config_path())
     let cache = core.ProjectConfigCache.new()
-    let resolved = core.resolve_for_cwd(global, core.config_path(), cwd, mut cache)
-    if resolved.warning_text() is .Some(w) { win.warn(w) }
-    let config = resolved.config
+    let config = core.resolve_for_cwd(global, core.config_path(), cwd, mut cache).config
     real_tool("python", args, config.env.apply(win.process_env(), win.Env.new()), limit, 1)
 }
 fn real_tool(name: str, args: [str], env: win.Env, limit_ms: u64, broken: i32) -> i32 needs { win.Sys } {
@@ -351,12 +349,12 @@ fn config_get(key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str
         let sec_keys = overlay.security_keys()
         if !is_trusted {
             if !sec_keys.is_empty() {
-                win.warn("[AXI: project_config] repository '$trust_root' is untrusted; '$file' is inactive and contains security keys (${std.text.join(sec_keys, ", ")}). Run 'axish config trust --allow-security-keys' to enable them, or 'axish config trust' for non-security keys only")
+                win.warn("[AXI: project_config] repository '$trust_root' is untrusted; '$file' is inactive and contains security keys (${std.text.join(sec_keys, ", ")}). To enable this file, remove those keys before running 'axish config trust', or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
             } else {
                 win.warn("[AXI: project_config] repository '$trust_root' is untrusted; '$file' is inactive until you run 'axish config trust'")
             }
         } else if !allow_sec && !sec_keys.is_empty() {
-            win.warn("[AXI: project_config] repository '$trust_root' is trusted without security overrides; security keys (${std.text.join(sec_keys, ", ")}) in '$file' are blocked until you run 'axish config trust --allow-security-keys'")
+            win.warn("[AXI: project_config] repository '$trust_root' is trusted without security overrides; '$file' is inactive because it contains security keys (${std.text.join(sec_keys, ", ")}). Remove those keys or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
         }
         return say("$out\n")
     }
