@@ -5,7 +5,7 @@ namespace axish
 const INSTRUCTIONS: str = r#"axish is a fast Windows shell for agents. Use `exec` for commands (bash or PowerShell) and `search` for fast ripgrep code search, file listing (`mode=\"files\"`), and matching-line counts (`mode=\"count\"`). Independent calls run in parallel. Long output is truncated with a run_id: read more with `read_log` (line range, or `pattern` to grep the full log) instead of re-running the command. For dev servers and watchers use `exec` with background=true (optionally wait_for a ready regex); add interactive=true for REPLs, prompts, or shells that read stdin, or tty=true (foreground, with yield_ms/on_timeout=\"detach\", or with background=true) for a native Windows ConPTY pseudoconsole with resize and Ctrl+C support, then use `job` to send input, resize, read output, or kill it. Use `get_config` to inspect active limits, safety guardrails, PythonPool health, and detected shells, or `set_config` to tune runtime limits without restarting."#
 
 /// The result of `tools/list` in pieces.
-const TOOLS: [str; 85] = [
+const TOOLS: [str; 87] = [
     r#"{"tools":[{"name":"exec","title":"Run shell command","description":"Run a command on Windows. Defaults to config.default_shell (\"auto\": bash in-process/Git Bash, PowerShell in pwsh), or pass shell=auto|bash|pwsh|powershell|cmd to target a specific shell directly. In-process rg and coreutils, warm Python pool, whole process tree killed on timeout or cancel. Output is ANSI-stripped and truncated with a run_id for read_log. Non-zero exit codes are reported as [AXI: exit N]. Set background=true for dev servers and watchers (or end the command with &).""#
     r#","inputSchema":{"type":"object","properties":{"#
         r#""command":{"type":"string","description":"Command line to run."}"#
@@ -80,9 +80,10 @@ const TOOLS: [str; 85] = [
         r#","max_output_lines":{"type":"integer","minimum":1,"maximum":10000,"description":"For output or input: optional per-call maximum number of lines returned (1..=10000)."}"#
         r#","max_output_bytes":{"type":"integer","minimum":1,"maximum":4194304,"description":"For output or input: optional per-call maximum number of bytes returned (1..=4194304)."}"#
     r#"},"required":["action"]}}"#
-    r#",{"name":"get_config","title":"Get configuration and diagnostics","description":"Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories, env_* environment policy) and live daemon diagnostics (PythonPool health, active background jobs, detected shells). Pass optional cwd to inspect the effective merged configuration, active source layers, and trust state for a directory.""#
+    r#",{"name":"get_config","title":"Get configuration and diagnostics","description":"Read active axish runtime configuration (truncation limits, timeouts, default_shell, blocked_commands, allowed_directories, env_* environment policy) and live daemon diagnostics (PythonPool health, active background jobs, detected shells). By default resolves the effective merged configuration, active source layers, and trust state for cwd (defaulting to the MCP server's directory); pass scope=\"global\" for global-only config.""#
     r#","inputSchema":{"type":"object","properties":{"#
-        r#""cwd":{"type":"string","description":"Optional working directory to resolve effective layered project config, active source files, and trust state."}"#
+        r#""cwd":{"type":"string","description":"Working directory to resolve effective layered project config, active source files, and trust state. Default: the MCP server's directory."}"#
+        r#","scope":{"type":"string","enum":["effective","global"],"description":"Configuration scope: \"effective\" (default, merged config with active sources and trust state for cwd) or \"global\" (global config.json only)."}"#
     r#"},"required":[]},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}}"#
     r#",{"name":"set_config","title":"Update runtime configuration","description":"Update a runtime configuration key in axishd and persist it to global config.json or a trusted project layer (.axish/config.json or .axish/config.local.json). Changes take effect on the next command without restarting. Daemon-wide keys (idle_secs, allow_mcp_security_edits) cannot be set in project/local layers, and security keys (blocked_commands, allowed_directories, allow_mcp_security_edits, env_*) cannot be modified over MCP unless allowed locally.""#
     r#","inputSchema":{"type":"object","properties":{"#
@@ -90,5 +91,6 @@ const TOOLS: [str; 85] = [
         r#","value":{"description":"New value for the key (string, integer, boolean, array of strings, or object of string values depending on key)."}"#
         r#","scope":{"type":"string","enum":["global","project","local"],"description":"Target config layer: \"global\" (default), \"project\" (.axish/config.json), or \"local\" (.axish/config.local.json). Project and local scopes require a locally trusted repository."}"#
         r#","cwd":{"type":"string","description":"Working directory used to locate the repository root when scope is \"project\" or \"local\". Default: the MCP server's directory."}"#
+        r#","here":{"type":"boolean","description":"With scope \"project\" or \"local\": target cwd directly instead of snapping to the repository root (trust is still checked at the repository root)."}"#
     r#"},"required":["key","value"]}}]}"#
 ]

@@ -162,8 +162,8 @@ Cursor (`~/.cursor/mcp.json`) takes the same entry under `mcpServers`.
 | `search` | The `rg` engine with `mode` (`content`, `files`, `count`; `count` gives matching lines per file, not occurrences), `cwd`, `path`, `glob` (string or array), `type`, `type_not`, `fixed_strings`, `word_regexp`, `ignore_case`, `context`, `context_before`, `context_after`, `max_count`, `files_only`, `hidden`, `no_ignore`, `multiline`, `multiline_dotall`, `offset`, `head_limit`, and optional per-call `max_output_lines` / `max_output_bytes`. |
 | `read_log` | Read a truncated output by `run_id`: a line range, or every line that matches `pattern`. |
 | `job` | `list`, `output` (`since_line` for new lines or `tail`, optional blocking wait with `wait_ms`/`wait_for`/`wait_for_prompt`, regex filtering with `pattern`/`ignore_case`, and optional per-call `max_output_lines` / `max_output_bytes`), `input` (text, control bytes such as `\u0003` for Ctrl+C on `tty=true` jobs, and `eof` for `interactive=true` jobs, with `wait_for`/`wait_for_prompt`/`wait_ms` and optional per-call `max_output_lines` / `max_output_bytes`), `resize` (`cols` and `rows` for `tty=true` ConPTY jobs), `kill` (whole process tree). Live interactive jobs parked at a recognized shell/REPL prompt report `waiting_for_input` with the detected prompt in `[AXI: job ...]` headers. |
-| `get_config` | Active limits, timeouts and guardrails, plus daemon diagnostics (Python pool, jobs, shells). Pass optional `cwd` to inspect effective layered project config, active source files, and trust state. |
-| `set_config` | Change a runtime limit without a restart. Supports optional `scope` (`global`, `project`, `local`) and `cwd` for trusted project layers. Security keys are locked by default. |
+| `get_config` | Active limits, timeouts and guardrails, plus daemon diagnostics (Python pool, jobs, shells). Resolves effective layered project config, active source files, and trust state for `cwd` (default: MCP server's directory), or pass `scope="global"` for global-only config. |
+| `set_config` | Change a runtime limit without a restart. Supports optional `scope` (`global`, `project`, `local`), `cwd`, and `here` (target `cwd` directly instead of repository root) for trusted project layers. Security keys are locked by default. |
 
 The server negotiates MCP protocol `2025-06-18`, `2025-03-26` or `2024-11-05`, and sends usage `instructions` in `initialize`, so agents learn about `read_log` and background jobs without extra prompt text.
 
@@ -332,8 +332,10 @@ axish config trust                                 # trust the current repositor
 axish config trust --allow-security-keys           # also allow SECURITY_KEYS in this repo's config
 axish config trust list                            # list trusted repository roots
 axish config untrust                               # revoke trust for the current repository root
-axish config set --project default_shell bash      # write .axish/config.json
+axish config set --project default_shell bash      # write .axish/config.json in repo root
+axish config set --project --here max_lines 300    # write .axish/config.json in current subdirectory
 axish config set --local max_lines 400             # write .axish/config.local.json (keep untracked)
+axish config get --project                         # inspect repo overlay (even before trusting)
 axish config get                                   # effective merged config + active source layers
 
 # Inspect daemon health, config path, PythonPool status, active jobs, and detected shells
