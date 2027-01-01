@@ -31,18 +31,26 @@ pub fn Config.parse(text: [u8]) -> Config fails { ConfigError } {
 }
 /// The settings as they are written, tidy but not checked, and the names of the shell and of the environment to inherit.
 fn Config.read_all(text: [u8]) -> (Config, str, str) fails { ConfigError } {
+    let (c, shell, inherit, _) = Config.read_json_fields(text, true, "struct RuntimeConfig")?
+    c.tidy()
+    (move c, move shell, move inherit)
+}
+/// Parses config JSON into `(values, shell, inherit, seen_mask)` without tidying or validating field values.
+fn Config.read_json_fields(text: [u8], allow_array: bool, expected_type: str) -> (Config, str, str, u64) fails { ConfigError } {
     let r = JsonReader { all: text }
     let c = Config {}
     // These two are checked after the numbers.
     let (shell, inherit) = ("auto", "all")
+    let seen: u64 = 0
     let _ = try {
         let first = r.peek()
         if r.ended() { fail r.next("EOF while parsing a value") }
-        if first == '[' {
+        if allow_array && first == '[' {
             // The settings in their order, without names.
             r.at += 1
             for i in 0..KEYS.len() {
                 if !r.more(i == 0, ']')? { break }
+                seen |= 1u64 << i
                 c.read(i, mut r, mut shell, mut inherit)?
             }
             let after = r.peek()
@@ -55,11 +63,11 @@ fn Config.read_all(text: [u8]) -> (Config, str, str) fails { ConfigError } {
             }
             r.at += 1
         } else {
-            if first != '{' { fail r.wrong("struct RuntimeConfig") }
+            if first != '{' { fail r.wrong(expected_type) }
             r.at += 1
-            let (seen, first): (u64, bool) = (0, true)
-            while r.more(first, '}')? {
-                first = false
+            let is_first = true
+            while r.more(is_first, '}')? {
+                is_first = false
                 let name = r.text(true)?
                 let k = key_index(name)
                 if k is .Some(i) {
@@ -73,8 +81,7 @@ fn Config.read_all(text: [u8]) -> (Config, str, str) fails { ConfigError } {
         }
         r.end()?
     } catch { e => fail json_error(e, text) }
-    c.tidy()
-    (move c, move shell, move inherit)
+    (move c, move shell, move inherit, seen)
 }
 fn Config.read(mut c: Config, i: u64, mut r: JsonReader, mut shell: str, mut inherit: str) fails { JsonError } {
     match i {
@@ -283,33 +290,30 @@ fn read_json(text: [u8]) -> Json fails { JsonError } {
     v
 }
 
-/// Changes one setting when the caller may and the result is valid; else nothing changes. `value` is JSON.
-pub fn Config.set_key(mut c: Config, key: str, value: str, caller: Caller) fails { ConfigError } {
-    let .Some(i) = key_index(key) else { fail unknown_key(key) }
-    if caller is .Mcp && is_security_key(key) && !c.allow_mcp_security_edits { fail .PermissionDenied("MCP cannot modify security key '$key' while allow_mcp_security_edits is false; edit it locally with 'axish config set $key <value>'") }
+/// Decodes one JSON value for `KEYS[i]` (`key`) and assigns it on `c`.
+fn Config.apply_key_json(mut c: Config, i: u64, key: str, value: str) fails { ConfigError } {
     let v = read_json(value) catch { e => fail json_error(e, value) }
-    let new = c.clone()
     match i {
-        0 => new.max_lines = as_count(key, v)?
-        1 => new.head_lines = as_count(key, v)?
-        2 => new.tail_lines = as_count(key, v)?
-        3 => new.max_bytes = as_count(key, v)?
-        4 => new.default_timeout_ms = as_count(key, v)?
-        5 => new.idle_secs = as_count(key, v)?
+        0 => c.max_lines = as_count(key, v)?
+        1 => c.head_lines = as_count(key, v)?
+        2 => c.tail_lines = as_count(key, v)?
+        3 => c.max_bytes = as_count(key, v)?
+        4 => c.default_timeout_ms = as_count(key, v)?
+        5 => c.idle_secs = as_count(key, v)?
         6 => {
             let .Text(s) = v else { fail .Invalid("'$key' expects a string value ($SHELLS)") }
-            new.default_shell = ShellKind.parse(s)?
+            c.default_shell = ShellKind.parse(s)?
         }
-        7 => new.blocked_commands = as_strs(key, v)?
-        8 => new.allowed_directories = as_strs(key, v)?
-        9 => new.allow_mcp_security_edits = as_bool(key, v)?
+        7 => c.blocked_commands = as_strs(key, v)?
+        8 => c.allowed_directories = as_strs(key, v)?
+        9 => c.allow_mcp_security_edits = as_bool(key, v)?
         10 => {
             let .Text(s) = v else { fail .Invalid("'$key' expects a string value (all, core, none)") }
-            new.env.inherit = EnvInherit.parse(s)?
+            c.env.inherit = EnvInherit.parse(s)?
         }
-        11 => new.env.ignore_default_excludes = as_bool(key, v)?
-        12 => new.env.exclude = as_strs(key, v)?
-        13 => new.env.include_only = as_strs(key, v)?
+        11 => c.env.ignore_default_excludes = as_bool(key, v)?
+        12 => c.env.exclude = as_strs(key, v)?
+        13 => c.env.include_only = as_strs(key, v)?
         _ => {
             let .Object { names, values } = v else { fail .Invalid("'$key' expects an object mapping variable names to string values") }
             let vars = win.Env.new()
@@ -318,9 +322,17 @@ pub fn Config.set_key(mut c: Config, key: str, value: str, caller: Caller) fails
                 put_env(mut vars, names[n], s)
             }
             check_env(vars)?
-            new.env.set = move vars
+            c.env.set = move vars
         }
     }
+}
+
+/// Changes one setting when the caller may and the result is valid; else nothing changes. `value` is JSON.
+pub fn Config.set_key(mut c: Config, key: str, value: str, caller: Caller) fails { ConfigError } {
+    let .Some(i) = key_index(key) else { fail unknown_key(key) }
+    if caller is .Mcp && is_security_key(key) && !c.allow_mcp_security_edits { fail .PermissionDenied("MCP cannot modify security key '$key' while allow_mcp_security_edits is false; edit it locally with 'axish config set $key <value>'") }
+    let new = c.clone()
+    new.apply_key_json(i, key, value)?
     new.tidy()
     new.check_numbers()?
     new.check_env()?

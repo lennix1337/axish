@@ -123,3 +123,48 @@ test "resolved cli_json matches global-only format when no project layers exist"
     assert out.contains("\"trust\":")
     assert out.contains("\"trusted\": true")
 }
+
+test "shared config json parser keeps runtime array support and overlay error labels" {
+    let arr_cfg = Config.parse("[220]")?
+    assert arr_cfg.max_lines == 220
+
+    let .Err(rt_err) = try Config.parse("42") else { assert false }
+    assert rt_err.text().contains("struct RuntimeConfig")
+
+    let .Err(ov_arr_err) = try ConfigOverlay.parse("[220]", false) else { assert false }
+    assert ov_arr_err.text().contains("struct ProjectConfigOverlay")
+
+    let .Err(ov_num_err) = try ConfigOverlay.parse("42", false) else { assert false }
+    assert ov_num_err.text().contains("struct ProjectConfigOverlay")
+
+    let .Err(dup_err) = try ConfigOverlay.parse(r#"{"max_lines": 200, "max_lines": 250}"#, false) else { assert false }
+    assert dup_err.text().contains("duplicate field `max_lines`")
+}
+
+test "shared apply_key_json decodes env_set and preserves overlay key gates" {
+    let base = Config {}
+    let o = ConfigOverlay {}
+
+    // Daemon-only and blocked security keys fail before JSON parsing.
+    let .Err(daemon_err) = try o.set_key("idle_secs", "{not json", true, base) else { assert false }
+    assert daemon_err.text().contains("daemon-wide")
+
+    let .Err(sec_err) = try o.set_key("env_set", "{not json", false, base) else { assert false }
+    assert sec_err is .PermissionDenied { .. }
+
+    // Valid env_set works via shared decoder when allow_security is true.
+    o.set_key("env_set", r#"{"FOO": "bar"}"#, true, base)?
+    assert o.get_key("env_set")?.contains("\"FOO\": \"bar\"")
+
+    // Invalid env_set shapes fail without mutating the overlay.
+    assert (try o.set_key("env_set", r#"{"FOO": 123}"#, true, base)).is_err()
+    assert (try o.set_key("env_set", r#"["FOO"]"#, true, base)).is_err()
+    assert o.get_key("env_set")?.contains("\"FOO\": \"bar\"")
+
+    // Global Config.set_key shares the same decoder.
+    let c = Config {}
+    c.set_key("env_set", r#"{"ALPHA": "1"}"#, .Cli)?
+    assert c.get_key("env_set")?.contains("\"ALPHA\": \"1\"")
+    assert (try c.set_key("env_set", r#"{"ALPHA": 1}"#, .Cli)).is_err()
+}
+
