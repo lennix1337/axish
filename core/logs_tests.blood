@@ -90,6 +90,7 @@ test "search_log preserves context flags in byte-cap and MAX_LOG_MATCHES continu
     // With after=2 and most=30, line 4 (second after-context line) exceeds 30 bytes (25 + 6 = 31), so continuation starts at 4.
     let mcp_asym = search_log_from<NoErr>("h1", .Some(7), 7, 30, .Mcp, "ERR", false, 1, 2, { t => contains_bytes(t, "ERR") }, { take => feed_lines(lines, take)? })?
     assert mcp_asym.contains("read_log(run_id=\"h1\", start_line=4, end_line=7, pattern=\"ERR\", context_before=1, context_after=2)")
+    assert mcp_asym.contains("read_log(run_id=\"h1\", start_line=4, end_line=4)")
 
     // MAX_LOG_MATCHES counts only matching lines, not context lines.
     let many: Vec<str> = []

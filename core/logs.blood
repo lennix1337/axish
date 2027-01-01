@@ -272,6 +272,7 @@ fn search_log_from<E>(run_id: str, end: Option<u64>, last: u64, most: u64, calle
     let prev: std.VecDeque<LogLine> = std.VecDeque.new<LogLine>()
     let prev_bytes: u64 = 0
     let after_left: u64 = 0
+    let cut_context_end: Option<u64> = .None
     let emitted_any = false
     let last_emitted: u64 = 0
     feed({ line, text =>
@@ -301,7 +302,10 @@ fn search_log_from<E>(run_id: str, end: Option<u64>, last: u64, most: u64, calle
         if hits >= MAX_LOG_MATCHES && after_left == 0 { return true }
         if after_left > 0 {
             after_left -= 1
-            if !page.add_entry(line, "- ", text, false) { return false }
+            if !page.add_entry(line, "- ", text, false) {
+                cut_context_end = .Some(std.num.min(last, line.saturating_add(after_left)))
+                return false
+            }
             emitted_any = true
             last_emitted = line
             return true
@@ -322,6 +326,9 @@ fn search_log_from<E>(run_id: str, end: Option<u64>, last: u64, most: u64, calle
     if hits == 0 { return "(no matches)" }
     if page.next is .Some(n) {
         page.note_cut(if n <= last { Option.Some(search_hint(run_id, n, end, pattern, ignore_case, before, after, caller)) } else { .None }, run_id, caller)
+        if cut_context_end is .Some(stop) {
+            page.out.push_bytes("[AXI: the preceding match is outside the next search; read its remaining context: ${range_hint(run_id, n, page_end(n, stop), caller)}]\n")
+        }
     } else if hits > MAX_LOG_MATCHES {
         page.out.push_bytes("[AXI: $hits matches, first $MAX_LOG_MATCHES shown -> continue: ${search_hint(run_id, page.last + 1, end, pattern, ignore_case, before, after, caller)} or narrow the pattern]\n")
     }
