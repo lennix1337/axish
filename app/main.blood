@@ -237,9 +237,11 @@ fn show_log(ask: LogAsk) -> i32 needs { win.Sys } {
     let dir = win.join(core.data_dir(), "logs")
     let text = ""
     try {
-        if ask.pattern is .Some(p) {
+        if ask.tail is .Some(n) {
+            text = core.read_log_tail(dir, ask.run_id, n, core.LOG_READ_BYTES, .Cli)?
+        } else if ask.pattern is .Some(p) {
             let m = search.LineMatcher.new(p, ask.ignore_case)?
-            text = core.search_log(dir, ask.run_id, ask.start, ask.end, core.LOG_READ_BYTES, .Cli, p, ask.ignore_case, { line => m.is_match(line) })?
+            text = core.search_log(dir, ask.run_id, ask.start, ask.end, core.LOG_READ_BYTES, .Cli, p, ask.ignore_case, ask.before, ask.after, { line => m.is_match(line) })?
         } else { text = core.read_log(dir, ask.run_id, ask.start, ask.end, core.LOG_READ_BYTES, .Cli)? }
     } catch {
         search.BadPattern { text: why } => return complain("[AXI: invalid_pattern] $why", 2)
