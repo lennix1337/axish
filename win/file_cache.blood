@@ -12,8 +12,6 @@ shareable extern service Ports {
     fn next(port: u64, mut size: u32, mut key: u64, mut overlapped: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
     fn post(port: u64, size: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
     fn control(handle: u64, code: u32, input: u64, input_size: u32, output: u64, output_size: u32, got: u64, overlapped: u64) -> i32 = "DeviceIoControl"
-    fn read_into(handle: u64, into: u64, size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
-    fn info(handle: u64, class: i32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
 }
 
 pub struct Content { pub bytes: Vec<u8>, pub has_nul: bool, pub has_cr: bool, sieve: Vec<u64> }
@@ -24,6 +22,8 @@ const MOST_BYTES: u64 = 134_217_728
 pub const MOST_FILE: u64 = 33_554_432
 /// How many files `load` takes in one step. Others wait for a file from its open to its oplock, so they are few.
 pub const LOAD_STEP: u64 = 16
+/// How many files `gather` probes under `c.held` in one slice so the guardian can break oplocks between chunks.
+const GATHER_CHUNK: u64 = 256
 
 /// Breaking the oplocks below a renamed folder one by one costs more with each step: 2 s for 3,700 files. So this many renames or deletes within `BURST_NS` close every handle at once, and nothing is read for `AFTER_BURST_NS`.
 const BURST: u64 = 8
@@ -63,13 +63,13 @@ struct Held {
     free: Vec<u64> = []
     by_key: Map<str, u64>
     by_root: Map<u64, u64>
+    /// Per-root counts of contents that ended or arrived: while a root's counters stand still, its `Gathered` snapshot is still right.
+    root_removed: Map<u64, u64>
+    root_filled: Map<u64, u64>
     asked: Vec<u64> = []
     closing: Vec<u64> = []
     serial: u64 = 0
     bytes: u64 = 0
-    /// Counts contents that ended: while it stands still, all that was handed out is what the disk holds.
-    removed: u64 = 0
-    filled: u64 = 0
     paused_until: u64 = 0
     burst_from: u64 = 0
     burst: u64 = 0
@@ -89,7 +89,7 @@ pub fn FileCache.start() -> Option<Shared<FileCache>> needs { Sys } {
     if port == 0 { return .None }
     let c = Shared.new(FileCache {
         port, answer: auto_event(), crew: Crew.new()
-        held: Mutex.new(Held { slots: Vec.new_linear<Slot>(), by_key: Map.new(), by_root: Map.new() })
+        held: Mutex.new(Held { slots: Vec.new_linear<Slot>(), by_key: Map.new(), by_root: Map.new(), root_removed: Map.new(), root_filled: Map.new() })
     })
     let started = c.with { x => match move x.crew.go(c.share(), { move mine =>
         mine.with { y => while true { let _ = turn(y, 30_000) } }
@@ -126,11 +126,14 @@ fn turn(c: FileCache, ms: u32) -> bool needs { Sys } {
     true
 }
 
+fn root_counter(m: Map<u64, u64>, root: u64) -> u64 { m.lookup(root) ?? 0 }
+fn bump_counter(mut m: Map<u64, u64>, root: u64) { m.insert(root, (m.lookup(root) ?? 0).saturating_add(1)) }
+
 /// Takes the slot out of reach. Its handle is still open: `closing` has it for the guardian.
 fn unlink(mut h: Held, i: u64, mut gone: Vec<Shared<Content>>) {
     if !h.slots[i].live { return }
     h.slots[i].live = false
-    h.removed += 1
+    bump_counter(mut h.root_removed, h.slots[i].root)
     let _ = h.by_key.remove(h.slots[i].key)
     let prev = h.slots[i].root_prev
     let next = h.slots[i].root_next
@@ -192,6 +195,12 @@ fn compact(mut h: Held) {
     let roots: Map<u64, u64> = Map.new()
     h.by_root.for_each { k, v => roots.insert(k, v) }
     h.by_root = move roots
+    let removed: Map<u64, u64> = Map.new()
+    h.root_removed.for_each { k, v => removed.insert(k, v) }
+    h.root_removed = move removed
+    let filled: Map<u64, u64> = Map.new()
+    h.root_filled.for_each { k, v => filled.insert(k, v) }
+    h.root_filled = move filled
 }
 fn drop_slot(move s: Slot) {
     let Slot { data, .. } = move s
@@ -298,6 +307,21 @@ fn FileCache.drop_where(c: FileCache, chosen: Slot -> bool) needs { Sys } {
     if any { let _ = Ports.post(c.port, 0, CLOSE, 0) }
     release_all(move gone)
 }
+/// Ends the single slot at `slot` when it is still live with `serial`, in O(1).
+fn drop_slot_if_held(mut h: Held, slot: u64, serial: u64, mut gone: Vec<Shared<Content>>) -> bool {
+    if !still(h, slot, serial) { return false }
+    unlink(mut h, slot, mut gone)
+    true
+}
+fn FileCache.drop_slot_if(c: FileCache, slot: u64, serial: u64) needs { Sys } {
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let any = c.held.with { mut h =>
+        let _ = drop_slot_if_held(mut h, slot, serial, mut gone)
+        !h.closing.is_empty()
+    }
+    if any { let _ = Ports.post(c.port, 0, CLOSE, 0) }
+    release_all(move gone)
+}
 /// Ends live contents belonging to `root` that `chosen` picks, walking only `root`'s indexed slots.
 fn unlink_root_where(mut h: Held, root: u64, chosen: Slot -> bool, mut gone: Vec<Shared<Content>>) -> u64 {
     let visited: u64 = 0
@@ -370,8 +394,22 @@ fn loose(name: str) -> Vec<u8> {
     for x in b { if x < 0x80 { out.push(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) } else if x >= 0xC0 { out.push('?') } }
     out
 }
+fn forget_root_held(mut h: Held, root: u64, mut gone: Vec<Shared<Content>>) -> u64 {
+    let visited = unlink_root_where(mut h, root, { _ => true }, mut gone)
+    let _ = h.root_removed.remove(root)
+    let _ = h.root_filled.remove(root)
+    visited
+}
 /// The watch of `root` ended.
-pub fn FileCache.forget_root(c: FileCache, root: u64) needs { Sys } { c.drop_root_where(root, { _ => true }) }
+pub fn FileCache.forget_root(c: FileCache, root: u64) needs { Sys } {
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let any = c.held.with { mut h =>
+        let _ = forget_root_held(mut h, root, mut gone)
+        !h.closing.is_empty()
+    }
+    if any { let _ = Ports.post(c.port, 0, CLOSE, 0) }
+    release_all(move gone)
+}
 /// Gives the memory and the handles back, without the ignore files, which are few and which the kept lists stand on.
 pub fn FileCache.release(c: FileCache) needs { Sys } {
     c.held.with { mut h => h.shrink = true }
@@ -425,22 +463,23 @@ pub fn FileCache.load(c: FileCache, root: u64, place: str, files: [Wanted]) -> b
         close(o.mine)
         match move data {
             .Some(d) => fill_slot(c, o, move d)
-            .None => if live { c.drop_where({ s => s.serial == o.serial }) }
+            .None => if live { c.drop_slot_if(o.slot, o.serial) }
         }
     }
     let _ = Async.free(room)
     true
 }
+fn fill_slot_held(mut h: Held, slot: u64, serial: u64, size: u64, move d: Shared<Content>) -> Option<Shared<Content>> {
+    if still(h, slot, serial) {
+        h.bytes = h.bytes.saturating_add(size)
+        bump_counter(mut h.root_filled, h.slots[slot].root)
+        std.mem.replace(mut h.slots[slot].data, .Some(move d))
+    } else { Option.Some(move d) }
+}
 fn fill_slot(c: FileCache, o: Opened, move data: Content) {
     let size = data.bytes.len()
     let d = Shared.new(move data)
-    let spare = c.held.with { mut h =>
-        if still(h, o.slot, o.serial) {
-            h.bytes += size
-            h.filled += 1
-            std.mem.replace(mut h.slots[o.slot].data, .Some(move d))
-        } else { Option.Some(move d) }
-    }
+    let spare = c.held.with { mut h => fill_slot_held(mut h, o.slot, o.serial, size, move d) }
     match move spare {
         .Some(x) => x.release()
         .None => ()
@@ -478,10 +517,10 @@ const READ_PIECE: u64 = 262_144
 pub fn name_on_drive(handle: u64) -> Option<str> needs { Sys } {
     let room: Vec<u8> = Vec.filled(1024, 0)
     // FileNameInfo: the length in bytes, then the name. ERROR_MORE_DATA when it does not fit.
-    if Ports.info(handle, 2, mut room, 1024) == 0 {
+    if Kernel.get_info(handle, 2, mut room, 1024) == 0 {
         if last().code != 234 { return .None }
         room = Vec.filled(65_540, 0)
-        if Ports.info(handle, 2, mut room, 65_540) == 0 { return .None }
+        if Kernel.get_info(handle, 2, mut room, 65_540) == 0 { return .None }
     }
     let size = std.num.min(u32_at(room, 0).to_u64(), room.len() - 4)
     let units: Vec<u16> = Vec.with_capacity<u16>(size / 2)
@@ -504,7 +543,7 @@ fn read_held(handle: u64, name: str, room: u64) -> Option<Content> needs { Sys }
         // The lowest bit keeps this read out of the port of the guardian.
         head.put_u64_le(24, done | 1)
         Async.copy_in(room, head, HEAD)
-        if Ports.read_into(handle, room + HEAD, std.num.min(size - at, READ_PIECE).to_u32(), 0, room) == 0 && last().code != IO_PENDING { return .None }
+        if Async.read_into(handle, room + HEAD, std.num.min(size - at, READ_PIECE).to_u32(), 0, room) == 0 && last().code != IO_PENDING { return .None }
         let got: u32 = 0
         if Async.result(handle, room, mut got, 1) == 0 || got == 0 { return .None }
         let n = got.to_u64()
@@ -517,33 +556,98 @@ fn read_held(handle: u64, name: str, room: u64) -> Option<Content> needs { Sys }
     .Some(Content { bytes: move bytes, has_nul, has_cr, sieve })
 }
 
+/// Pre-computed lookup key for one file in a `gather` chunk, built off-lock.
+struct GatherProbe { idx: u64, name: str, key: str }
+
 pub fn Gathered.none() -> Gathered { Gathered { seats: Vec.new_linear<Seat>(), removed: 0, filled: 0, complete: false } }
 /// The contents of `count` files, `name(i)` being the path of each below the folder of the watch. None when `old`, which must be of the same list, is still right. Call `sync` first.
 pub fn FileCache.gather(c: FileCache, root: u64, count: u64, old: Gathered, name: (u64) -> str) -> Option<Gathered> {
-    c.held.with { mut h =>
-        let had = old.seats.len_linear() == count
-        if had && old.removed == h.removed && (old.complete || old.filled == h.filled) { return .None }
-        let seats: Vec<Seat> = Vec.with_capacity<Seat>(count)
-        let found: u64 = 0
-        for i in 0..count {
-            let at: Option<u64> = .None
-            if had && old.seats[i].serial != 0 && old.seats[i].slot < h.slots.len_linear() && h.slots[old.seats[i].slot].serial == old.seats[i].serial { at = .Some(old.seats[i].slot) } else {
+    let had = old.seats.len_linear() == count
+    let (same, start_removed, start_filled) = c.held.with { mut h =>
+        let r = root_counter(h.root_removed, root)
+        let f = root_counter(h.root_filled, root)
+        (had && old.removed == r && (old.complete || old.filled == f), r, f)
+    }
+    if same { return .None }
+    let seats: Vec<Seat> = Vec.with_capacity<Seat>(count)
+    let found: u64 = 0
+    let need_all_keys = !had || old.removed != start_removed
+    let base: u64 = 0
+    while base < count {
+        let end = std.num.min(base.saturating_add(GATHER_CHUNK), count)
+        let probes: Vec<GatherProbe> = []
+        for i in base..end {
+            if need_all_keys || old.seats[i].serial == 0 {
                 let n = name(i)
-                if h.by_key.index_of_str_opt(content_key(root, n)) is .Some(k) {
-                    let s = h.by_key.values_view()[k]
-                    // Folders can be set to tell `a` from `A`.
-                    if h.slots[s].name == n { at = .Some(s) }
+                let k = content_key(root, n)
+                probes.push(GatherProbe { idx: i, name: move n, key: move k })
+            }
+        }
+        let retry: Vec<u64> = []
+        c.held.with { mut h =>
+            let p: u64 = 0
+            for i in base..end {
+                let at: Option<u64> = .None
+                if had && old.seats[i].serial != 0 {
+                    if still(h, old.seats[i].slot, old.seats[i].serial) {
+                        at = .Some(old.seats[i].slot)
+                        if p < probes.len() && probes[p].idx == i { p = p.saturating_add(1) }
+                    } else if p < probes.len() && probes[p].idx == i {
+                        if h.by_key.index_of_str_opt(probes[p].key) is .Some(k) {
+                            let s = h.by_key.values_view()[k]
+                            // Folders can be set to tell `a` from `A`.
+                            if h.slots[s].name == probes[p].name { at = .Some(s) }
+                        }
+                        p = p.saturating_add(1)
+                    } else {
+                        retry.push(i)
+                    }
+                } else if p < probes.len() && probes[p].idx == i {
+                    if h.by_key.index_of_str_opt(probes[p].key) is .Some(k) {
+                        let s = h.by_key.values_view()[k]
+                        // Folders can be set to tell `a` from `A`.
+                        if h.slots[s].name == probes[p].name { at = .Some(s) }
+                    }
+                    p = p.saturating_add(1)
+                }
+                if at is .Some(s) { if h.slots[s].live { if h.slots[s].data is .Some(d) {
+                    seats.push_linear(Seat { slot: s, serial: h.slots[s].serial, data: .Some(d.share()) })
+                    found = found.saturating_add(1)
+                    continue
+                } } }
+                seats.push_linear(Seat {})
+            }
+        }
+        if !retry.is_empty() {
+            need_all_keys = true
+            let retry_probes: Vec<GatherProbe> = []
+            for idx in retry {
+                let n = name(idx)
+                let k = content_key(root, n)
+                retry_probes.push(GatherProbe { idx, name: move n, key: move k })
+            }
+            c.held.with { mut h =>
+                for rp in retry_probes {
+                    if h.by_key.index_of_str_opt(rp.key) is .Some(k) {
+                        let s = h.by_key.values_view()[k]
+                        if h.slots[s].name == rp.name && h.slots[s].live {
+                            if h.slots[s].data is .Some(d) {
+                                let prev = std.mem.replace(mut seats[rp.idx], Seat { slot: s, serial: h.slots[s].serial, data: .Some(d.share()) })
+                                let Seat { data: old_d, .. } = move prev
+                                match move old_d {
+                                    .Some(x) => x.release()
+                                    .None => ()
+                                }
+                                found = found.saturating_add(1)
+                            }
+                        }
+                    }
                 }
             }
-            if at is .Some(s) { if h.slots[s].live { if h.slots[s].data is .Some(d) {
-                seats.push_linear(Seat { slot: s, serial: h.slots[s].serial, data: .Some(d.share()) })
-                found += 1
-                continue
-            } } }
-            seats.push_linear(Seat {})
         }
-        .Some(Gathered { seats: move seats, removed: h.removed, filled: h.filled, complete: found == count })
+        base = end
     }
+    .Some(Gathered { seats: move seats, removed: start_removed, filled: start_filled, complete: found == count })
 }
 /// `f` of the content of file `i`, or none when it is not kept.
 pub fn Gathered.with<R>(g: Gathered, i: u64, f: Content -> R from { f }) -> Option<R> from { f } {

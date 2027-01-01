@@ -22,6 +22,7 @@ shareable extern service Kernel {
     fn console_mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode"
     fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
     fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn get_info(handle: u64, class: i32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
     fn set_info(handle: u64, class: i32, @ptr info: [u8], size: u32) -> i32 = "SetFileInformationByHandle"
     fn copy_file(@ptr from: [u16], @ptr to: [u16], fail_if_exists: i32) -> i32 = "CopyFileW"
     fn create_dir(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
@@ -59,9 +60,9 @@ shareable extern service Kernel {
 }
 
 /// What a function that touches Windows asks for: `needs { win.Sys }`.
-pub bundle Sys = { Kernel, Links, Token, Listings, Pipes, Async, Ports, Procs, Plain, Locks, Memory, Named, Notices, std.sys.Threads }
+pub bundle Sys = { Kernel, Links, Token, Pipes, Async, Ports, Procs, Plain, Locks, Memory, Named, Notices, std.sys.Threads }
 /// What `main` provides, once.
-pub bundle Live = { Kernel, Links, Token, Listings, Pipes, Async, Ports, Procs, Plain, Locks, Memory, Named, Notices, std.sys.Threads.Live }
+pub bundle Live = { Kernel, Links, Token, Pipes, Async, Ports, Procs, Plain, Locks, Memory, Named, Notices, std.sys.Threads.Live }
 
 /// WIN32_FILE_ATTRIBUTE_DATA, 36 bytes.
 @repr(C) @derive(Copy) struct FileData { attributes: u32 = 0, created: [u32; 2] = [0; 2], accessed: [u32; 2] = [0; 2], written: [u32; 2] = [0; 2], size_high: u32 = 0, size_low: u32 = 0 }

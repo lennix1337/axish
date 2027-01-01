@@ -8,7 +8,6 @@ shareable extern service Pipes {
     fn client_pid(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeClientProcessId"
     fn server_pid(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId"
     fn descriptor(@ptr sddl: [u16], revision: u32, mut made: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
-    fn free(at: u64) -> u64 = "LocalFree"
     fn read_into(pipe: u64, @ptr mut into: [u8], size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
     fn write_from(pipe: u64, @ptr from: [u8], size: u32, sent: u64, overlapped: u64) -> i32 = "WriteFile"
 }
@@ -39,7 +38,7 @@ fn private_pipe(name: str, open: u32, most: u32) -> u64 needs { Sys } fails { Er
     // Bytes, and no client from another machine.
     let pipe = Pipes.create(wide(name), open, 8, most, 65_536, 65_536, 0, mut security)
     let e = last()
-    let _ = Pipes.free(security.descriptor)
+    let _ = Async.free(security.descriptor)
     if pipe == INVALID { fail e }
     pipe
 }

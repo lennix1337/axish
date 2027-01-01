@@ -21,7 +21,7 @@ Package {
             "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole", "SetConsoleCtrlHandler"
             "RmStartSession", "RmRegisterResources", "RmGetList", "RmEndSession"
             "GetProcessHeap", "HeapSetInformation", "HeapCompact", "SetProcessWorkingSetSizeEx"
-            "GetFileInformationByHandleEx", "SetFileInformationByHandle", "RtlGetLastNtStatus"
+            "SetFileInformationByHandle", "RtlGetLastNtStatus"
             "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification"
         ]
         // Loaded by the first call: with its own libraries each takes time and memory from every start.
