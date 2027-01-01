@@ -137,7 +137,8 @@ calls("arguments", "exec", [("exec", arguments) for arguments in [
         {"tty": True, "cols": 1.5}, {"cwd": 123}, {"cwd": r"C:\axish-nowhere"}, {"cwd": ""}, {"cwd": None}, {"background": "true"}, {"tty": "true"}, {"raw": 1},
         {"persist": "yes"}, {"interactive": "false"}, {"interactive": True}, {"background": True, "wait_for": 123}, {"background": True, "wait_ms": "1000"},
         {"background": True, "wait_ms": -1}, {"background": True, "wait_for": "[bad"}, {"timeout_ms": "5000"}, {"timeout_ms": -5}, {"timeout_ms": 1.5},
-        {"timeout_ms": 0}, {"timeout_ms": 5000.0}, {"timeout_ms": 2 ** 70}, {"unknown": 1}, {"env": "not-an-object"}, {"env": {"": "v"}}, {"env": {"A=B": "v"}},
+        {"timeout_ms": 0}, {"timeout_ms": 5000.0}, {"timeout_ms": 2 ** 70}, {"unknown": 1}, {"workdir": r"C:\repo"}, {"run_in_background": True},
+        {"workdir": r"C:\repo", "run_in_background": True}, {"workdir": None}, {"env": "not-an-object"}, {"env": {"": "v"}}, {"env": {"A=B": "v"}},
         {"env": {"A\0B": "v"}}, {"env": {"A": "v\0al"}}, {"env": {"A": 123}}, {"env": {"A": None}}, {"env": None}, {"env": {}}, {"env": []},
         *({name: value} for name, top in (("max_output_lines", MAX_LINES), ("max_output_bytes", MAX_BYTES)) for value in (0, -5, "10", 1.5, top, top + 1, 2 ** 64 - 1, None)),
         {"raw": True, "max_output_lines": 50}, {"raw": True, "max_output_bytes": 1024}, {"background": True, "max_output_lines": 50},
@@ -158,7 +159,7 @@ calls("arguments", "job", [("job", arguments) for arguments in [
         {"max_output_bytes": -1}]),
     *({**INPUT, **more} for more in [{"input": 42}, {"eof": "true"}, {"wait_for": False}, {"wait_ms": -5}, {"wait_ms": "500"}, {"input": "", "eof": False}, {"max_output_lines": "1"}]),
     *({"action": action, "id": "j1", "cols": 80, "rows": 24, "max_output_lines": 20} for action in ("list", "resize", "kill")),
-    {"action": "list", "max_output_bytes": 9, "max_output_lines": 20}]], own=True)
+    {"action": "list", "max_output_bytes": 9, "max_output_lines": 20}, {"action": "list", "job_id": "j1"}]], own=True)
 
 F = {"pattern": "fn"}
 calls("arguments", "search", [("search", arguments) for arguments in [
@@ -169,7 +170,7 @@ calls("arguments", "search", [("search", arguments) for arguments in [
         {"no_ignore": 1}, {"multiline": "true"}, {"multiline": 1}, {"multiline_dotall": "true"}, {"multiline_dotall": 1}, {"multiline_dotall": True},
         {"multiline": False, "multiline_dotall": True}, {"offset": -1}, {"offset": "2"}, {"offset": 1.5}, {"head_limit": 0}, {"head_limit": -1}, {"head_limit": "5"}, {"head_limit": 1.5},
         {"mode": "files"}, {"mode": "count", "files_only": True}, {"mode": "count", "context": 2}, {"mode": "count", "context_before": 1},
-        {"mode": "count", "context_after": 1}, {"max_output_bytes": 0}, {"max_output_bytes": MAX_BYTES + 1}, {"max_output_lines": "3"}]),
+        {"mode": "count", "context_after": 1}, {"max_output_bytes": 0}, {"max_output_bytes": MAX_BYTES + 1}, {"max_output_lines": "3"}, {"workdir": r"C:\repo"}]),
     *({"mode": "files", name: value} for name, value in [("ignore_case", True), ("fixed_strings", True), ("word_regexp", True), ("files_only", True), ("multiline", True),
                                                          ("multiline_dotall", True), ("context", 2), ("context_before", 1), ("context_after", 1), ("max_count", 5)])]])
 
@@ -178,7 +179,7 @@ calls("arguments", "read_log_and_config", [
         {}, {"run_id": 123}, *({"run_id": "abc", **more} for more in [
             {}, {"start_line": "1"}, {"start_line": -1}, {"start_line": 0}, {"end_line": "10"}, {"end_line": -5}, {"end_line": 0}, {"pattern": 123}, {"ignore_case": "true"},
             {"start_line": 200, "end_line": 100}, {"pattern": "[unclosed"}, {"pattern": "(?<=a)b"}, {"pattern": "x"}]), {"run_id": "../secret"}, {"run_id": ""}, {"run_id": "a/b"},
-        {"run_id": "C:\\x"}]),
+        {"run_id": "C:\\x"}, {"run_id": "abc", "limit": 10}]),
     *(("set_config", arguments) for arguments in [
         {}, {"value": 100}, {"key": 123, "value": 100}, {"key": "max_lines"}, {"key": "max_lines", "value": None}, {"key": "nope", "value": 1},
         *({"key": "max_lines", "value": value} for value in (0, -1, "300", 1.5, 120, 2 ** 70, [])), {"key": "max_bytes", "value": 0}, {"key": "idle_secs", "value": 0},
@@ -186,8 +187,8 @@ calls("arguments", "read_log_and_config", [
         *({"key": "default_shell", "value": value} for value in ("zsh", "sh", "pwsh-auto", "", r"C:\Windows\System32\cmd.exe", "/usr/bin/bash", 123, True, " CMD ", "auto")),
         *({"key": key, "value": value} for key, value in [
             ("blocked_commands", []), ("allowed_directories", []), ("allow_mcp_security_edits", True), ("env_inherit", "core"), ("env_ignore_default_excludes", True),
-            ("env_exclude", []), ("env_include_only", []), ("env_set", {"FOO": "bar"})])]),
-    ("get_config", {}), ("get_config", {"extra": 1})], own=True)
+            ("env_exclude", []), ("env_include_only", []), ("env_set", {"FOO": "bar"})]), {"key": "max_lines", "value": 200, "target": "global"}]),
+    ("get_config", {}), ("get_config", {"extra": 1}), ("get_config", {"extra": None}), ("get_config", {"workdir": r"C:\repo"})], own=True)
 
 SEARCH_FILES = {
     "repo/src/alpha.rs": "before_1\nbefore_2\nfn foo() {}\nafter_1\nafter_2\nlet foobar = 1;\nfoo();\n", "repo/src/beta.txt": "foo in txt\n", "repo/skip/ignored.rs": "foo in skip\n",

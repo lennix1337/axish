@@ -1,9 +1,5 @@
 namespace win
 
-shareable extern service Listings {
-    fn query(handle: u64, class: i32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
-}
-
 /// One name of a folder: `from..to` in the names of its `Listing`.
 @derive(Copy) pub struct Listed { pub from: u32, pub to: u32, pub attributes: u32, pub tag: u32 }
 pub fn Listed.is_dir(e: Listed) -> bool { e.attributes & ATTR_DIRECTORY != 0 && !e.is_link() }
@@ -26,7 +22,7 @@ pub fn Listing.fill(mut l: Listing, dir: str) needs { Sys } fails { Error } {
     defer close(h)
     while true {
         // FileFullDirectoryInfo
-        if Listings.query(h, 14, mut l.room, 65_536) == 0 {
+        if Kernel.get_info(h, 14, mut l.room, 65_536) == 0 {
             let e = last()
             // ERROR_NO_MORE_FILES, and an empty root says that there is no file.
             if e.code == 18 || e.code == NOT_FOUND { return }
