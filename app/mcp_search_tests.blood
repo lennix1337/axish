@@ -100,3 +100,111 @@ test "TOOLS schema parses as valid JSON with search multiline and pagination pro
     }
     assert found
 }
+
+fn schema_matches_allowlist(props: std.json.DocNode, allowed: [str]) -> bool {
+    if !props.is_object() { return false }
+    let schema_keys: Vec<str> = []
+    let it = props.fields()
+    while it.next(props) is .Some(f) {
+        let key = f.key_str()
+        if !has_arg_name(allowed, key) { return false }
+        schema_keys.push(key.clone())
+    }
+    if schema_keys.len() != allowed.len() { return false }
+    for key in allowed { if !schema_keys.contains(key) { return false } }
+    true
+}
+
+fn refusal_text(tool: str, json: str) -> Option<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let doc = parse_doc(bytes)?
+    match try validate_tool_args(tool, doc.root()) {
+        .Ok(_) => .None
+        .Err(Refused { text }) => .Some(text.clone())
+    }
+}
+
+test "TOOLS schemas set additionalProperties false and match allowlists" {
+    let full = ""
+    for piece in TOOLS { full.push(piece) }
+    let bytes = std.bytes.of_str(full)
+    let doc = parse_doc(bytes)?
+    let root = doc.root()
+    let count: u64 = 0
+    if root.get("tools") is .Some(tools) {
+        let it = tools.elems()
+        while it.next(tools) is .Some(t) {
+            count += 1
+            if t.get("name") is .Some(n) && n.as_str() is .Some(name) && t.get("inputSchema") is .Some(schema) && schema.get("properties") is .Some(props) {
+                assert schema.get("additionalProperties") is .Some(ap) && ap.as_bool() is .Some(b) && !b
+                match name {
+                    "exec" => {
+                        assert schema_matches_allowlist(props, EXEC_ARGS)
+                        // Nested env map keeps string-value additionalProperties.
+                        assert props.get("env") is .Some(env_schema) && env_schema.get("additionalProperties") is .Some(env_ap) && env_ap.get("type") is .Some(tp) && (tp.as_str() ?? "") == "string"
+                    }
+                    "search" => assert schema_matches_allowlist(props, SEARCH_ARGS)
+                    "read_log" => assert schema_matches_allowlist(props, READ_LOG_ARGS)
+                    "job" => assert schema_matches_allowlist(props, JOB_ARGS)
+                    "get_config" => assert schema_matches_allowlist(props, GET_CONFIG_ARGS)
+                    "set_config" => assert schema_matches_allowlist(props, SET_CONFIG_ARGS)
+                    _ => assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+    assert count == 6
+}
+
+test "validate_tool_args accepts valid keys, null optional values, and non-objects" {
+    for (tool, json) in [
+        ("exec", r#"{"command":"echo hi","cwd":null,"env":{"FOO":"bar","CUSTOM_KEY":"1"}}"#)
+        ("search", r#"{"pattern":"fn","mode":"content","offset":0,"head_limit":10}"#)
+        ("read_log", r#"{"run_id":"abc","start_line":1,"end_line":5}"#)
+        ("job", r#"{"action":"output","id":"j1","tail":20}"#)
+        ("get_config", r#"{}"#)
+        ("get_config", r#"{"cwd":null}"#)
+        ("set_config", r#"{"key":"max_lines","value":200,"scope":"global"}"#)
+        // Non-object DocNodes (omitted or null arguments) are skipped by unknown-key validation.
+        ("get_config", "null")
+        ("exec", "null")
+        ("exec", "[]")
+        ("exec", r#""tools/call""#)
+        // Unknown tool names are left for run_tool to report.
+        ("nope", r#"{"anything":1}"#)
+    ] {
+        assert refusal_text(tool, json)?.is_none()
+    }
+}
+
+test "validate_tool_args refuses unknown keys with rejected and supported parameter names" {
+    let e1 = refusal_text("exec", r#"{"command":"echo hi","workdir":"C:\\repo","run_in_background":true}"#)?
+    assert e1 is .Some(m1) && m1.contains("unknown parameters for 'exec'") && m1.contains("workdir") && m1.contains("run_in_background") && m1.contains("cwd") && m1.contains("background")
+
+    let e2 = refusal_text("exec", r#"{"command":"echo hi","workdir":null}"#)?
+    assert e2 is .Some(m2) && m2.contains("unknown parameter for 'exec'") && m2.contains("workdir") && m2.contains("supported parameters:")
+
+    let e3 = refusal_text("get_config", r#"{"extra":1}"#)?
+    assert e3 is .Some(m3) && m3.contains("unknown parameter for 'get_config'") && m3.contains("extra") && m3.contains("supported parameters: cwd")
+
+    let e4 = refusal_text("get_config", r#"{"extra":null}"#)?
+    assert e4 is .Some(m4) && m4.contains("extra") && m4.contains("cwd")
+
+    let e5 = refusal_text("search", r#"{"pattern":"fn","query":"fn"}"#)?
+    assert e5 is .Some(m5) && m5.contains("search") && m5.contains("query") && m5.contains("pattern")
+
+    let e6 = refusal_text("read_log", r#"{"run_id":"abc","limit":10}"#)?
+    assert e6 is .Some(m6) && m6.contains("read_log") && m6.contains("limit") && m6.contains("run_id")
+
+    let e7 = refusal_text("job", r#"{"action":"list","job_id":"j1"}"#)?
+    assert e7 is .Some(m7) && m7.contains("job") && m7.contains("job_id") && m7.contains("action")
+
+    let e8 = refusal_text("set_config", r#"{"key":"max_lines","value":200,"target":"global"}"#)?
+    assert e8 is .Some(m8) && m8.contains("set_config") && m8.contains("target") && m8.contains("scope")
+
+    // Repeated unknown keys are reported once.
+    let e9 = refusal_text("get_config", r#"{"extra":1,"extra":2}"#)?
+    assert e9 is .Some(m9) && m9.contains("unknown parameter for 'get_config': extra;")
+}
