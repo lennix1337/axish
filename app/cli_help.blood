@@ -1,7 +1,7 @@
 /// The help texts and the usage lines of the command line.
 namespace axish
 
-pub const VERSION: str = "1.0.1"
+pub const VERSION: str = "1.0.2"
 
 /// What `axish <name>` takes; none when there is no such command.
 fn usage_of(name: str) -> str {

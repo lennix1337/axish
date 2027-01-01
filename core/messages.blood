@@ -8,7 +8,7 @@ pub const REQUEST_STARTED: u8 = 1
 pub const OTHER_BUILD: str = "version-mismatch"
 
 /// `build.ps1` replaces the `@` in the executable. The text has to be in it once.
-const BUILD: str = "1.0.1-@@@@@@@@@@@@@@@@"
+const BUILD: str = "1.0.2-@@@@@@@@@@@@@@@@"
 
 /// Names the build of this program, so that each one has its own daemon. Keep the answer: it costs two system calls.
 pub fn build_id() -> str needs { win.Sys } {
