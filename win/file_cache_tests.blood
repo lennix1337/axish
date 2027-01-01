@@ -1,12 +1,49 @@
 namespace win
 
 fn make_test_held() -> Held {
-    Held { slots: Vec.new_linear<Slot>(), by_key: Map.new(), by_root: Map.new() }
+    Held { slots: Vec.new_linear<Slot>(), by_key: Map.new(), by_root: Map.new(), root_removed: Map.new(), root_filled: Map.new() }
 }
 
 fn free_test_held(move h: Held) {
     let Held { slots, .. } = move h
     slots.drain_with { move s => drop_slot(move s) }
+}
+
+fn make_test_cache() -> FileCache {
+    FileCache { port: 0, answer: 0, held: Mutex.new(make_test_held()), crew: Crew.new() }
+}
+
+fn free_test_cache(move c: FileCache) {
+    let FileCache { held, crew, .. } = move c
+    let h = Mutex.into_inner(move held)
+    free_test_held(move h)
+    let Crew { threads } = move crew
+    let ts = Mutex.into_inner(move threads)
+    ts.drain_with { move t => std.sys.Thread.join(move t) }
+}
+
+fn make_test_content(text: str) -> Content {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    let raw: [u8] = text
+    for b in raw { bytes.push(b) }
+    Content { bytes: move bytes, has_nul: false, has_cr: false, sieve: [] }
+}
+
+fn put_test_file(mut h: Held, root: u64, name: str, body: str) -> (u64, u64) {
+    let (serial, slot) = settle(mut h, root, content_key(root, name), Wanted { path: name.clone(), name: name.clone() }, 0, 0)
+    let c = make_test_content(body)
+    let size = c.bytes.len()
+    let spare = fill_slot_held(mut h, slot, serial, size, Shared.new(move c))
+    match move spare {
+        .Some(x) => x.release()
+        .None => ()
+    }
+    (serial, slot)
+}
+
+fn gathered_eq(g: Gathered, i: u64, expected: str) -> bool {
+    let want: [u8] = expected
+    g.with(i, { x => x.bytes.view_of().eq(want) }) ?? false
 }
 
 test "by_root intrusive index unlinks head middle tail and sole slot" {
@@ -68,6 +105,327 @@ test "forget_root visits only target root slots among 10000+ slots" {
     assert visited1 == 10_000
     assert !h.by_root.contains(1)
     assert h.by_key.len() == 0
+
+    release_all(move gone)
+    free_test_held(move h)
+}
+
+test "per-root counters isolate root 1 partial gather from root 2 unlink and fill" {
+    let c = make_test_cache()
+    c.held.with { mut h =>
+        let _ = put_test_file(mut h, 1, "a.txt", "alpha")
+    }
+    let names: Vec<str> = ["a.txt", "b.txt"]
+    let empty = Gathered.none()
+    let .Some(g1) = c.gather(1, 2, empty, { i => names[i].clone() }) else {
+        empty.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    empty.close()
+    assert !g1.complete
+    assert g1.has(0)
+    assert !g1.has(1)
+    assert gathered_eq(g1, 0, "alpha")
+
+    // Activity on root 2 (both fill and unlink) must not disturb root 1 counters.
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    c.held.with { mut h =>
+        let (_, s2) = put_test_file(mut h, 2, "x.txt", "other")
+        unlink(mut h, s2, mut gone)
+        assert root_counter(h.root_removed, 1) == 0
+        assert root_counter(h.root_filled, 1) == 1
+        assert root_counter(h.root_removed, 2) == 1
+        assert root_counter(h.root_filled, 2) == 1
+    }
+    release_all(move gone)
+
+    // Root 1 partial snapshot still hits the O(1) fast path and returns .None.
+    let skipped = c.gather(1, 2, g1, { i => names[i].clone() })
+    match move skipped {
+        .Some(extra) => {
+            extra.close()
+            g1.close()
+            free_test_cache(move c)
+            assert false
+            return
+        }
+        .None => ()
+    }
+
+    // Filling a file in root 1 invalidates root 1's partial snapshot.
+    c.held.with { mut h =>
+        let _ = put_test_file(mut h, 1, "b.txt", "beta")
+    }
+    let .Some(g2) = c.gather(1, 2, g1, { i => names[i].clone() }) else {
+        g1.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    g1.close()
+    assert g2.complete
+    assert gathered_eq(g2, 0, "alpha")
+    assert gathered_eq(g2, 1, "beta")
+    g2.close()
+    free_test_cache(move c)
+}
+
+test "chunked gather runs name callback off-lock across chunks and enforces case-sensitive names" {
+    let c = make_test_cache()
+    let total: u64 = 600
+    c.held.with { mut h =>
+        for i in 0..total {
+            let name = if i == 300 { "CaseFile.txt" } else { "f_$i.txt" }
+            let _ = put_test_file(mut h, 1, name, "body_$i")
+        }
+    }
+
+    // Acquiring c.held inside the name callback would deadlock if c.held were held during name(i).
+    let callbacks: u64 = 0
+    let empty1 = Gathered.none()
+    let .Some(g1) = c.gather(1, total, empty1, { i =>
+        let seen = c.held.with { mut h => h.by_key.len() }
+        assert seen == total
+        callbacks = callbacks.saturating_add(1)
+        if i == 300 { "casefile.txt" } else { "f_$i.txt" }
+    }) else {
+        empty1.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    empty1.close()
+    assert callbacks == total
+    // Wrong case at index 300 must not match even though content_key lowercases the name.
+    assert !g1.complete
+    assert !g1.has(300)
+    assert gathered_eq(g1, 0, "body_0")
+    assert gathered_eq(g1, 255, "body_255")
+    assert gathered_eq(g1, 256, "body_256")
+    assert gathered_eq(g1, 512, "body_512")
+    assert gathered_eq(g1, 599, "body_599")
+    g1.close()
+
+    // Exact case at index 300 matches and completes the snapshot across all chunks.
+    let empty2 = Gathered.none()
+    let .Some(g2) = c.gather(1, total, empty2, { i =>
+        if i == 300 { "CaseFile.txt" } else { "f_$i.txt" }
+    }) else {
+        empty2.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    empty2.close()
+    assert g2.complete
+    assert g2.has(300)
+    assert gathered_eq(g2, 300, "body_300")
+    g2.close()
+    free_test_cache(move c)
+}
+
+test "chunked gather handles concurrent unlink between chunks via retry and refreshes next gather" {
+    let c = make_test_cache()
+    let total: u64 = 300
+    let slot280: u64 = 0
+    c.held.with { mut h =>
+        // Leave index 0 and index 1 uncached so g1 is partial while index 280 (chunk 1) is seated.
+        for i in 2..total {
+            let (_, s) = put_test_file(mut h, 1, "f_$i.txt", "old_$i")
+            if i == 280 { slot280 = s }
+        }
+    }
+    let empty = Gathered.none()
+    let .Some(g1) = c.gather(1, total, empty, { i => "f_$i.txt" }) else {
+        empty.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    empty.close()
+    assert !g1.complete
+    assert !g1.has(0)
+    assert gathered_eq(g1, 280, "old_280")
+
+    // Fill index 1 so the next gather enters with old.removed == start_removed (need_all_keys == false).
+    c.held.with { mut h =>
+        let _ = put_test_file(mut h, 1, "f_1.txt", "filled_1")
+    }
+
+    // While chunk 0 prepares name(0) off-lock (after start_removed was captured), evict and replace index 280 in chunk 1.
+    let swapped = false
+    let .Some(g2) = c.gather(1, total, g1, { i =>
+        if i == 0 && !swapped {
+            swapped = true
+            let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+            c.held.with { mut h =>
+                unlink(mut h, slot280, mut gone)
+                let _ = put_test_file(mut h, 1, "f_280.txt", "new_280")
+            }
+            release_all(move gone)
+        }
+        "f_$i.txt"
+    }) else {
+        g1.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    g1.close()
+    assert swapped
+    assert gathered_eq(g2, 1, "filled_1")
+    // Retry path resolved the concurrently replaced slot for index 280 off-lock.
+    assert gathered_eq(g2, 280, "new_280")
+
+    // Because g2 recorded start_removed before the concurrent unlink, the next gather must refresh automatically.
+    let .Some(g3) = c.gather(1, total, g2, { i => "f_$i.txt" }) else {
+        g2.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    g2.close()
+    assert gathered_eq(g3, 280, "new_280")
+
+    // With no further changes, the following gather hits the fast path and returns .None.
+    let fast = c.gather(1, total, g3, { i => "f_$i.txt" })
+    match move fast {
+        .Some(extra) => {
+            extra.close()
+            g3.close()
+            free_test_cache(move c)
+            assert false
+            return
+        }
+        .None => ()
+    }
+    g3.close()
+    free_test_cache(move c)
+}
+
+test "chunked gather refreshes on next call when concurrent fill occurs between chunks" {
+    let c = make_test_cache()
+    let total: u64 = 300
+    c.held.with { mut h =>
+        // Leave index 10 (in chunk 0) uncached initially.
+        for i in 0..total {
+            if i != 10 { let _ = put_test_file(mut h, 1, "f_$i.txt", "v_$i") }
+        }
+    }
+
+    // During chunk 1 (index 260), concurrently fill index 10 (which chunk 0 already passed).
+    let filled_late = false
+    let empty = Gathered.none()
+    let .Some(g1) = c.gather(1, total, empty, { i =>
+        if i == 260 && !filled_late {
+            filled_late = true
+            c.held.with { mut h =>
+                let _ = put_test_file(mut h, 1, "f_10.txt", "late_10")
+            }
+        }
+        "f_$i.txt"
+    }) else {
+        empty.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    empty.close()
+    assert filled_late
+    assert !g1.complete
+    assert !g1.has(10)
+
+    // Because g1 stored start_filled from before the concurrent fill, the next gather refreshes and picks up index 10.
+    let .Some(g2) = c.gather(1, total, g1, { i => "f_$i.txt" }) else {
+        g1.close()
+        free_test_cache(move c)
+        assert false
+        return
+    }
+    g1.close()
+    assert g2.complete
+    assert gathered_eq(g2, 10, "late_10")
+    g2.close()
+    free_test_cache(move c)
+}
+
+test "drop_slot_if removes only matching slot and serial and ignores stale vacated or reused slots" {
+    let h = make_test_held()
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let (ser0, s0) = put_test_file(mut h, 1, "a.txt", "aaa")
+    let (ser1, s1) = put_test_file(mut h, 1, "b.txt", "bbb")
+    let (ser2, s2) = put_test_file(mut h, 1, "c.txt", "ccc")
+
+    // Wrong serial and out-of-bounds slot are safe no-ops.
+    assert !drop_slot_if_held(mut h, s1, ser1 + 99, mut gone)
+    assert !drop_slot_if_held(mut h, 999, ser1, mut gone)
+    assert h.slots[s1].live
+    assert root_counter(h.root_removed, 1) == 0
+
+    // Exact match removes only s1; s0 and s2 stay intact.
+    assert drop_slot_if_held(mut h, s1, ser1, mut gone)
+    assert !h.slots[s1].live
+    assert h.slots[s0].live && h.slots[s0].serial == ser0
+    assert h.slots[s2].live && h.slots[s2].serial == ser2
+    assert root_counter(h.root_removed, 1) == 1
+
+    // Dropping an already-unlinked slot is a safe no-op.
+    assert !drop_slot_if_held(mut h, s1, ser1, mut gone)
+
+    // Vacating s1 and reusing it with a new serial must ignore the stale serial.
+    vacate(mut h, s1)
+    assert !drop_slot_if_held(mut h, s1, ser1, mut gone)
+    let (ser_reused, s_reused) = put_test_file(mut h, 1, "b2.txt", "bbb2")
+    assert s_reused == s1
+    assert ser_reused != ser1
+    assert !drop_slot_if_held(mut h, s1, ser1, mut gone)
+    assert h.slots[s1].live
+
+    // Matching the reused serial drops it cleanly.
+    assert drop_slot_if_held(mut h, s1, ser_reused, mut gone)
+    assert !h.slots[s1].live
+    assert root_counter(h.root_removed, 1) == 2
+
+    release_all(move gone)
+    free_test_held(move h)
+}
+
+test "forget_root removes per-root counters and compact preserves remaining root counters" {
+    let h = make_test_held()
+    let gone: Vec<Shared<Content>> = Vec.new_linear<Shared<Content>>()
+    let (_, r1_a) = put_test_file(mut h, 1, "r1_a.txt", "1a")
+    let _ = put_test_file(mut h, 1, "r1_b.txt", "1b")
+    let _ = put_test_file(mut h, 2, "r2_a.txt", "2a")
+    let (_, r3_a) = put_test_file(mut h, 3, "r3_a.txt", "3a")
+
+    unlink(mut h, r1_a, mut gone)
+    unlink(mut h, r3_a, mut gone)
+    vacate(mut h, r1_a)
+    vacate(mut h, r3_a)
+
+    assert root_counter(h.root_removed, 1) == 1
+    assert root_counter(h.root_filled, 1) == 2
+    assert root_counter(h.root_filled, 2) == 1
+    assert root_counter(h.root_removed, 3) == 1
+    assert root_counter(h.root_filled, 3) == 1
+
+    // forget_root removes root 2's slots and both counter entries.
+    let visited2 = forget_root_held(mut h, 2, mut gone)
+    assert visited2 == 1
+    assert !h.by_root.contains(2)
+    assert !h.root_removed.contains(2)
+    assert !h.root_filled.contains(2)
+
+    // compact preserves counters for remaining roots (both root 1 with live slots and root 3 with 0 live slots).
+    compact(mut h)
+    assert !h.root_removed.contains(2)
+    assert !h.root_filled.contains(2)
+    assert root_counter(h.root_removed, 1) == 1
+    assert root_counter(h.root_filled, 1) == 2
+    assert root_counter(h.root_removed, 3) == 1
+    assert root_counter(h.root_filled, 3) == 1
 
     release_all(move gone)
     free_test_held(move h)
