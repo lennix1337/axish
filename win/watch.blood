@@ -5,6 +5,7 @@ shareable extern service Async {
     fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc"
     fn free(at: u64) -> u64 = "LocalFree"
     fn copy_in(to: u64, @ptr from: [u8], size: u64) = "RtlMoveMemory"
+    fn read_into(handle: u64, into: u64, size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
     fn changes(folder: u64, into: u64, size: u32, below: i32, filter: u32, got: u64, overlapped: u64, routine: u64) -> i32 = "ReadDirectoryChangesW"
     fn cancel(handle: u64, overlapped: u64) -> i32 = "CancelIoEx"
     fn result(handle: u64, overlapped: u64, mut got: u32, wait: i32) -> i32 = "GetOverlappedResult"

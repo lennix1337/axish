@@ -14,7 +14,6 @@ shareable extern service Procs {
     fn set_job(job: u64, class: i32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject"
     fn terminate_job(job: u64, code: u32) -> i32 = "TerminateJobObject"
     fn create_pipe(@ptr name: [u16], open: u32, mode: u32, most: u32, out_room: u32, in_room: u32, ms: u32, security: u64) -> u64 = "CreateNamedPipeW"
-    fn read_into(handle: u64, into: u64, size: u32, got: u64, overlapped: u64) -> i32 = "ReadFile"
     fn write_from(handle: u64, from: u64, size: u32, sent: u64, overlapped: u64) -> i32 = "WriteFile"
     fn write_now(handle: u64, from: u64, size: u32, mut sent: u32, overlapped: u64) -> i32 = "WriteFile"
     fn poke_words(to: u64, @ptr from: [u64], size: u64) = "RtlMoveMemory"
@@ -578,7 +577,7 @@ fn Wire.begun(mut w: Wire, ok: i32) -> Option<Error> needs { Sys } {
 fn Wire.read(mut w: Wire, most: u32) needs { Sys } {
     if w.handle == 0 || w.pending { return }
     w.prepare(most)
-    let ok = Procs.read_into(w.handle, w.block + HEAD, most, 0, w.block)
+    let ok = Async.read_into(w.handle, w.block + HEAD, most, 0, w.block)
     let _ = w.begun(ok)
 }
 fn Wire.write(mut w: Wire, data: [u8]) -> Option<Error> needs { Sys } {

@@ -2,8 +2,6 @@
 namespace win
 
 shareable extern service Named {
-    fn info(handle: u64, class: i32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
-    fn change(handle: u64, class: i32, @ptr from: [u8], size: u32) -> i32 = "SetFileInformationByHandle"
     fn last_status() -> u32 = "RtlGetLastNtStatus"
 }
 
@@ -14,7 +12,7 @@ const TRIES: u64 = 50
 fn posix_delete(handle: u64) needs { Sys } fails { Error } {
     // FileDispositionInfoEx: DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
     let flags: [u8; 4] = [0x13, 0, 0, 0]
-    if Named.change(handle, 21, flags, 4) == 0 { fail last() }
+    if Kernel.set_info(handle, 21, flags, 4) == 0 { fail last() }
 }
 
 /// Deletes a file, a link or an empty folder. One that is already gone is fine.
@@ -29,7 +27,7 @@ fn delete_named(path: str) needs { Sys } fails { Error } {
         // Not NTFS: ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED.
         if e.code != 1 && e.code != 50 && e.code != INVALID_PARAMETER { fail e }
         let yes: [u8; 1] = [1]
-        if Named.change(h, 4, yes, 1) == 0 { fail last() }
+        if Kernel.set_info(h, 4, yes, 1) == 0 { fail last() }
     } }
 }
 /// Tries again while it fails with `passing`, which another process ends in a moment.
@@ -95,7 +93,7 @@ fn list_handle(h: u64, mut out: Vec<(str, bool)>) needs { Sys } fails { Error } 
     let room: Vec<u8> = Vec.filled(65_536, 0)
     while true {
         // FileIdBothDirectoryInfo
-        if Named.info(h, 10, mut room, 65_536) == 0 {
+        if Kernel.get_info(h, 10, mut room, 65_536) == 0 {
             let e = last()
             // ERROR_NO_MORE_FILES
             if e.code == 18 { return }
@@ -163,7 +161,7 @@ pub fn rename_over(from: str, to: str) needs { Sys } fails { Error } {
         info.put_u32_le(16, ((name.len() - 1) * 2).to_u32())
         for u in name { info.push_u16_le(u) }
         // FileRenameInfoEx
-        if Named.change(h, 22, info, info.len().to_u32()) == 0 { fail if last().code == DIR_NOT_EMPTY { Error { code: DIR_NOT_EMPTY } } else { e } }
+        if Kernel.set_info(h, 22, info, info.len().to_u32()) == 0 { fail if last().code == DIR_NOT_EMPTY { Error { code: DIR_NOT_EMPTY } } else { e } }
     } }
 }
 
