@@ -36,3 +36,30 @@ test "config rejects invalid flags and extra arguments" {
     assert (try parse_args(["config", "trust", "--unknown"])).is_err()
     assert (try parse_args(["config", "untrust", "a", "b"])).is_err()
 }
+
+test "log parses --tail and context flags with override precedence" {
+    assert parse_args(["log", "run1", "--tail", "25"])? == .Log(LogAsk { run_id: "run1", tail: .Some(25) })
+    assert parse_args(["log", "run1", "--tail=10"])? == .Log(LogAsk { run_id: "run1", tail: .Some(10) })
+    assert parse_args(["log", "run1", "--pattern", "err", "-C", "2"])? == .Log(LogAsk { run_id: "run1", pattern: .Some("err"), before: 2, after: 2 })
+    assert parse_args(["log", "run1", "--pattern=err", "--context=3", "-i"])? == .Log(LogAsk { run_id: "run1", pattern: .Some("err"), ignore_case: true, before: 3, after: 3 })
+    assert parse_args(["log", "run1", "--pattern", "err", "-B", "1", "-A", "4"])? == .Log(LogAsk { run_id: "run1", pattern: .Some("err"), before: 1, after: 4 })
+    assert parse_args(["log", "run1", "--pattern", "err", "--before-context=2", "--after-context", "5"])? == .Log(LogAsk { run_id: "run1", pattern: .Some("err"), before: 2, after: 5 })
+    assert parse_args(["log", "run1", "--pattern", "err", "-C", "3", "-B", "1"])? == .Log(LogAsk { run_id: "run1", pattern: .Some("err"), before: 1, after: 3 })
+    assert parse_args(["log", "run1", "--pattern", "err", "-C", "3", "-A", "0"])? == .Log(LogAsk { run_id: "run1", pattern: .Some("err"), before: 3, after: 0 })
+}
+
+test "log rejects conflicting --tail, context, and invalid flag combinations" {
+    assert (try parse_args(["log", "run1", "--tail", "0"])).is_err()
+    assert (try parse_args(["log", "run1", "--tail", "-5"])).is_err()
+    assert (try parse_args(["log", "run1", "--tail", "10", "--lines", "1..20"])).is_err()
+    assert (try parse_args(["log", "run1", "--tail", "10", "--pattern", "err"])).is_err()
+    assert (try parse_args(["log", "run1", "--tail", "10", "-C", "2"])).is_err()
+    assert (try parse_args(["log", "run1", "-C", "2"])).is_err()
+    assert (try parse_args(["log", "run1", "-B", "1"])).is_err()
+    assert (try parse_args(["log", "run1", "-A", "1"])).is_err()
+    assert (try parse_args(["log", "run1", "--pattern", "err", "-C", "-1"])).is_err()
+    assert (try parse_args(["log", "run1", "--pattern", "err", "-C", "1", "--context", "2"])).is_err()
+    assert (try parse_args(["log", "run1", "--pattern", "err", "-B", "1", "--before-context", "2"])).is_err()
+    assert (try parse_args(["log", "run1", "--pattern", "err", "-A", "1", "--after-context", "2"])).is_err()
+    assert (try parse_args(["log", "run1", "--tail", "5", "--tail", "10"])).is_err()
+}

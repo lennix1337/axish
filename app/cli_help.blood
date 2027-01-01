@@ -7,7 +7,7 @@ pub const VERSION: str = "1.0.2"
 fn usage_of(name: str) -> str {
     match name {
         "job" => "axish job [list | output <id> [options] | input <id> [text] [options] | resize <id> <cols> <rows> | kill <id|all>]"
-        "log" => "axish log <run_id> [--lines <start>..[<end>]] [--pattern <regex>] [-i|--ignore-case]"
+        "log" => "axish log <run_id> [--lines <start>..[<end>] | --tail <n>] [--pattern <regex> [-i|--ignore-case] [-C <n>] [-B <n>] [-A <n>]]"
         "stats" => "axish stats"
         "bench" => "axish bench [iterations]"
         "install" => "axish install [--dir <path>] [target_dir] [--mcp[=<clients>] | --mcp <clients>] [--shims] [--all] [--dry-run]"
@@ -103,8 +103,12 @@ fn command_help(name: str) -> str {
 
             Options:
               --lines <start>..[<end>] 1-based inclusive line range (<start>..<end>) or open-ended start (<start>..); default: 1..200
+              --tail <n>               Show the last <n> lines with total line count (cannot combine with --lines or --pattern)
               --pattern <regex>        Show only lines matching the regex
               -i, --ignore-case        Match --pattern case-insensitively
+              -C, --context <n>        With --pattern: show <n> lines of context before and after each match
+              -B, --before-context <n> With --pattern: show <n> lines of context before each match (overrides -C)
+              -A, --after-context <n>  With --pattern: show <n> lines of context after each match (overrides -C)
               -h, --help               Print help information
 
             """
