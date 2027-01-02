@@ -285,6 +285,39 @@ fn check_daemon(local_build: str, daemon: DaemonProbe) -> DoctorCheck {
     }
 }
 
+/// Read-only inspection summary for one untrusted overlay in `resolved.ignored_files`.
+struct IgnoredOverlayInspection {
+    path: str
+    security_keys: Vec<str> = []
+    error: Option<str> = .None
+}
+
+priv fn overlay_dir_from_path(path: str) -> Option<str> {
+    let norm = win.normalize(win.strip_verbatim(path))
+    let .Some(axish_dir) = win.parent(norm) else { return .None }
+    if !std.text.eq_ignore_ascii_case(win.file_name(axish_dir), core.PROJECT_DIR) { return .None }
+    win.parent(axish_dir)
+}
+
+priv fn quote_cli_arg(arg: str) -> str {
+    let escaped = arg.replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+priv fn overlay_reset_command(err_path: str, is_local: bool, project_root: Option<str>, cwd: str) -> str {
+    let scope = if is_local { "local" } else { "project" }
+    let base = "axish config reset --$scope"
+    let .Some(overlay_dir) = overlay_dir_from_path(err_path) else { return base }
+    let overlay_key = norm_dir_key(overlay_dir)
+    if project_root is .Some(root) && norm_dir_key(root) == overlay_key {
+        return base
+    }
+    if !cwd.is_empty() && norm_dir_key(cwd) == overlay_key {
+        return "$base --here"
+    }
+    "$base --here --cwd ${quote_cli_arg(overlay_dir)}"
+}
+
 priv fn evaluate_config(
     global_path: str
     global_exists: bool
@@ -293,6 +326,7 @@ priv fn evaluate_config(
     trust_path: str
     trust_error: Option<str>
     resolved: core.ResolvedConfig
+    inspected_ignored: [IgnoredOverlayInspection]
 ) -> DoctorCheck {
     let items: Vec<CheckItem> = []
     let global_item = match global_result {
@@ -361,13 +395,44 @@ priv fn evaluate_config(
     }
 
     for ignored in resolved.ignored_files {
-        items.push(CheckItem {
-            name: "untrusted overlay"
-            status: .Warn
-            details: "$ignored (ignored; project is not trusted)"
-            path: .Some(ignored.clone())
-            remediation: .Some("axish config trust")
-        })
+        let ignored_key = norm_dir_key(ignored)
+        let sec_keys: Vec<str> = []
+        let inspect_err: Option<str> = .None
+        for entry in inspected_ignored {
+            if norm_dir_key(entry.path) == ignored_key {
+                for k in entry.security_keys { sec_keys.push(k.clone()) }
+                inspect_err = entry.error.clone()
+                break
+            }
+        }
+        if inspect_err is .Some(why) {
+            let is_local = std.text.ascii_lower_str(ignored).ends_with(core.LOCAL_CONFIG_FILE)
+            let reset_cmd = overlay_reset_command(ignored, is_local, resolved.project_root, resolved.cwd)
+            items.push(CheckItem {
+                name: "untrusted overlay"
+                status: .Warn
+                details: "$ignored (ignored; project is not trusted; invalid config: $why)"
+                path: .Some(ignored.clone())
+                remediation: .Some("fix $ignored or run '$reset_cmd' before running 'axish config trust'")
+            })
+        } else if !sec_keys.is_empty() {
+            let joined = std.text.join(sec_keys, ", ")
+            items.push(CheckItem {
+                name: "untrusted overlay"
+                status: .Warn
+                details: "$ignored (ignored; project is not trusted; contains blocked security keys: $joined)"
+                path: .Some(ignored.clone())
+                remediation: .Some("remove security keys ($joined) from $ignored before running 'axish config trust', or run 'axish config trust --allow-security-keys'")
+            })
+        } else {
+            items.push(CheckItem {
+                name: "untrusted overlay"
+                status: .Warn
+                details: "$ignored (ignored; project is not trusted)"
+                path: .Some(ignored.clone())
+                remediation: .Some("axish config trust")
+            })
+        }
     }
 
     for err in resolved.layer_errors {
@@ -384,10 +449,9 @@ priv fn evaluate_config(
             let label = if is_local { "local overlay" } else { "project overlay" }
             let fix = if err.error.contains("axish config trust --allow-security-keys") {
                 "axish config trust --allow-security-keys"
-            } else if is_local {
-                "fix ${err.path} or run 'axish config reset --local'"
             } else {
-                "fix ${err.path} or run 'axish config reset --project'"
+                let cmd = overlay_reset_command(err.path, is_local, resolved.project_root, resolved.cwd)
+                "fix ${err.path} or run '$cmd'"
             }
             items.push(CheckItem {
                 name: label
@@ -452,8 +516,25 @@ fn check_config(daemon: DaemonProbe) -> (DoctorCheck, core.Config) needs { win.S
     } else {
         .None
     }
+    let inspected_ignored: Vec<IgnoredOverlayInspection> = []
+    for ignored in resolved.ignored_files {
+        match try core.ConfigOverlay.try_load_inspect(ignored) {
+            .Ok(overlay) => {
+                inspected_ignored.push(IgnoredOverlayInspection {
+                    path: ignored.clone()
+                    security_keys: overlay.security_keys()
+                })
+            }
+            .Err(e) => {
+                inspected_ignored.push(IgnoredOverlayInspection {
+                    path: ignored.clone()
+                    error: .Some(e.text().to_owned())
+                })
+            }
+        }
+    }
     let effective = resolved.config.clone()
-    let check = evaluate_config(path, exists, global_res, daemon.config_error.clone(), trust, trust_err, resolved)
+    let check = evaluate_config(path, exists, global_res, daemon.config_error.clone(), trust, trust_err, resolved, inspected_ignored)
     (check, effective)
 }
 
@@ -865,7 +946,7 @@ fn split_path_entries(path_env: str) -> Vec<str> {
 }
 
 fn norm_dir_key(dir: str) -> str {
-    let s = win.normalize(dir)
+    let s = win.normalize(win.strip_verbatim(dir))
     let end = s.len()
     let floor = win.root_len(s)
     while end > floor && s.byte(end - 1) == '\\' { end -= 1 }
@@ -1237,7 +1318,7 @@ test "doctor layered config checks" {
         sources: [global_path.clone()]
         ignored_files: [proj_path.clone()]
     }
-    let untrusted_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, untrusted)
+    let untrusted_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, untrusted, [])
     assert untrusted_check.status == .Warn
     assert untrusted_check.path == .Some(global_path.clone())
     assert untrusted_check.remediation == .Some("axish config trust")
@@ -1256,7 +1337,7 @@ test "doctor layered config checks" {
         trusted: true
         sources: [global_path.clone(), proj_path.clone(), local_path.clone()]
     }
-    let trusted_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, trusted)
+    let trusted_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, trusted, [])
     assert trusted_check.status == .Pass
     assert trusted_check.items.len() == 3
     assert trusted_check.items[1].status == .Pass
@@ -1271,7 +1352,7 @@ test "doctor layered config checks" {
         sources: [global_path.clone()]
         layer_errors: [core.LayerError { path: trust_path.clone(), error: "expected value at line 1" }]
     }
-    let bad_trust_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, bad_trust)
+    let bad_trust_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, bad_trust, [])
     assert bad_trust_check.status == .Fail
     assert bad_trust_check.items[1].name == "trust registry"
     assert bad_trust_check.items[1].status == .Fail
@@ -1287,12 +1368,126 @@ test "doctor layered config checks" {
         sources: [global_path.clone()]
         layer_errors: [core.LayerError { path: proj_path.clone(), error: "max_lines must be greater than 0" }]
     }
-    let bad_overlay_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, bad_overlay)
+    let bad_overlay_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, bad_overlay, [])
     assert bad_overlay_check.status == .Fail
     assert bad_overlay_check.items[1].status == .Fail
     assert bad_overlay_check.items[1].path == .Some(proj_path)
     assert bad_overlay_check.items[1].details.contains("max_lines must be greater than 0")
     assert bad_overlay_check.items[1].remediation.is_some()
+}
+
+test "doctor overlay reset remediation targets exact layer" {
+    let global_path = "C:\\Users\\u\\AppData\\Local\\axish\\config.json"
+    let trust_path = "C:\\Users\\u\\AppData\\Local\\axish\\trusted_projects.json"
+    let root_proj = "C:\\repo\\.axish\\config.json"
+    let root_local = "C:\\repo\\.axish\\config.local.json"
+    let cwd_proj = "C:\\repo\\apps\\web\\.axish\\config.json"
+    let cwd_local = "C:\\repo\\apps\\web\\.axish\\config.local.json"
+    let ancestor_proj = "C:\\repo\\my apps\\.axish\\config.json"
+    let ancestor_local = "C:\\repo\\my apps\\.axish\\config.local.json"
+
+    // Root overlays emit plain --project / --local without --here.
+    let root_err = core.ResolvedConfig {
+        config: core.Config {}
+        cwd: "C:\\repo\\apps\\web"
+        project_root: .Some("C:\\repo")
+        trusted: true
+        sources: [global_path.clone()]
+        layer_errors: [
+            core.LayerError { path: root_proj.clone(), error: "invalid JSON" }
+            core.LayerError { path: root_local.clone(), error: "invalid JSON" }
+        ]
+    }
+    let root_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, root_err, [])
+    assert root_check.items[1].remediation == .Some("fix $root_proj or run 'axish config reset --project'")
+    assert root_check.items[2].remediation == .Some("fix $root_local or run 'axish config reset --local'")
+
+    // Current-directory overlays add --here.
+    let cwd_err = core.ResolvedConfig {
+        config: core.Config {}
+        cwd: "C:\\repo\\apps\\web"
+        project_root: .Some("C:\\repo")
+        trusted: true
+        sources: [global_path.clone()]
+        layer_errors: [
+            core.LayerError { path: cwd_proj.clone(), error: "max_lines must be greater than 0" }
+            core.LayerError { path: cwd_local.clone(), error: "max_lines must be greater than 0" }
+        ]
+    }
+    let cwd_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, cwd_err, [])
+    assert cwd_check.items[1].remediation == .Some("fix $cwd_proj or run 'axish config reset --project --here'")
+    assert cwd_check.items[2].remediation == .Some("fix $cwd_local or run 'axish config reset --local --here'")
+
+    // Intermediate ancestor overlays add --here --cwd "<dir>" with safe quoting for spaces.
+    let ancestor_err = core.ResolvedConfig {
+        config: core.Config {}
+        cwd: "C:\\repo\\my apps\\web"
+        project_root: .Some("C:\\repo")
+        trusted: true
+        sources: [global_path.clone()]
+        layer_errors: [
+            core.LayerError { path: ancestor_proj.clone(), error: "max_lines must be greater than 0" }
+            core.LayerError { path: ancestor_local.clone(), error: "max_lines must be greater than 0" }
+        ]
+    }
+    let ancestor_check = evaluate_config(global_path, true, .Ok(core.Config {}), .None, trust_path, .None, ancestor_err, [])
+    assert ancestor_check.items[1].remediation == .Some("fix $ancestor_proj or run 'axish config reset --project --here --cwd \"C:\\repo\\my apps\"'")
+    assert ancestor_check.items[2].remediation == .Some("fix $ancestor_local or run 'axish config reset --local --here --cwd \"C:\\repo\\my apps\"'")
+}
+
+test "doctor untrusted overlay inspection warns on security keys and invalid configs" {
+    let global_path = "C:\\Users\\u\\AppData\\Local\\axish\\config.json"
+    let trust_path = "C:\\Users\\u\\AppData\\Local\\axish\\trusted_projects.json"
+    let proj_path = "C:\\repo\\.axish\\config.json"
+    let sub_local = "C:\\repo\\sub\\.axish\\config.local.json"
+
+    // Untrusted overlay without security keys keeps plain axish config trust advice.
+    let clean_untrusted = core.ResolvedConfig {
+        config: core.Config {}
+        cwd: "C:\\repo"
+        project_root: .Some("C:\\repo")
+        trusted: false
+        sources: [global_path.clone()]
+        ignored_files: [proj_path.clone()]
+    }
+    let clean_check = evaluate_config(
+        global_path, true, .Ok(core.Config {}), .None, trust_path, .None, clean_untrusted
+        [IgnoredOverlayInspection { path: proj_path.clone() }]
+    )
+    assert clean_check.status == .Warn
+    assert clean_check.items[1].remediation == .Some("axish config trust")
+
+    // Untrusted overlay with blocked security keys lists keys and advises removal or --allow-security-keys.
+    let sec_check = evaluate_config(
+        global_path, true, .Ok(core.Config {}), .None, trust_path, .None, clean_untrusted
+        [IgnoredOverlayInspection { path: proj_path.clone(), security_keys: ["blocked_commands", "allowed_directories"] }]
+    )
+    assert sec_check.status == .Warn
+    assert sec_check.items[1].details.contains("blocked_commands")
+    assert sec_check.items[1].details.contains("allowed_directories")
+    let sec_fix = sec_check.items[1].remediation.clone() ?? ""
+    assert sec_fix.contains("blocked_commands, allowed_directories")
+    assert sec_fix.contains("axish config trust")
+    assert sec_fix.contains("axish config trust --allow-security-keys")
+
+    // Untrusted overlay that fails inspection reports the error and targeted reset advice before trusting.
+    let invalid_untrusted = core.ResolvedConfig {
+        config: core.Config {}
+        cwd: "C:\\repo\\sub"
+        project_root: .Some("C:\\repo")
+        trusted: false
+        sources: [global_path.clone()]
+        ignored_files: [sub_local.clone()]
+    }
+    let invalid_check = evaluate_config(
+        global_path, true, .Ok(core.Config {}), .None, trust_path, .None, invalid_untrusted
+        [IgnoredOverlayInspection { path: sub_local.clone(), error: .Some("'daemon_idle_timeout_ms' is a daemon-wide setting") }]
+    )
+    assert invalid_check.status == .Warn
+    assert invalid_check.items[1].details.contains("daemon_idle_timeout_ms")
+    let invalid_fix = invalid_check.items[1].remediation.clone() ?? ""
+    assert invalid_fix.contains("axish config reset --local --here")
+    assert invalid_fix.contains("axish config trust")
 }
 
 test "doctor report json and exit codes" {

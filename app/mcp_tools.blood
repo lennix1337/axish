@@ -57,19 +57,15 @@ fn run_tool(client: daemon.Client, name: str, args: std.json.DocNode, key: str) 
             "read_log" => read_log_tool(args)?
             "job" => ask_for_text(client, job_request(args, key)?)?
             "get_config" => {
-                let global_only = parse_get_config_scope(args)?
-                let cwd: Option<str> = if global_only { .None } else { .Some(text_arg(args, "cwd")? ?? win.current_dir()) }
+                let (global_only, raw_cwd) = parse_get_config_options(args)?
+                let cwd: Option<str> = if global_only { .None } else { .Some(raw_cwd ?? win.current_dir()) }
                 ask_for_text(client, .GetConfig { cwd })?
             }
             "set_config" => {
                 let setting = need_text(args, "key")?
                 let .Some(value) = args.get("value") else { fail refusal("missing required argument: value") }
-                let scope = match text_arg(args, "scope")? {
-                    .Some(raw) => core.ConfigScope.parse(raw) catch { e => fail refusal(e.axi()) }
-                    .None => core.ConfigScope.Global
-                }
-                let here = parse_set_config_here(args, scope)?
-                let cwd: Option<str> = if scope is .Global { text_arg(args, "cwd")? } else { .Some(text_arg(args, "cwd")? ?? win.current_dir()) }
+                let (scope, raw_cwd, here) = parse_set_config_options(args)?
+                let cwd: Option<str> = if scope is .Global { .None } else { .Some(raw_cwd ?? win.current_dir()) }
                 ask_for_text(client, .SetConfig { key: setting, value: std.text.from_utf8_lossy(value.raw_bytes()), scope, cwd, here })?
             }
             _ => fail refusal("unknown tool: $name")
@@ -226,12 +222,23 @@ fn parse_get_config_scope(args: std.json.DocNode) -> bool fails { Refused } {
     }
 }
 
-fn parse_set_config_here(args: std.json.DocNode, scope: core.ConfigScope) -> bool fails { Refused } {
-    let here = flag_arg(args, "here")?
-    if here && scope is .Global {
-        fail invalid("'here' requires scope \"project\" or \"local\"")
+fn parse_get_config_options(args: std.json.DocNode) -> (bool, Option<str>) fails { Refused } {
+    let global_only = parse_get_config_scope(args)?
+    let cwd = text_arg(args, "cwd")?
+    let scope: Option<core.ConfigScope> = if global_only { .Some(.Global) } else { .None }
+    core.validate_scope_options(scope, cwd, false) catch { e => fail refusal(e.axi()) }
+    (global_only, cwd)
+}
+
+fn parse_set_config_options(args: std.json.DocNode) -> (core.ConfigScope, Option<str>, bool) fails { Refused } {
+    let scope = match text_arg(args, "scope")? {
+        .Some(raw) => core.ConfigScope.parse(raw) catch { e => fail refusal(e.axi()) }
+        .None => core.ConfigScope.Global
     }
-    here
+    let here = flag_arg(args, "here")?
+    let cwd = text_arg(args, "cwd")?
+    core.validate_scope_options(.Some(scope), cwd, here) catch { e => fail refusal(e.axi()) }
+    (scope, cwd, here)
 }
 
 fn search_tool(client: daemon.Client, args: std.json.DocNode) -> Answer needs { win.Sys } fails { Refused } {
