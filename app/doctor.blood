@@ -242,45 +242,6 @@ fn check_binary(local_build: str, daemon: DaemonProbe) -> (DoctorCheck, str) nee
     (evaluate_binary(current_exe, default_exe, local_build, same, default_exists, daemon), expected)
 }
 
-priv fn has_missing_python_in_shells(shells: [(str, Option<str>)]) -> bool {
-    if shells.is_empty() { return false }
-    for s in shells {
-        if std.text.eq_ignore_ascii_case(s.0, "python") {
-            return s.1.is_none()
-        }
-    }
-    true
-}
-
-priv fn is_missing_python_error(why: str) -> bool {
-    let lower = std.text.ascii_lower_str(why)
-    lower.contains("not found")
-        || lower.contains("cannot find")
-        || lower.contains("could not find")
-        || lower.contains("unable to find")
-        || lower.contains("failed to find")
-        || lower.contains("failed to locate")
-        || lower.contains("unable to locate")
-        || lower.contains("no such file")
-        || lower.contains("not recognized")
-        || lower.contains("not on path")
-        || lower.contains("not in path")
-        || lower.contains("missing from path")
-        || lower.contains("missing python")
-        || lower.contains("no python")
-        || lower.contains("not installed")
-        || lower.contains("os error 2")
-        || lower.contains("os error 3")
-}
-
-priv fn pypool_error_remediation(shells: [(str, Option<str>)], why: str) -> str {
-    if has_missing_python_in_shells(shells) || is_missing_python_error(why) {
-        "install Python or add python.exe to PATH"
-    } else {
-        "axish daemon stop"
-    }
-}
-
 fn check_daemon(local_build: str, daemon: DaemonProbe) -> DoctorCheck {
     if !daemon.running {
         return DoctorCheck {
@@ -314,7 +275,7 @@ fn check_daemon(local_build: str, daemon: DaemonProbe) -> DoctorCheck {
             name: "daemon"
             status: .Warn
             details: "axishd running (build $build, pypool=$pool_status ($why), active_jobs=${daemon.active_jobs})"
-            remediation: .Some(pypool_error_remediation(daemon.shells, why))
+            remediation: .Some("axish daemon stop")
         }
     }
     DoctorCheck {
@@ -1527,68 +1488,6 @@ test "doctor untrusted overlay inspection warns on security keys and invalid con
     let invalid_fix = invalid_check.items[1].remediation.clone() ?? ""
     assert invalid_fix.contains("axish config reset --local --here")
     assert invalid_fix.contains("axish config trust")
-}
-
-test "doctor daemon pypool_error classification" {
-    // Missing python in daemon.shells recommends installing Python or updating PATH.
-    let missing_in_shells = DaemonProbe {
-        running: true
-        daemon_build: .Some("1.0.1-abc")
-        pypool_status: .Some("degraded")
-        pypool_error: .Some("failed to spawn worker")
-        shells: [
-            ("bash", .Some("C:\\Git\\usr\\bin\\bash.exe"))
-            ("python", .None)
-        ]
-    }
-    let c1 = check_daemon("1.0.1-abc", missing_in_shells)
-    assert c1.status == .Warn
-    let fix1 = c1.remediation.clone() ?? ""
-    assert fix1.contains("Python")
-    assert fix1.contains("PATH")
-    assert !fix1.contains("axish daemon stop")
-
-    // Absent python entry in non-empty daemon.shells also recommends Python/PATH setup.
-    let absent_in_shells = DaemonProbe {
-        running: true
-        daemon_build: .Some("1.0.1-abc")
-        pypool_status: .Some("degraded")
-        pypool_error: .Some("worker unavailable")
-        shells: [("cmd", .Some("C:\\Windows\\System32\\cmd.exe"))]
-    }
-    let c2 = check_daemon("1.0.1-abc", absent_in_shells)
-    assert c2.status == .Warn
-    let fix2 = c2.remediation.clone() ?? ""
-    assert fix2.contains("Python")
-    assert fix2.contains("PATH")
-    assert !fix2.contains("axish daemon stop")
-
-    // Missing executable / PATH error text recommends Python/PATH setup even if shells lists python.
-    let missing_exe_err = DaemonProbe {
-        running: true
-        daemon_build: .Some("1.0.1-abc")
-        pypool_status: .Some("degraded")
-        pypool_error: .Some("The system cannot find the file specified")
-        shells: [("python", .Some("C:\\Python313\\python.exe"))]
-    }
-    let c3 = check_daemon("1.0.1-abc", missing_exe_err)
-    assert c3.status == .Warn
-    let fix3 = c3.remediation.clone() ?? ""
-    assert fix3.contains("Python")
-    assert fix3.contains("PATH")
-    assert !fix3.contains("axish daemon stop")
-
-    // Transient worker error while Python is available continues to recommend axish daemon stop.
-    let transient_err = DaemonProbe {
-        running: true
-        daemon_build: .Some("1.0.1-abc")
-        pypool_status: .Some("degraded")
-        pypool_error: .Some("worker exited unexpectedly")
-        shells: [("python", .Some("C:\\Python313\\python.exe"))]
-    }
-    let c4 = check_daemon("1.0.1-abc", transient_err)
-    assert c4.status == .Warn
-    assert c4.remediation == .Some("axish daemon stop")
 }
 
 test "doctor report json and exit codes" {
