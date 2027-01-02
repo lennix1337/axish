@@ -230,12 +230,6 @@ fn parse_get_config_options(args: std.json.DocNode) -> (bool, Option<str>) fails
     (global_only, cwd)
 }
 
-fn parse_set_config_here(args: std.json.DocNode, scope: core.ConfigScope) -> bool fails { Refused } {
-    let here = flag_arg(args, "here")?
-    core.validate_scope_options(.Some(scope), .None, here) catch { e => fail refusal(e.axi()) }
-    here
-}
-
 fn parse_set_config_options(args: std.json.DocNode) -> (core.ConfigScope, Option<str>, bool) fails { Refused } {
     let scope = match text_arg(args, "scope")? {
         .Some(raw) => core.ConfigScope.parse(raw) catch { e => fail refusal(e.axi()) }

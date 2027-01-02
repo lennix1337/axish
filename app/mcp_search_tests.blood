@@ -130,15 +130,19 @@ test "MCP get_config scope and set_config here argument validation" {
     assert (try parse_get_config_scope(parse_doc(g3)?.root())).is_err()
 
     let s0 = std.bytes.of_str(r#"{}"#)
-    assert !parse_set_config_here(parse_doc(s0)?.root(), .Global)?
+    let (_, _, here0) = parse_set_config_options(parse_doc(s0)?.root())?
+    assert !here0
 
-    let s1 = std.bytes.of_str(r#"{"here":true}"#)
-    assert parse_set_config_here(parse_doc(s1)?.root(), .Project)?
-    assert parse_set_config_here(parse_doc(s1)?.root(), .Local)?
-    assert (try parse_set_config_here(parse_doc(s1)?.root(), .Global)).is_err()
+    for scope in ["project", "local"] {
+        let s1 = std.bytes.of_str("{\"here\":true,\"scope\":\"$scope\"}")
+        let (_, _, here1) = parse_set_config_options(parse_doc(s1)?.root())?
+        assert here1
+    }
 
-    let s2 = std.bytes.of_str(r#"{"here":"yes"}"#)
-    assert (try parse_set_config_here(parse_doc(s2)?.root(), .Project)).is_err()
+    for bad in [r#"{"here":true}"#, r#"{"here":"yes","scope":"project"}"#] {
+        let bytes = std.bytes.of_str(bad)
+        assert (try parse_set_config_options(parse_doc(bytes)?.root())).is_err()
+    }
 }
 
 test "parse_read_log_args validates tail, context overrides, and mutual exclusions" {
