@@ -222,3 +222,34 @@ test "shared apply_key_json decodes env_set and preserves overlay key gates" {
     assert c.get_key("env_set")?.contains("\"ALPHA\": \"1\"")
     assert (try c.set_key("env_set", r#"{"ALPHA": 1}"#, .Cli)).is_err()
 }
+
+test "resolve_scoped_target resolves repo root and nested target_dir and propagates invalid dir errors" {
+    provide { win.Live } {
+        let base = win.join(win.temp_dir(), "axish-scoped-target-${win.pid()}-${win.now_ns()}")
+        let repo = win.join(base, "repo")
+        let git_dir = win.join(repo, ".git")
+        let sub = win.join(win.join(repo, "packages"), "api")
+        assert (try win.create_dir_all(git_dir)).is_ok()
+        assert (try win.create_dir_all(sub)).is_ok()
+        defer { let _ = try win.remove_dir_all(base) }
+
+        let .Some(canon_repo) = canonical_dir(repo) else { assert false }
+        let .Some(canon_sub) = canonical_dir(sub) else { assert false }
+
+        // With here=false, both trust_root and target_dir resolve to the repository root.
+        let .Ok(at_root) = resolve_scoped_target(sub, false) else { assert false }
+        assert at_root == ScopedTarget { trust_root: canon_repo.clone(), target_dir: canon_repo.clone() }
+        let .Ok(proj_root) = project_target_dir(sub) else { assert false }
+        assert proj_root == canon_repo
+
+        // With here=true, trust_root stays at the repository root while target_dir is the nested directory.
+        let .Ok(at_sub) = resolve_scoped_target(sub, true) else { assert false }
+        assert at_sub == ScopedTarget { trust_root: canon_repo.clone(), target_dir: canon_sub.clone() }
+
+        // Invalid directory errors propagate consistently for both here=false and here=true.
+        let .Err(err_root) = resolve_scoped_target("", false) else { assert false }
+        assert err_root == .Invalid("cannot resolve directory ''")
+        let .Err(err_here) = resolve_scoped_target("", true) else { assert false }
+        assert err_here == .Invalid("cannot resolve directory ''")
+    }
+}

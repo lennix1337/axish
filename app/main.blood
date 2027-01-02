@@ -325,23 +325,15 @@ fn config_get(key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str
     let path = core.config_path()
     if scope is .Some(sc) && !(sc is .Global) {
         let dir = cwd ?? win.current_dir()
-        let trust_root = match core.project_target_dir(dir) {
-            .Ok(r) => r
+        let scoped = match core.resolve_scoped_target(dir, here) {
+            .Ok(t) => t
             .Err(e) => return complain(e.axi(), 1)
         }
-        let target_dir = if here {
-            match core.overlay_target_dir(dir, true) {
-                .Ok(d) => d
-                .Err(e) => return complain(e.axi(), 1)
-            }
-        } else {
-            trust_root.clone()
-        }
         let reg = core.TrustRegistry.try_load(core.trust_path()) ?? core.TrustRegistry {}
-        let trusted_entry = reg.find(trust_root)
+        let trusted_entry = reg.find(scoped.trust_root)
         let is_trusted = trusted_entry.is_some()
         let allow_sec = if trusted_entry is .Some(e) { e.allow_security_keys } else { false }
-        let file = core.scope_file_path(target_dir, sc)
+        let file = core.scope_file_path(scoped.target_dir, sc)
         let overlay = core.ConfigOverlay.try_load_inspect(file) catch { e => return complain(e.axi(), 1) }
         let out = if key is .Some(k) {
             overlay.get_key(k) catch { e => return complain(e.axi(), 1) }
@@ -351,12 +343,12 @@ fn config_get(key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str
         let sec_keys = overlay.security_keys()
         if !is_trusted {
             if !sec_keys.is_empty() {
-                win.warn("[AXI: project_config] repository '$trust_root' is untrusted; '$file' is inactive and contains security keys (${std.text.join(sec_keys, ", ")}). To enable this file, remove those keys before running 'axish config trust', or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
+                win.warn("[AXI: project_config] repository '${scoped.trust_root}' is untrusted; '$file' is inactive and contains security keys (${std.text.join(sec_keys, ", ")}). To enable this file, remove those keys before running 'axish config trust', or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
             } else {
-                win.warn("[AXI: project_config] repository '$trust_root' is untrusted; '$file' is inactive until you run 'axish config trust'")
+                win.warn("[AXI: project_config] repository '${scoped.trust_root}' is untrusted; '$file' is inactive until you run 'axish config trust'")
             }
         } else if !allow_sec && !sec_keys.is_empty() {
-            win.warn("[AXI: project_config] repository '$trust_root' is trusted without security overrides; '$file' is inactive because it contains security keys (${std.text.join(sec_keys, ", ")}). Remove those keys or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
+            win.warn("[AXI: project_config] repository '${scoped.trust_root}' is trusted without security overrides; '$file' is inactive because it contains security keys (${std.text.join(sec_keys, ", ")}). Remove those keys or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
         }
         return say("$out\n")
     }
