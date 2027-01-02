@@ -294,3 +294,59 @@ test "validate_tool_args refuses unknown keys with rejected and supported parame
     let e9 = refusal_text("get_config", r#"{"extra":1,"extra":2}"#)?
     assert e9 is .Some(m9) && m9.contains("unknown parameter for 'get_config': extra;")
 }
+
+test "MCP get_config and set_config reject global scope with cwd and empty cwd" {
+    // Valid get_config combinations
+    let g0 = std.bytes.of_str(r#"{}"#)
+    assert parse_get_config_options(parse_doc(g0)?.root())? == (false, .None)
+
+    let g1 = std.bytes.of_str(r#"{"scope":"effective","cwd":"C:\\repo"}"#)
+    assert parse_get_config_options(parse_doc(g1)?.root())? == (false, .Some("C:\\repo"))
+
+    let g2 = std.bytes.of_str(r#"{"scope":"global"}"#)
+    assert parse_get_config_options(parse_doc(g2)?.root())? == (true, .None)
+
+    let g3 = std.bytes.of_str(r#"{"scope":"global","cwd":null}"#)
+    assert parse_get_config_options(parse_doc(g3)?.root())? == (true, .None)
+
+    // Invalid get_config combinations: global + cwd, empty/whitespace cwd, non-string cwd on global
+    for bad_get in [
+        r#"{"scope":"global","cwd":"C:\\repo"}"#
+        r#"{"scope":"global","cwd":""}"#
+        r#"{"scope":"global","cwd":123}"#
+        r#"{"cwd":""}"#
+        r#"{"cwd":"   "}"#
+        r#"{"scope":"effective","cwd":""}"#
+    ] {
+        let bytes = std.bytes.of_str(bad_get)
+        let doc = parse_doc(bytes)?
+        assert (try parse_get_config_options(doc.root())).is_err()
+    }
+
+    // Valid set_config combinations
+    let s0 = std.bytes.of_str(r#"{"key":"max_lines","value":200}"#)
+    assert parse_set_config_options(parse_doc(s0)?.root())? == (.Global, .None, false)
+
+    let s1 = std.bytes.of_str(r#"{"key":"max_lines","value":200,"scope":"global","cwd":null}"#)
+    assert parse_set_config_options(parse_doc(s1)?.root())? == (.Global, .None, false)
+
+    let s2 = std.bytes.of_str(r#"{"key":"max_lines","value":200,"scope":"project","cwd":"C:\\repo","here":true}"#)
+    assert parse_set_config_options(parse_doc(s2)?.root())? == (.Project, .Some("C:\\repo"), true)
+
+    let s3 = std.bytes.of_str(r#"{"key":"max_lines","value":200,"scope":"local","cwd":"C:\\repo"}"#)
+    assert parse_set_config_options(parse_doc(s3)?.root())? == (.Local, .Some("C:\\repo"), false)
+
+    // Invalid set_config combinations: global (explicit or default) + cwd, empty/whitespace cwd, global + here
+    for bad_set in [
+        r#"{"key":"max_lines","value":200,"cwd":"C:\\repo"}"#
+        r#"{"key":"max_lines","value":200,"scope":"global","cwd":"C:\\repo"}"#
+        r#"{"key":"max_lines","value":200,"scope":"global","cwd":""}"#
+        r#"{"key":"max_lines","value":200,"scope":"global","here":true}"#
+        r#"{"key":"max_lines","value":200,"scope":"project","cwd":""}"#
+        r#"{"key":"max_lines","value":200,"scope":"local","cwd":"   "}"#
+    ] {
+        let bytes = std.bytes.of_str(bad_set)
+        let doc = parse_doc(bytes)?
+        assert (try parse_set_config_options(doc.root())).is_err()
+    }
+}

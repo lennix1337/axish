@@ -222,3 +222,85 @@ test "shared apply_key_json decodes env_set and preserves overlay key gates" {
     assert c.get_key("env_set")?.contains("\"ALPHA\": \"1\"")
     assert (try c.set_key("env_set", r#"{"ALPHA": 1}"#, .Cli)).is_err()
 }
+
+test "validate_scope_options rejects global cwd, invalid here, and empty cwd" {
+    // Valid combinations
+    validate_scope_options(.None, .None, false)?
+    validate_scope_options(.None, .Some("C:\\repo"), false)?
+    validate_scope_options(.Some(.Global), .None, false)?
+    validate_scope_options(.Some(.Project), .None, false)?
+    validate_scope_options(.Some(.Project), .Some("C:\\repo"), true)?
+    validate_scope_options(.Some(.Local), .Some("C:\\repo\\sub"), true)?
+
+    // Rejects cwd with global scope (non-empty and empty)
+    let .Err(e1) = try validate_scope_options(.Some(.Global), .Some("C:\\repo"), false) else { assert false }
+    assert e1.text().contains("'cwd'") && e1.text().contains("global")
+
+    let .Err(e2) = try validate_scope_options(.Some(.Global), .Some(""), false) else { assert false }
+    assert e2.text().contains("'cwd'") && e2.text().contains("global")
+
+    // Rejects empty or whitespace-only cwd on effective/project/local scopes
+    for sc in [Option<ConfigScope>.None, .Some(.Project), .Some(.Local)] {
+        for bad_cwd in ["", "   ", "\t\n"] {
+            let .Err(e) = try validate_scope_options(sc, .Some(bad_cwd.clone()), false) else { assert false }
+            assert e.text().contains("'cwd'") && e.text().contains("empty")
+        }
+    }
+
+    // Rejects here on effective or global scope
+    let .Err(h1) = try validate_scope_options(.None, .None, true) else { assert false }
+    assert h1.text().contains("'here'")
+    let .Err(h2) = try validate_scope_options(.Some(.Global), .None, true) else { assert false }
+    assert h2.text().contains("'here'")
+}
+
+test "require_canonical_dir rejects unresolved and empty directories with clear errors" {
+    assert require_canonical_dir("C:\\repo", .Some("C:\\repo")) == .Ok("C:\\repo")
+
+    let .Err(missing) = require_canonical_dir("C:\\does\\not\\exist", .None) else { assert false }
+    assert missing.text().contains("cannot resolve directory 'C:\\does\\not\\exist'")
+
+    let .Err(empty) = require_canonical_dir("   ", .None) else { assert false }
+    assert empty.text().contains("'cwd'") && empty.text().contains("empty")
+}
+
+test "build_scoped_overlay_inspection reports trust status, warnings, and trust_load_error preserves path and parse error" {
+    let clean = ConfigOverlay.parse(r#"{"max_lines": 250}"#, true)?
+    let with_sec = ConfigOverlay.parse(r#"{"max_lines": 250, "blocked_commands": []}"#, true)?
+    let root = "C:\\work\\repo"
+    let file = "C:\\work\\repo\\.axish\\config.json"
+
+    // Untrusted without security keys
+    let empty_reg = TrustRegistry {}
+    let u1 = build_scoped_overlay_inspection(clean, file, root, empty_reg)
+    assert !u1.trusted && !u1.allow_security_keys
+    assert u1.warning is .Some(w1) && w1.contains("untrusted") && w1.contains("axish config trust")
+
+    // Untrusted with security keys
+    let u2 = build_scoped_overlay_inspection(with_sec, file, root, empty_reg)
+    assert !u2.trusted && !u2.allow_security_keys
+    assert u2.warning is .Some(w2) && w2.contains("blocked_commands") && w2.contains("--allow-security-keys")
+
+    // Trusted without security overrides: clean overlay has no warning, security overlay warns
+    let reg_no_sec = TrustRegistry {}
+    reg_no_sec.trust(root, false)
+    let t1 = build_scoped_overlay_inspection(clean, file, root, reg_no_sec)
+    assert t1.trusted && !t1.allow_security_keys && t1.warning.is_none()
+
+    let t2 = build_scoped_overlay_inspection(with_sec, file, root, reg_no_sec)
+    assert t2.trusted && !t2.allow_security_keys
+    assert t2.warning is .Some(w3) && w3.contains("trusted without security overrides") && w3.contains("blocked_commands")
+
+    // Trusted with security overrides: no warning even with security keys
+    let reg_sec = TrustRegistry {}
+    reg_sec.trust(root, true)
+    let t3 = build_scoped_overlay_inspection(with_sec, file, root, reg_sec)
+    assert t3.trusted && t3.allow_security_keys && t3.warning.is_none()
+
+    // Malformed trust registry parse error is preserved with file path
+    let .Err(parse_err) = try TrustRegistry.parse(r#"{"trusted": [}"#) else { assert false }
+    let tpath = "C:\\Users\\dev\\AppData\\Local\\axish\\trusted_projects.json"
+    let surfaced = trust_load_error(tpath, parse_err)
+    assert surfaced.text().contains(tpath)
+    assert surfaced.text().contains(parse_err.text())
+}

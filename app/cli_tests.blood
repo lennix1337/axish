@@ -46,6 +46,28 @@ test "config rejects invalid flags and extra arguments" {
     assert (try parse_args(["config", "untrust", "a", "b"])).is_err()
 }
 
+test "config rejects --cwd with global scope and empty --cwd while allowing scoped and effective --cwd" {
+    // Valid effective and project/local --cwd usages
+    assert parse_args(["config", "get", "--cwd", "C:\\repo"])? == .ConfigGet { key: .None, scope: .None, cwd: .Some("C:\\repo"), here: false }
+    assert parse_args(["config", "get", "--cwd", "C:\\repo", "max_lines"])? == .ConfigGet { key: .Some("max_lines"), scope: .None, cwd: .Some("C:\\repo"), here: false }
+    assert parse_args(["config", "set", "--project", "--cwd", "C:\\repo", "max_lines", "300"])? == .ConfigSet { key: "max_lines", value: "300", scope: .Project, cwd: .Some("C:\\repo"), here: false }
+    assert parse_args(["config", "reset", "--local", "--cwd", "C:\\repo"])? == .ConfigReset { scope: .Local, cwd: .Some("C:\\repo"), here: false }
+
+    // Rejects --global with --cwd on get, set, and reset
+    assert (try parse_args(["config", "get", "--global", "--cwd", "C:\\repo"])).is_err()
+    assert (try parse_args(["config", "set", "--global", "--cwd", "C:\\repo", "max_lines", "300"])).is_err()
+    assert (try parse_args(["config", "reset", "--global", "--cwd", "C:\\repo"])).is_err()
+
+    // Rejects implicit global scope with --cwd on set and reset
+    assert (try parse_args(["config", "set", "--cwd", "C:\\repo", "max_lines", "300"])).is_err()
+    assert (try parse_args(["config", "reset", "--cwd", "C:\\repo"])).is_err()
+
+    // Rejects empty and whitespace-only --cwd
+    assert (try parse_args(["config", "get", "--cwd", ""])).is_err()
+    assert (try parse_args(["config", "get", "--cwd", "   "])).is_err()
+    assert (try parse_args(["config", "set", "--project", "--cwd", "   ", "max_lines", "300"])).is_err()
+}
+
 test "log parses --tail and context flags with override precedence" {
     assert parse_args(["log", "run1", "--tail", "25"])? == .Log(LogAsk { run_id: "run1", tail: .Some(25) })
     assert parse_args(["log", "run1", "--tail=10"])? == .Log(LogAsk { run_id: "run1", tail: .Some(10) })

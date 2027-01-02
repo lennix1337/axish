@@ -385,6 +385,29 @@ fn walk_project_dirs(canonical_cwd: str) -> (Vec<str>, Option<str>) needs { win.
     (move dirs, move git_root)
 }
 
+/// Validates scope, `cwd`, and `here` combinations shared across CLI, MCP, and daemon config entry points.
+/// `scope` is `.None` for effective `get` queries, or `.Some(ConfigScope)` for explicit scopes.
+pub fn validate_scope_options(scope: Option<ConfigScope>, cwd: Option<str>, here: bool) fails { ConfigError } {
+    if here && !(scope is .Some(.Project) || scope is .Some(.Local)) {
+        fail .Invalid("'here' requires 'project' or 'local' scope")
+    }
+    if cwd is .Some(dir) {
+        if scope is .Some(.Global) {
+            fail .Invalid("'cwd' cannot be used with 'global' scope")
+        }
+        if trimmed(dir).is_empty() {
+            fail .Invalid("'cwd' must not be empty")
+        }
+    }
+}
+
+/// Validates a resolved directory option, returning `ConfigError.Invalid` when resolution fails.
+fn require_canonical_dir(cwd: str, resolved: Option<str>) -> Result<str, ConfigError> {
+    if trimmed(cwd).is_empty() { return .Err(.Invalid("'cwd' must not be empty")) }
+    let .Some(canon) = resolved else { return .Err(.Invalid("cannot resolve directory '$cwd'")) }
+    .Ok(canon.clone())
+}
+
 /// Resolves the canonical target directory for `--project`/`--local` writes and the trust root for `cwd`.
 /// Returns the canonical repository or project root.
 pub fn project_target_dir(cwd: str) -> Result<str, ConfigError> needs { win.Sys } {
@@ -417,12 +440,9 @@ pub fn scope_file_path(root_dir: str, scope: ConfigScope) -> str {
     win.join(win.join(root_dir, PROJECT_DIR), name)
 }
 
-/// Resolves effective configuration for `cwd` by layering global config, committed `.axish/config.json` files
-/// (root to `cwd`), and untracked `.axish/config.local.json` files (root to `cwd`), gated by local trust.
-pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: ProjectConfigCache) -> ResolvedConfig needs { win.Sys } {
-    let resolved = ResolvedConfig { config: global.clone(), cwd: cwd.clone(), sources: [global_path.clone()] }
-    let .Some(canon_cwd) = canonical_dir(cwd) else { return resolved }
-    resolved.cwd = canon_cwd.clone()
+/// Resolves effective configuration for an already-canonical working directory.
+fn resolve_for_canonical_cwd(global: Config, global_path: str, canon_cwd: str, mut cache: ProjectConfigCache) -> ResolvedConfig needs { win.Sys } {
+    let resolved = ResolvedConfig { config: global.clone(), cwd: canon_cwd.clone(), sources: [global_path.clone()] }
 
     let (dirs, git_root) = walk_project_dirs(canon_cwd)
     let committed: Vec<str> = []
@@ -479,6 +499,90 @@ pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: Pr
         }
     }
     resolved
+}
+
+/// Resolves effective configuration for `cwd` by layering global config, committed `.axish/config.json` files
+/// (root to `cwd`), and untracked `.axish/config.local.json` files (root to `cwd`), gated by local trust.
+pub fn resolve_for_cwd(global: Config, global_path: str, cwd: str, mut cache: ProjectConfigCache) -> ResolvedConfig needs { win.Sys } {
+    let .Some(canon_cwd) = canonical_dir(cwd) else {
+        return ResolvedConfig { config: global.clone(), cwd: cwd.clone(), sources: [global_path.clone()] }
+    }
+    resolve_for_canonical_cwd(global, global_path, canon_cwd, mut cache)
+}
+
+/// Strict variant of `resolve_for_cwd` that fails with `ConfigError.Invalid` when `cwd` is empty or cannot be resolved.
+pub fn resolve_for_cwd_strict(global: Config, global_path: str, cwd: str, mut cache: ProjectConfigCache) -> Result<ResolvedConfig, ConfigError> needs { win.Sys } {
+    if trimmed(cwd).is_empty() { return .Err(.Invalid("'cwd' must not be empty")) }
+    let canon_cwd = match require_canonical_dir(cwd, canonical_dir(cwd)) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    .Ok(resolve_for_canonical_cwd(global, global_path, canon_cwd, mut cache))
+}
+
+/// Result of inspecting a `.Project` or `.Local` overlay file, including trust status and diagnostic warning.
+@derive(Eq) pub struct ScopedOverlayInspection {
+    pub overlay: ConfigOverlay
+    pub file: str
+    pub project_root: str
+    pub trusted: bool
+    pub allow_security_keys: bool
+    pub warning: Option<str> = .None
+}
+
+fn trust_load_error(path: str, err: ConfigError) -> ConfigError {
+    .Invalid("cannot read trust registry '$path': ${err.text()}")
+}
+
+/// Builds structured trust status and diagnostic warnings for an inspected project/local overlay.
+pub fn build_scoped_overlay_inspection(overlay: ConfigOverlay, file: str, project_root: str, reg: TrustRegistry) -> ScopedOverlayInspection {
+    let trusted_entry = reg.find(project_root)
+    let trusted = trusted_entry.is_some()
+    let allow_sec = if trusted_entry is .Some(e) { e.allow_security_keys } else { false }
+    let sec_keys = overlay.security_keys()
+    let warning: Option<str> = if !trusted {
+        if !sec_keys.is_empty() {
+            .Some("[AXI: project_config] repository '$project_root' is untrusted; '$file' is inactive and contains security keys (${std.text.join(sec_keys, ", ")}). To enable this file, remove those keys before running 'axish config trust', or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
+        } else {
+            .Some("[AXI: project_config] repository '$project_root' is untrusted; '$file' is inactive until you run 'axish config trust'")
+        }
+    } else if !allow_sec && !sec_keys.is_empty() {
+        .Some("[AXI: project_config] repository '$project_root' is trusted without security overrides; '$file' is inactive because it contains security keys (${std.text.join(sec_keys, ", ")}). Remove those keys or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
+    } else {
+        .None
+    }
+    ScopedOverlayInspection { overlay: overlay.clone(), file: file.clone(), project_root: project_root.clone(), trusted, allow_security_keys: allow_sec, warning }
+}
+
+/// Inspects a `.Project` or `.Local` overlay file for `cwd` (or `cwd` directly when `here` is true),
+/// surfacing `TrustRegistry.try_load` errors directly instead of falling back to an empty registry.
+pub fn inspect_scoped_overlay(scope: ConfigScope, cwd: str, here: bool) -> Result<ScopedOverlayInspection, ConfigError> needs { win.Sys } {
+    if (try validate_scope_options(.Some(scope), .Some(cwd.clone()), here)).err() is .Some(e) {
+        return .Err(e)
+    }
+    let trust_root = match project_target_dir(cwd) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let target_dir = if here {
+        match overlay_target_dir(cwd, true) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        trust_root.clone()
+    }
+    let tpath = trust_path()
+    let reg = match try TrustRegistry.try_load(tpath) {
+        .Ok(r) => r
+        .Err(e) => return .Err(trust_load_error(tpath, e))
+    }
+    let file = scope_file_path(target_dir, scope)
+    let overlay = match try ConfigOverlay.try_load_inspect(file) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    .Ok(build_scoped_overlay_inspection(overlay, file, trust_root, reg))
 }
 
 /// Result of saving a `.Project` or `.Local` overlay, including trust status for caller diagnostics.
