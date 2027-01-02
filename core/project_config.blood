@@ -583,7 +583,7 @@ pub fn inspect_scoped_overlay(scope: ConfigScope, cwd: str, here: bool) -> Resul
         .Ok(o) => o
         .Err(e) => return .Err(e)
     }
-    .Ok(build_scoped_overlay_inspection(overlay, file, move scoped.trust_root, reg))
+    .Ok(build_scoped_overlay_inspection(overlay, file, scoped.trust_root, reg))
 }
 
 /// Result of saving a `.Project` or `.Local` overlay, including trust status for caller diagnostics.
