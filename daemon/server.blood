@@ -64,6 +64,11 @@ fn Core.resolve(c: Core, cwd: str) -> core.ResolvedConfig needs { win.Sys } {
     let path = core.config_path()
     c.project_cache.with { mut cache => core.resolve_for_cwd(global, path, cwd, mut cache) }
 }
+fn Core.resolve_strict(c: Core, cwd: str) -> Result<core.ResolvedConfig, core.ConfigError> needs { win.Sys } {
+    let global = c.config()
+    let path = core.config_path()
+    c.project_cache.with { mut cache => core.resolve_for_cwd_strict(global, path, cwd, mut cache) }
+}
 fn Core.resolve_for_exec(c: Core, cwd: str, raw_output: bool) -> (core.ResolvedConfig, Option<str>) needs { win.Sys } {
     let global = c.config()
     let path = core.config_path()
@@ -269,15 +274,20 @@ fn Core.answer(c: Core, move said: core.Envelope, mut env: win.Env) -> core.Resp
         .GetConfig { cwd } => {
             let diag = c.diagnostics()
             if cwd is .Some(dir) {
-                core.Response.ok("config", core.snapshot_resolved_json(c.resolve(dir), diag))
+                match c.resolve_strict(dir) {
+                    .Ok(resolved) => core.Response.ok("config", core.snapshot_resolved_json(resolved, diag))
+                    .Err(e) => config_error(e.axi())
+                }
             } else {
                 core.Response.ok("config", core.snapshot_json(c.config(), diag))
             }
         }
         .SetConfig { key, value, scope, cwd, here } => {
+            if (try core.validate_scope_options(.Some(scope), cwd, here)).err() is .Some(e) { return config_error(e.axi()) }
             if scope is .Global { c.set_config(key, value, caller) } else { c.set_scoped_config(key, value, scope, cwd, here, caller) }
         }
         .ResetConfig { scope, cwd, here } => {
+            if (try core.validate_scope_options(.Some(scope), cwd, here)).err() is .Some(e) { return config_error(e.axi()) }
             if scope is .Global { c.reset_config(caller) } else { c.reset_scoped_config(scope, cwd, here, caller) }
         }
         .Diagnostics => core.Response.ok("diagnostics", c.diagnostics().json(0))

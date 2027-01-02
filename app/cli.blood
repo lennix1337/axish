@@ -573,16 +573,16 @@ fn config_args(args: [str], usage: str) -> Action fails { Usage } {
     }
     match verb {
         "get" => {
-            if here && !(scope is .Some(.Project) || scope is .Some(.Local)) {
-                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            if (try core.validate_scope_options(scope, cwd, here)).err() is .Some(e) {
+                fail wrong("${e.text()}; usage: $usage")
             }
             if pos.len() > 1 { fail wrong("unexpected argument '${pos[1]}' for 'config get'; usage: $usage") }
             .ConfigGet { key: if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }, scope, cwd, here }
         }
         "set" => {
             let sc = scope ?? .Global
-            if here && sc is .Global {
-                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            if (try core.validate_scope_options(.Some(sc), cwd, here)).err() is .Some(e) {
+                fail wrong("${e.text()}; usage: $usage")
             }
             if pos.len() < 2 { fail wrong(usage) }
             if pos.len() > 2 { fail wrong("unexpected argument '${pos[2]}' for 'config set'; usage: $usage") }
@@ -590,8 +590,8 @@ fn config_args(args: [str], usage: str) -> Action fails { Usage } {
         }
         _ => {
             let sc = scope ?? .Global
-            if here && sc is .Global {
-                fail wrong("'--here' requires '--project' or '--local'; usage: $usage")
+            if (try core.validate_scope_options(.Some(sc), cwd, here)).err() is .Some(e) {
+                fail wrong("${e.text()}; usage: $usage")
             }
             if pos.len() > 0 { fail wrong("unexpected argument '${pos[0]}' for 'config reset'; usage: $usage") }
             .ConfigReset { scope: sc, cwd, here }

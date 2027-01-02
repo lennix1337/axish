@@ -325,31 +325,16 @@ fn config_get(key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str
     let path = core.config_path()
     if scope is .Some(sc) && !(sc is .Global) {
         let dir = cwd ?? win.current_dir()
-        let scoped = match core.resolve_scoped_target(dir, here) {
-            .Ok(t) => t
+        let inspected = match core.inspect_scoped_overlay(sc, dir, here) {
+            .Ok(x) => x
             .Err(e) => return complain(e.axi(), 1)
         }
-        let reg = core.TrustRegistry.try_load(core.trust_path()) ?? core.TrustRegistry {}
-        let trusted_entry = reg.find(scoped.trust_root)
-        let is_trusted = trusted_entry.is_some()
-        let allow_sec = if trusted_entry is .Some(e) { e.allow_security_keys } else { false }
-        let file = core.scope_file_path(scoped.target_dir, sc)
-        let overlay = core.ConfigOverlay.try_load_inspect(file) catch { e => return complain(e.axi(), 1) }
         let out = if key is .Some(k) {
-            overlay.get_key(k) catch { e => return complain(e.axi(), 1) }
+            inspected.overlay.get_key(k) catch { e => return complain(e.axi(), 1) }
         } else {
-            overlay.json(0)
+            inspected.overlay.json(0)
         }
-        let sec_keys = overlay.security_keys()
-        if !is_trusted {
-            if !sec_keys.is_empty() {
-                win.warn("[AXI: project_config] repository '${scoped.trust_root}' is untrusted; '$file' is inactive and contains security keys (${std.text.join(sec_keys, ", ")}). To enable this file, remove those keys before running 'axish config trust', or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
-            } else {
-                win.warn("[AXI: project_config] repository '${scoped.trust_root}' is untrusted; '$file' is inactive until you run 'axish config trust'")
-            }
-        } else if !allow_sec && !sec_keys.is_empty() {
-            win.warn("[AXI: project_config] repository '${scoped.trust_root}' is trusted without security overrides; '$file' is inactive because it contains security keys (${std.text.join(sec_keys, ", ")}). Remove those keys or explicitly allow security overrides with 'axish config trust --allow-security-keys'")
-        }
+        if inspected.warning is .Some(warn) { win.warn(warn) }
         return say("$out\n")
     }
     let (global, broken) = load_global_config()
@@ -360,10 +345,11 @@ fn config_get(key: Option<str>, scope: Option<core.ConfigScope>, cwd: Option<str
     }
     let dir = cwd ?? win.current_dir()
     let cache = core.ProjectConfigCache.new()
-    let resolved = core.resolve_for_cwd(global, path, dir, mut cache)
-    for e in resolved.layer_errors {
-        win.warn("[AXI: project_config_error] ${e.path}: ${e.error}")
+    let resolved = match core.resolve_for_cwd_strict(global, path, dir, mut cache) {
+        .Ok(r) => r
+        .Err(e) => return complain(e.axi(), 1)
     }
+    if resolved.warning_text() is .Some(warn) { win.warn(warn) }
     let .Some(k) = key else { return say("${resolved.cli_json()}\n") }
     try { say("${resolved.config.get_key(k)?}\n") } catch { e => complain(e.axi(), 1) }
 }
